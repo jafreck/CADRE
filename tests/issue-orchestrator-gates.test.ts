@@ -112,10 +112,6 @@ vi.mock('../src/core/pipeline/phase-gate.js', () => ({
   ImplementationToIntegrationGate: vi.fn(function () { return { validate: mockImplGateValidate }; }),
   IntegrationToPRGate: vi.fn(function () { return { validate: mockIntegrationGateValidate }; }),
   AnalysisAmbiguityGate: vi.fn(function () { return { validate: vi.fn(async () => ({ status: 'pass', warnings: [], errors: [] })) }; }),
-  listGatePlugins: vi.fn(() => []),
-  registerGatePlugin: vi.fn(),
-  unregisterGatePlugin: vi.fn(),
-  clearGatePlugins: vi.fn(),
 }));
 
 const mockSessionQueueInstance = {
@@ -786,8 +782,8 @@ describe('IssueOrchestrator – Gate Validation (runGate)', () => {
     await orchestrator.run();
 
     const [context] = mockAnalysisGateValidate.mock.calls[0];
-    // artifactsDir is derived from worktree.path + '.cadre/issues/<issueNumber>'
-    expect(context.artifactsDir).toContain('42');
+    // artifactsDir is derived from stateDir + 'issues/<issueNumber>'
+    expect(context.artifactsDir).toContain('issues/42');
     expect(context.artifactsDir).toContain('.cadre');
   });
 });

@@ -29,8 +29,8 @@ Read your context file (JSON) first. It contains:
 
 Before looking at any conflict, build context:
 
-1. Read the issue description if available (look for
-   `.cadre/issues/<issueNumber>/review-response.md` or similar in the worktree).
+1. Read the issue description if available (look for `review-response.md` or
+   `analysis.md` alongside your `outputPath` directory).
 2. Run `git log --oneline origin/<baseBranch>..HEAD` to see what commits this
    branch added.
 3. Run `git diff origin/<baseBranch>...HEAD -- <conflictedFile>` for each

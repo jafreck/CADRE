@@ -51,10 +51,6 @@ vi.mock('../src/core/pipeline/phase-gate.js', () => ({
   ImplementationToIntegrationGate: vi.fn(function () { return { validate: vi.fn(async () => ({ status: 'pass', warnings: [], errors: [] })) }; }),
   IntegrationToPRGate: vi.fn(function () { return { validate: vi.fn(async () => ({ status: 'pass', warnings: [], errors: [] })) }; }),
   AnalysisAmbiguityGate: vi.fn(function () { return { validate: mockAmbiguityGateValidate }; }),
-  listGatePlugins: vi.fn(() => []),
-  registerGatePlugin: vi.fn(),
-  unregisterGatePlugin: vi.fn(),
-  clearGatePlugins: vi.fn(),
 }));
 
 vi.mock('../src/core/progress.js', async (importOriginal) => {

@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import { writeFile } from 'node:fs/promises';
 import { simpleGit } from 'simple-git';
-import type { RuntimeConfig } from '../../config/loader.js';
+import { issueStateDir, type RuntimeConfig } from '../../config/loader.js';
 import type { IssueDetail, PullRequestInfo } from '../../platform/provider.js';
 import type { PlatformProvider } from '../../platform/provider.js';
 import { WorktreeManager, RemoteBranchMissingError, type WorktreeInfo } from '../../git/worktree.js';
@@ -472,9 +472,7 @@ export class FleetOrchestrator {
           await this.fleetCheckpoint.clearWorkItemStatus(issueNumber);
 
           // Also reset per-issue checkpoint phase 5 if the progress dir exists
-          const progressDir = issueStatus.worktreePath
-            ? join(issueStatus.worktreePath, '.cadre', 'issues', String(issueNumber))
-            : join(this.cadreDir, 'issues', String(issueNumber));
+          const progressDir = issueStateDir(this.cadreDir, issueNumber);
           if (await exists(progressDir)) {
             try {
               const issueCheckpoint = new CheckpointManager(progressDir, this.logger);
@@ -523,7 +521,7 @@ export class FleetOrchestrator {
 
     return async (item, errorDetails) => {
       let worktreePath = this.worktreeManager.getWorktreePath(item.issueNumber);
-      const progressDir = join(this.cadreDir, 'issues', String(item.issueNumber));
+      const progressDir = issueStateDir(this.cadreDir, item.issueNumber);
       await ensureDir(progressDir);
 
       // For existing-PR issues, no worktree was provisioned during the run.
@@ -872,12 +870,7 @@ export class FleetOrchestrator {
       );
 
       // 4. Set up per-issue progress directory
-      const progressDir = join(
-        worktree.path,
-        '.cadre',
-        'issues',
-        String(issue.number),
-      );
+      const progressDir = issueStateDir(this.cadreDir, issue.number);
 
       // 4. Create per-issue checkpoint manager
       const checkpoint = new CheckpointManager(progressDir, this.logger);
@@ -1047,7 +1040,7 @@ export class FleetOrchestrator {
     issue: IssueDetail,
     context: DependencyMergeConflictContext,
   ): Promise<boolean> {
-    const progressDir = join(this.cadreDir, 'issues', String(issue.number));
+    const progressDir = issueStateDir(this.cadreDir, issue.number);
     await ensureDir(progressDir);
 
     this.logger.info(

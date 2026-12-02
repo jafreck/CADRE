@@ -8,8 +8,6 @@ import {
   ImplementationToIntegrationGate,
   IntegrationToPRGate,
   PlanningToImplementationGate,
-  listGatePlugins,
-  type GatePlugin,
   type PhaseGate,
 } from './phase-gate.js';
 import { AnalysisPhaseExecutor } from '../../executors/analysis-phase-executor.js';
@@ -27,7 +25,7 @@ export interface PhaseDefinition {
   critical: boolean;
   /** Commit type for per-phase commits (e.g. 'chore', 'feat', 'fix'). */
   commitType?: string;
-  /** Commit message template. Use `{workItemId}` as a placeholder. */
+  /** Commit message template. Use `{issueNumber}` as a placeholder. */
   commitMessage?: string;
 }
 
@@ -45,27 +43,10 @@ export interface PhaseManifestEntry<TContext = PhaseContext> {
   critical: boolean;
   /** Commit type for per-phase commits (e.g. 'chore', 'feat', 'fix'). */
   commitType?: string;
-  /** Commit message template. Use `{workItemId}` as a placeholder. */
+  /** Commit message template. Use `{issueNumber}` as a placeholder. */
   commitMessage?: string;
   /** Whether this phase is included in the review-response pipeline. */
   includeInReviewResponse: boolean;
-}
-
-/**
- * Holds an ordered list of PhaseExecutor instances for the pipeline.
- */
-export class PhaseRegistry<TContext = PhaseContext> {
-  private executors: PhaseExecutor<TContext>[] = [];
-
-  /** Append an executor to the registry. */
-  register(executor: PhaseExecutor<TContext>): void {
-    this.executors.push(executor);
-  }
-
-  /** Return all registered executors in registration order. */
-  getAll(): PhaseExecutor<TContext>[] {
-    return this.executors;
-  }
 }
 
 /** Single source of truth for all pipeline phase metadata. */
@@ -160,59 +141,16 @@ export function isLastPhase(
 }
 
 /**
- * Build a PhaseRegistry populated from a manifest (defaults to PHASE_MANIFEST) in phase-ID order.
- */
-export function buildRegistry<TContext = PhaseContext>(
-  manifest: readonly PhaseManifestEntry<TContext>[] = PHASE_MANIFEST as unknown as readonly PhaseManifestEntry<TContext>[],
-): PhaseRegistry<TContext> {
-  const registry = new PhaseRegistry<TContext>();
-  for (const entry of manifest) {
-    registry.register(entry.executorFactory());
-  }
-  return registry;
-}
-
-/**
  * Build a gate map from a manifest (defaults to PHASE_MANIFEST), keyed by phase ID.
- * When multiple gates target the same phase (from manifest + plugins), they
- * are composed: all gates run and their results are merged (errors/warnings
- * concatenated, worst status wins).
  */
 export function buildGateMap<TContext = PhaseContext>(
-  plugins: readonly GatePlugin[] = listGatePlugins(),
   manifest: readonly PhaseManifestEntry<TContext>[] = PHASE_MANIFEST as unknown as readonly PhaseManifestEntry<TContext>[],
 ): Record<number, PhaseGate> {
-  const gatesPerPhase = new Map<number, PhaseGate[]>();
+  const map: Record<number, PhaseGate> = {};
   for (const entry of manifest) {
     if (entry.gate !== null) {
-      const existing = gatesPerPhase.get(entry.id) ?? [];
-      existing.push(entry.gate);
-      gatesPerPhase.set(entry.id, existing);
+      map[entry.id] = entry.gate;
     }
   }
-  for (const plugin of plugins) {
-    const existing = gatesPerPhase.get(plugin.id) ?? [];
-    existing.push(plugin.gate);
-    gatesPerPhase.set(plugin.id, existing);
-  }
-
-  const map: Record<number, PhaseGate> = {};
-  for (const [phaseId, gates] of gatesPerPhase) {
-    if (gates.length === 1) {
-      map[phaseId] = gates[0];
-    } else {
-      map[phaseId] = {
-        async validate(context) {
-          const results = await Promise.all(gates.map((g) => g.validate(context)));
-          const errors = results.flatMap((r) => r.errors);
-          const warnings = results.flatMap((r) => r.warnings);
-          const statuses = results.map((r) => r.status);
-          const status = statuses.includes('fail') ? 'fail' : statuses.includes('warn') ? 'warn' : 'pass';
-          return { status, errors, warnings };
-        },
-      };
-    }
-  }
-
   return map;
 }

@@ -3085,4 +3085,32 @@ describe('FleetOrchestrator — resume reconciliation', () => {
     );
     expect(completedCall).toBeDefined();
   });
+
+  it('stores per-issue checkpoints under <stateDir>/issues/<N> rather than inside the worktree', async () => {
+    const { CheckpointManager } = await import('../src/core/checkpoint.js');
+    const config = makeConfig();
+    const issues = [makeIssue(7)];
+    const { worktreeManager, launcher, platform, logger } = makeMockDeps();
+    worktreeManager.provision.mockResolvedValue({
+      path: '/tmp/worktree/7',
+      branch: 'cadre/issue-7',
+      baseCommit: 'abc123',
+    });
+
+    const fleet = new FleetOrchestrator(
+      config,
+      issues,
+      worktreeManager as any,
+      launcher as any,
+      platform as any,
+      logger as any,
+    );
+
+    await fleet.run();
+
+    expect(CheckpointManager).toHaveBeenCalledWith(
+      `${config.stateDir}/issues/7`,
+      logger,
+    );
+  });
 });

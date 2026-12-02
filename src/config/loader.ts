@@ -19,6 +19,13 @@ export interface RuntimeConfig extends Omit<CadreConfig, 'stateDir' | 'worktreeR
   readonly logsDir: string;
 }
 
+/**
+ * Return the unified per-issue state directory under `<stateDir>/issues/<issueNumber>`.
+ */
+export function issueStateDir(stateDir: string, issueNumber: number | string): string {
+  return join(stateDir, 'issues', String(issueNumber));
+}
+
 export class ConfigLoadError extends Error {
   constructor(
     message: string,

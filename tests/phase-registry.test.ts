@@ -5,36 +5,24 @@ import {
   getPhaseCount,
   getPhaseSubset,
   isLastPhase,
-  PhaseRegistry,
-  buildRegistry,
   buildGateMap,
 } from '../src/core/pipeline/phase-registry.js';
-import type { PhaseExecutor } from '../src/core/pipeline/phase-executor.js';
-import { registerGatePlugin, clearGatePlugins } from '../src/core/pipeline/phase-gate.js';
 
-describe('PhaseRegistry', () => {
+describe('PHASE_MANIFEST & phase lookup helpers', () => {
   describe('PHASE_MANIFEST', () => {
     it('should have 5 phases', () => {
       expect(PHASE_MANIFEST).toHaveLength(5);
     });
 
-    it('should have IDs from 1 to 5', () => {
+    it('should have IDs from 1 to 5 in order', () => {
       const ids = PHASE_MANIFEST.map((p) => p.id);
       expect(ids).toEqual([1, 2, 3, 4, 5]);
     });
 
-    it('should have phases 1-3 as critical', () => {
-      expect(PHASE_MANIFEST[0].critical).toBe(true);
-      expect(PHASE_MANIFEST[1].critical).toBe(true);
-      expect(PHASE_MANIFEST[2].critical).toBe(true);
-    });
-
-    it('should have phase 4 as critical', () => {
-      expect(PHASE_MANIFEST[3].critical).toBe(true);
-    });
-
-    it('should have phase 5 as critical', () => {
-      expect(PHASE_MANIFEST[4].critical).toBe(true);
+    it('should mark all phases as critical', () => {
+      for (const entry of PHASE_MANIFEST) {
+        expect(entry.critical).toBe(true);
+      }
     });
 
     it('should have expected phase names', () => {
@@ -43,6 +31,28 @@ describe('PhaseRegistry', () => {
       expect(PHASE_MANIFEST[2].name).toBe('Implementation');
       expect(PHASE_MANIFEST[3].name).toBe('Integration Verification');
       expect(PHASE_MANIFEST[4].name).toBe('PR Composition');
+    });
+
+    it('should include gates for phases 1–4 and null for phase 5', () => {
+      expect(PHASE_MANIFEST[0].gate).not.toBeNull();
+      expect(PHASE_MANIFEST[1].gate).not.toBeNull();
+      expect(PHASE_MANIFEST[2].gate).not.toBeNull();
+      expect(PHASE_MANIFEST[3].gate).not.toBeNull();
+      expect(PHASE_MANIFEST[4].gate).toBeNull();
+    });
+
+    it('should mark phases 3, 4, 5 as includeInReviewResponse and phases 1, 2 as not', () => {
+      expect(PHASE_MANIFEST[0].includeInReviewResponse).toBe(false);
+      expect(PHASE_MANIFEST[1].includeInReviewResponse).toBe(false);
+      expect(PHASE_MANIFEST[2].includeInReviewResponse).toBe(true);
+      expect(PHASE_MANIFEST[3].includeInReviewResponse).toBe(true);
+      expect(PHASE_MANIFEST[4].includeInReviewResponse).toBe(true);
+    });
+
+    it('should have executorFactory functions for each entry', () => {
+      for (const entry of PHASE_MANIFEST) {
+        expect(typeof entry.executorFactory).toBe('function');
+      }
     });
   });
 
@@ -106,161 +116,7 @@ describe('PhaseRegistry', () => {
   });
 });
 
-function makeExecutor(id: number, name: string): PhaseExecutor {
-  return { id, name, execute: vi.fn().mockResolvedValue(`/output/${id}.md`) };
-}
-
-describe('PhaseRegistry class', () => {
-  it('should start empty', () => {
-    const registry = new PhaseRegistry();
-    expect(registry.getAll()).toEqual([]);
-  });
-
-  it('should return a registered executor', () => {
-    const registry = new PhaseRegistry();
-    const executor = makeExecutor(1, 'Phase One');
-    registry.register(executor);
-    expect(registry.getAll()).toHaveLength(1);
-    expect(registry.getAll()[0]).toBe(executor);
-  });
-
-  it('should preserve registration order', () => {
-    const registry = new PhaseRegistry();
-    const e1 = makeExecutor(1, 'Phase One');
-    const e2 = makeExecutor(2, 'Phase Two');
-    const e3 = makeExecutor(3, 'Phase Three');
-    registry.register(e1);
-    registry.register(e2);
-    registry.register(e3);
-    const all = registry.getAll();
-    expect(all).toHaveLength(3);
-    expect(all[0]).toBe(e1);
-    expect(all[1]).toBe(e2);
-    expect(all[2]).toBe(e3);
-  });
-
-  it('should allow registering the same executor multiple times', () => {
-    const registry = new PhaseRegistry();
-    const executor = makeExecutor(1, 'Phase One');
-    registry.register(executor);
-    registry.register(executor);
-    expect(registry.getAll()).toHaveLength(2);
-  });
-
-  it('getAll should return the same array reference on repeated calls', () => {
-    const registry = new PhaseRegistry();
-    registry.register(makeExecutor(1, 'Phase One'));
-    expect(registry.getAll()).toBe(registry.getAll());
-  });
-
-  it('each PhaseRegistry instance should have independent state', () => {
-    const r1 = new PhaseRegistry();
-    const r2 = new PhaseRegistry();
-    r1.register(makeExecutor(1, 'Phase One'));
-    expect(r1.getAll()).toHaveLength(1);
-    expect(r2.getAll()).toHaveLength(0);
-  });
-});
-
-describe('PHASE_MANIFEST', () => {
-  it('should have exactly 5 entries', () => {
-    expect(PHASE_MANIFEST).toHaveLength(5);
-  });
-
-  it('should have phaseIds 1 through 5 in order', () => {
-    expect(PHASE_MANIFEST.map((e) => e.id)).toEqual([1, 2, 3, 4, 5]);
-  });
-
-  it('should have the correct names matching PHASE_MANIFEST', () => {
-    for (let i = 0; i < PHASE_MANIFEST.length; i++) {
-      expect(PHASE_MANIFEST[i].name).toBe(PHASE_MANIFEST[i].name);
-    }
-  });
-
-  it('should mark all phases as critical', () => {
-    for (const entry of PHASE_MANIFEST) {
-      expect(entry.critical).toBe(true);
-    }
-  });
-
-  it('should include gates for phases 1–4 and null for phase 5', () => {
-    expect(PHASE_MANIFEST[0].gate).not.toBeNull();
-    expect(PHASE_MANIFEST[1].gate).not.toBeNull();
-    expect(PHASE_MANIFEST[2].gate).not.toBeNull();
-    expect(PHASE_MANIFEST[3].gate).not.toBeNull();
-    expect(PHASE_MANIFEST[4].gate).toBeNull();
-  });
-
-  it('should mark phases 3, 4, 5 as includeInReviewResponse and phases 1, 2 as not', () => {
-    expect(PHASE_MANIFEST[0].includeInReviewResponse).toBe(false);
-    expect(PHASE_MANIFEST[1].includeInReviewResponse).toBe(false);
-    expect(PHASE_MANIFEST[2].includeInReviewResponse).toBe(true);
-    expect(PHASE_MANIFEST[3].includeInReviewResponse).toBe(true);
-    expect(PHASE_MANIFEST[4].includeInReviewResponse).toBe(true);
-  });
-
-  it('should have executorFactory functions for each entry', () => {
-    for (const entry of PHASE_MANIFEST) {
-      expect(typeof entry.executorFactory).toBe('function');
-    }
-  });
-
-  it('should have matching commitType values as PHASE_MANIFEST', () => {
-    for (let i = 0; i < PHASE_MANIFEST.length; i++) {
-      expect(PHASE_MANIFEST[i].commitType).toBe(PHASE_MANIFEST[i].commitType);
-    }
-  });
-});
-
-describe('buildRegistry', () => {
-  it('should return a PhaseRegistry with 5 executors', () => {
-    const registry = buildRegistry();
-    expect(registry.getAll()).toHaveLength(5);
-  });
-
-  it('should return executors in phase-ID order (1 to 5)', () => {
-    const registry = buildRegistry();
-    const ids = registry.getAll().map((e) => e.id);
-    expect(ids).toEqual([1, 2, 3, 4, 5]);
-  });
-
-  it('should return a PhaseRegistry instance', () => {
-    const registry = buildRegistry();
-    expect(registry).toBeInstanceOf(PhaseRegistry);
-  });
-
-  it('should create independent registries on each call', () => {
-    const r1 = buildRegistry();
-    const r2 = buildRegistry();
-    expect(r1.getAll()).not.toBe(r2.getAll());
-    expect(r1).not.toBe(r2);
-  });
-});
-
 describe('buildGateMap', () => {
-  it('supports explicit gate plugin overlays', async () => {
-    const pluginGate = {
-      validate: vi.fn().mockResolvedValue({ status: 'pass', errors: [], warnings: [] }),
-    };
-    const map = buildGateMap([{ id: 5, gate: pluginGate }]);
-    await map[5].validate({ artifactsDir: '.', workspacePath: '.' });
-    expect(pluginGate.validate).toHaveBeenCalled();
-  });
-
-  it('applies globally registered gate plugins', async () => {
-    clearGatePlugins();
-    const pluginGate = {
-      validate: vi.fn().mockResolvedValue({ status: 'pass', errors: [], warnings: [] }),
-    };
-    registerGatePlugin({ name: 'phase5-plugin', id: 5, gate: pluginGate });
-
-    const map = buildGateMap();
-    await map[5].validate({ artifactsDir: '.', workspacePath: '.' });
-
-    expect(pluginGate.validate).toHaveBeenCalled();
-    clearGatePlugins();
-  });
-
   it('should return a record with keys 1, 2, 3, 4', () => {
     const gateMap = buildGateMap();
     const keys = Object.keys(gateMap).map(Number).sort((a, b) => a - b);
@@ -283,5 +139,23 @@ describe('buildGateMap', () => {
     const m1 = buildGateMap();
     const m2 = buildGateMap();
     expect(m1).not.toBe(m2);
+  });
+
+  it('should accept a custom manifest', async () => {
+    const customGate = {
+      validate: vi.fn().mockResolvedValue({ status: 'pass', errors: [], warnings: [] }),
+    };
+    const gateMap = buildGateMap([
+      {
+        id: 1,
+        name: 'Custom',
+        executorFactory: () => ({ id: 1, name: 'Custom', execute: vi.fn() }),
+        gate: customGate,
+        critical: true,
+        includeInReviewResponse: false,
+      },
+    ]);
+    await gateMap[1].validate({ artifactsDir: '.', workspacePath: '.' });
+    expect(customGate.validate).toHaveBeenCalledOnce();
   });
 });
