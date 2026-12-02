@@ -1,0 +1,132 @@
+name: Prepare Release
+
+# Automates version bumps, lockfile synchronization, verification, and release PR creation.
+# Once the generated release PR is merged, publishing a GitHub Release automatically
+# triggers publish.yml, publish-framework.yml, and publish-providers.yml (OIDC provenance).
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Package set to bump"
+        type: choice
+        required: true
+        default: all
+        options:
+          - all
+          - cadre
+          - framework
+          - providers
+      version:
+        description: "Semver bump (patch, minor, major) or explicit version (e.g. 0.4.0)"
+        type: string
+        required: true
+        default: patch
+
+jobs:
+  prepare-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci --strict-peer-deps --legacy-peer-deps=false
+
+      - name: Bump versions
+        id: bump
+        env:
+          TARGET: ${{ inputs.target }}
+          BUMP: ${{ inputs.version }}
+        run: |
+          if [ "${TARGET}" = "all" ] || [ "${TARGET}" = "cadre" ]; then
+            npm version "${BUMP}" --no-git-tag-version
+          fi
+          if [ "${TARGET}" = "all" ] || [ "${TARGET}" = "framework" ]; then
+            npm version "${BUMP}" --no-git-tag-version -w packages/framework
+          fi
+          if [ "${TARGET}" = "all" ] || [ "${TARGET}" = "providers" ]; then
+            npm version "${BUMP}" --no-git-tag-version -w packages/runtime-provider-docker
+            npm version "${BUMP}" --no-git-tag-version -w packages/runtime-provider-kata
+          fi
+
+          npm install --package-lock-only
+
+          CADRE_VER=$(node -p "require('./package.json').version")
+          FW_VER=$(node -p "require('./packages/framework/package.json').version")
+          DOCKER_VER=$(node -p "require('./packages/runtime-provider-docker/package.json').version")
+          KATA_VER=$(node -p "require('./packages/runtime-provider-kata/package.json').version")
+
+          echo "cadre_version=${CADRE_VER}" >> "$GITHUB_OUTPUT"
+          echo "framework_version=${FW_VER}" >> "$GITHUB_OUTPUT"
+          echo "docker_version=${DOCKER_VER}" >> "$GITHUB_OUTPUT"
+          echo "kata_version=${KATA_VER}" >> "$GITHUB_OUTPUT"
+
+          case "${TARGET}" in
+            framework)
+              echo "label=framework-v${FW_VER}" >> "$GITHUB_OUTPUT"
+              ;;
+            providers)
+              echo "label=provider-v${DOCKER_VER}" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "label=v${CADRE_VER}" >> "$GITHUB_OUTPUT"
+              ;;
+          esac
+
+      - name: Verify typecheck, build, and tests
+        run: |
+          npm run typecheck
+          npm run build
+          node dist/index.js --version && node dist/index.js --help > /dev/null
+          npx vitest run --exclude 'tests/e2e-*.test.ts'
+
+      - name: Create release PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LABEL: ${{ steps.bump.outputs.label }}
+          TARGET: ${{ inputs.target }}
+          CADRE_VER: ${{ steps.bump.outputs.cadre_version }}
+          FW_VER: ${{ steps.bump.outputs.framework_version }}
+          DOCKER_VER: ${{ steps.bump.outputs.docker_version }}
+          KATA_VER: ${{ steps.bump.outputs.kata_version }}
+        run: |
+          BRANCH="release/${LABEL}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "${BRANCH}"
+          git add package.json package-lock.json packages/*/package.json
+          git commit -m "chore(release): prepare ${LABEL}"
+          git push -u origin "${BRANCH}" --force
+
+          BODY=$(cat <<EOF
+          ## Release ${LABEL}
+
+          Automated release preparation for target \`${TARGET}\`.
+
+          | Package | Version |
+          |---------|---------|
+          | \`@cadre-dev/cadre\` | \`${CADRE_VER}\` |
+          | \`@cadre-dev/framework\` | \`${FW_VER}\` |
+          | \`@cadre-dev/runtime-provider-docker\` | \`${DOCKER_VER}\` |
+          | \`@cadre-dev/runtime-provider-kata\` | \`${KATA_VER}\` |
+
+          ### Next step after merging
+          Publish a GitHub Release tagged \`${LABEL}\` against \`main\` to automatically publish all updated packages to npm via OIDC Trusted Publishing.
+          EOF
+          )
+
+          gh pr create \
+            --base main \
+            --head "${BRANCH}" \
+            --title "chore(release): ${LABEL}" \
+            --body "${BODY}"

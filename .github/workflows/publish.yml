@@ -10,30 +10,67 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: npm
-    # Skip framework-only releases — those are handled by publish-framework.yml
-    if: ${{ !startsWith(github.event.release.tag_name, 'framework-v') }}
+    # Skip framework-only or provider-only releases — handled by dedicated workflows
+    if: ${{ !startsWith(github.event.release.tag_name, 'framework-v') && !startsWith(github.event.release.tag_name, 'provider-') }}
     permissions:
       contents: read
       id-token: write  # Required for OIDC trusted publishing
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: "npm"
           registry-url: "https://registry.npmjs.org"
 
+      - name: Verify release tag matches package.json version
+        env:
+          TAG_NAME: ${{ github.event.release.tag_name }}
+        run: |
+          PKG_VERSION=$(node -p "require('./package.json').version")
+          EXPECTED_TAG="v${PKG_VERSION}"
+          if [ "${TAG_NAME}" != "${EXPECTED_TAG}" ]; then
+            echo "::error::Release tag '${TAG_NAME}' does not match package.json version '${PKG_VERSION}' (expected '${EXPECTED_TAG}')"
+            exit 1
+          fi
+
       - name: Install latest npm
         run: npm install -g npm@latest
 
-      - run: npm ci
-      - run: npm run build
-      - run: npm test
+      - name: Install dependencies
+        run: npm ci --strict-peer-deps --legacy-peer-deps=false
+
+      - name: Typecheck and build
+        run: npm run typecheck && npm run build
+
+      - name: Verify built CLI entrypoint
+        run: node dist/index.js --version && node dist/index.js --help > /dev/null
+
+      - name: Run unit tests
+        run: npx vitest run --exclude 'tests/e2e-*.test.ts'
+
+      - name: Check if version is already published
+        id: check_published
+        run: |
+          PKG_NAME=$(node -p "require('./package.json').name")
+          PKG_VERSION=$(node -p "require('./package.json').version")
+          if npm view "${PKG_NAME}@${PKG_VERSION}" version >/dev/null 2>&1; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "${PKG_NAME}@${PKG_VERSION} is already published — skipping."
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Dry-run publish
+        if: steps.check_published.outputs.published == 'false'
+        run: npm publish --dry-run
 
       # Trusted publishing: OIDC auth via --provenance, no NPM_TOKEN needed.
       # Configure at: npmjs.com → @cadre-dev/cadre → Settings → Trusted Publisher
       #   Organization/user: jafreck
       #   Repository: CADRE
       #   Workflow filename: publish.yml
-      - run: npm publish --provenance --access public
+      - name: Publish @cadre-dev/cadre
+        if: steps.check_published.outputs.published == 'false'
+        run: npm publish --provenance --access public

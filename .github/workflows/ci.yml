@@ -15,12 +15,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
-      - run: npm ci
+          cache: "npm"
+      - run: npm ci --strict-peer-deps --legacy-peer-deps=false
+      - run: npm run typecheck
       - run: npm run build
+      - name: Verify built CLI entrypoint
+        run: node dist/index.js --version && node dist/index.js --help > /dev/null
       - run: npx vitest run --coverage --exclude 'tests/e2e-*.test.ts'
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7
