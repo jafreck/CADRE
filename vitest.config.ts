@@ -13,7 +13,6 @@ export default defineConfig({
         replacement: `${resolve(rootDir, 'packages/framework/src')}/$1/index.ts`,
       },
       { find: /^@cadre-dev\/runtime-provider-docker$/, replacement: resolve(rootDir, 'packages/runtime-provider-docker/src/index.ts') },
-      { find: /^@cadre-dev\/runtime-provider-kata$/, replacement: resolve(rootDir, 'packages/runtime-provider-kata/src/index.ts') },
     ],
   },
   test: {

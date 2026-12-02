@@ -58,9 +58,4 @@ describe('agent-runtime barrel exports', () => {
     expect(agentRuntime.AgentLauncher).toBeDefined();
     expect(typeof agentRuntime.AgentLauncher).toBe('function');
   });
-
-  it('should export launchWithRetry function', () => {
-    expect(agentRuntime.launchWithRetry).toBeDefined();
-    expect(typeof agentRuntime.launchWithRetry).toBe('function');
-  });
 });
