@@ -2,20 +2,26 @@
  * Minimal filesystem utilities for the pipeline engine.
  */
 
-import { writeFile, rename, mkdir, readFile, access, copyFile } from 'node:fs/promises';
+import { writeFile, rename, mkdir, readFile, access, copyFile, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 
 /**
  * Atomically write a file by writing to a temp location first, then renaming.
+ * Cleans up the temporary file if either writing or renaming fails.
  */
 export async function atomicWriteFile(filePath: string, data: string): Promise<void> {
   const dir = dirname(filePath);
   await mkdir(dir, { recursive: true });
   const tmpPath = join(dir, `.tmp-${randomUUID()}`);
-  await writeFile(tmpPath, data, 'utf-8');
-  await rename(tmpPath, filePath);
+  try {
+    await writeFile(tmpPath, data, 'utf-8');
+    await rename(tmpPath, filePath);
+  } catch (err) {
+    await unlink(tmpPath).catch(() => {});
+    throw err;
+  }
 }
 
 /**

@@ -19,17 +19,13 @@ export class WebhookProvider implements NotificationProvider {
 
     const url = this.config.url.replace(/\$\{([^}]+)\}/g, (_, name) => process.env[name] ?? '');
 
-    try {
-      const response = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(event),
-      });
-      if (!response.ok) {
-        process.stderr.write(`WebhookProvider: HTTP ${response.status} from ${url}\n`);
-      }
-    } catch (err) {
-      process.stderr.write(`WebhookProvider: fetch error: ${err}\n`);
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(event),
+    });
+    if (!response.ok) {
+      throw new Error(`WebhookProvider: HTTP ${response.status} from ${url}`);
     }
   }
 }

@@ -41,8 +41,29 @@ export interface RetryOptions<T> {
   onExhausted?: (error: unknown) => Promise<T | RetryOriginal | null>;
   /** Override the default exponential-backoff delay calculation. */
   computeDelay?: (attempt: number, error: unknown, defaults: { baseDelayMs: number; maxDelayMs: number }) => number;
+  /** Optional predicate to stop retrying early for non-retryable errors. Defaults to always retry. */
+  shouldRetry?: (error: unknown, attempt: number) => boolean;
+  /** Optional AbortSignal to cancel pending backoff sleeps and remaining retries. */
+  signal?: AbortSignal;
   /** Description for logging. */
   description?: string;
+}
+
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason ?? new Error('Retry aborted'));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new Error('Retry aborted'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 export interface RetryResult<T> {
@@ -71,12 +92,35 @@ export class RetryExecutor {
       onRetry,
       onExhausted,
       computeDelay,
+      shouldRetry,
+      signal,
       description = 'operation',
     } = opts;
 
+    if (!Number.isInteger(maxAttempts) || maxAttempts < 1) {
+      throw new RangeError(`maxAttempts must be an integer >= 1 (received ${maxAttempts})`);
+    }
+    if (!Number.isFinite(baseDelayMs) || baseDelayMs < 0) {
+      throw new RangeError(`baseDelayMs must be a finite non-negative number (received ${baseDelayMs})`);
+    }
+    if (!Number.isFinite(maxDelayMs) || maxDelayMs < 0) {
+      throw new RangeError(`maxDelayMs must be a finite non-negative number (received ${maxDelayMs})`);
+    }
+
     let lastError: unknown;
+    let attemptsMade = 0;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (signal?.aborted) {
+        return {
+          success: false,
+          attempts: attemptsMade,
+          recoveryUsed: false,
+          error: String(signal.reason ?? 'Aborted'),
+        };
+      }
+
+      attemptsMade = attempt;
       try {
         const result = await fn(attempt);
         return {
@@ -87,6 +131,10 @@ export class RetryExecutor {
         };
       } catch (err) {
         lastError = err;
+
+        if (shouldRetry && !shouldRetry(err, attempt)) {
+          break;
+        }
 
         if (attempt < maxAttempts) {
           const delay = computeDelay
@@ -102,32 +150,41 @@ export class RetryExecutor {
           );
 
           await onRetry?.(attempt, err);
-          await new Promise((resolve) => setTimeout(resolve, delay));
+          try {
+            await abortableSleep(Math.max(0, delay), signal);
+          } catch (abortErr) {
+            return {
+              success: false,
+              attempts: attempt,
+              recoveryUsed: false,
+              error: String(abortErr),
+            };
+          }
         }
       }
     }
 
     // All retries exhausted — try recovery if available
-    if (onExhausted) {
-      this.logger.info(`${description}: all ${maxAttempts} attempts failed, trying recovery`);
+    if (onExhausted && !signal?.aborted) {
+      this.logger.info(`${description}: all ${attemptsMade} attempts failed, trying recovery`);
 
       try {
         const recovered = await onExhausted(lastError);
         if (isRetryOriginal(recovered)) {
           this.logger.info(`${description}: recovery requested retry of original operation`);
           try {
-            const retryResult = await fn(maxAttempts + 1);
+            const retryResult = await fn(attemptsMade + 1);
             return {
               success: true,
               result: retryResult,
-              attempts: maxAttempts + 1,
+              attempts: attemptsMade + 1,
               recoveryUsed: true,
             };
           } catch (retryErr) {
             this.logger.error(`${description}: post-recovery retry failed: ${retryErr}`);
             return {
               success: false,
-              attempts: maxAttempts + 1,
+              attempts: attemptsMade + 1,
               recoveryUsed: true,
               error: String(retryErr),
             };
@@ -138,7 +195,7 @@ export class RetryExecutor {
           return {
             success: true,
             result: recovered,
-            attempts: maxAttempts,
+            attempts: attemptsMade,
             recoveryUsed: true,
           };
         }
@@ -147,10 +204,10 @@ export class RetryExecutor {
       }
     }
 
-    this.logger.error(`${description}: all ${maxAttempts} attempts exhausted`);
+    this.logger.error(`${description}: all ${attemptsMade} attempts exhausted`);
     return {
       success: false,
-      attempts: maxAttempts,
+      attempts: attemptsMade,
       recoveryUsed: false,
       error: String(lastError),
     };

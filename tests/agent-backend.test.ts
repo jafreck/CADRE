@@ -115,14 +115,17 @@ describe('CopilotBackend', () => {
     expect(args).toContain('-p');
   });
 
-  it('should always include --no-ask-user and -s for headless execution', async () => {
+  it('should always include --no-ask-user and --output-format json for headless execution', async () => {
     const backend = new CopilotBackend(config, logger as never);
     setupSpawn(makeProcessResult());
     await backend.invoke(makeInvocation(), '/tmp/worktree');
 
     const [, args] = mockSpawnProcess.mock.calls[0];
     expect(args).toContain('--no-ask-user');
-    expect(args).toContain('-s');
+    const fmtIdx = args.indexOf('--output-format');
+    expect(fmtIdx).toBeGreaterThanOrEqual(0);
+    expect(args[fmtIdx + 1]).toBe('json');
+    expect(args).not.toContain('-s');
   });
 
   it('should include --allow-all-tools and --allow-all-paths when enabled in config', async () => {
@@ -156,7 +159,8 @@ describe('CopilotBackend', () => {
     expect(args).not.toContain('--allow-all-paths');
     // headless flags are still present
     expect(args).toContain('--no-ask-user');
-    expect(args).toContain('-s');
+    expect(args).toContain('--output-format');
+    expect(args).toContain('json');
   });
 
   it('should include --model when config.agent.model is set', async () => {

@@ -198,6 +198,71 @@ describe('CopilotBackend', () => {
 
     expect(result.agent).toBe('code-writer');
   });
+
+  it('should parse Copilot JSONL outputTokens, reconstruct stdout, preserve rawStdout, and expose premiumRequests', async () => {
+    const jsonl = [
+      JSON.stringify({ type: 'assistant.message', data: { messageId: 'm1', content: 'Hello ', outputTokens: 120 } }),
+      JSON.stringify({ type: 'assistant.message_delta', data: { deltaContent: 'ignored' } }),
+      JSON.stringify({ type: 'assistant.message', data: { messageId: 'm2', content: 'world', outputTokens: 380 } }),
+      JSON.stringify({ type: 'result', exitCode: 0, usage: { premiumRequests: 2, totalApiDurationMs: 1200 } }),
+    ].join('\n');
+    mockProcessResult({ stdout: jsonl, exitCode: 0 });
+    const config = makeConfig();
+    config.agent.model = 'claude-sonnet-5.5';
+    backend = new CopilotBackend(config, logger);
+
+    const result = await backend.invoke(makeInvocation(), '/tmp/worktree');
+
+    expect(result.success).toBe(true);
+    expect(result.stdout).toBe('Hello \nworld');
+    expect(result.rawStdout).toBe(jsonl);
+    expect(result.premiumRequests).toBe(2);
+    expect(result.tokenUsage).toEqual({
+      input: 0,
+      output: 500,
+      model: 'claude-sonnet-5.5',
+    });
+  });
+
+  it('should extract structured input/output/cachedInput tokens from Copilot JSONL result.usage when present', async () => {
+    const jsonl = [
+      JSON.stringify({ type: 'assistant.message', data: { content: 'Done', outputTokens: 200 } }),
+      JSON.stringify({ type: 'result', exitCode: 0, usage: { inputTokens: 1000, outputTokens: 250, cachedInputTokens: 400, premiumRequests: 1 } }),
+    ].join('\n');
+    mockProcessResult({ stdout: jsonl, exitCode: 0 });
+
+    const result = await backend.invoke(makeInvocation({ modelOverride: 'gpt-6.2-sol' }), '/tmp/worktree');
+
+    expect(result.tokenUsage).toEqual({
+      input: 1000,
+      output: 250,
+      cachedInput: 400,
+      model: 'gpt-6.2-sol',
+    });
+    expect(result.premiumRequests).toBe(1);
+    const args = mockSpawnProcess.mock.calls[0][1] as string[];
+    expect(args).toContain('--model');
+    expect(args).toContain('gpt-6.2-sol');
+  });
+
+  it('should forward modelOverride and streaming/abort options to spawnProcess', async () => {
+    mockProcessResult();
+    const config = makeConfig();
+    config.agent.model = 'default-model';
+    backend = new CopilotBackend(config, logger);
+    const onData = vi.fn();
+    const controller = new AbortController();
+
+    await backend.invoke(
+      makeInvocation({ modelOverride: 'override-model' }),
+      '/tmp/worktree',
+      { onData, signal: controller.signal },
+    );
+
+    const [, args, spawnOpts] = mockSpawnProcess.mock.calls[0];
+    expect(args[args.indexOf('--model') + 1]).toBe('override-model');
+    expect(spawnOpts).toMatchObject({ onData, signal: controller.signal });
+  });
 });
 
 describe('ClaudeBackend', () => {
@@ -271,5 +336,23 @@ describe('ClaudeBackend', () => {
     const args = mockSpawnProcess.mock.calls[0][1] as string[];
     expect(args).toContain('--output-format');
     expect(args).toContain('json');
+  });
+
+  it('should prefer invocation.modelOverride over config default model and forward options', async () => {
+    mockProcessResult();
+    const config = makeConfig();
+    config.agent.model = 'claude-sonnet-5';
+    backend = new ClaudeBackend(config, logger);
+    const onData = vi.fn();
+
+    await backend.invoke(
+      makeInvocation({ modelOverride: 'claude-opus-5.5' }),
+      '/tmp/worktree',
+      { onData },
+    );
+
+    const [, args, spawnOpts] = mockSpawnProcess.mock.calls[0];
+    expect(args[args.indexOf('--model') + 1]).toBe('claude-opus-5.5');
+    expect(spawnOpts).toMatchObject({ onData });
   });
 });

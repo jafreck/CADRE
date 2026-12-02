@@ -122,16 +122,16 @@ describe('SlackProvider', () => {
     expect(mockFetch).toHaveBeenCalledTimes(2);
   });
 
-  it('should not throw on HTTP error response', async () => {
+  it('should throw on HTTP error response so NotificationManager can retry', async () => {
     mockFetch.mockResolvedValue({ ok: false, status: 500 } as Response);
     const provider = new SlackProvider({ webhookUrl: 'https://hooks.slack.com/test' });
-    await expect(provider.notify({ type: 'fleet-started', issueCount: 1, maxParallel: 1 })).resolves.toBeUndefined();
+    await expect(provider.notify({ type: 'fleet-started', issueCount: 1, maxParallel: 1 })).rejects.toThrow('500');
   });
 
-  it('should not throw when fetch rejects (network error)', async () => {
+  it('should throw when fetch rejects (network error)', async () => {
     mockFetch.mockRejectedValue(new Error('Network error'));
     const provider = new SlackProvider({ webhookUrl: 'https://hooks.slack.com/test' });
-    await expect(provider.notify({ type: 'fleet-started', issueCount: 1, maxParallel: 1 })).resolves.toBeUndefined();
+    await expect(provider.notify({ type: 'fleet-started', issueCount: 1, maxParallel: 1 })).rejects.toThrow('Network error');
   });
 
   it('should send Content-Type application/json', async () => {

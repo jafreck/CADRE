@@ -160,6 +160,7 @@ describe('framework package contract', () => {
       'condenseWorkItemGraph',
       'conditional',
       'createAgentBackend',
+      'createDiskValidator',
       'defineContract',
       'defineFlow',
       'diskValidator',
@@ -228,6 +229,7 @@ describe('framework package contract', () => {
       'ModelRouter',
       'PreRunValidationSuite',
       'TierModelStrategy',
+      'createDiskValidator',
       'diskValidator',
       'selectModel',
     ]);

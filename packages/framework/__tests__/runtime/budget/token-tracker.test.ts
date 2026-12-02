@@ -238,5 +238,36 @@ describe('TokenTracker (agent-runtime)', () => {
       tracker.loadFromAggregates({ total: 900 });
       expect(tracker.checkFleetBudget(1000)).toBe('warning');
     });
+
+    it('should round-trip cachedInput and byWorkItem via toCheckpointData / loadFromAggregates', () => {
+      const tracker = new TokenTracker();
+      tracker.record('task-1', 'migrator', 4, 1200, 800, 400, 300);
+      tracker.record('task-2', 'verifier', 4, 800, 600, 200, 150);
+
+      const snapshot = tracker.toCheckpointData();
+      expect(snapshot.total).toBe(2000);
+      expect(snapshot.cachedInput).toBe(450);
+      expect(snapshot.byWorkItem).toEqual({ 'task-1': 1200, 'task-2': 800 });
+
+      const restored = new TokenTracker();
+      restored.loadFromAggregates(snapshot);
+      expect(restored.getTotal()).toBe(2000);
+      expect(restored.getCachedInput()).toBe(450);
+      expect(restored.getWorkItemTotal('task-1')).toBe(1200);
+      expect(restored.getByWorkItem()).toEqual({ 'task-1': 1200, 'task-2': 800 });
+      expect(restored.isWithinBudget(2000)).toBe(true);
+      expect(restored.isWithinBudget(1999)).toBe(false);
+    });
+  });
+
+  describe('input validation', () => {
+    it('should reject negative or non-finite token counts and budgets', () => {
+      const tracker = new TokenTracker();
+      expect(() => tracker.record('1', 'alpha', 1, -10)).toThrow(RangeError);
+      expect(() => tracker.record('1', 'alpha', 1, Number.NaN)).toThrow(RangeError);
+      expect(() => tracker.record('1', 'alpha', 1, 100, 50, 50, -1)).toThrow(RangeError);
+      expect(() => tracker.checkFleetBudget(-100)).toThrow(RangeError);
+      expect(() => tracker.checkWorkItemBudget('1', Number.POSITIVE_INFINITY)).toThrow(RangeError);
+    });
   });
 });
