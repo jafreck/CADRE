@@ -8,7 +8,17 @@ description: Publish a release of @cadre-dev/cadre and/or @cadre-dev/framework t
 | Package | Version location | Trigger | Tag format |
 |---------|-----------------|---------|------------|
 | `@cadre-dev/cadre` | root `package.json` | GitHub Release via `publish.yml` | `v{VERSION}` |
-| `@cadre-dev/framework` | `packages/framework/package.json` | Tag push via `publish-framework.yml` | `framework-v{VERSION}` |
+| `@cadre-dev/framework` | `packages/framework/package.json` | GitHub Release or `framework-v*` tag via `publish-framework.yml` | `framework-v{VERSION}` or `v{VERSION}` |
+| `@cadre-dev/runtime-provider-docker` | `packages/runtime-provider-docker/package.json` | GitHub Release or `provider-v*` tag via `publish-providers.yml` | `provider-v{VERSION}` or `v{VERSION}` |
+| `@cadre-dev/runtime-provider-kata` | `packages/runtime-provider-kata/package.json` | GitHub Release or `provider-v*` tag via `publish-providers.yml` | `provider-v{VERSION}` or `v{VERSION}` |
+
+## Automated Release Preparation (`release.yml`)
+
+Trigger the **Prepare Release** workflow via GitHub Actions or CLI:
+```bash
+gh workflow run release.yml -f target=all -f version=minor
+```
+This bumps the selected package versions, updates `package-lock.json`, runs typecheck/build/tests, and opens a release PR. After merging the PR, publish a GitHub Release against `main` — all three publish workflows (`publish.yml`, `publish-framework.yml`, `publish-providers.yml`) automatically verify versions, skip already-published versions, dry-run, and publish with OIDC `--provenance --access public`.
 
 ## Release `@cadre-dev/cadre`
 

@@ -1,38 +1,72 @@
 name: Publish @cadre-dev/framework
 
-# Triggered by tags like: framework-v0.1.0, framework-v1.2.3
+# Triggered by:
+# - Framework-specific tags (framework-v0.1.0, framework-v1.2.3)
+# - Unified GitHub Releases (publishes @cadre-dev/framework automatically when its version is unpublished)
 on:
   push:
     tags:
       - "framework-v*"
+  release:
+    types: [published]
 
 jobs:
   publish-framework:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: npm
+    if: ${{ github.event_name == 'push' || !startsWith(github.event.release.tag_name, 'provider-') }}
     permissions:
       contents: read
       id-token: write # Required for OIDC trusted publishing
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: "npm"
           registry-url: "https://registry.npmjs.org"
 
+      - name: Verify framework tag matches package.json version
+        if: ${{ github.event_name == 'push' || startsWith(github.event.release.tag_name, 'framework-v') }}
+        env:
+          TAG_NAME: ${{ github.event_name == 'push' && github.ref_name || github.event.release.tag_name }}
+        run: |
+          PKG_VERSION=$(node -p "require('./packages/framework/package.json').version")
+          EXPECTED_TAG="framework-v${PKG_VERSION}"
+          if [ "${TAG_NAME}" != "${EXPECTED_TAG}" ]; then
+            echo "::error::Tag '${TAG_NAME}' does not match packages/framework/package.json version '${PKG_VERSION}' (expected '${EXPECTED_TAG}')"
+            exit 1
+          fi
+
       - name: Install latest npm
         run: npm install -g npm@latest
 
-      - run: npm ci
+      - name: Install dependencies
+        run: npm ci --strict-peer-deps --legacy-peer-deps=false
 
-      - name: Build framework
-        run: npm run build -w packages/framework
+      - name: Build and typecheck framework
+        run: npm run build -w packages/framework && npm run typecheck -w packages/framework
 
-      - name: Run framework tests
+      - name: Run unit tests
         run: npx vitest run --exclude 'tests/e2e-*.test.ts'
+
+      - name: Check if version is already published
+        id: check_published
+        run: |
+          PKG_NAME=$(node -p "require('./packages/framework/package.json').name")
+          PKG_VERSION=$(node -p "require('./packages/framework/package.json').version")
+          if npm view "${PKG_NAME}@${PKG_VERSION}" version >/dev/null 2>&1; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "${PKG_NAME}@${PKG_VERSION} is already published — skipping."
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Dry-run publish
+        if: steps.check_published.outputs.published == 'false'
+        run: npm publish --dry-run -w packages/framework
 
       # Trusted publishing: OIDC auth via --provenance, no NPM_TOKEN needed.
       # Configure at: npmjs.com → @cadre-dev/framework → Settings → Trusted Publisher
@@ -40,4 +74,5 @@ jobs:
       #   Repository: CADRE
       #   Workflow filename: publish-framework.yml
       - name: Publish @cadre-dev/framework
+        if: steps.check_published.outputs.published == 'false'
         run: npm publish --provenance --access public -w packages/framework

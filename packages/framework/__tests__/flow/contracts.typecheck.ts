@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { defineFlow, fromStep, step, subflow, type FlowNode, type StepContract } from './index.js';
+import { defineFlow, fromStep, step, subflow, type FlowNode, type StepContract } from '../../src/flow/index.js';
 
 type Contracts = {
   producer: StepContract<unknown, { value: number }>;

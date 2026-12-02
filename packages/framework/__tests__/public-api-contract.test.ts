@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -78,6 +78,26 @@ describe('framework package contract', () => {
         expect(relativePath).toMatch(/^\.\/dist\/.+\.js$/);
       }
     }
+  });
+
+  it('has built dist artifacts for every declared export target and excludes typecheck-only fixtures', () => {
+    const distDir = resolve(packageDir, 'dist');
+    if (!existsSync(distDir)) {
+      return;
+    }
+
+    const targets = [
+      packageJson.main,
+      packageJson.types,
+      ...Object.values(expectedExports).flatMap((entry) => [entry.default, entry.types]),
+    ].filter((value): value is string => Boolean(value));
+
+    for (const relativePath of targets) {
+      expect(existsSync(resolve(packageDir, relativePath))).toBe(true);
+    }
+
+    expect(existsSync(resolve(distDir, 'flow/contracts.typecheck.js'))).toBe(false);
+    expect(existsSync(resolve(distDir, 'flow/contracts.typecheck.d.ts'))).toBe(false);
   });
 
   it('keeps runtime export surface stable across barrel modules', async () => {
