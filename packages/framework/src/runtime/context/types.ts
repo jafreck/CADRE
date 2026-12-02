@@ -29,12 +29,18 @@ export interface AgentInvocation {
   prompt?: string;
   /** Optional system prompt instructions appended/prepended to the invocation. */
   systemPrompt?: string;
+  /** Separator used when combining `systemPrompt` and `prompt` on backends without a separate system-prompt CLI flag (defaults to `'\n\n'`). */
+  promptSeparator?: string;
   /** Copilot CLI `--excluded-tools` entries to exclude from the model's tool list. */
   excludedTools?: string[];
+  /** Per-invocation built-in tool allowlist (Claude CLI `--tools`). */
+  builtInTools?: string[];
   /** Per-invocation allowed tools (Claude CLI `--allowedTools`). */
   allowedTools?: string[];
   /** Per-invocation disallowed tools (Claude CLI `--disallowedTools`). */
   disallowedTools?: string[];
+  /** Per-invocation strict MCP config override (Claude CLI `--strict-mcp-config`). */
+  strictMcpConfig?: boolean;
   /** Per-invocation deny tool rules (Copilot CLI `--deny-tool`). */
   denyTools?: string[];
 }
@@ -66,8 +72,12 @@ export interface AgentResult {
   exitCode: number | null;
   /** Whether the agent was killed due to timeout. */
   timedOut: boolean;
+  /** Whether the agent invocation was cancelled via AbortSignal. */
+  cancelled?: boolean;
   /** Duration in ms. */
   duration: number;
+  /** Time spent waiting on the shared launch gate / invocation pacing before starting the process, in ms. */
+  queueDelayMs?: number;
   /** Full stdout from the agent process (reconstructed assistant text for JSONL backends). */
   stdout: string;
   /** Raw unparsed stdout when the backend emitted structured JSONL events. */
@@ -76,8 +86,14 @@ export interface AgentResult {
   stderr: string;
   /** Token usage (parsed from output if available), or null if not reported. */
   tokenUsage: TokenUsageDetail | number | null;
+  /** Provenance of `tokenUsage` when known. */
+  tokenUsageSource?: 'usage-file' | 'jsonl' | 'json-envelope' | 'text' | 'none';
   /** Estimated premium requests consumed (Copilot CLI only). */
   premiumRequests?: number;
+  /** Normalized tool calls observed from structured backend output, when available. */
+  toolCalls?: Array<{ name: string; status: string }>;
+  /** Raw parsed structured events emitted by the backend (e.g., Copilot JSONL), when available. */
+  events?: readonly Record<string, unknown>[];
   /** Path to the output file(s) the agent produced. */
   outputPath: string;
   /** Whether the expected output file exists. */

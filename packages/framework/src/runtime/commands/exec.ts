@@ -7,12 +7,71 @@ export interface ProcessResult {
   stderr: string;
   signal: NodeJS.Signals | null;
   timedOut: boolean;
+  /** True when the process was terminated because the caller's AbortSignal aborted. */
+  cancelled?: boolean;
   /** Elapsed wall-clock time in milliseconds. */
   duration: number;
   /** True when stdout exceeded `maxBuffer` and trailing bytes were dropped from the in-memory buffer. */
   stdoutTruncated?: boolean;
   /** True when stderr exceeded `maxBuffer` and trailing bytes were dropped from the in-memory buffer. */
   stderrTruncated?: boolean;
+}
+
+/**
+ * Rich error thrown when a spawned process fails (non-zero exit, timeout, or
+ * cancellation), preserving full stdout, stderr, exit status, signal, timeout,
+ * and cancellation metadata.
+ */
+export class ProcessExecutionError extends Error {
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly exitCode: number | null;
+  readonly signal: NodeJS.Signals | null;
+  readonly timedOut: boolean;
+  readonly cancelled: boolean;
+  readonly duration: number;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly result: ProcessResult;
+
+  constructor(command: string, args: readonly string[], result: ProcessResult, message?: string) {
+    const cancelled = result.cancelled === true;
+    const reason = cancelled
+      ? 'cancelled'
+      : result.timedOut
+        ? `timed out after ${result.duration}ms`
+        : result.signal
+          ? `terminated by signal ${result.signal}`
+          : `exited with code ${result.exitCode}`;
+    const detail = result.stderr.trim();
+    super(
+      message ??
+      `Command "${command}${args.length ? ` ${args.join(' ')}` : ''}" ${reason}${detail ? `: ${detail.slice(0, 500)}` : ''}`,
+    );
+    this.name = 'ProcessExecutionError';
+    this.command = command;
+    this.args = [...args];
+    this.exitCode = result.exitCode;
+    this.signal = result.signal;
+    this.timedOut = result.timedOut;
+    this.cancelled = cancelled;
+    this.duration = result.duration;
+    this.stdout = result.stdout;
+    this.stderr = result.stderr;
+    this.result = result;
+  }
+}
+
+/** Assert a ProcessResult succeeded (exitCode === 0, not timedOut, not cancelled), throwing ProcessExecutionError otherwise. */
+export function assertProcessSuccess(
+  command: string,
+  args: readonly string[],
+  result: ProcessResult,
+): ProcessResult {
+  if (result.exitCode !== 0 || result.timedOut || result.cancelled) {
+    throw new ProcessExecutionError(command, args, result);
+  }
+  return result;
 }
 
 export interface SpawnOpts {
@@ -136,6 +195,7 @@ export function spawnProcess(
     let stdoutTruncated = false;
     let stderrTruncated = false;
     let timedOut = false;
+    let cancelled = false;
     let terminationRequested = false;
     let exited = false;
     let settled = false;
@@ -181,6 +241,7 @@ export function spawnProcess(
     };
 
     const onAbort = (): void => {
+      cancelled = true;
       terminateProcessTree(opts.killGraceMs ?? 500);
     };
 
@@ -228,6 +289,7 @@ export function spawnProcess(
         stderr: errorMessage !== undefined ? errorMessage : Buffer.concat(stderrChunks).toString('utf-8'),
         signal,
         timedOut,
+        ...(cancelled ? { cancelled: true } : {}),
         duration: Date.now() - startTime,
         ...(stdoutTruncated ? { stdoutTruncated: true } : {}),
         ...(stderrTruncated ? { stderrTruncated: true } : {}),
@@ -311,6 +373,19 @@ export async function exec(
 ): Promise<ProcessResult> {
   const { promise } = spawnProcess(command, args, opts);
   return promise;
+}
+
+/**
+ * Run a command and throw a {@link ProcessExecutionError} (preserving stdout,
+ * stderr, exit status, timeout, and cancellation details) if it fails.
+ */
+export async function execOrThrow(
+  command: string,
+  args: string[],
+  opts: SpawnOpts = {},
+): Promise<ProcessResult> {
+  const result = await exec(command, args, opts);
+  return assertProcessSuccess(command, args, result);
 }
 
 /**

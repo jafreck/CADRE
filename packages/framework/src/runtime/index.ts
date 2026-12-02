@@ -36,6 +36,14 @@ export { extractFailures } from './commands/parse-failures.js';
 export { type RegressionResult, computeRegressions } from './commands/regression.js';
 export { execShell } from './commands/exec.js';
 export {
+  type ErrorClassificationRule,
+  type ErrorClassifierOptions,
+  UNAMBIGUOUS_INFRA_ERROR_RULES,
+  GENERAL_INFRA_ERROR_RULES,
+  DEFAULT_INFRA_ERROR_RULES,
+  classifyCommandError,
+} from './commands/error-classifier.js';
+export {
   type VerifyCommandConfig,
   type VerifyCommandResult,
   verifyCommand,
