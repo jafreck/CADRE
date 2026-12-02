@@ -1,0 +1,75 @@
+name: Publish Runtime Providers
+
+# Automatically publishes @cadre-dev/runtime-provider-docker and
+# @cadre-dev/runtime-provider-kata whenever a GitHub Release is published
+# (or on provider-v* tags / manual dispatch) if their package.json versions
+# are not yet published on npm.
+on:
+  release:
+    types: [published]
+  push:
+    tags:
+      - "provider-v*"
+  workflow_dispatch:
+
+jobs:
+  publish-provider:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: npm
+    strategy:
+      fail-fast: false
+      matrix:
+        workspace:
+          - packages/runtime-provider-docker
+          - packages/runtime-provider-kata
+    permissions:
+      contents: read
+      id-token: write # Required for OIDC trusted publishing
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: "npm"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Install latest npm
+        run: npm install -g npm@latest
+
+      - name: Install dependencies
+        run: npm ci --strict-peer-deps --legacy-peer-deps=false
+
+      - name: Build workspaces
+        run: npm run build --workspaces --if-present
+
+      - name: Run provider tests
+        run: npx vitest run "${{ matrix.workspace }}"
+
+      - name: Check if version is already published
+        id: check_published
+        env:
+          WORKSPACE: ${{ matrix.workspace }}
+        run: |
+          PKG_NAME=$(node -p "require('./${WORKSPACE}/package.json').name")
+          PKG_VERSION=$(node -p "require('./${WORKSPACE}/package.json').version")
+          if npm view "${PKG_NAME}@${PKG_VERSION}" version >/dev/null 2>&1; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "${PKG_NAME}@${PKG_VERSION} is already published — skipping."
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Dry-run publish
+        if: steps.check_published.outputs.published == 'false'
+        run: npm publish --dry-run -w "${{ matrix.workspace }}"
+
+      # Trusted publishing: OIDC auth via --provenance, no NPM_TOKEN needed.
+      # Configure at: npmjs.com → <package> → Settings → Trusted Publisher
+      #   Organization/user: jafreck
+      #   Repository: CADRE
+      #   Workflow filename: publish-providers.yml
+      - name: Publish provider package
+        if: steps.check_published.outputs.published == 'false'
+        run: npm publish --provenance --access public -w "${{ matrix.workspace }}"
