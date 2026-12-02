@@ -1,7 +1,24 @@
 import { appendFile, mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
-import type { LogLevel, LogEntry, RuntimeEvent } from './events.js';
+
+export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
+
+export interface LogEntry {
+  timestamp: string;
+  level: LogLevel;
+  source: string;
+  workItemId?: string;
+  phase?: number;
+  taskId?: string;
+  message: string;
+  data?: Record<string, unknown>;
+}
+
+export interface RuntimeEvent {
+  type: string;
+  [key: string]: unknown;
+}
 
 export interface LoggerLike {
   debug(message: string, context?: Record<string, unknown>): void;
@@ -10,12 +27,14 @@ export interface LoggerLike {
   error(message: string, context?: Record<string, unknown>): void;
 }
 
-export interface LoggerOptions {
+export interface LoggerConfig {
   logDir: string;
   level: LogLevel;
   console: boolean;
   source: string;
 }
+
+export type LoggerOptions = LoggerConfig;
 
 const LOG_LEVELS: Record<LogLevel, number> = {
   debug: 0,

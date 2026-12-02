@@ -2,9 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { Logger, CostEstimator, FleetEventBus } from '@cadre-dev/framework/core';
-import { NotificationManager } from '@cadre-dev/framework/notifications';
-import { SessionQueue } from '@cadre-dev/framework/engine';
+import { Logger, CostEstimator } from '@cadre-dev/framework/core';
 import {
   RetryExecutor,
   createAgentBackend,
@@ -13,8 +11,8 @@ import {
   getAgentBackendOptions,
   normalizeAgentBackendName,
 } from '@cadre-dev/framework/runtime';
-import { PreRunValidationSuite, diskValidator } from '@cadre-dev/framework/core';
 import { defineFlow, step, loop, parallel, conditional, gate, FlowRunner } from '@cadre-dev/framework/flow';
+import { atomicWriteFile, atomicWriteJSON, readJSON, exists, ensureDir } from '@cadre-dev/framework/util/fs';
 
 function walkTsFiles(dir: string): string[] {
   const out: string[] = [];
@@ -33,15 +31,8 @@ describe('package boundary usage', () => {
   it('exports extracted framework package APIs', () => {
     expect(Logger).toBeTypeOf('function');
     expect(CostEstimator).toBeTypeOf('function');
-    expect(FleetEventBus).toBeTypeOf('function');
 
-    expect(NotificationManager).toBeTypeOf('function');
-
-    expect(SessionQueue).toBeTypeOf('function');
     expect(RetryExecutor).toBeTypeOf('function');
-
-    expect(PreRunValidationSuite).toBeTypeOf('function');
-    expect(diskValidator.name).toBe('disk');
 
     expect(defineFlow).toBeTypeOf('function');
     expect(step).toBeTypeOf('function');
@@ -51,6 +42,12 @@ describe('package boundary usage', () => {
     expect(gate).toBeTypeOf('function');
     expect(FlowRunner).toBeTypeOf('function');
 
+    expect(atomicWriteFile).toBeTypeOf('function');
+    expect(atomicWriteJSON).toBeTypeOf('function');
+    expect(readJSON).toBeTypeOf('function');
+    expect(exists).toBeTypeOf('function');
+    expect(ensureDir).toBeTypeOf('function');
+
     expect(createAgentBackend).toBeTypeOf('function');
     expect(registerAgentBackendFactory).toBeTypeOf('function');
     expect(registerAgentBackends).toBeTypeOf('function');
@@ -58,25 +55,17 @@ describe('package boundary usage', () => {
     expect(normalizeAgentBackendName).toBeTypeOf('function');
   });
 
-  it('does not use src-relative imports for extracted modules in production code', () => {
+  it('does not use src-relative imports for extracted framework modules or removed subpaths in production code', () => {
     const srcRoot = join(process.cwd(), 'src');
     const files = walkTsFiles(srcRoot);
 
     const forbiddenPatterns = [
       "from './logging/",
       "from '../logging/",
-      "from './notifications/",
-      "from '../notifications/",
       "from './execution/",
       "from '../execution/",
-      "from './validation/types.js'",
-      "from '../validation/types.js'",
-      "from './validation/suite.js'",
-      "from '../validation/suite.js'",
-      "from './validation/disk-validator.js'",
-      "from '../validation/disk-validator.js'",
-      "from './validation/index.js'",
-      "from '../validation/index.js'",
+      '@cadre-dev/framework/engine',
+      '@cadre-dev/framework/notifications',
     ];
 
     const violations: string[] = [];

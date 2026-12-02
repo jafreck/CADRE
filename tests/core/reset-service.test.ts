@@ -1,11 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-vi.mock('@cadre-dev/framework/engine', () => ({
+vi.mock('../../src/core/checkpoint.js', () => ({
   FleetCheckpointManager: vi.fn(),
 }));
 
 import { ResetService } from '../../src/core/services/reset-service.js';
-import { FleetCheckpointManager } from '@cadre-dev/framework/engine';
+import { FleetCheckpointManager } from '../../src/core/checkpoint.js';
 import type { RuntimeConfig } from '../../src/config/loader.js';
 
 const MockFleetCheckpointManager = FleetCheckpointManager as unknown as ReturnType<typeof vi.fn>;

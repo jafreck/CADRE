@@ -4,7 +4,7 @@ import { makeRuntimeConfig } from './helpers/make-runtime-config.js';
 import { makeMockCheckpoint } from './helpers/make-mock-checkpoint.js';
 import { makeMockIssue } from './helpers/make-mock-issue.js';
 import { makeMockWorktree } from './helpers/make-mock-worktree.js';
-import type { CheckpointManager } from '@cadre-dev/framework/engine';
+import type { CheckpointManager } from '../src/core/checkpoint.js';
 import type { AgentLauncher } from '../src/core/agent-launcher.js';
 import type { PlatformProvider } from '../src/platform/provider.js';
 
@@ -126,17 +126,20 @@ const mockSessionQueueInstance = {
   restoreState: vi.fn(),
 };
 
-vi.mock('@cadre-dev/framework/engine', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@cadre-dev/framework/engine')>()),
+vi.mock('../src/core/progress.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/core/progress.js')>()),
   IssueProgressWriter: vi.fn(function () {
     return {
       appendEvent: mockProgressAppendEvent,
       write: mockProgressWrite,
     };
   }),
+}));
+
+vi.mock('../src/core/task-queue.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/core/task-queue.js')>()),
   TaskQueue: vi.fn(function () { return mockSessionQueueInstance; }),
   SessionQueue: vi.fn(function () { return mockSessionQueueInstance; }),
-  selectNonOverlappingBatch: vi.fn().mockReturnValue([]),
 }));
 
 vi.mock('../src/agents/context-builder.js', () => ({

@@ -1,4 +1,4 @@
-import type { AgentSession } from '../../runtime/context/types.js';
+import type { AgentSession } from '@cadre-dev/framework/runtime';
 
 /** Minimal shape required by TaskQueue for DAG resolution. */
 export interface TaskLike {

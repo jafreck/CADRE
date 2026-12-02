@@ -8,19 +8,18 @@
 
 ### Package Boundaries (Extracted Framework Modules)
 
-Cadre now publishes generic framework primitives as workspace packages under `@cadre-dev/framework`:
+Cadre publishes generic framework primitives under `@cadre-dev/framework`:
 
-- `@cadre-dev/framework/notifications`: notification manager and providers (`log`, `slack`, `webhook`) with retry and error logging
-- `@cadre-dev/framework/core`: logger (with `flush()`), typed runtime events, fleet event bus (with error-isolated middleware), cost estimator (configurable input/output split), and pre-run validation suite (with configurable output)
-- `@cadre-dev/framework/engine`: serial/parallel executors, session queue/task queue, retry facade, phase registry, gate plugins (with priority ordering and multi-gate composition), checkpoint managers (with serialized write safety), and dynamic progress writers
-- `@cadre-dev/framework/runtime`: agent backends, launcher, isolation providers, contract validation, token tracking
-- `@cadre-dev/framework/flow`: declarative flow/graph DSL and `FlowRunner` with loops, conditionals, parallel fan-out/fan-in, `map` (dynamic fan-out), `catchError` (try/catch/finally), `sequence`, `gatedStep`, per-node timeout/retry, flow-level timeout, abort/cancellation, contract validation, and flow-engine bridge adapter
+- `@cadre-dev/framework/core`: logger (with `flush()`), generic `RuntimeEvent`, and `CostEstimator` (configurable input/output split and cache pricing)
+- `@cadre-dev/framework/runtime`: agent backends, launcher, retry executor, isolation providers (`HostProvider`, `ProviderRegistry`), command diagnostics, contract validation, token tracking
+- `@cadre-dev/framework/flow`: declarative flow/graph DSL and `FlowRunner` with loops, conditionals, parallel fan-out/fan-in, `map` (dynamic fan-out), `catchError` (try/catch/finally), `sequence`, `gatedStep`, per-node timeout/retry, flow-level timeout, abort/cancellation, and checkpoint snapshots
+- `@cadre-dev/framework/util/fs`: atomic JSON/file write and directory filesystem helpers
 
-Cadre-specific orchestration validators remain under `src/validation` and consume `@cadre-dev/framework/core` types.
+Cadre-specific subsystems live in `src/`: checkpoints (`src/core/checkpoint.ts`), progress writers (`src/core/progress.ts`), task/session queues (`src/core/task-queue.ts`), work-item DAG scheduling (`src/core/fleet/work-item-dag.ts`), fleet event dispatch (`src/core/fleet/fleet-event-bus.ts`), CADRE events (`src/core/events.ts`), pipeline phase registry/gates/executors (`src/core/pipeline/`), notifications (`src/notifications/`), and pre-run validation (`src/validation/`).
 
 ### Extension Model (Plugin APIs)
 
-Cadre now exposes first-class extension points across the runtime:
+Cadre exposes extension points across the framework and application:
 
 - **Agent backends**: register backend factories with `registerAgentBackendFactory()` and resolve via `createAgentBackend()`.
 - **Isolation providers**: register instances/factories via `ProviderRegistry`, discover capabilities (`describe()`, `getCapabilities()`), and optionally expose readiness probes via `healthCheck()`.
@@ -28,7 +27,6 @@ Cadre now exposes first-class extension points across the runtime:
 - **Notifications**: register provider factories with `registerNotificationProviderFactory()` (built-ins remain `webhook`, `slack`, `log`).
 - **Phase gates**: register gate plugins with `registerGatePlugin()`; `buildGateMap()` overlays plugin gates by phase.
 - **Agent registry**: `defineAgent()` and registry discovery APIs unify agent definition + context contract lookup.
-- **Event lifecycle hooks**: `FleetEventBus` supports middleware (`use`) and hook-style `beforeDispatch`/`afterDispatch`/`onDispatchError` interception.
 
 ```mermaid
 graph TD

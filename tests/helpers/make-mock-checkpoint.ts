@@ -1,5 +1,5 @@
 import { vi } from 'vitest';
-import type { CheckpointManager } from '@cadre-dev/framework/engine';
+import type { CheckpointManager } from '../../src/core/checkpoint.js';
 
 /**
  * Create a mock CheckpointManager.

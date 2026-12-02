@@ -4,7 +4,7 @@ import type { FleetResult } from './fleet/fleet-orchestrator.js';
 import type { PlatformProvider } from '../platform/provider.js';
 import { createPlatformProvider } from '../platform/factory.js';
 import { Logger } from '@cadre-dev/framework/core';
-import { NotificationManager } from '@cadre-dev/framework/notifications';
+import { NotificationManager } from '../notifications/index.js';
 import { StatusService } from './services/status-service.js';
 import { ResetService } from './services/reset-service.js';
 import { ReportService } from './services/report-service.js';

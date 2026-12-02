@@ -9,11 +9,10 @@ import type { PlatformProvider } from '../platform/provider.js';
 import { CostEstimator } from '@cadre-dev/framework/core';
 import type { Logger } from '@cadre-dev/framework/core';
 import { killAllTrackedProcesses } from '../util/process.js';
-import { FleetProgressWriter, type WorkItemDag } from '@cadre-dev/framework/engine';
-import {
-  PreRunValidationSuite,
-  diskValidator,
-} from '@cadre-dev/framework/core';
+import { FleetProgressWriter } from './progress.js';
+import type { WorkItemDag } from './fleet/work-item-dag.js';
+import { PreRunValidationSuite } from '../validation/suite.js';
+import { diskValidator } from '../validation/disk-validator.js';
 import { gitValidator } from '../validation/git-validator.js';
 import { agentBackendValidator } from '../validation/agent-backend-validator.js';
 import { platformValidator } from '../validation/platform-validator.js';
@@ -21,7 +20,7 @@ import { commandValidator } from '../validation/command-validator.js';
 import { loreValidator } from '../validation/lore-validator.js';
 import { registryCompletenessValidator } from '../validation/registry-completeness-validator.js';
 import { checkStaleState } from '../validation/stale-state-validator.js';
-import type { NotificationManager } from '@cadre-dev/framework/notifications';
+import type { NotificationManager } from '../notifications/index.js';
 import { DependencyResolver } from './fleet/dependency-resolver.js';
 import { DependencyResolutionError, StaleStateError, RuntimeInterruptedError } from '../errors.js';
 

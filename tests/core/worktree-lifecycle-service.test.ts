@@ -12,7 +12,7 @@ vi.mock('../../src/git/worktree.js', () => ({
   }),
 }));
 
-vi.mock('@cadre-dev/framework/engine', () => ({
+vi.mock('../../src/core/checkpoint.js', () => ({
   FleetCheckpointManager: vi.fn().mockImplementation(function () {
     return {
       load: vi.fn().mockResolvedValue({
@@ -27,7 +27,7 @@ vi.mock('@cadre-dev/framework/engine', () => ({
 }));
 
 import { WorktreeLifecycleService } from '../../src/core/services/worktree-lifecycle-service.js';
-import { FleetCheckpointManager } from '@cadre-dev/framework/engine';
+import { FleetCheckpointManager } from '../../src/core/checkpoint.js';
 import type { RuntimeConfig } from '../../src/config/loader.js';
 
 const MockFleetCheckpointManager = FleetCheckpointManager as unknown as ReturnType<typeof vi.fn>;

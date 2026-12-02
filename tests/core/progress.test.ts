@@ -2,10 +2,10 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mkdir, rm, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { FleetProgressWriter, IssueProgressWriter, phaseNames } from '../../../src/engine/progress/progress.js';
-import type { IssueProgressInfo } from '../../../src/engine/progress/progress.js';
-import { Logger } from '../../../src/core/logger.js';
-import type { PhaseResult } from '../../../src/engine/types.js';
+import { FleetProgressWriter, IssueProgressWriter, phaseNames } from '../../src/core/progress.js';
+import type { IssueProgressInfo } from '../../src/core/progress.js';
+import { Logger } from '@cadre-dev/framework/core';
+import type { PhaseResult } from '@cadre-dev/framework/runtime';
 
 function makeMockLogger(): Logger {
   return {

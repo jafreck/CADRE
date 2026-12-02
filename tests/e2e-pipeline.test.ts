@@ -12,7 +12,7 @@ import { mkdir, rm, stat, writeFile } from 'node:fs/promises';
 import { join, dirname, basename } from 'node:path';
 import { tmpdir } from 'node:os';
 import { IssueOrchestrator } from '../src/core/pipeline/issue-orchestrator.js';
-import { CheckpointManager } from '@cadre-dev/framework/engine';
+import { CheckpointManager } from '../src/core/checkpoint.js';
 import { MockPlatformProvider } from './helpers/mock-platform-provider.js';
 import { Logger } from '@cadre-dev/framework/core';
 import { makeCadreConfig } from './helpers/make-cadre-config.js';

@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { writeFile, readFile } from 'node:fs/promises';
 import { DependencyResolver } from '../src/core/fleet/dependency-resolver.js';
-import { WorkItemDag } from '@cadre-dev/framework/engine';
+import { WorkItemDag } from '../src/core/fleet/work-item-dag.js';
 import { DependencyResolutionError } from '../src/errors.js';
 import type { IssueDetail } from '../src/platform/provider.js';
 import type { AgentLauncher } from '../src/core/agent-launcher.js';

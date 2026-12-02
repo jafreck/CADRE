@@ -7,15 +7,15 @@ import {
   getPhaseCount,
   getPhaseSubset,
   isLastPhase,
-} from '../../src/engine/phase/registry.js';
+} from '../../src/core/pipeline/phase-registry.js';
 import {
   registerGatePlugin,
   clearGatePlugins,
   listGatePlugins,
-} from '../../src/engine/gate/phase-gate.js';
-import type { PhaseManifestEntry } from '../../src/engine/phase/registry.js';
-import type { PhaseContext, PhaseExecutor } from '../../src/engine/executor/phase-executor.js';
-import type { GateResult } from '../../src/engine/types.js';
+} from '../../src/core/pipeline/phase-gate.js';
+import type { PhaseManifestEntry } from '../../src/core/pipeline/phase-registry.js';
+import type { PhaseContext, PhaseExecutor } from '../../src/core/pipeline/phase-executor.js';
+import type { GateResult } from '@cadre-dev/framework/runtime';
 
 function makeExecutor(id: number, name: string): PhaseExecutor<PhaseContext> {
   return { id, name, execute: async () => `output-${id}` };
@@ -47,11 +47,11 @@ const phases = [
 describe('phase registry utilities', () => {
   describe('getPhase', () => {
     it('returns phase by id', () => {
-      expect(getPhase(phases, 3)).toEqual({ id: 3, name: 'Implementation', critical: true });
+      expect(getPhase(3, phases)).toEqual({ id: 3, name: 'Implementation', critical: true });
     });
 
     it('returns undefined for non-existent id', () => {
-      expect(getPhase(phases, 99)).toBeUndefined();
+      expect(getPhase(99, phases)).toBeUndefined();
     });
   });
 
@@ -63,22 +63,22 @@ describe('phase registry utilities', () => {
 
   describe('getPhaseSubset', () => {
     it('filters phases by id', () => {
-      const subset = getPhaseSubset(phases, [1, 3, 5]);
+      const subset = getPhaseSubset([1, 3, 5], phases);
       expect(subset.map((p) => p.id)).toEqual([1, 3, 5]);
     });
 
     it('returns empty for no matches', () => {
-      expect(getPhaseSubset(phases, [99])).toEqual([]);
+      expect(getPhaseSubset([99], phases)).toEqual([]);
     });
   });
 
   describe('isLastPhase', () => {
     it('returns true for the last phase', () => {
-      expect(isLastPhase(phases, 5)).toBe(true);
+      expect(isLastPhase(5, phases)).toBe(true);
     });
 
     it('returns false for non-last phases', () => {
-      expect(isLastPhase(phases, 3)).toBe(false);
+      expect(isLastPhase(3, phases)).toBe(false);
     });
   });
 });
@@ -118,7 +118,7 @@ describe('buildGateMap', () => {
       makeManifestEntry(1, 'Phase 1', gate1),
       makeManifestEntry(2, 'Phase 2'),
     ];
-    const map = buildGateMap(manifest, []);
+    const map = buildGateMap([], manifest);
     expect(map[1]).toBeDefined();
     expect(map[2]).toBeUndefined();
   });
@@ -128,7 +128,7 @@ describe('buildGateMap', () => {
     registerGatePlugin({ name: 'test-plugin', id: 3, gate: pluginGate });
 
     const manifest = [makeManifestEntry(1, 'Phase 1')];
-    const map = buildGateMap(manifest);
+    const map = buildGateMap(undefined, manifest);
     expect(map[3]).toBeDefined();
   });
 
@@ -139,7 +139,7 @@ describe('buildGateMap', () => {
     registerGatePlugin({ name: 'plugin1', id: 1, gate: gate2, priority: 10 });
 
     const manifest = [makeManifestEntry(1, 'Phase 1', gate1)];
-    const map = buildGateMap(manifest);
+    const map = buildGateMap(undefined, manifest);
 
     // The composed gate should merge results
     const result = await map[1].validate({ artifactsDir: '', workspacePath: '' });
@@ -155,7 +155,7 @@ describe('buildGateMap', () => {
     registerGatePlugin({ name: 'fail-plugin', id: 1, gate: failGate });
 
     const manifest = [makeManifestEntry(1, 'Phase 1', passGate)];
-    const map = buildGateMap(manifest);
+    const map = buildGateMap(undefined, manifest);
 
     const result = await map[1].validate({ artifactsDir: '', workspacePath: '' });
     expect(result.status).toBe('fail');

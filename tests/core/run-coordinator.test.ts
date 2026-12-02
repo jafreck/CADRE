@@ -83,7 +83,7 @@ vi.mock('../@cadre-dev/framework/core', () => ({
   }),
 }));
 
-vi.mock('../@cadre-dev/framework/engine', () => ({
+vi.mock('../../src/core/progress.js', () => ({
   FleetProgressWriter: vi.fn().mockImplementation(function () {
     return {
       appendEvent: vi.fn().mockResolvedValue(undefined),
@@ -95,22 +95,17 @@ vi.mock('simple-git', () => ({
   simpleGit: vi.fn(() => ({ raw: vi.fn().mockResolvedValue('') })),
 }));
 
-vi.mock('@cadre-dev/framework/core', async (importActual) => {
-  const actual = await importActual<typeof import('@cadre-dev/framework/core')>();
-  return {
-    ...actual,
-    PreRunValidationSuite: vi.fn().mockImplementation(function () {
-      return {
-        run: vi.fn().mockResolvedValue(true),
-      };
-    }),
-    gitValidator: { name: 'git', validate: vi.fn().mockResolvedValue({ passed: true, errors: [], warnings: [] }) },
-    agentBackendValidator: { name: 'agent-backend-validator', validate: vi.fn().mockResolvedValue({ passed: true, errors: [], warnings: [] }) },
-    platformValidator: { name: 'platform', validate: vi.fn().mockResolvedValue({ passed: true, errors: [], warnings: [] }) },
-    commandValidator: { name: 'command', validate: vi.fn().mockResolvedValue({ passed: true, errors: [], warnings: [] }) },
-    registryCompletenessValidator: { name: 'registry-completeness', validate: vi.fn().mockResolvedValue({ passed: true, errors: [], warnings: [] }) },
-  };
-});
+vi.mock('../../src/validation/suite.js', () => ({
+  PreRunValidationSuite: vi.fn().mockImplementation(function () {
+    return {
+      run: vi.fn().mockResolvedValue(true),
+    };
+  }),
+}));
+
+vi.mock('../../src/validation/disk-validator.js', () => ({
+  diskValidator: { name: 'disk', validate: vi.fn().mockResolvedValue({ passed: true, errors: [], warnings: [] }) },
+}));
 
 vi.mock('../../src/validation/stale-state-validator.js', () => ({
   checkStaleState: vi.fn().mockResolvedValue({ hasConflicts: false, conflicts: new Map() }),
@@ -119,14 +114,14 @@ vi.mock('../../src/validation/stale-state-validator.js', () => ({
 import { RunCoordinator } from '../../src/core/run-coordinator.js';
 import { FleetOrchestrator } from '../../src/core/fleet/fleet-orchestrator.js';
 import { DependencyResolver } from '../../src/core/fleet/dependency-resolver.js';
-import { PreRunValidationSuite } from '@cadre-dev/framework/core';
+import { PreRunValidationSuite } from '../../src/validation/suite.js';
 import { checkStaleState } from '../../src/validation/stale-state-validator.js';
 import { ensureDir } from '../../src/util/fs.js';
 import { DependencyResolutionError, StaleStateError, RuntimeInterruptedError } from '../../src/errors.js';
 import { killAllTrackedProcesses } from '../../src/util/process.js';
 import type { RuntimeConfig } from '../../src/config/loader.js';
 import type { PlatformProvider } from '../../src/platform/provider.js';
-import type { NotificationManager } from '../@cadre-dev/framework/notifications';
+import type { NotificationManager } from '../../src/notifications/index.js';
 
 const MockFleetOrchestrator = FleetOrchestrator as unknown as ReturnType<typeof vi.fn>;
 const MockDependencyResolver = DependencyResolver as unknown as ReturnType<typeof vi.fn>;

@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { GateCoordinator } from '../src/core/pipeline/gate-coordinator.js';
-import type { CheckpointManager } from '@cadre-dev/framework/engine';
-import type { IssueProgressWriter } from '@cadre-dev/framework/engine';
+import type { CheckpointManager } from '../src/core/checkpoint.js';
+import type { IssueProgressWriter } from '../src/core/progress.js';
 import type { Logger } from '@cadre-dev/framework/core';
 import type { PhaseResult, GateResult } from '../src/agents/types.js';
 

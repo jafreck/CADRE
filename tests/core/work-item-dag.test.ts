@@ -1,7 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { WorkItemDag } from '../../../src/engine/scheduler/issue-dag.js';
-import { CyclicDependencyError } from '../../../src/engine/types.js';
-import type { IssueDetail } from '../../../src/engine/types.js';
+import { WorkItemDag, CyclicDependencyError } from '../../src/core/fleet/work-item-dag.js';
+import type { WorkItem as IssueDetail } from '../../src/core/fleet/work-item-dag.js';
 
 function makeIssue(number: number): IssueDetail {
   return {

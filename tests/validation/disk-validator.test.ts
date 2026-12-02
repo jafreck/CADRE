@@ -10,7 +10,7 @@ import {
   diskValidator as defaultDiskValidator,
   type DiskCommandRunner,
   type DiskValidatorConfig,
-} from '../../../src/core/validation/disk-validator.js';
+} from '../../src/validation/disk-validator.js';
 
 const exec = vi.fn<DiskCommandRunner>();
 const diskValidator = createDiskValidator(exec);

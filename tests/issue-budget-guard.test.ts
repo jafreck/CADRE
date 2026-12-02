@@ -1,9 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { IssueBudgetGuard, BudgetExceededError } from '../src/core/issue/issue-budget-guard.js';
 import type { TokenTracker } from '@cadre-dev/framework/runtime';
-import type { NotificationManager } from '@cadre-dev/framework/notifications';
-import type { CheckpointManager } from '@cadre-dev/framework/engine';
-import type { CheckpointState } from '@cadre-dev/framework/engine';
+import type { NotificationManager } from '../src/notifications/index.js';
+import type { CheckpointManager, CheckpointState } from '../src/core/checkpoint.js';
 
 function makeTokenTracker(overrides: {
   getTotal?: () => number;

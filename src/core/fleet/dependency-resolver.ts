@@ -7,7 +7,7 @@ import type { IssueDetail } from '../../platform/provider.js';
 import type { RuntimeConfig } from '../../config/loader.js';
 import type { AgentLauncher } from '../agent-launcher.js';
 import type { WorktreeManager } from '../../git/worktree.js';
-import { WorkItemDag } from '@cadre-dev/framework/engine';
+import { WorkItemDag } from './work-item-dag.js';
 import { CyclicDependencyError, DependencyResolutionError } from '../../errors.js';
 import { Logger } from '@cadre-dev/framework/core';
 import { extractCadreJson } from '@cadre-dev/framework/runtime';

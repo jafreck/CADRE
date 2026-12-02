@@ -2,18 +2,7 @@
  * Typed event definitions for CADRE's structured logging system.
  */
 
-export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
-
-export interface LogEntry {
-  timestamp: string;
-  level: LogLevel;
-  source: string;
-  workItemId?: string;
-  phase?: number;
-  taskId?: string;
-  message: string;
-  data?: Record<string, unknown>;
-}
+export type { LogLevel, LogEntry } from '@cadre-dev/framework/core';
 
 export interface RunStartedEvent {
   type: 'fleet-started';

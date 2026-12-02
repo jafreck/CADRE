@@ -57,8 +57,8 @@ vi.mock('../src/core/pipeline/phase-gate.js', () => ({
   clearGatePlugins: vi.fn(),
 }));
 
-vi.mock('@cadre-dev/framework/engine', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@cadre-dev/framework/engine')>();
+vi.mock('../src/core/progress.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/core/progress.js')>();
   return {
     ...actual,
     IssueProgressWriter: vi.fn(function () {
@@ -67,6 +67,13 @@ vi.mock('@cadre-dev/framework/engine', async (importOriginal) => {
         write: vi.fn().mockResolvedValue(undefined),
       };
     }),
+  };
+});
+
+vi.mock('../src/core/task-queue.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/core/task-queue.js')>();
+  return {
+    ...actual,
     TaskQueue: vi.fn(function () {
       return {
         topologicalSort: vi.fn().mockReturnValue([]),
@@ -76,7 +83,6 @@ vi.mock('@cadre-dev/framework/engine', async (importOriginal) => {
         restoreState: vi.fn(),
       };
     }),
-    selectNonOverlappingBatch: vi.fn().mockReturnValue([]),
   };
 });
 

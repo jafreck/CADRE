@@ -26,17 +26,9 @@ const expectedExports: Record<string, { types: string; default: string }> = {
     types: './dist/runtime/index.d.ts',
     default: './dist/runtime/index.js',
   },
-  './engine': {
-    types: './dist/engine/index.d.ts',
-    default: './dist/engine/index.js',
-  },
   './flow': {
     types: './dist/flow/index.d.ts',
     default: './dist/flow/index.js',
-  },
-  './notifications': {
-    types: './dist/notifications/index.d.ts',
-    default: './dist/notifications/index.js',
   },
   './util/fs': {
     types: './dist/util/fs.d.ts',
@@ -48,9 +40,7 @@ const expectedTypesVersions = {
   '*': {
     core: ['dist/core/index.d.ts'],
     runtime: ['dist/runtime/index.d.ts'],
-    engine: ['dist/engine/index.d.ts'],
     flow: ['dist/flow/index.d.ts'],
-    notifications: ['dist/notifications/index.d.ts'],
     'util/fs': ['dist/util/fs.d.ts'],
   },
 };
@@ -104,22 +94,15 @@ describe('framework package contract', () => {
     const rootApi = await import('../src/index.ts');
     const coreApi = await import('../src/core/index.ts');
     const runtimeApi = await import('../src/runtime/index.ts');
-    const engineApi = await import('../src/engine/index.ts');
     const flowApi = await import('../src/flow/index.ts');
-    const notificationsApi = await import('../src/notifications/index.ts');
+    const fsApi = await import('../src/util/fs.ts');
 
     expect(Object.keys(rootApi).sort()).toEqual([
       'AgentLauncher',
-      'CheckpointManager',
       'ClaudeBackend',
       'CopilotBackend',
       'CostEstimator',
-      'CyclicDependencyError',
       'DEFAULT_MODEL_PRICING',
-      'FileSystemCheckpointStore',
-      'FleetCheckpointManager',
-      'FleetEventBus',
-      'FleetProgressWriter',
       'FlowCycleError',
       'FlowExecutionError',
       'FlowLoopExhaustionError',
@@ -127,60 +110,43 @@ describe('framework package contract', () => {
       'FlowTimeoutError',
       'HostProvider',
       'HostSession',
-      'IssueProgressWriter',
-      'LogProvider',
       'Logger',
-      'NotificationManager',
-      'PhaseRegistry',
-      'PreRunValidationSuite',
       'ProcessTracker',
       'ProviderRegistry',
       'RETRY_ORIGINAL',
       'RateLimitGate',
       'RetryExecutor',
-      'SessionQueue',
-      'SlackProvider',
-      'TaskQueue',
       'TokenTracker',
-      'WebhookProvider',
-      'WorkItemDag',
       '_resetLoginShellEnvCache',
+      'atomicWriteFile',
+      'atomicWriteJSON',
       'baselineResultsSchema',
-      'buildGateMap',
-      'buildRegistry',
       'captureBaseline',
       'catchError',
-      'clearGatePlugins',
       'computeRegressions',
       'conditional',
+      'copyFile',
       'createAgentBackend',
-      'createDiskValidator',
       'defineFlow',
-      'diskValidator',
+      'ensureDir',
       'ensureValidAgentBackendName',
       'exec',
       'execShell',
+      'exists',
       'extractCadreJson',
       'extractCadreJsonWithError',
       'extractFailures',
       'gate',
       'gatedStep',
       'getAgentBackendOptions',
-      'getPhase',
-      'getPhaseCount',
-      'getPhaseSubset',
       'getTrackedProcessCount',
       'hasAgentBackendFactory',
-      'hasNotificationProviderFactory',
       'invalidateFlowSnapshot',
       'isCopilotCliInvocationError',
-      'isLastPhase',
       'isProcessGroupAlive',
       'killAllTrackedProcesses',
       'killAllTrackedProcessesAsync',
       'listAgentBackendFactories',
-      'listGatePlugins',
-      'listNotificationProviderFactories',
       'loop',
       'map',
       'normalizeAgentBackendName',
@@ -188,13 +154,10 @@ describe('framework package contract', () => {
       'parseClaudeJsonEnvelope',
       'parseCopilotJsonl',
       'parseCopilotUsageFile',
-      'phaseNames',
+      'readJSON',
       'registerAgentBackendFactory',
       'registerAgentBackends',
-      'registerGatePlugin',
-      'registerNotificationProviderFactory',
       'resetAgentBackendFactories',
-      'resetNotificationProviderFactories',
       'resolveLoginShellEnv',
       'runCliInvocation',
       'sequence',
@@ -205,8 +168,6 @@ describe('framework package contract', () => {
       'terminateProcessGroup',
       'trackProcess',
       'unregisterAgentBackendFactory',
-      'unregisterGatePlugin',
-      'unregisterNotificationProviderFactory',
       'verifyCommand',
       'writeAgentLog',
     ]);
@@ -214,11 +175,7 @@ describe('framework package contract', () => {
     expect(Object.keys(coreApi).sort()).toEqual([
       'CostEstimator',
       'DEFAULT_MODEL_PRICING',
-      'FleetEventBus',
       'Logger',
-      'PreRunValidationSuite',
-      'createDiskValidator',
-      'diskValidator',
     ]);
 
     expect(Object.keys(runtimeApi).sort()).toEqual([
@@ -270,30 +227,6 @@ describe('framework package contract', () => {
       'writeAgentLog',
     ]);
 
-    expect(Object.keys(engineApi).sort()).toEqual([
-      'CheckpointManager',
-      'CyclicDependencyError',
-      'FileSystemCheckpointStore',
-      'FleetCheckpointManager',
-      'FleetProgressWriter',
-      'IssueProgressWriter',
-      'PhaseRegistry',
-      'SessionQueue',
-      'TaskQueue',
-      'WorkItemDag',
-      'buildGateMap',
-      'buildRegistry',
-      'clearGatePlugins',
-      'getPhase',
-      'getPhaseCount',
-      'getPhaseSubset',
-      'isLastPhase',
-      'listGatePlugins',
-      'phaseNames',
-      'registerGatePlugin',
-      'unregisterGatePlugin',
-    ]);
-
     expect(Object.keys(flowApi).sort()).toEqual([
       'FlowCycleError',
       'FlowExecutionError',
@@ -314,16 +247,13 @@ describe('framework package contract', () => {
       'subflow',
     ]);
 
-    expect(Object.keys(notificationsApi).sort()).toEqual([
-      'LogProvider',
-      'NotificationManager',
-      'SlackProvider',
-      'WebhookProvider',
-      'hasNotificationProviderFactory',
-      'listNotificationProviderFactories',
-      'registerNotificationProviderFactory',
-      'resetNotificationProviderFactories',
-      'unregisterNotificationProviderFactory',
+    expect(Object.keys(fsApi).sort()).toEqual([
+      'atomicWriteFile',
+      'atomicWriteJSON',
+      'copyFile',
+      'ensureDir',
+      'exists',
+      'readJSON',
     ]);
   });
 });
