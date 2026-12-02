@@ -10,7 +10,6 @@ description: Publish a release of @cadre-dev/cadre and/or @cadre-dev/framework t
 | `@cadre-dev/cadre` | root `package.json` | GitHub Release via `publish.yml` | `v{VERSION}` |
 | `@cadre-dev/framework` | `packages/framework/package.json` | GitHub Release or `framework-v*` tag via `publish-framework.yml` | `framework-v{VERSION}` or `v{VERSION}` |
 | `@cadre-dev/runtime-provider-docker` | `packages/runtime-provider-docker/package.json` | GitHub Release or `provider-v*` tag via `publish-providers.yml` | `provider-v{VERSION}` or `v{VERSION}` |
-| `@cadre-dev/runtime-provider-kata` | `packages/runtime-provider-kata/package.json` | GitHub Release or `provider-v*` tag via `publish-providers.yml` | `provider-v{VERSION}` or `v{VERSION}` |
 
 ## Automated Release Preparation (`release.yml`)
 

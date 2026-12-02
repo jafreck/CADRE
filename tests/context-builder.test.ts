@@ -1,8 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { ContextBuilder, AGENT_CONTEXT_REGISTRY } from '../src/agents/context-builder.js';
 import type { CadreConfig } from '../src/config/schema.js';
-import type { IssueDetail } from '../src/github/issues.js';
-import type { ReviewThread } from '../src/platform/provider.js';
+import type { IssueDetail, ReviewThread } from '../src/platform/provider.js';
 import type { AgentSession, AgentName } from '../src/agents/types.js';
 import { Logger } from '@cadre-dev/framework/core';
 import { readFile, writeFile, mkdir, rename, access } from 'node:fs/promises';

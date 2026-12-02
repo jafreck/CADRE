@@ -8,15 +8,14 @@ describe('createProviderRegistry', () => {
     expect(provider.name).toBe('host');
   });
 
-  it('has docker and kata factory-registered', () => {
+  it('has docker factory-registered', () => {
     const reg = createProviderRegistry({ dockerImage: 'node:20' });
     expect(reg.has('docker')).toBe(true);
-    expect(reg.has('kata')).toBe(true);
   });
 
   it('lists all built-in providers', () => {
     const reg = createProviderRegistry();
-    expect(reg.list().sort()).toEqual(['docker', 'host', 'kata']);
+    expect(reg.list().sort()).toEqual(['docker', 'host']);
   });
 
   it('resolves docker provider with image config', () => {
@@ -28,24 +27,6 @@ describe('createProviderRegistry', () => {
   it('throws when resolving docker without image config', () => {
     const reg = createProviderRegistry();
     expect(() => reg.resolve('docker')).toThrow('dockerImage');
-  });
-
-  it('resolves kata provider', () => {
-    const reg = createProviderRegistry();
-    const provider = reg.resolve('kata');
-    expect(provider.name).toBe('kata');
-  });
-
-  it('resolves kata provider with docker backend', () => {
-    const reg = createProviderRegistry({ kata: { backend: 'docker', image: 'ubuntu:22.04' } });
-    const provider = reg.resolve('kata');
-    expect(provider.name).toBe('kata');
-  });
-
-  it('resolves kata provider with nerdctl backend by default', () => {
-    const reg = createProviderRegistry({ kata: { image: 'alpine:3' } });
-    const provider = reg.resolve('kata');
-    expect(provider.name).toBe('kata');
   });
 
   it('defaults to host when no override or config is given', () => {

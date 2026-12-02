@@ -4,7 +4,7 @@ import { join } from 'node:path';
 
 import { Logger, CostEstimator, FleetEventBus } from '@cadre-dev/framework/core';
 import { NotificationManager } from '@cadre-dev/framework/notifications';
-import { SessionQueue, ParallelExecutor, RetryExecutor } from '@cadre-dev/framework/engine';
+import { SessionQueue, RetryExecutor } from '@cadre-dev/framework/engine';
 import {
   createAgentBackend,
   registerAgentBackendFactory,
@@ -37,7 +37,6 @@ describe('package boundary usage', () => {
     expect(NotificationManager).toBeTypeOf('function');
 
     expect(SessionQueue).toBeTypeOf('function');
-    expect(ParallelExecutor).toBeTypeOf('function');
     expect(RetryExecutor).toBeTypeOf('function');
 
     expect(PreRunValidationSuite).toBeTypeOf('function');

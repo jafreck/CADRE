@@ -122,26 +122,7 @@ Optional. Configures workload isolation for agent sessions. **Omitting this bloc
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `provider` | `string` | `"host"` | Isolation provider identifier. Built-ins: `"host"`, `"docker"`, `"kata"`. Plugin providers may register additional identifiers. |
-
-### `isolation.kata`
-
-Kata Containers-specific options. Required when `isolation.provider` is `"kata"`.
-
-| Field | Type | Default | Description |
-|---|---|---|---|
-| `runtimePath` | `string` | `"kata-runtime"` | Absolute path to the `kata-runtime` binary (or `containerd-shim-kata-v2`). Defaults to resolving `kata-runtime` from `PATH`. Supports `${ENV_VAR}` substitution. |
-
-**Example:**
-
-```json
-"isolation": {
-  "provider": "kata",
-  "kata": {
-    "runtimePath": "/usr/local/bin/kata-runtime"
-  }
-}
-```
+| `provider` | `string` | `"host"` | Isolation provider identifier. Built-ins: `"host"`, `"docker"`. Plugin providers may register additional identifiers. |
 
 > **Note:** When `isolation` is omitted, no isolation provider is activated and sessions inherit the default execution environment. This preserves backward compatibility for all existing configurations.
 

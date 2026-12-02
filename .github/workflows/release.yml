@@ -58,7 +58,6 @@ jobs:
           fi
           if [ "${TARGET}" = "all" ] || [ "${TARGET}" = "providers" ]; then
             npm version "${BUMP}" --no-git-tag-version -w packages/runtime-provider-docker
-            npm version "${BUMP}" --no-git-tag-version -w packages/runtime-provider-kata
           fi
 
           npm install --package-lock-only
@@ -66,12 +65,10 @@ jobs:
           CADRE_VER=$(node -p "require('./package.json').version")
           FW_VER=$(node -p "require('./packages/framework/package.json').version")
           DOCKER_VER=$(node -p "require('./packages/runtime-provider-docker/package.json').version")
-          KATA_VER=$(node -p "require('./packages/runtime-provider-kata/package.json').version")
 
           echo "cadre_version=${CADRE_VER}" >> "$GITHUB_OUTPUT"
           echo "framework_version=${FW_VER}" >> "$GITHUB_OUTPUT"
           echo "docker_version=${DOCKER_VER}" >> "$GITHUB_OUTPUT"
-          echo "kata_version=${KATA_VER}" >> "$GITHUB_OUTPUT"
 
           case "${TARGET}" in
             framework)
@@ -100,7 +97,6 @@ jobs:
           CADRE_VER: ${{ steps.bump.outputs.cadre_version }}
           FW_VER: ${{ steps.bump.outputs.framework_version }}
           DOCKER_VER: ${{ steps.bump.outputs.docker_version }}
-          KATA_VER: ${{ steps.bump.outputs.kata_version }}
         run: |
           BRANCH="release/${LABEL}-${GITHUB_RUN_ID}"
           git config user.name "github-actions[bot]"
@@ -120,7 +116,6 @@ jobs:
           | \`@cadre-dev/cadre\` | \`${CADRE_VER}\` |
           | \`@cadre-dev/framework\` | \`${FW_VER}\` |
           | \`@cadre-dev/runtime-provider-docker\` | \`${DOCKER_VER}\` |
-          | \`@cadre-dev/runtime-provider-kata\` | \`${KATA_VER}\` |
 
           ### Next step after merging
           Publish a GitHub Release tagged \`${LABEL}\` against \`main\` to automatically publish all updated packages to npm via OIDC Trusted Publishing.

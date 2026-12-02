@@ -21,8 +21,7 @@
   ],
   "bundledDependencies": [
     "@cadre-dev/framework",
-    "@cadre-dev/runtime-provider-docker",
-    "@cadre-dev/runtime-provider-kata"
+    "@cadre-dev/runtime-provider-docker"
   ],
   "engines": {
     "node": ">=22.0.0"
@@ -44,7 +43,6 @@
   "dependencies": {
     "@cadre-dev/framework": "*",
     "@cadre-dev/runtime-provider-docker": "*",
-    "@cadre-dev/runtime-provider-kata": "*",
     "@inquirer/prompts": "^8.8.1",
     "@jafreck/lore": "^0.4.3",
     "@modelcontextprotocol/sdk": "^1.32.2",

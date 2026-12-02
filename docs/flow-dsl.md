@@ -143,19 +143,6 @@ const runner = new FlowRunner({
 });
 ```
 
-## Flow-Engine Bridge
-
-The bridge adapter connects the flow DSL to the engine's phase pipeline:
-
-```ts
-import { manifestToFlow, FlowRunner } from '@cadre-dev/framework/flow';
-import type { FlowPhaseContext } from '@cadre-dev/framework/flow';
-
-const flow = manifestToFlow('my-pipeline', manifest, gateMap);
-const runner = new FlowRunner<FlowPhaseContext>();
-await runner.run(flow, { phaseContext: ctx, gateContext: gateCtx });
-```
-
 ## Example
 
 ```ts

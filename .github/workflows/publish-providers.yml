@@ -1,9 +1,8 @@
 name: Publish Runtime Providers
 
-# Automatically publishes @cadre-dev/runtime-provider-docker and
-# @cadre-dev/runtime-provider-kata whenever a GitHub Release is published
-# (or on provider-v* tags / manual dispatch) if their package.json versions
-# are not yet published on npm.
+# Automatically publishes @cadre-dev/runtime-provider-docker whenever a GitHub
+# Release is published (or on provider-v* tags / manual dispatch) if its
+# package.json version is not yet published on npm.
 on:
   release:
     types: [published]
@@ -26,7 +25,6 @@ jobs:
       matrix:
         workspace:
           - packages/runtime-provider-docker
-          - packages/runtime-provider-kata
     permissions:
       contents: read
       id-token: write # Required for OIDC trusted publishing
