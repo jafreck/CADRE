@@ -546,6 +546,78 @@ describe('ClaudeBackend', () => {
     expect(result.retryAfterMs).toBe(5_000);
     expect(result.rawStdout).toBe(errEnvelope);
   });
+
+  it('supports builtInTools, per-invocation strictMcpConfig, wrapped mcpConfigFormat, and structuredUsageOnly', async () => {
+    mockProcessResult({ stdout: JSON.stringify({ result: 'done' }), exitCode: 0 });
+    const config = makeConfig();
+    config.agent.claude = {
+      cliCommand: 'claude',
+      mcpConfigFormat: 'wrapped',
+      structuredUsageOnly: true,
+    };
+    backend = new ClaudeBackend(config, logger);
+
+    const result = await backend.invoke(
+      makeInvocation({
+        prompt: 'Analyze',
+        systemPrompt: 'System',
+        builtInTools: ['Read', 'Grep'],
+        strictMcpConfig: true,
+        mcpServers: { lore: { command: 'lore', args: ['mcp'] } },
+      }),
+      '/tmp/worktree',
+    );
+
+    const args = mockSpawnProcess.mock.calls[0][1] as string[];
+    expect(args[args.indexOf('--tools') + 1]).toBe('Read,Grep');
+    expect(args).toContain('--strict-mcp-config');
+    expect(JSON.parse(args[args.indexOf('--mcp-config') + 1])).toEqual({
+      mcpServers: { lore: { command: 'lore', args: ['mcp'] } },
+    });
+    expect(result.tokenUsage).toBeNull();
+    expect(result.tokenUsageSource).toBe('none');
+  });
+
+  it('marks invocation cancelled when AbortSignal is aborted', async () => {
+    const ac = new AbortController();
+    ac.abort(new Error('user cancel'));
+    mockProcessResult({ stdout: '', stderr: '', exitCode: null });
+
+    const result = await backend.invoke(makeInvocation(), '/tmp/worktree', { signal: ac.signal });
+    expect(result.success).toBe(false);
+    expect(result.cancelled).toBe(true);
+    expect(result.error).toBe('Agent invocation cancelled');
+  });
+});
+
+describe('CopilotBackend extensions', () => {
+  it('supports excludedToolsFormat=csv, promptSeparator, and structuredUsageOnly', async () => {
+    mockProcessResult({ stdout: 'plain response without usage', exitCode: 0 });
+    const config = makeConfig();
+    config.agent.backend = 'copilot';
+    config.agent.copilot = {
+      cliCommand: 'copilot',
+      excludedToolsFormat: 'csv',
+      structuredUsageOnly: true,
+    };
+    const backend = new CopilotBackend(config, makeLogger());
+
+    const result = await backend.invoke(
+      makeInvocation({
+        systemPrompt: 'STABLE',
+        prompt: 'DYNAMIC',
+        promptSeparator: '\n\n---\n\n',
+        excludedTools: ['write', 'shell'],
+      }),
+      '/tmp/worktree',
+    );
+
+    const args = mockSpawnProcess.mock.calls[0][1] as string[];
+    expect(args[args.indexOf('-p') + 1]).toBe('STABLE\n\n---\n\nDYNAMIC');
+    expect(args).toContain('--excluded-tools=write,shell');
+    expect(result.tokenUsage).toBeNull();
+    expect(result.tokenUsageSource).toBe('none');
+  });
 });
 
 describe('parseClaudeJsonEnvelope', () => {

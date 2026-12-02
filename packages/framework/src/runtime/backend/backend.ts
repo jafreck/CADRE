@@ -83,7 +83,10 @@ export interface CliInvocationParams {
     stdout?: string;
     rawStdout?: string;
     tokenUsage?: TokenUsageDetail | number | null;
+    tokenUsageSource?: 'usage-file' | 'jsonl' | 'json-envelope' | 'text' | 'none';
     premiumRequests?: number;
+    toolCalls?: Array<{ name: string; status: string }>;
+    events?: readonly Record<string, unknown>[];
     error?: string;
     failureMessage?: string;
     failureKind?: 'rate-limit' | 'transport';
@@ -227,9 +230,14 @@ export function parseClaudeJsonEnvelope(
   };
 }
 
-function parseRetryAfterMsFromText(text: string): number | undefined {
+/**
+ * Parse a retry-after delay in milliseconds from error text or HTTP headers.
+ * Supports `retry-after-ms`, `retry-after: <num> [ms|s|m|h]`, HTTP-date values,
+ * and natural-language hints like `"try again in 2 hours"`.
+ */
+export function parseRetryAfterMs(text: string, now: () => number = () => Date.now()): number | undefined {
   const retryAfterMatch = text.match(
-    /retry[-_\s]?after(?:([-_\s]?ms))?[:=\s]+(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec|seconds?|m|min|minutes?)?/i,
+    /retry[-_\s]?after(?:([-_\s]?ms))?[:=\s]+(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec|seconds?|m|min|minutes?|h|hr|hrs|hours?)?/i,
   );
   if (retryAfterMatch) {
     const isMsKey = Boolean(retryAfterMatch[1]);
@@ -237,19 +245,30 @@ function parseRetryAfterMsFromText(text: string): number | undefined {
     const unit = retryAfterMatch[3]?.toLowerCase();
     if (Number.isFinite(numeric) && numeric > 0) {
       if (isMsKey || unit === 'ms' || unit?.startsWith('millisecond')) return Math.round(numeric);
+      if (unit === 'h' || unit?.startsWith('hr') || unit?.startsWith('hour')) return Math.round(numeric * 3_600_000);
       if (unit === 'm' || unit?.startsWith('min')) return Math.round(numeric * 60_000);
       return Math.round(numeric * 1_000);
     }
   }
 
+  const httpDateMatch = text.match(/retry[-_\s]?after\s*[:=]\s*([A-Z][a-z]{2},\s+\d{1,2}\s+[A-Z][a-z]{2}\s+\d{4}\s+\d{2}:\d{2}:\d{2}\s+GMT)/i);
+  if (httpDateMatch) {
+    const targetMs = Date.parse(httpDateMatch[1]);
+    if (Number.isFinite(targetMs)) {
+      const delta = targetMs - now();
+      if (delta > 0) return Math.round(delta);
+    }
+  }
+
   const tryAgainMatch = text.match(
-    /try again in\s+(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec|seconds?|m|min|minutes?)/i,
+    /(?:try again|retry|wait|available)\s+in\s+(?:about\s+|approximately\s+)?(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec|seconds?|m|min|minutes?|h|hr|hrs|hours?)/i,
   );
   if (tryAgainMatch) {
     const numeric = Number(tryAgainMatch[1]);
     const unit = tryAgainMatch[2].toLowerCase();
     if (Number.isFinite(numeric) && numeric > 0) {
       if (unit === 'ms' || unit.startsWith('millisecond')) return Math.round(numeric);
+      if (unit === 'h' || unit.startsWith('hr') || unit.startsWith('hour')) return Math.round(numeric * 3_600_000);
       if (unit === 'm' || unit.startsWith('min')) return Math.round(numeric * 60_000);
       return Math.round(numeric * 1_000);
     }
@@ -258,14 +277,19 @@ function parseRetryAfterMsFromText(text: string): number | undefined {
   return undefined;
 }
 
-function classifyTransientFailure(
+/**
+ * Classify a failed agent invocation's stderr / session errors into a
+ * normalized transient failure kind (`'rate-limit' | 'transport'`) and optional
+ * server-hinted `retryAfterMs`.
+ */
+export function classifyTransientFailure(
   stderr: string,
   sessionErrors: readonly CopilotSessionError[] = [],
   extraText = '',
 ): { failureKind?: 'rate-limit' | 'transport'; retryAfterMs?: number } {
   const RATE_LIMIT_RE = /\b429\b|rate[\s_-]?limit|too many requests|quota exceeded|throttl/i;
   const TRANSPORT_RE =
-    /\b(?:502|503|504|529)\b|econnreset|econnrefused|etimedout|epipe|enotfound|eai_again|socket hang up|fetch failed|network error|connection reset|connection refused|bad gateway|service unavailable|gateway timeout|overloaded|transport/i;
+    /\b(?:502|503|504|529)\b|\bgoaway\b|failed to get response from the ai model|econnreset|econnrefused|etimedout|epipe|enotfound|eai_again|socket hang up|fetch failed|network error|connection (?:reset|refused|terminated|closed|error)|bad gateway|service (?:temporarily )?unavailable|gateway timeout|overloaded|transport/i;
   const TRANSPORT_STATUS_CODES = new Set([500, 502, 503, 504, 520, 522, 524, 529]);
 
   let failureKind: 'rate-limit' | 'transport' | undefined;
@@ -286,7 +310,7 @@ function classifyTransientFailure(
 
     const combinedErrText = [err.errorType, err.message].filter(Boolean).join(' ');
     if (retryAfterMs === undefined && combinedErrText) {
-      retryAfterMs = parseRetryAfterMsFromText(combinedErrText);
+      retryAfterMs = parseRetryAfterMs(combinedErrText);
     }
 
     if (err.statusCode === 429 || (combinedErrText && RATE_LIMIT_RE.test(combinedErrText))) {
@@ -305,7 +329,7 @@ function classifyTransientFailure(
   const combinedText = [stderr, extraText].filter(Boolean).join('\n');
   if (combinedText) {
     if (retryAfterMs === undefined) {
-      retryAfterMs = parseRetryAfterMsFromText(combinedText);
+      retryAfterMs = parseRetryAfterMs(combinedText);
     }
     if (failureKind !== 'rate-limit' && RATE_LIMIT_RE.test(combinedText)) {
       failureKind = 'rate-limit';
@@ -325,15 +349,23 @@ function classifyTransientFailure(
  * Supports single-JSON output (Claude CLI), JSONL streams (Copilot CLI),
  * and plain text regex patterns as a fallback.
  */
-function parseTokenUsage(result: ProcessResult, model?: string): TokenUsageDetail | number {
+function parseTokenUsageWithSource(
+  result: ProcessResult,
+  model?: string,
+  structuredUsageOnly = false,
+): { tokenUsage: TokenUsageDetail | number | null; source: 'jsonl' | 'json-envelope' | 'text' | 'none' } {
   const claudeEnvelope = parseClaudeJsonEnvelope(result.stdout, model);
   if (claudeEnvelope?.tokenUsage) {
-    return claudeEnvelope.tokenUsage;
+    return { tokenUsage: claudeEnvelope.tokenUsage, source: 'json-envelope' };
   }
 
   const jsonl = parseCopilotJsonl(result.stdout, model);
   if (jsonl.tokenUsage) {
-    return jsonl.tokenUsage;
+    return { tokenUsage: jsonl.tokenUsage, source: 'jsonl' };
+  }
+
+  if (structuredUsageOnly) {
+    return { tokenUsage: null, source: 'none' };
   }
 
   const combined = result.stdout + result.stderr;
@@ -346,11 +378,15 @@ function parseTokenUsage(result: ProcessResult, model?: string): TokenUsageDetai
   for (const pattern of patterns) {
     const match = combined.match(pattern);
     if (match) {
-      return parseInt(match[1].replace(/,/g, ''), 10);
+      return { tokenUsage: parseInt(match[1].replace(/,/g, ''), 10), source: 'text' };
     }
   }
 
-  return 0;
+  return { tokenUsage: 0, source: 'none' };
+}
+
+function parseTokenUsage(result: ProcessResult, model?: string): TokenUsageDetail | number {
+  return parseTokenUsageWithSource(result, model, false).tokenUsage ?? 0;
 }
 
 /**
@@ -428,12 +464,14 @@ export async function runCliInvocation(params: CliInvocationParams): Promise<Age
     cwd: worktreePath,
     env,
     timeout,
+    exitCloseGraceMs: 1200,
     onData: options?.onData,
     signal: options?.signal,
   });
 
   trackProcess(child);
   const processResult = await promise;
+  const cancelled = processResult.cancelled === true || options?.signal?.aborted === true;
 
   let usageFileResult: ParsedCopilotUsageFile | null = null;
   if (usageFilePath) {
@@ -451,28 +489,47 @@ export async function runCliInvocation(params: CliInvocationParams): Promise<Age
     }
   }
 
-  const parsed = parseResult
-    ? parseResult(processResult, usageFileResult)
-    : {
-        success: processResult.exitCode === 0 && !processResult.timedOut,
-        tokenUsage: usageFileResult?.tokenUsage ?? parseTokenUsage(processResult, effectiveModel),
-        premiumRequests: usageFileResult?.premiumRequests,
-        error:
-          processResult.exitCode === 0 && !processResult.timedOut
-            ? undefined
-            : processResult.stderr || `Exit code: ${processResult.exitCode}`,
-      };
+  type ParsedCliResult = NonNullable<CliInvocationParams['parseResult']> extends (
+    ...a: never[]
+  ) => infer R
+    ? R
+    : never;
 
+  const parsed: ParsedCliResult = parseResult
+    ? parseResult(processResult, usageFileResult)
+    : (() => {
+        const fallback = usageFileResult?.tokenUsage
+          ? { tokenUsage: usageFileResult.tokenUsage as TokenUsageDetail | number | null, source: 'usage-file' as const }
+          : parseTokenUsageWithSource(processResult, effectiveModel, false);
+        const ok = processResult.exitCode === 0 && !processResult.timedOut && !cancelled;
+        return {
+          success: ok,
+          tokenUsage: fallback.tokenUsage,
+          tokenUsageSource: fallback.source,
+          premiumRequests: usageFileResult?.premiumRequests,
+          error: ok
+            ? undefined
+            : cancelled
+              ? 'Agent invocation cancelled'
+              : (processResult.stderr || `Exit code: ${processResult.exitCode}`),
+        };
+      })();
+
+  const success = parsed.success && !cancelled;
+  const error = cancelled
+    ? 'Agent invocation cancelled'
+    : parsed.error;
   const stdout = parsed.stdout ?? processResult.stdout;
   const rawStdout = parsed.rawStdout;
   const tokenUsage = parsed.tokenUsage !== undefined
     ? parsed.tokenUsage
     : (usageFileResult?.tokenUsage ?? parseTokenUsage(processResult, effectiveModel));
+  const tokenUsageSource = parsed.tokenUsageSource;
   const premiumRequests = parsed.premiumRequests;
   const outputExists = await fsExists(invocation.outputPath);
   const duration = Date.now() - startTime;
 
-  if (parsed.success) {
+  if (success) {
     logger.info(`Agent ${invocation.agent} completed in ${duration}ms`, {
       workItemId: invocation.workItemId,
       phase: invocation.phase,
@@ -481,7 +538,7 @@ export async function runCliInvocation(params: CliInvocationParams): Promise<Age
     });
   } else {
     logger.error(
-      parsed.failureMessage ?? `Agent ${invocation.agent} failed (exit: ${processResult.exitCode}, timeout: ${processResult.timedOut})`,
+      parsed.failureMessage ?? `Agent ${invocation.agent} failed (exit: ${processResult.exitCode}, timeout: ${processResult.timedOut}${cancelled ? ', cancelled: true' : ''})`,
       {
         workItemId: invocation.workItemId,
         phase: invocation.phase,
@@ -497,18 +554,22 @@ export async function runCliInvocation(params: CliInvocationParams): Promise<Age
 
   return {
     agent: invocation.agent,
-    success: parsed.success,
+    success,
     exitCode: processResult.exitCode,
     timedOut: processResult.timedOut,
+    ...(cancelled ? { cancelled: true } : {}),
     duration,
     stdout,
     ...(rawStdout !== undefined ? { rawStdout } : {}),
     stderr: processResult.stderr,
     tokenUsage,
+    ...(tokenUsageSource !== undefined ? { tokenUsageSource } : {}),
     ...(premiumRequests !== undefined ? { premiumRequests } : {}),
+    ...(parsed.toolCalls !== undefined ? { toolCalls: parsed.toolCalls } : {}),
+    ...(parsed.events !== undefined ? { events: parsed.events } : {}),
     outputPath: invocation.outputPath,
     outputExists,
-    error: parsed.error,
+    error,
     ...(parsed.failureKind !== undefined ? { failureKind: parsed.failureKind } : {}),
     ...(parsed.retryAfterMs !== undefined ? { retryAfterMs: parsed.retryAfterMs } : {}),
   };
@@ -540,6 +601,8 @@ export class CopilotBackend implements AgentBackend {
   private readonly noCustomInstructions: boolean;
   private readonly disableBuiltinMcps: boolean;
   private readonly contextTier: CopilotContextTier | undefined;
+  private readonly excludedToolsFormat: 'repeated' | 'csv';
+  private readonly structuredUsageOnly: boolean;
   private supportsUsageOutputFile = true;
 
   constructor(
@@ -557,6 +620,8 @@ export class CopilotBackend implements AgentBackend {
     this.noCustomInstructions = options?.noCustomInstructions ?? false;
     this.disableBuiltinMcps = options?.disableBuiltinMcps ?? false;
     this.contextTier = options?.context;
+    this.excludedToolsFormat = options?.excludedToolsFormat ?? 'repeated';
+    this.structuredUsageOnly = options?.structuredUsageOnly ?? false;
   }
 
   async init(): Promise<void> {
@@ -567,8 +632,9 @@ export class CopilotBackend implements AgentBackend {
     const args: string[] = [];
 
     if (invocation.prompt !== undefined) {
+      const sep = invocation.promptSeparator ?? '\n\n';
       const effectivePrompt = invocation.systemPrompt
-        ? `${invocation.systemPrompt}\n\n${invocation.prompt}`
+        ? `${invocation.systemPrompt}${sep}${invocation.prompt}`
         : invocation.prompt;
       args.push('-p', effectivePrompt);
     } else {
@@ -595,8 +661,12 @@ export class CopilotBackend implements AgentBackend {
       args.push('--model', model);
     }
     if (invocation.excludedTools && invocation.excludedTools.length > 0) {
-      for (const tool of invocation.excludedTools) {
-        args.push(`--excluded-tools=${tool}`);
+      if (this.excludedToolsFormat === 'csv') {
+        args.push(`--excluded-tools=${invocation.excludedTools.join(',')}`);
+      } else {
+        for (const tool of invocation.excludedTools) {
+          args.push(`--excluded-tools=${tool}`);
+        }
       }
     }
     if (invocation.denyTools && invocation.denyTools.length > 0) {
@@ -641,19 +711,39 @@ export class CopilotBackend implements AgentBackend {
           const jsonl = parseCopilotJsonl(r.stdout, model);
           let stdout = r.stdout;
           let rawStdout: string | undefined;
-          let tokenUsage: TokenUsageDetail | number;
+          let tokenUsage: TokenUsageDetail | number | null;
+          let tokenUsageSource: 'usage-file' | 'jsonl' | 'json-envelope' | 'text' | 'none';
           let premiumRequests: number | undefined;
+          let toolCalls: Array<{ name: string; status: string }> | undefined;
+          let events: readonly Record<string, unknown>[] | undefined;
 
           if (jsonl.isJsonl) {
             rawStdout = r.stdout;
             stdout = jsonl.textContent;
             premiumRequests = usageFileResult?.premiumRequests ?? jsonl.premiumRequests;
-            tokenUsage = usageFileResult?.tokenUsage
-              ?? jsonl.tokenUsage
-              ?? parseTokenUsage({ ...r, stdout }, model);
+            toolCalls = jsonl.toolCalls.map((tc) => ({ name: tc.name, status: tc.status }));
+            events = jsonl.events;
+            if (usageFileResult?.tokenUsage) {
+              tokenUsage = usageFileResult.tokenUsage;
+              tokenUsageSource = 'usage-file';
+            } else if (jsonl.tokenUsage) {
+              tokenUsage = jsonl.tokenUsage;
+              tokenUsageSource = 'jsonl';
+            } else {
+              const parsed = parseTokenUsageWithSource({ ...r, stdout }, model, this.structuredUsageOnly);
+              tokenUsage = parsed.tokenUsage;
+              tokenUsageSource = parsed.source;
+            }
           } else {
             premiumRequests = usageFileResult?.premiumRequests;
-            tokenUsage = usageFileResult?.tokenUsage ?? parseTokenUsage(r, model);
+            if (usageFileResult?.tokenUsage) {
+              tokenUsage = usageFileResult.tokenUsage;
+              tokenUsageSource = 'usage-file';
+            } else {
+              const parsed = parseTokenUsageWithSource(r, model, this.structuredUsageOnly);
+              tokenUsage = parsed.tokenUsage;
+              tokenUsageSource = parsed.source;
+            }
           }
 
           const invocationError = isCopilotCliInvocationError(r.stderr);
@@ -669,7 +759,10 @@ export class CopilotBackend implements AgentBackend {
             stdout,
             ...(rawStdout !== undefined ? { rawStdout } : {}),
             tokenUsage,
+            tokenUsageSource,
             ...(premiumRequests !== undefined ? { premiumRequests } : {}),
+            ...(toolCalls !== undefined ? { toolCalls } : {}),
+            ...(events !== undefined ? { events } : {}),
             error: success
               ? undefined
               : (r.stderr.trim() || sessionErrorMsg || `Exit code: ${r.exitCode}`),
@@ -707,6 +800,8 @@ export class ClaudeBackend implements AgentBackend {
   private readonly defaultModel: string | undefined;
   private readonly allowedTools: string | undefined;
   private readonly strictMcpConfig: boolean;
+  private readonly mcpConfigFormat: 'bare' | 'wrapped';
+  private readonly structuredUsageOnly: boolean;
 
   constructor(
     private readonly config: BackendRuntimeConfig,
@@ -718,6 +813,8 @@ export class ClaudeBackend implements AgentBackend {
     this.defaultModel = config.agent.model;
     this.allowedTools = options?.allowedTools;
     this.strictMcpConfig = options?.strictMcpConfig ?? false;
+    this.mcpConfigFormat = options?.mcpConfigFormat ?? 'bare';
+    this.structuredUsageOnly = options?.structuredUsageOnly ?? false;
   }
 
   async init(): Promise<void> {
@@ -735,6 +832,9 @@ export class ClaudeBackend implements AgentBackend {
     if (invocation.systemPrompt) {
       args.push('--append-system-prompt', invocation.systemPrompt);
     }
+    if (invocation.builtInTools && invocation.builtInTools.length > 0) {
+      args.push('--tools', invocation.builtInTools.join(','));
+    }
     if (invocation.allowedTools && invocation.allowedTools.length > 0) {
       args.push('--allowedTools', invocation.allowedTools.join(','));
     } else if (this.allowedTools) {
@@ -743,7 +843,7 @@ export class ClaudeBackend implements AgentBackend {
     if (invocation.disallowedTools && invocation.disallowedTools.length > 0) {
       args.push('--disallowedTools', invocation.disallowedTools.join(','));
     }
-    if (this.strictMcpConfig) {
+    if (invocation.strictMcpConfig ?? this.strictMcpConfig) {
       args.push('--strict-mcp-config');
     }
 
@@ -753,9 +853,13 @@ export class ClaudeBackend implements AgentBackend {
       args.push('--model', model);
     }
     // Forward MCP server configs to agent subprocess
-    if (invocation.mcpServers) {
-      for (const [name, cfg] of Object.entries(invocation.mcpServers)) {
-        args.push('--mcp-config', JSON.stringify({ [name]: cfg }));
+    if (invocation.mcpServers && Object.keys(invocation.mcpServers).length > 0) {
+      if (this.mcpConfigFormat === 'wrapped') {
+        args.push('--mcp-config', JSON.stringify({ mcpServers: invocation.mcpServers }));
+      } else {
+        for (const [name, cfg] of Object.entries(invocation.mcpServers)) {
+          args.push('--mcp-config', JSON.stringify({ [name]: cfg }));
+        }
       }
     }
     const timeout = invocation.timeout ?? this.defaultTimeout;
@@ -781,11 +885,15 @@ export class ClaudeBackend implements AgentBackend {
           const transient = success
             ? {}
             : classifyTransientFailure(r.stderr, undefined, envelope.errorMessage);
+          const usageParsed = envelope.tokenUsage
+            ? { tokenUsage: envelope.tokenUsage as TokenUsageDetail | number | null, source: 'json-envelope' as const }
+            : parseTokenUsageWithSource(r, model, this.structuredUsageOnly);
           return {
             success,
             stdout: envelope.result ?? r.stdout,
             rawStdout: r.stdout,
-            tokenUsage: envelope.tokenUsage ?? parseTokenUsage(r, model),
+            tokenUsage: usageParsed.tokenUsage,
+            tokenUsageSource: usageParsed.source,
             error,
             ...transient,
           };
@@ -793,9 +901,11 @@ export class ClaudeBackend implements AgentBackend {
 
         const success = r.exitCode === 0 && !r.timedOut;
         const transient = success ? {} : classifyTransientFailure(r.stderr);
+        const usageParsed = parseTokenUsageWithSource(r, model, this.structuredUsageOnly);
         return {
           success,
-          tokenUsage: parseTokenUsage(r, model),
+          tokenUsage: usageParsed.tokenUsage,
+          tokenUsageSource: usageParsed.source,
           error: success ? undefined : (r.stderr || `Exit code: ${r.exitCode}`),
           ...transient,
         };

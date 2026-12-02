@@ -24,8 +24,32 @@ export interface AgentLauncherOptions {
   backendFactory?: BackendFactory;
   /** Optional shared rate-limit / transport-storm backoff gate across concurrent launches. */
   rateLimitGate?: RateLimitGate;
+  /** Minimum delay in ms enforced between consecutive agent launches (serialized across concurrent callers). */
+  invocationDelayMs?: number;
+  /** Clock function for invocation pacing (injectable for deterministic testing). */
+  now?: () => number;
+  /** Sleep function for invocation pacing (injectable for deterministic testing). */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   /** Optional hook invoked after every launch completes (e.g. to persist agent logs). */
   onLog?: (invocation: AgentInvocation, result: AgentResult) => Promise<void> | void;
+}
+
+function defaultPacingSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason ?? new Error('AgentLauncher pacing aborted'));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new Error('AgentLauncher pacing aborted'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 async function statOrNull(filePath: string): Promise<{ size: number } | null> {
@@ -42,7 +66,12 @@ async function statOrNull(filePath: string): Promise<{ size: number } | null> {
 export class AgentLauncher {
   private readonly backend: AgentBackend;
   private readonly rateLimitGate?: RateLimitGate;
+  private readonly invocationDelayMs: number;
+  private readonly now: () => number;
+  private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly onLog?: (invocation: AgentInvocation, result: AgentResult) => Promise<void> | void;
+  private nextLaunchAllowedAt = 0;
+  private pacingQueue: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly config: BackendRuntimeConfig,
@@ -57,7 +86,44 @@ export class AgentLauncher {
       this.backend = createAgentBackend(config, logger);
     }
     this.rateLimitGate = options?.rateLimitGate;
+    this.invocationDelayMs = options?.invocationDelayMs ?? 0;
+    this.now = options?.now ?? (() => Date.now());
+    this.sleep = options?.sleep ?? defaultPacingSleep;
     this.onLog = options?.onLog;
+  }
+
+  /** Return the shared RateLimitGate bound to this launcher, if configured. */
+  getRateLimitGate(): RateLimitGate | undefined {
+    return this.rateLimitGate;
+  }
+
+  private async awaitLaunchGate(signal?: AbortSignal): Promise<number> {
+    let waitedMs = 0;
+    if (this.rateLimitGate) {
+      waitedMs += await this.rateLimitGate.waitIfPaused(signal);
+    }
+    if (this.invocationDelayMs > 0) {
+      const waitForSlot = async (): Promise<number> => {
+        if (signal?.aborted) {
+          throw signal.reason ?? new Error('AgentLauncher pacing aborted');
+        }
+        const now = this.now();
+        const waitMs = Math.max(0, this.nextLaunchAllowedAt - now);
+        if (waitMs > 0) {
+          await this.sleep(waitMs, signal);
+        }
+        this.nextLaunchAllowedAt = this.now() + this.invocationDelayMs;
+        return waitMs;
+      };
+      const slotPromise = this.pacingQueue.then(waitForSlot, waitForSlot);
+      this.pacingQueue = slotPromise.then(() => undefined, () => undefined);
+      waitedMs += await slotPromise;
+      // Re-check shared pause gate in case another worker tripped it while we waited for pacing
+      if (this.rateLimitGate) {
+        waitedMs += await this.rateLimitGate.waitIfPaused(signal);
+      }
+    }
+    return waitedMs;
   }
 
   /**
@@ -96,13 +162,15 @@ export class AgentLauncher {
     worktreePath: string,
     options?: AgentInvocationOptions,
   ): Promise<AgentResult> {
-    if (this.rateLimitGate) {
-      await this.rateLimitGate.waitIfPaused(options?.signal);
-    }
+    const queueDelayMs = await this.awaitLaunchGate(options?.signal);
 
-    const result = options !== undefined
+    const rawResult = options !== undefined
       ? await this.backend.invoke(invocation, worktreePath, options)
       : await this.backend.invoke(invocation, worktreePath);
+
+    const result: AgentResult = queueDelayMs > 0
+      ? { ...rawResult, queueDelayMs }
+      : rawResult;
 
     if (this.rateLimitGate) {
       if (result.success) {

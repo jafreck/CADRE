@@ -5,9 +5,9 @@ export type { LoggerLike };
 
 export type BackendOptions = Record<string, unknown>;
 
-export type CopilotEffortLevel = 'low' | 'medium' | 'high' | 'xhigh';
+export type CopilotEffortLevel = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
-export type CopilotContextTier = 'default' | 'long_context';
+export type CopilotContextTier = 'default' | 'long_context' | (string & {});
 
 export type BackendLoggerLike = LoggerLike;
 
@@ -27,6 +27,17 @@ export interface CopilotBackendOptions extends BackendOptions {
   disableBuiltinMcps?: boolean;
   /** Pass --context <tier> to the Copilot CLI. */
   context?: CopilotContextTier;
+  /**
+   * How `invocation.excludedTools` is formatted into CLI flags.
+   * `'repeated'` (default) emits `--excluded-tools=<tool>` per entry;
+   * `'csv'` emits a single `--excluded-tools=a,b,c` flag.
+   */
+  excludedToolsFormat?: 'repeated' | 'csv';
+  /**
+   * When true, disable plain-text regex token-usage fallbacks and return
+   * `tokenUsage: null` with `tokenUsageSource: 'none'` when structured usage is absent.
+   */
+  structuredUsageOnly?: boolean;
 }
 
 export interface ClaudeBackendOptions extends BackendOptions {
@@ -36,6 +47,17 @@ export interface ClaudeBackendOptions extends BackendOptions {
   allowedTools?: string;
   /** Pass --strict-mcp-config to the Claude CLI. */
   strictMcpConfig?: boolean;
+  /**
+   * How `invocation.mcpServers` is serialized for `--mcp-config`.
+   * `'bare'` (default) passes one `--mcp-config '{"<name>":...}'` flag per server;
+   * `'wrapped'` passes a single `--mcp-config '{"mcpServers":{...}}'` flag.
+   */
+  mcpConfigFormat?: 'bare' | 'wrapped';
+  /**
+   * When true, disable plain-text regex token-usage fallbacks and return
+   * `tokenUsage: null` with `tokenUsageSource: 'none'` when structured usage is absent.
+   */
+  structuredUsageOnly?: boolean;
 }
 
 export interface BackendAgentConfig {

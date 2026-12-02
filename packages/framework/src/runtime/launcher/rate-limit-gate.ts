@@ -5,6 +5,8 @@ export interface RateLimitGateOptions {
   baseDelayMs?: number;
   /** Maximum backoff delay in ms. Defaults to 120,000ms. */
   maxDelayMs?: number;
+  /** Exponential backoff multiplier applied on consecutive rate limits/storms. Defaults to 2. */
+  backoffMultiplier?: number;
   /** Number of consecutive transport failures required to trip the shared pause. Defaults to 3. */
   transportStormThreshold?: number;
   /** Optional logger for backoff announcements. */
@@ -13,6 +15,14 @@ export interface RateLimitGateOptions {
   now?: () => number;
   /** Sleep function (injectable for deterministic testing). */
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+}
+
+/** Snapshot of RateLimitGate state for telemetry and diagnostics. */
+export interface RateLimitGateState {
+  paused: boolean;
+  remainingPauseMs: number;
+  consecutiveRateLimits: number;
+  consecutiveTransportFailures: number;
 }
 
 function defaultAbortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -43,6 +53,7 @@ function defaultAbortableSleep(ms: number, signal?: AbortSignal): Promise<void> 
 export class RateLimitGate {
   private readonly baseDelayMs: number;
   private readonly maxDelayMs: number;
+  private readonly backoffMultiplier: number;
   private readonly transportStormThreshold: number;
   private readonly logger?: LoggerLike;
   private readonly now: () => number;
@@ -55,6 +66,7 @@ export class RateLimitGate {
   constructor(options: RateLimitGateOptions = {}) {
     this.baseDelayMs = options.baseDelayMs ?? 5_000;
     this.maxDelayMs = options.maxDelayMs ?? 120_000;
+    this.backoffMultiplier = options.backoffMultiplier ?? 2;
     this.transportStormThreshold = options.transportStormThreshold ?? 3;
     this.logger = options.logger;
     this.now = options.now ?? (() => Date.now());
@@ -66,6 +78,11 @@ export class RateLimitGate {
     if (!Number.isFinite(this.maxDelayMs) || this.maxDelayMs < 0) {
       throw new RangeError(`maxDelayMs must be a finite non-negative number (received ${this.maxDelayMs})`);
     }
+    if (!Number.isFinite(this.backoffMultiplier) || this.backoffMultiplier < 1) {
+      throw new RangeError(
+        `backoffMultiplier must be a finite number >= 1 (received ${this.backoffMultiplier})`,
+      );
+    }
     if (!Number.isInteger(this.transportStormThreshold) || this.transportStormThreshold < 1) {
       throw new RangeError(
         `transportStormThreshold must be an integer >= 1 (received ${this.transportStormThreshold})`,
@@ -73,17 +90,22 @@ export class RateLimitGate {
     }
   }
 
-  /** Wait until the shared backoff window expires (re-checking in case another worker extends it). */
-  async waitIfPaused(signal?: AbortSignal): Promise<void> {
+  /**
+   * Wait until the shared backoff window expires (re-checking in case another worker extends it).
+   * Returns total milliseconds waited (0 when not paused).
+   */
+  async waitIfPaused(signal?: AbortSignal): Promise<number> {
+    let totalWaited = 0;
     while (true) {
       if (signal?.aborted) {
         throw signal.reason ?? new Error('RateLimitGate wait aborted');
       }
       const remaining = this.pausedUntil - this.now();
       if (remaining <= 0) {
-        return;
+        return totalWaited;
       }
       await this.sleep(remaining, signal);
+      totalWaited += remaining;
     }
   }
 
@@ -100,15 +122,17 @@ export class RateLimitGate {
 
   /**
    * Record a transient transport failure.
-   * Only pauses workers once consecutive transport failures reach `transportStormThreshold`.
-   * Returns the applied backoff delay in ms (0 if below threshold).
+   * Pauses immediately when an explicit `retryAfterMs > 0` hint is provided,
+   * or once consecutive transport failures reach `transportStormThreshold`.
+   * Returns the applied backoff delay in ms (0 if below threshold without hint).
    */
   recordTransportFailure(retryAfterMs?: number): number {
     this.consecutiveTransportFailures += 1;
-    if (this.consecutiveTransportFailures < this.transportStormThreshold) {
+    const hasExplicitHint = retryAfterMs !== undefined && Number.isFinite(retryAfterMs) && retryAfterMs > 0;
+    if (!hasExplicitHint && this.consecutiveTransportFailures < this.transportStormThreshold) {
       return 0;
     }
-    const exponent = this.consecutiveTransportFailures - this.transportStormThreshold;
+    const exponent = Math.max(0, this.consecutiveTransportFailures - this.transportStormThreshold);
     const delayMs = this.computeDelay(exponent, retryAfterMs);
     this.extendPause(delayMs, 'transport');
     return delayMs;
@@ -130,6 +154,17 @@ export class RateLimitGate {
     return Math.max(0, this.pausedUntil - this.now());
   }
 
+  /** Return a diagnostic snapshot of current pause and failure-counter state. */
+  getState(): RateLimitGateState {
+    const remainingPauseMs = this.getRemainingPauseMs();
+    return {
+      paused: remainingPauseMs > 0,
+      remainingPauseMs,
+      consecutiveRateLimits: this.consecutiveRateLimits,
+      consecutiveTransportFailures: this.consecutiveTransportFailures,
+    };
+  }
+
   /** Reset all pause and failure state. */
   reset(): void {
     this.pausedUntil = 0;
@@ -141,7 +176,7 @@ export class RateLimitGate {
     if (retryAfterMs !== undefined && Number.isFinite(retryAfterMs) && retryAfterMs > 0) {
       return Math.min(retryAfterMs, this.maxDelayMs);
     }
-    const backoff = this.baseDelayMs * Math.pow(2, Math.max(0, exponent));
+    const backoff = this.baseDelayMs * Math.pow(this.backoffMultiplier, Math.max(0, exponent));
     return Math.min(backoff, this.maxDelayMs);
   }
 
