@@ -1,6 +1,6 @@
 {
   "name": "@cadre-dev/framework",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Consolidated framework for CADRE agent orchestration",
   "license": "MIT",
   "author": "Jacob Freck",
@@ -47,15 +47,29 @@
   },
   "typesVersions": {
     "*": {
-      "core": ["dist/core/index.d.ts"],
-      "runtime": ["dist/runtime/index.d.ts"],
-      "engine": ["dist/engine/index.d.ts"],
-      "flow": ["dist/flow/index.d.ts"],
-      "notifications": ["dist/notifications/index.d.ts"],
-      "util/fs": ["dist/engine/util/fs.d.ts"]
+      "core": [
+        "dist/core/index.d.ts"
+      ],
+      "runtime": [
+        "dist/runtime/index.d.ts"
+      ],
+      "engine": [
+        "dist/engine/index.d.ts"
+      ],
+      "flow": [
+        "dist/flow/index.d.ts"
+      ],
+      "notifications": [
+        "dist/notifications/index.d.ts"
+      ],
+      "util/fs": [
+        "dist/engine/util/fs.d.ts"
+      ]
     }
   },
-  "files": ["dist/"],
+  "files": [
+    "dist/"
+  ],
   "scripts": {
     "build": "rm -rf dist tsconfig.tsbuildinfo && tsc",
     "typecheck": "tsc -p tsconfig.typecheck.json --noEmit"
