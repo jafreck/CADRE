@@ -132,13 +132,22 @@ describe('KataProvider', () => {
   });
 
   describe('session.exec options forwarding', () => {
-    it('forwards cwd via shell wrapper', async () => {
+    it('forwards cwd safely as a positional argument via shell wrapper', async () => {
       const session = await provider.createSession({});
       await session.exec('pwd', [], { cwd: '/tmp' });
       expect(adapter.execInSandbox).toHaveBeenCalledWith(
         session.sessionId,
-        ['sh', '-c', 'cd /tmp && exec "$@"', '--', 'pwd'],
+        ['sh', '-c', 'cd "$1" && shift && exec "$@"', '--', '/tmp', 'pwd'],
       );
+    });
+
+    it('prevents shell injection when cwd contains metacharacters or spaces', async () => {
+      const session = await provider.createSession({});
+      const maliciousCwd = '/tmp/dir; rm -rf /';
+      await session.exec('pwd', [], { cwd: maliciousCwd });
+      const [, cmd] = (adapter.execInSandbox as ReturnType<typeof vi.fn>).mock.calls[0] as [string, string[]];
+      expect(cmd).toEqual(['sh', '-c', 'cd "$1" && shift && exec "$@"', '--', maliciousCwd, 'pwd']);
+      expect(cmd[2]).not.toContain('rm -rf');
     });
 
     it('forwards env via env prefix', async () => {
@@ -150,12 +159,12 @@ describe('KataProvider', () => {
       );
     });
 
-    it('forwards both cwd and env together', async () => {
+    it('forwards both cwd and env together safely', async () => {
       const session = await provider.createSession({});
       await session.exec('ls', [], { cwd: '/tmp', env: { X: '1' } });
       expect(adapter.execInSandbox).toHaveBeenCalledWith(
         session.sessionId,
-        ['env', 'X=1', 'sh', '-c', 'cd /tmp && exec "$@"', '--', 'ls'],
+        ['env', 'X=1', 'sh', '-c', 'cd "$1" && shift && exec "$@"', '--', '/tmp', 'ls'],
       );
     });
 

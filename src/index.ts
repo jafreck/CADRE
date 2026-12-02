@@ -5,6 +5,7 @@ export { AgentFileSync } from './git/agent-file-sync.js';
 export { WorktreeCleaner } from './git/worktree-cleaner.js';
 export { DependencyBranchMerger } from './git/dependency-branch-merger.js';
 
+import { readFileSync } from 'node:fs';
 import { Command } from 'commander';
 import chalk from 'chalk';
 import { runInit } from './cli/init.js';
@@ -26,12 +27,29 @@ import { Logger } from '@cadre-dev/framework/core';
 import { createPlatformProvider } from './platform/factory.js';
 import { withCommandHandler } from './cli/command-error-handler.js';
 
+function readCliVersion(): string {
+  for (const rel of ['../package.json', '../../package.json']) {
+    try {
+      const pkg = JSON.parse(readFileSync(new URL(rel, import.meta.url), 'utf-8')) as {
+        name?: string;
+        version?: string;
+      };
+      if (pkg.name === '@cadre-dev/cadre' && typeof pkg.version === 'string') {
+        return pkg.version;
+      }
+    } catch {
+      // Try next candidate path
+    }
+  }
+  return '0.0.0';
+}
+
 const program = new Command();
 
 program
   .name('cadre')
   .description('Coordinated Agent Development Runtime Engine')
-  .version('0.1.0');
+  .version(readCliVersion());
 
 // ─── run ──────────────────────────────────────────────
 program
@@ -47,6 +65,7 @@ program
   .option('--skip-agent-validation', 'Skip pre-flight agent file validation')
   .option('--skip-validation', 'Skip pre-run validation checks')
   .option('--no-autoscaffold', 'Skip auto-scaffolding of missing agent files', true)
+  .option('--refresh-agents', 'Overwrite existing agent instruction files from bundled templates')
   .option('--dag', 'Enable DAG-based dependency ordering of issues (overrides config)')
   .action(withCommandHandler(async (opts) => {
     let config = await loadConfig(opts.config);
@@ -78,9 +97,12 @@ program
           ? config.agent.claude.agentDir
           : config.agent.copilot.agentDir;
 
-      // Always refresh agentDir from bundled templates so worktree syncs pick
-      // up template changes without requiring a manual `cadre agents scaffold`.
-      await refreshAgentsFromTemplates(agentDir);
+      // Only overwrite existing agent files when explicitly requested so local
+      // customizations are never silently clobbered.
+      if (opts.refreshAgents) {
+        const refreshed = await refreshAgentsFromTemplates(agentDir);
+        console.log(`ℹ️ Refreshed ${refreshed} agent file(s) from bundled templates.`);
+      }
 
       let issues = await AgentLauncher.validateAgentFiles(agentDir);
 

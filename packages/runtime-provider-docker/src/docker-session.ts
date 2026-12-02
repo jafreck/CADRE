@@ -30,12 +30,19 @@ export class DockerSession implements IsolationSession {
 
     if (options?.timeoutMs != null) {
       const runnerPromise = this.opts.runner(execArgs);
+      // Prevent unhandled rejection if runnerPromise rejects after timeout wins
+      runnerPromise.catch(() => {});
+      let timer: ReturnType<typeof setTimeout> | undefined;
       const timeoutPromise = new Promise<ExecResult>((resolve) => {
-        setTimeout(() => {
+        timer = setTimeout(() => {
           resolve({ exitCode: 124, stdout: '', stderr: 'Command timed out', timedOut: true });
         }, options.timeoutMs!);
       });
-      return Promise.race([runnerPromise, timeoutPromise]);
+      try {
+        return await Promise.race([runnerPromise, timeoutPromise]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
     }
 
     return this.opts.runner(execArgs);

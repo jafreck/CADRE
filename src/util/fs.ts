@@ -1,18 +1,24 @@
-import { writeFile, rename, mkdir, readFile, access, readdir, stat, realpath } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { writeFile, rename, mkdir, readFile, access, readdir, stat, realpath, unlink } from 'node:fs/promises';
+import { dirname, join, relative, isAbsolute } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { constants, type Stats } from 'node:fs';
 
 /**
  * Atomically write a file by writing to a temp location first, then renaming.
- * This prevents partial/corrupt writes on crash.
+ * This prevents partial/corrupt writes on crash and cleans up the temporary
+ * file if writing or renaming fails.
  */
 export async function atomicWriteFile(filePath: string, data: string): Promise<void> {
   const dir = dirname(filePath);
   await mkdir(dir, { recursive: true });
   const tmpPath = join(dir, `.tmp-${randomUUID()}`);
-  await writeFile(tmpPath, data, 'utf-8');
-  await rename(tmpPath, filePath);
+  try {
+    await writeFile(tmpPath, data, 'utf-8');
+    await rename(tmpPath, filePath);
+  } catch (err) {
+    await unlink(tmpPath).catch(() => {});
+    throw err;
+  }
 }
 
 /**
@@ -73,7 +79,10 @@ export async function listFilesRecursive(dirPath: string, relativeTo?: string): 
   async function walk(current: string): Promise<void> {
     const real = await realpath(current);
     if (visited.has(real)) return;
-    if (!real.startsWith(rootReal)) return;
+    const relFromRoot = relative(rootReal, real);
+    if (relFromRoot === '..' || relFromRoot.startsWith('../') || relFromRoot.startsWith('..\\') || isAbsolute(relFromRoot)) {
+      return;
+    }
     visited.add(real);
     const entries = await readdir(current, { withFileTypes: true });
     for (const entry of entries) {

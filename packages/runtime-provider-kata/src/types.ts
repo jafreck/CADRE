@@ -1,7 +1,9 @@
 /**
  * Kata-specific type definitions.
- * Canonical isolation types (IsolationProvider, IsolationPolicy, etc.) come from @cadre/agent-runtime.
+ * Canonical isolation types (IsolationProvider, IsolationPolicy, CapabilityMismatchError, etc.)
+ * come from @cadre-dev/framework/runtime.
  */
+export { CapabilityMismatchError } from '@cadre-dev/framework/runtime';
 
 /** KataSessionConfig holds the Kata OCI/VM runtime parameters produced by policy translation. */
 export type KataSessionConfig = {
@@ -18,15 +20,3 @@ export type KataSessionConfig = {
   /** Arbitrary OCI annotations forwarded to the Kata runtime */
   annotations?: Record<string, string>;
 };
-
-/** Thrown when one or more IsolationPolicy fields cannot be satisfied by the Kata provider. */
-export class CapabilityMismatchError extends Error {
-  /** The policy fields that the Kata provider does not support. */
-  readonly unsupportedPolicies: string[];
-
-  constructor(unsupportedPolicies: string[], message?: string) {
-    super(message ?? `Kata provider does not support the following policies: ${unsupportedPolicies.join(", ")}`);
-    this.name = "CapabilityMismatchError";
-    this.unsupportedPolicies = unsupportedPolicies;
-  }
-}

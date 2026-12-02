@@ -108,12 +108,12 @@ describe('src/index.ts command registration', () => {
     expect(subNames).toContain('validate');
   });
 
-  it('should register exactly list and validate under agents', () => {
+  it('should register list, scaffold, and validate under agents', () => {
     const program = buildProgram();
     const agentsCmd = program.commands.find((c) => c.name() === 'agents');
     expect(agentsCmd).toBeDefined();
     const subNames = agentsCmd!.commands.map((c) => c.name()).sort();
-    expect(subNames).toEqual(['list', 'validate']);
+    expect(subNames).toEqual(['list', 'scaffold', 'validate']);
   });
 
   it('should register --no-pr option on the run command', () => {
@@ -282,7 +282,32 @@ describe('run command autoscaffold runtime behavior', () => {
     await new Promise((resolve) => setTimeout(resolve, 10));
 
     expect(agentsMod.scaffoldMissingAgents).not.toHaveBeenCalled();
+    expect(agentsMod.refreshAgentsFromTemplates).not.toHaveBeenCalled();
     expect(process.exit).toHaveBeenCalledWith(1);
+  });
+
+  it('should not overwrite existing agent files on run unless --refresh-agents is passed', async () => {
+    process.argv = ['node', 'cadre', 'run'];
+    vi.resetModules();
+    const { AgentLauncher } = await import('../src/core/agent-launcher.js');
+    const agentsMod = await import('../src/cli/agents.js');
+    vi.mocked(AgentLauncher.validateAgentFiles).mockResolvedValueOnce([]);
+    await import('../src/index.js').catch(() => {});
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    expect(agentsMod.refreshAgentsFromTemplates).not.toHaveBeenCalled();
+  });
+
+  it('should refresh existing agent files when --refresh-agents is explicitly passed', async () => {
+    process.argv = ['node', 'cadre', 'run', '--refresh-agents'];
+    vi.resetModules();
+    const { AgentLauncher } = await import('../src/core/agent-launcher.js');
+    const agentsMod = await import('../src/cli/agents.js');
+    vi.mocked(AgentLauncher.validateAgentFiles).mockResolvedValueOnce([]);
+    await import('../src/index.js').catch(() => {});
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    expect(agentsMod.refreshAgentsFromTemplates).toHaveBeenCalledWith('/fake/agents');
   });
 });
 

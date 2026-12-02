@@ -13,6 +13,7 @@ vi.mock('node:fs/promises', () => ({
   readdir: vi.fn(),
   stat: vi.fn(),
   realpath: vi.fn(async (p: string) => p),
+  unlink: vi.fn(),
 }));
 
 import * as fsPromises from 'node:fs/promises';
@@ -54,6 +55,16 @@ describe('util/fs', () => {
       expect(mockedMkdir).toHaveBeenCalledWith('/tmp/out', { recursive: true });
       expect(mockedWriteFile).toHaveBeenCalledWith('/tmp/out/.tmp-uuid-123', 'hello', 'utf-8');
       expect(mockedRename).toHaveBeenCalledWith('/tmp/out/.tmp-uuid-123', '/tmp/out/data.json');
+    });
+
+    it('cleans up temporary file when rename fails', async () => {
+      mockedMkdir.mockResolvedValue(undefined);
+      mockedWriteFile.mockResolvedValue(undefined);
+      mockedRename.mockRejectedValue(new Error('EXDEV'));
+      vi.mocked(fsPromises.unlink).mockResolvedValue(undefined);
+
+      await expect(atomicWriteFile('/tmp/out/data.json', 'hello')).rejects.toThrow('EXDEV');
+      expect(fsPromises.unlink).toHaveBeenCalledWith('/tmp/out/.tmp-uuid-123');
     });
   });
 
@@ -172,6 +183,27 @@ describe('util/fs', () => {
       mockedReaddir.mockResolvedValue([{ name: 'index.ts', isDirectory: () => false }]);
 
       await expect(listFilesRecursive('/repo/src', '/repo')).resolves.toEqual(['src/index.ts']);
+    });
+
+    it('rejects symlinks resolving to sibling-prefix directories outside root', async () => {
+      vi.mocked(fsPromises.realpath).mockImplementation(async (p) => {
+        if (String(p) === '/repo/escape') return '/repo-secret';
+        return String(p);
+      });
+      mockedReaddir.mockImplementation(async (dirPath) => {
+        if (dirPath === '/repo') {
+          return [
+            { name: 'ok.ts', isDirectory: () => false },
+            { name: 'escape', isDirectory: () => true },
+          ] as Array<{ name: string; isDirectory: () => boolean }>;
+        }
+        return [{ name: 'leaked.key', isDirectory: () => false }] as Array<{
+          name: string;
+          isDirectory: () => boolean;
+        }>;
+      });
+
+      await expect(listFilesRecursive('/repo')).resolves.toEqual(['ok.ts']);
     });
   });
 

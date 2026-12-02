@@ -30,9 +30,10 @@ describe('index public exports', () => {
   });
 
   it('should export a functional CapabilityMismatchError from the public surface', () => {
-    const err = new indexExports.CapabilityMismatchError(['cpu']);
+    const err = new indexExports.CapabilityMismatchError('kata', ['cpu']);
     expect(err).toBeInstanceOf(Error);
-    expect(err.unsupportedPolicies).toEqual(['cpu']);
+    expect(err.providerName).toBe('kata');
+    expect(err.mismatchedAttributes).toEqual(['cpu']);
   });
 
   it('should export NerdctlKataAdapter', () => {
