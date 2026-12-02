@@ -59,13 +59,13 @@ class KataSession implements IsolationSession {
       throw new Error(`KataSession ${this.sessionId} has been destroyed`);
     }
 
-    // Build the command array, wrapping for cwd/env if needed
+    // Build the command array, passing cwd safely as a positional argument ($1) to avoid shell injection
     let cmd: string[];
     if (options?.cwd && options?.env) {
       const envPairs = Object.entries(options.env).map(([k, v]) => `${k}=${v}`);
-      cmd = ['env', ...envPairs, 'sh', '-c', `cd ${options.cwd} && exec "$@"`, '--', command, ...args];
+      cmd = ['env', ...envPairs, 'sh', '-c', 'cd "$1" && shift && exec "$@"', '--', options.cwd, command, ...args];
     } else if (options?.cwd) {
-      cmd = ['sh', '-c', `cd ${options.cwd} && exec "$@"`, '--', command, ...args];
+      cmd = ['sh', '-c', 'cd "$1" && shift && exec "$@"', '--', options.cwd, command, ...args];
     } else if (options?.env) {
       const envPairs = Object.entries(options.env).map(([k, v]) => `${k}=${v}`);
       cmd = ['env', ...envPairs, command, ...args];
@@ -76,12 +76,19 @@ class KataSession implements IsolationSession {
     const execPromise = this.adapter.execInSandbox(this.sessionId, cmd);
 
     if (options?.timeoutMs != null) {
+      // Prevent unhandled rejection if execPromise rejects after timeout wins
+      execPromise.catch(() => {});
+      let timer: ReturnType<typeof setTimeout> | undefined;
       const timeoutPromise = new Promise<ExecResult>((resolve) => {
-        setTimeout(() => {
+        timer = setTimeout(() => {
           resolve({ exitCode: 124, stdout: '', stderr: 'Command timed out', timedOut: true });
         }, options.timeoutMs!);
       });
-      return Promise.race([execPromise, timeoutPromise]);
+      try {
+        return await Promise.race([execPromise, timeoutPromise]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
     }
 
     return execPromise;

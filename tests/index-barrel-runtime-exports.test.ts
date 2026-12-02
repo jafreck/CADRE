@@ -24,7 +24,7 @@ describe('src/index.ts barrel exports at runtime', () => {
     vi.clearAllMocks();
     vi.spyOn(process, 'exit').mockImplementation(() => undefined as never);
     vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
-    process.argv = ['node', 'cadre', '--help'];
+    process.argv = ['node', 'cadre', '--version'];
   });
 
   afterEach(() => {

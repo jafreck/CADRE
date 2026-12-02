@@ -134,6 +134,29 @@ export function registerAgentsCommand(program: Command): void {
       }
     }));
 
+  // ─── agents scaffold ──────────────────────────────────
+  agents
+    .command('scaffold')
+    .description('Scaffold missing agent instruction files from bundled templates')
+    .option('-c, --config <path>', 'Path to cadre.config.json', 'cadre.config.json')
+    .option('--provider <name>', 'Override the isolation provider')
+    .option('-f, --force', 'Overwrite existing agent instruction files from bundled templates', false)
+    .action(withCommandHandler(async (opts: { config: string; provider?: string; force?: boolean }) => {
+      let config = await loadConfig(opts.config);
+      if (opts.provider != null) config = applyOverrides(config, { provider: opts.provider });
+      const agentDir = resolve(resolveAgentDir(config));
+      const written = opts.force
+        ? await refreshAgentsFromTemplates(agentDir)
+        : await scaffoldMissingAgents(agentDir);
+      console.log(
+        chalk.green(
+          opts.force
+            ? `✅ Refreshed ${written} agent file(s) in ${agentDir}.`
+            : `✅ Scaffolded ${written} missing agent file(s) in ${agentDir}.`,
+        ),
+      );
+    }));
+
   // ─── agents validate ──────────────────────────────────
   agents
     .command('validate')
