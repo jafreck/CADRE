@@ -121,14 +121,13 @@ describe('registerAgentsCommand', () => {
       expect(loadConfig).toHaveBeenCalledWith('custom.config.json');
     });
 
-    it('should accept --provider flag without error', async () => {
-      vi.mocked(exists).mockResolvedValue(true);
-
+    it('should not register dead --provider option on agents subcommands', () => {
       const program = makeProgram();
-      await program.parseAsync(['agents', 'list', '--provider', 'docker'], { from: 'user' });
-
-      expect(loadConfig).toHaveBeenCalledWith('cadre.config.json');
-      expect(logSpy).toHaveBeenCalled();
+      const agentsCmd = program.commands.find((c) => c.name() === 'agents')!;
+      for (const sub of agentsCmd.commands) {
+        const optionNames = sub.options.map((o) => o.long);
+        expect(optionNames).not.toContain('--provider');
+      }
     });
 
     it('should exit 1 and print error when loadConfig fails', async () => {
@@ -241,14 +240,6 @@ describe('registerAgentsCommand', () => {
       await program.parseAsync(['agents', 'validate'], { from: 'user' });
 
       expect(statOrNull).toHaveBeenCalledWith(`/mock/agents/${firstAgent.name}.md`);
-    });
-    it('should accept --provider flag without error', async () => {
-      vi.mocked(statOrNull).mockResolvedValue({ size: 100 } as never);
-
-      const program = makeProgram();
-      await program.parseAsync(['agents', 'validate', '--provider', 'docker'], { from: 'user' });
-
-      expect(exitMock).toHaveBeenCalledWith(0);
     });
   });
 });

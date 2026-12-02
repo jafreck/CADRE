@@ -9,7 +9,7 @@ import {
   commandResultSchema,
   integrationReportSchema,
   prContentSchema,
-} from '../src/agents/schemas/index.js';
+} from '../src/agents/schemas.js';
 
 // ---------------------------------------------------------------------------
 // analysisSchema

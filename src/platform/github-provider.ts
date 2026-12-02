@@ -11,28 +11,12 @@ import type {
   PRReview,
   PullRequestMergeMethod,
 } from './provider.js';
-import { GitHubAPI } from '../github/api.js';
 import { Logger } from '@cadre-dev/framework/core';
 import { Octokit } from '@octokit/rest';
 
-function asString(value: unknown, fallback = ''): string {
-  return typeof value === 'string' ? value : fallback;
-}
-
-function asNumber(value: unknown, fallback = 0): number {
-  return typeof value === 'number' ? value : fallback;
-}
-
-function asRecord(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : {};
-}
-
-function asArray(value: unknown): unknown[] {
-  return Array.isArray(value) ? value : [];
-}
-
 const MERGE_POLL_INTERVAL_MS = 15_000;
 const MERGE_POLL_TIMEOUT_MS = 30 * 60_000;
+const KNOWN_MERGEABLE_STATES = new Set(['clean', 'dirty', 'behind', 'blocked', 'unstable']);
 
 function extractStatusCode(err: unknown): number | undefined {
   if (err && typeof err === 'object') {
@@ -47,16 +31,17 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function isPullRequestIssue(item: { pull_request?: unknown }): boolean {
+  return item.pull_request !== undefined;
+}
+
 /**
- * GitHub implementation of PlatformProvider.
- *
- * Delegates all operations to GitHubAPI, normalizing responses to the
- * platform-agnostic types.
+ * GitHub implementation of PlatformProvider backed directly by Octokit.
  */
 export class GitHubProvider implements PlatformProvider {
   readonly name = 'GitHub';
 
-  private api: GitHubAPI | null = null;
+  private client: Octokit | null = null;
   private readonly owner: string;
   private readonly repo: string;
 
@@ -73,39 +58,83 @@ export class GitHubProvider implements PlatformProvider {
   // ── Lifecycle ──
 
   async connect(): Promise<void> {
-    this.api = new GitHubAPI(this.repository, this.logger, this.octokit);
+    this.client = this.octokit ?? new Octokit({ auth: process.env.GITHUB_TOKEN });
   }
 
   async disconnect(): Promise<void> {
-    this.api = null;
+    this.client = null;
   }
 
   async checkAuth(): Promise<boolean> {
-    return this.getAPI().checkAuth();
+    const oct = this.getClient();
+    try {
+      await oct.rest.users.getAuthenticated();
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   // ── Issues ──
 
   async getIssue(issueNumber: number): Promise<IssueDetail> {
-    const raw = await this.getAPI().getIssue(issueNumber);
-    return this.parseIssue(raw);
+    const oct = this.getClient();
+    const { data: issue } = await oct.rest.issues.get({
+      owner: this.owner,
+      repo: this.repo,
+      issue_number: issueNumber,
+    });
+
+    let comments: IssueComment[] = [];
+    try {
+      const { data: rawComments } = await oct.rest.issues.listComments({
+        owner: this.owner,
+        repo: this.repo,
+        issue_number: issueNumber,
+      });
+      comments = rawComments.map((c) => ({
+        author: c.user?.login ?? 'unknown',
+        body: c.body ?? '',
+        createdAt: c.created_at ?? '',
+      }));
+    } catch {
+      this.logger.debug(`Could not fetch comments for issue #${issueNumber}`);
+    }
+
+    const labels = (issue.labels ?? []).map((label) =>
+      typeof label === 'string' ? label : (label.name ?? ''),
+    );
+    const assignees = (issue.assignees ?? []).map((a) => a.login);
+
+    return {
+      number: issue.number,
+      title: issue.title ?? '',
+      body: issue.body ?? '',
+      labels,
+      assignees,
+      milestone: issue.milestone?.title,
+      comments,
+      state: issue.state === 'closed' ? 'closed' : 'open',
+      createdAt: issue.created_at ?? '',
+      updatedAt: issue.updated_at ?? '',
+      linkedPRs: [],
+    };
   }
 
   async listIssues(filters: ListIssuesParams): Promise<IssueDetail[]> {
-    const rawIssues = await this.getAPI().listIssues(filters);
+    const rawIssues = await this.listRawIssues(filters);
     const issues: IssueDetail[] = [];
 
     for (const raw of rawIssues) {
-      if ('pull_request' in asRecord(raw)) {
+      if (isPullRequestIssue(raw)) {
         continue;
       }
-      const issueNumber = asNumber(raw.number);
       try {
-        const detail = await this.getIssue(issueNumber);
+        const detail = await this.getIssue(raw.number);
         issues.push(detail);
       } catch (err) {
-        this.logger.warn(`Failed to fetch details for issue #${issueNumber}: ${err}`, {
-          workItemId: String(issueNumber),
+        this.logger.warn(`Failed to fetch details for issue #${raw.number}: ${err}`, {
+          workItemId: String(raw.number),
         });
       }
     }
@@ -114,17 +143,62 @@ export class GitHubProvider implements PlatformProvider {
   }
 
   async addIssueComment(issueNumber: number, body: string): Promise<void> {
-    await this.getAPI().addIssueComment(issueNumber, body);
+    await this.getClient().rest.issues.createComment({
+      owner: this.owner,
+      repo: this.repo,
+      issue_number: issueNumber,
+      body,
+    });
   }
 
   // ── Pull Requests ──
 
   async createPullRequest(params: CreatePullRequestParams): Promise<PullRequestInfo> {
-    const result = await this.getAPI().createPullRequest(params);
+    const oct = this.getClient();
+    const { data: pr } = await oct.rest.pulls.create({
+      owner: this.owner,
+      repo: this.repo,
+      title: params.title,
+      body: params.body,
+      head: params.head,
+      base: params.base,
+      draft: params.draft ?? false,
+    });
+
+    const prNumber = pr.number;
+
+    // Add labels via the Issues API (PRs are a type of issue in GitHub).
+    if (params.labels && params.labels.length > 0) {
+      try {
+        await oct.rest.issues.addLabels({
+          owner: this.owner,
+          repo: this.repo,
+          issue_number: prNumber,
+          labels: params.labels,
+        });
+      } catch (err) {
+        this.logger.warn(`Failed to set labels on PR #${prNumber}: ${err}`);
+      }
+    }
+
+    // Request reviewers via the PR review requests endpoint.
+    if (params.reviewers && params.reviewers.length > 0) {
+      try {
+        await oct.rest.pulls.requestReviewers({
+          owner: this.owner,
+          repo: this.repo,
+          pull_number: prNumber,
+          reviewers: params.reviewers,
+        });
+      } catch (err) {
+        this.logger.warn(`Failed to set reviewers on PR #${prNumber}: ${err}`);
+      }
+    }
+
     return {
-      number: asNumber(result.number),
-      url: asString(result.html_url) || asString(result.url),
-      title: asString(result.title) || params.title,
+      number: pr.number,
+      url: pr.html_url || pr.url || '',
+      title: pr.title || params.title,
       headBranch: params.head,
       baseBranch: params.base,
       state: 'open',
@@ -132,20 +206,24 @@ export class GitHubProvider implements PlatformProvider {
   }
 
   async getPullRequest(prNumber: number): Promise<PullRequestInfo> {
-    const result = await this.getAPI().getPullRequest(prNumber);
-    const ghState = asString(result.state);
-    const merged = !!(result.merged || result.merged_at);
-    const rawMergeableState = asString((result as Record<string, unknown>).mergeable_state);
-    const mergeableState = (['clean', 'dirty', 'behind', 'blocked', 'unstable'].includes(rawMergeableState)
+    const { data: pr } = await this.getClient().rest.pulls.get({
+      owner: this.owner,
+      repo: this.repo,
+      pull_number: prNumber,
+    });
+    const merged = Boolean(pr.merged || pr.merged_at);
+    const rawMergeableState = pr.mergeable_state ?? '';
+    const mergeableState = (KNOWN_MERGEABLE_STATES.has(rawMergeableState)
       ? rawMergeableState
       : 'unknown') as PullRequestInfo['mergeableState'];
+
     return {
-      number: asNumber(result.number),
-      url: asString(result.html_url) || asString(result.url),
-      title: asString(result.title),
-      headBranch: asString(asRecord(result.head).ref),
-      baseBranch: asString(asRecord(result.base).ref),
-      state: merged ? 'merged' : ghState === 'closed' ? 'closed' : 'open',
+      number: pr.number,
+      url: pr.html_url || pr.url || '',
+      title: pr.title ?? '',
+      headBranch: pr.head?.ref ?? '',
+      baseBranch: pr.base?.ref ?? '',
+      state: merged ? 'merged' : pr.state === 'closed' ? 'closed' : 'open',
       mergeableState,
     };
   }
@@ -154,22 +232,45 @@ export class GitHubProvider implements PlatformProvider {
     prNumber: number,
     updates: { title?: string; body?: string },
   ): Promise<void> {
-    await this.getAPI().updatePullRequest(prNumber, updates);
+    await this.getClient().rest.pulls.update({
+      owner: this.owner,
+      repo: this.repo,
+      pull_number: prNumber,
+      ...updates,
+    });
   }
 
   async listPullRequests(filters?: ListPullRequestsParams): Promise<PullRequestInfo[]> {
-    // Adjust head filter — GitHubAPI prefixes with "owner:"
-    const result = await this.getAPI().listPullRequests(filters);
-    return result.map((pr) => {
-      const ghState = asString(pr.state);
-      const merged = !!pr.merged_at;
-      const prState: PullRequestInfo['state'] = merged ? 'merged' : ghState === 'closed' ? 'closed' : 'open';
+    const oct = this.getClient();
+    const params: Parameters<typeof oct.rest.pulls.list>[0] = {
+      owner: this.owner,
+      repo: this.repo,
+    };
+
+    if (filters?.head) {
+      params.head = `${this.owner}:${filters.head}`;
+    }
+    if (filters?.base) {
+      params.base = filters.base;
+    }
+    if (filters?.state) {
+      params.state = filters.state as 'open' | 'closed' | 'all';
+    }
+
+    const { data } = await oct.rest.pulls.list(params);
+    return data.map((pr) => {
+      const merged = Boolean(pr.merged_at);
+      const prState: PullRequestInfo['state'] = merged
+        ? 'merged'
+        : pr.state === 'closed'
+          ? 'closed'
+          : 'open';
       return {
-        number: asNumber(pr.number),
-        url: asString(pr.html_url) || asString(pr.url),
-        title: asString(pr.title),
-        headBranch: asString(asRecord(pr.head).ref),
-        baseBranch: asString(asRecord(pr.base).ref),
+        number: pr.number,
+        url: pr.html_url || pr.url || '',
+        title: pr.title ?? '',
+        headBranch: pr.head?.ref ?? '',
+        baseBranch: pr.base?.ref ?? '',
         state: prState,
       };
     });
@@ -185,7 +286,7 @@ export class GitHubProvider implements PlatformProvider {
     _baseBranch: string,
     mergeMethod: PullRequestMergeMethod = 'merge',
   ): Promise<void> {
-    const oct = this.octokit ?? new Octokit({ auth: process.env.GITHUB_TOKEN });
+    const oct = this.client ?? this.octokit ?? new Octokit({ auth: process.env.GITHUB_TOKEN });
     try {
       await oct.rest.pulls.merge({
         owner: this.owner,
@@ -217,7 +318,7 @@ export class GitHubProvider implements PlatformProvider {
   }
 
   async updatePullRequestBranch(prNumber: number): Promise<boolean> {
-    const oct = this.octokit ?? new Octokit({ auth: process.env.GITHUB_TOKEN });
+    const oct = this.client ?? this.octokit ?? new Octokit({ auth: process.env.GITHUB_TOKEN });
     try {
       await oct.rest.pulls.updateBranch({
         owner: this.owner,
@@ -234,12 +335,37 @@ export class GitHubProvider implements PlatformProvider {
 
   // ── Labels ──
 
-  async ensureLabel(labelName: string, color?: string): Promise<void> {
-    await this.getAPI().ensureLabel(labelName, color);
+  async ensureLabel(labelName: string, color = 'ededed'): Promise<void> {
+    const oct = this.getClient();
+    try {
+      await oct.rest.issues.createLabel({
+        owner: this.owner,
+        repo: this.repo,
+        name: labelName,
+        color,
+      });
+    } catch (err) {
+      const message = String(err);
+      // GitHub returns 422 when the label already exists — safe to ignore
+      if (!message.includes('422') && !message.toLowerCase().includes('already exists')) {
+        this.logger.warn(`Failed to create label "${labelName}": ${err}`);
+      }
+    }
   }
 
   async applyLabels(prNumber: number, labels: string[]): Promise<void> {
-    await this.getAPI().applyLabels(prNumber, labels);
+    const oct = this.getClient();
+    if (labels.length === 0) return;
+    try {
+      await oct.rest.issues.addLabels({
+        owner: this.owner,
+        repo: this.repo,
+        issue_number: prNumber,
+        labels,
+      });
+    } catch (err) {
+      this.logger.warn(`Failed to apply labels to PR #${prNumber}: ${err}`);
+    }
   }
 
   // ── Issue Linking ──
@@ -249,76 +375,165 @@ export class GitHubProvider implements PlatformProvider {
   }
 
   async listPRReviewComments(prNumber: number): Promise<ReviewThread[]> {
-    const raw = await this.getAPI().getPRReviewComments(prNumber);
-    return this.parseReviewThreads(prNumber, raw);
+    const { data } = await this.getClient().rest.pulls.listReviewComments({
+      owner: this.owner,
+      repo: this.repo,
+      pull_number: prNumber,
+    });
+
+    type RawComment = (typeof data)[number];
+    const threadComments = new Map<number, RawComment[]>();
+    const rootComments: RawComment[] = [];
+
+    for (const comment of data) {
+      if (!comment.in_reply_to_id) {
+        rootComments.push(comment);
+        const existing = threadComments.get(comment.id);
+        if (existing) {
+          existing.unshift(comment);
+        } else {
+          threadComments.set(comment.id, [comment]);
+        }
+      } else {
+        const existing = threadComments.get(comment.in_reply_to_id);
+        if (existing) {
+          existing.push(comment);
+        } else {
+          threadComments.set(comment.in_reply_to_id, [comment]);
+        }
+      }
+    }
+
+    return rootComments.map((root) => ({
+      id: String(root.id),
+      prNumber,
+      isResolved: false,
+      isOutdated: false,
+      comments: (threadComments.get(root.id) ?? [root]).map((c) => ({
+        id: String(c.id),
+        author: c.user?.login ?? 'unknown',
+        body: c.body ?? '',
+        createdAt: c.created_at ?? '',
+        path: c.path ?? '',
+        line: c.line ?? c.original_line ?? undefined,
+      })),
+    }));
   }
 
   async listPRComments(prNumber: number): Promise<PRComment[]> {
-    const raw = await this.getAPI().getPRComments(prNumber);
-    return this.parsePRComments(raw);
-  }
+    const { data } = await this.getClient().rest.issues.listComments({
+      owner: this.owner,
+      repo: this.repo,
+      issue_number: prNumber,
+    });
 
-  async listPRReviews(prNumber: number): Promise<PRReview[]> {
-    const raw = await this.getAPI().getPRReviews(prNumber);
-    return this.parsePRReviews(prNumber, raw);
-  }
-
-  private parsePRReviews(_prNumber: number, raw: unknown): PRReview[] {
-    let items: unknown[];
-    if (Array.isArray(raw)) {
-      items = raw;
-    } else if (raw !== null && typeof raw === 'object') {
-      const envelope = raw as Record<string, unknown>;
-      // Some API versions wrap reviews in an envelope
-      items = Array.isArray(envelope.reviews) ? envelope.reviews : [];
-    } else {
-      return [];
-    }
-
-    return items.map((item) => {
-      const r = item as Record<string, unknown>;
-      const userObj = (r.user ?? r.author ?? {}) as Record<string, unknown>;
-      const login = String(userObj.login ?? userObj.Login ?? 'unknown');
-      const isBot = login.includes('[bot]') || String(userObj.type ?? '').toLowerCase() === 'bot';
+    return data.map((c) => {
+      const login = c.user?.login ?? 'unknown';
+      const isBot = login.includes('[bot]') || c.user?.type?.toLowerCase() === 'bot';
       return {
-        id: String(r.id ?? ''),
+        id: String(c.id),
         author: login,
         isBot,
-        body: String(r.body ?? ''),
-        state: String(r.state ?? ''),
-        submittedAt: String(r.submitted_at ?? r.submittedAt ?? ''),
+        body: c.body ?? '',
+        createdAt: c.created_at ?? '',
+        url: c.html_url || c.url || '',
       };
     });
   }
 
-  private parsePRComments(raw: unknown): PRComment[] {
-    let items: unknown[];
-    if (Array.isArray(raw)) {
-      items = raw;
-    } else if (raw !== null && typeof raw === 'object') {
-      const envelope = raw as Record<string, unknown>;
-      items = Array.isArray(envelope.comments) ? envelope.comments : [];
-    } else {
-      return [];
-    }
+  async listPRReviews(prNumber: number): Promise<PRReview[]> {
+    const { data } = await this.getClient().rest.pulls.listReviews({
+      owner: this.owner,
+      repo: this.repo,
+      pull_number: prNumber,
+    });
 
-    return items.map((item) => {
-      const c = item as Record<string, unknown>;
-      const userObj = (c.user ?? c.author ?? {}) as Record<string, unknown>;
-      const login = String(userObj.login ?? userObj.Login ?? 'unknown');
-      const isBot = login.includes('[bot]') || String(userObj.type ?? '').toLowerCase() === 'bot';
+    return data.map((r) => {
+      const login = r.user?.login ?? 'unknown';
+      const isBot = login.includes('[bot]') || r.user?.type?.toLowerCase() === 'bot';
       return {
-        id: String(c.id ?? ''),
+        id: String(r.id),
         author: login,
         isBot,
-        body: String(c.body ?? ''),
-        createdAt: String(c.created_at ?? c.createdAt ?? ''),
-        url: String(c.html_url ?? c.url ?? ''),
+        body: r.body ?? '',
+        state: r.state ?? '',
+        submittedAt: r.submitted_at ?? '',
       };
     });
   }
 
   // ── Helpers ──
+
+  private async listRawIssues(filters: ListIssuesParams): Promise<Array<{ number: number; pull_request?: unknown }>> {
+    const oct = this.getClient();
+    if (filters.milestone || filters.assignee) {
+      return this.searchIssuesWithFilters(oct, filters);
+    }
+
+    const params: Parameters<typeof oct.rest.issues.listForRepo>[0] = {
+      owner: this.owner,
+      repo: this.repo,
+    };
+
+    if (filters.state) {
+      params.state = filters.state as 'open' | 'closed' | 'all';
+    }
+    if (filters.labels && filters.labels.length > 0) {
+      params.labels = filters.labels.join(',');
+    }
+    if (filters.limit) {
+      params.per_page = Math.min(filters.limit, 100);
+      const results: Array<{ number: number; pull_request?: unknown }> = [];
+      for await (const response of oct.paginate.iterator(
+        oct.rest.issues.listForRepo,
+        params,
+      )) {
+        results.push(...response.data);
+        if (results.length >= filters.limit) break;
+      }
+      return results.filter((item) => !isPullRequestIssue(item)).slice(0, filters.limit);
+    }
+
+    const issues = await oct.paginate(oct.rest.issues.listForRepo, params);
+    return issues.filter((item) => !isPullRequestIssue(item));
+  }
+
+  private async searchIssuesWithFilters(
+    oct: Octokit,
+    filters: ListIssuesParams,
+  ): Promise<Array<{ number: number; pull_request?: unknown }>> {
+    const queryParts = [`repo:${this.repository}`, 'is:issue'];
+
+    if (filters.state && filters.state !== 'all') {
+      queryParts.push(`is:${filters.state}`);
+    }
+    if (filters.labels) {
+      for (const label of filters.labels) {
+        queryParts.push(`label:"${label}"`);
+      }
+    }
+    if (filters.milestone) {
+      queryParts.push(`milestone:"${filters.milestone}"`);
+    }
+    if (filters.assignee) {
+      queryParts.push(`assignee:${filters.assignee}`);
+    }
+
+    const limit = filters.limit ?? 30;
+    const results: Array<{ number: number; pull_request?: unknown }> = [];
+    for await (const response of oct.paginate.iterator(
+      oct.rest.search.issuesAndPullRequests,
+      {
+        q: queryParts.join(' '),
+        per_page: Math.min(limit, 100),
+      },
+    )) {
+      results.push(...response.data);
+      if (results.length >= limit) break;
+    }
+
+    return results.filter((item) => !isPullRequestIssue(item)).slice(0, limit);
+  }
 
   private supportsMergeMonitoring(oct: Octokit): boolean {
     const rest = (oct as unknown as { rest?: Record<string, unknown> }).rest;
@@ -356,7 +571,7 @@ export class GitHubProvider implements PlatformProvider {
         throw new Error(`PR #${prNumber} has no head SHA; cannot monitor checks`);
       }
 
-      const mergeableState = (pr as { mergeable_state?: string }).mergeable_state;
+      const mergeableState = pr.mergeable_state;
       if (mergeableState === 'behind') {
         try {
           await oct.rest.pulls.updateBranch({
@@ -458,87 +673,10 @@ export class GitHubProvider implements PlatformProvider {
     return { pending, failed };
   }
 
-  private getAPI(): GitHubAPI {
-    if (!this.api) {
+  private getClient(): Octokit {
+    if (!this.client) {
       throw new Error('GitHubProvider not connected — call connect() first');
     }
-    return this.api;
-  }
-
-  private parseReviewThreads(prNumber: number, raw: unknown): ReviewThread[] {
-    if (raw === null || typeof raw !== 'object') {
-      return [];
-    }
-
-    const threads = Array.isArray(raw)
-      ? raw
-      : asArray((raw as Record<string, unknown>).reviewThreads);
-
-    return threads.map((t) => {
-      const thread = asRecord(t);
-
-      const rawCommentsContainer = thread.Comments ?? thread.comments;
-      const rawComments = Array.isArray(rawCommentsContainer)
-        ? rawCommentsContainer
-        : asArray(asRecord(rawCommentsContainer).Nodes);
-
-      const comments = rawComments.map((c) => {
-        const comment = asRecord(c);
-        const authorContainer = comment.Author ?? comment.author;
-        const author = asRecord(authorContainer);
-        const login = asString(author.Login ?? author.login, 'unknown');
-
-        const lineVal = comment.Line ?? comment.line;
-        return {
-          id: asString(comment.ID ?? comment.id),
-          author: login,
-          body: asString(comment.Body ?? comment.body),
-          createdAt: asString(comment.CreatedAt ?? comment.createdAt),
-          path: asString(comment.Path ?? comment.path),
-          line: typeof lineVal === 'number' ? lineVal : undefined,
-        };
-      });
-
-      const isResolved = thread.IsResolved ?? thread.isResolved;
-      const isOutdated = thread.IsOutdated ?? thread.isOutdated;
-
-      return {
-        id: asString(thread.ID ?? thread.id),
-        prNumber,
-        isResolved: isResolved === true,
-        isOutdated: isOutdated === true,
-        comments,
-      };
-    });
-  }
-
-  private parseIssue(raw: Record<string, unknown>): IssueDetail {
-    const labels = asArray(raw.labels).map((l) => asString(asRecord(l).name));
-    const assignees = asArray(raw.assignees).map((a) => asString(asRecord(a).login));
-    const rawComments = asArray(raw.comments);
-
-    const comments: IssueComment[] = rawComments.map((c) => ({
-      author: asString(asRecord(asRecord(c).author).login, 'unknown'),
-      body: asString(asRecord(c).body),
-      createdAt: asString(asRecord(c).createdAt),
-    }));
-
-    const milestone = raw.milestone
-      ? asString(asRecord(raw.milestone).title)
-      : undefined;
-
-    return {
-      number: asNumber(raw.number),
-      title: asString(raw.title),
-      body: asString(raw.body),
-      labels,
-      assignees,
-      milestone,
-      comments,
-      state: raw.state === 'closed' ? 'closed' : 'open',
-      createdAt: asString(raw.createdAt),
-      updatedAt: asString(raw.updatedAt),
-      linkedPRs: [],
-    };
+    return this.client;
   }
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-export { WorktreeProvisioner } from './git/worktree-provisioner.js';
+export { WorktreeManager } from './git/worktree.js';
 export { AgentFileSync } from './git/agent-file-sync.js';
 export { WorktreeCleaner } from './git/worktree-cleaner.js';
 export { DependencyBranchMerger } from './git/dependency-branch-merger.js';
@@ -13,19 +13,6 @@ import { loadConfig, applyOverrides } from './config/loader.js';
 import { CadreRuntime } from './core/runtime.js';
 import { AgentLauncher } from './core/agent-launcher.js';
 import { registerAgentsCommand, scaffoldMissingAgents, refreshAgentsFromTemplates } from './cli/agents.js';
-import { StatusService } from './core/services/status-service.js';
-import { ResetService } from './core/services/reset-service.js';
-import { ReportService } from './core/services/report-service.js';
-import { WorktreeLifecycleService } from './core/services/worktree-lifecycle-service.js';
-import { PreRunValidationSuite } from './validation/suite.js';
-import { diskValidator } from './validation/disk-validator.js';
-import { gitValidator } from './validation/git-validator.js';
-import { agentBackendValidator } from './validation/agent-backend-validator.js';
-import { platformValidator } from './validation/platform-validator.js';
-import { commandValidator } from './validation/command-validator.js';
-import { loreValidator } from './validation/lore-validator.js';
-import { Logger } from '@cadre-dev/framework/core';
-import { createPlatformProvider } from './platform/factory.js';
 import { withCommandHandler } from './cli/command-error-handler.js';
 
 function readCliVersion(): string {
@@ -144,9 +131,8 @@ program
   .option('-i, --issue <number>', 'Show status for specific issue', parseInt)
   .action(withCommandHandler(async (opts) => {
     const config = await loadConfig(opts.config);
-    const logger = new Logger({ source: 'fleet', logDir: `${config.stateDir}/logs`, level: 'info', console: true });
-    const service = new StatusService(config, logger);
-    await service.status(opts.issue);
+    const runtime = new CadreRuntime(config);
+    await runtime.status(opts.issue);
   }));
 
 // ─── reset ────────────────────────────────────────────
@@ -158,9 +144,8 @@ program
   .option('-p, --phase <number>', 'Reset from specific phase', parseInt)
   .action(withCommandHandler(async (opts) => {
     const config = await loadConfig(opts.config);
-    const logger = new Logger({ source: 'fleet', logDir: `${config.stateDir}/logs`, level: 'info', console: true });
-    const service = new ResetService(config, logger);
-    await service.reset(opts.issue, opts.phase);
+    const runtime = new CadreRuntime(config);
+    await runtime.reset(opts.issue, opts.phase);
   }));
 
 // ─── report ───────────────────────────────────────────
@@ -172,9 +157,8 @@ program
   .option('--history', 'List all historical run reports')
   .action(withCommandHandler(async (opts) => {
     const config = await loadConfig(opts.config);
-    const logger = new Logger({ source: 'fleet', logDir: `${config.stateDir}/logs`, level: 'info', console: true });
-    const service = new ReportService(config, logger);
-    await service.report({ format: opts.format, history: opts.history });
+    const runtime = new CadreRuntime(config);
+    await runtime.report({ format: opts.format, history: opts.history });
   }));
 
 // ─── worktrees ────────────────────────────────────────
@@ -185,13 +169,11 @@ program
   .option('--prune', 'Remove worktrees for completed issues')
   .action(withCommandHandler(async (opts) => {
     const config = await loadConfig(opts.config);
-    const logger = new Logger({ source: 'fleet', logDir: `${config.stateDir}/logs`, level: 'info', console: true });
-    const provider = createPlatformProvider(config, logger);
-    const service = new WorktreeLifecycleService(config, logger, provider);
+    const runtime = new CadreRuntime(config);
     if (opts.prune) {
-      await service.pruneWorktrees();
+      await runtime.pruneWorktrees();
     } else {
-      await service.listWorktrees();
+      await runtime.listWorktrees();
     }
   }));
 
@@ -215,15 +197,8 @@ program
   .option('-c, --config <path>', 'Path to cadre.config.json', 'cadre.config.json')
   .action(withCommandHandler(async (opts) => {
     const config = await loadConfig(opts.config);
-    const suite = new PreRunValidationSuite([
-      gitValidator,
-      agentBackendValidator,
-      platformValidator,
-      commandValidator,
-      loreValidator,
-      diskValidator,
-    ]);
-    const passed = await suite.run(config);
+    const runtime = new CadreRuntime(config);
+    const passed = await runtime.validate();
     process.exit(passed ? 0 : 1);
   }));
 

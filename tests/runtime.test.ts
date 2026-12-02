@@ -174,9 +174,6 @@ vi.mock('@cadre-dev/framework/runtime', () => ({
       execute: vi.fn(),
     };
   }),
-}));
-
-vi.mock('../src/util/process.js', () => ({
   killAllTrackedProcesses: vi.fn(),
 }));
 
@@ -320,9 +317,12 @@ describe('CadreRuntime — NotificationManager wiring', () => {
     });
   });
 
-  it('constructs NotificationManager with notifications config and state dir', () => {
-    const config = makeConfig();
-    new CadreRuntime(config);
+  it('lazily constructs NotificationManager with notifications config and state dir on run()', async () => {
+    const config = makeConfig([1]);
+    const runtime = new CadreRuntime(config);
+    expect(MockCreateNotificationManager).not.toHaveBeenCalled();
+
+    await runtime.run();
     expect(MockCreateNotificationManager).toHaveBeenCalledOnce();
     expect(MockCreateNotificationManager).toHaveBeenCalledWith(config.notifications, config.stateDir);
   });

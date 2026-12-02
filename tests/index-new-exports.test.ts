@@ -12,15 +12,15 @@ import { describe, it, expect } from 'vitest';
 // Direct imports from the modules that src/index.ts re-exports.
 // These are the exact same class references — we verify they are exported
 // from the modules that index.ts delegates to.
-import { WorktreeProvisioner } from '../src/git/worktree-provisioner.js';
+import { WorktreeManager } from '../src/git/worktree.js';
 import { AgentFileSync } from '../src/git/agent-file-sync.js';
 import { WorktreeCleaner } from '../src/git/worktree-cleaner.js';
 import { DependencyBranchMerger } from '../src/git/dependency-branch-merger.js';
 
 describe('src/index.ts — new component exports', () => {
-  it('should export WorktreeProvisioner as a constructor function', () => {
-    expect(WorktreeProvisioner).toBeDefined();
-    expect(typeof WorktreeProvisioner).toBe('function');
+  it('should export WorktreeManager as a constructor function', () => {
+    expect(WorktreeManager).toBeDefined();
+    expect(typeof WorktreeManager).toBe('function');
   });
 
   it('should export AgentFileSync as a constructor function', () => {
@@ -38,8 +38,8 @@ describe('src/index.ts — new component exports', () => {
     expect(typeof DependencyBranchMerger).toBe('function');
   });
 
-  it('should have WorktreeProvisioner with expected public methods', () => {
-    const proto = WorktreeProvisioner.prototype;
+  it('should have WorktreeManager with expected public methods', () => {
+    const proto = WorktreeManager.prototype;
     expect(typeof proto.provision).toBe('function');
     expect(typeof proto.provisionWithDeps).toBe('function');
     expect(typeof proto.provisionFromBranch).toBe('function');

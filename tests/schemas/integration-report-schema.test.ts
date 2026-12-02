@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { commandResultSchema, integrationReportSchema } from '../../src/agents/schemas/index.js';
+import { commandResultSchema, integrationReportSchema } from '../../src/agents/schemas.js';
 
 describe('commandResultSchema', () => {
   const valid = {

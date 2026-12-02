@@ -37,12 +37,12 @@ describe('src/index.ts barrel exports at runtime', () => {
 
     const mod = await import('../src/index.js');
 
-    expect(typeof mod.WorktreeProvisioner).toBe('function');
+    expect(typeof mod.WorktreeManager).toBe('function');
     expect(typeof mod.AgentFileSync).toBe('function');
     expect(typeof mod.WorktreeCleaner).toBe('function');
     expect(typeof mod.DependencyBranchMerger).toBe('function');
 
-    expect(typeof mod.WorktreeProvisioner.prototype.provision).toBe('function');
+    expect(typeof mod.WorktreeManager.prototype.provision).toBe('function');
     expect(typeof mod.AgentFileSync.prototype.syncAgentFiles).toBe('function');
     expect(typeof mod.WorktreeCleaner.prototype.remove).toBe('function');
     expect(typeof mod.DependencyBranchMerger.prototype.mergeDependencies).toBe('function');

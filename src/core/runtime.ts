@@ -12,62 +12,93 @@ import { WorktreeLifecycleService } from './services/worktree-lifecycle-service.
 import { RunCoordinator } from './run-coordinator.js';
 
 /**
- * Top-level CadreRuntime — thin facade that delegates to focused services.
+ * Top-level CadreRuntime — single entry point for CLI and programmatic use.
+ * Lazily instantiates only the services required for each operation.
  */
 export class CadreRuntime {
-  private readonly logger: Logger;
-  private readonly provider: PlatformProvider;
-  private readonly statusService: StatusService;
-  private readonly resetService: ResetService;
-  private readonly reportService: ReportService;
-  private readonly worktreeLifecycleService: WorktreeLifecycleService;
-  private readonly runCoordinator: RunCoordinator;
+  private logger?: Logger;
+  private provider?: PlatformProvider;
+  private notifications?: NotificationManager;
+  private statusService?: StatusService;
+  private resetService?: ResetService;
+  private reportService?: ReportService;
+  private worktreeLifecycleService?: WorktreeLifecycleService;
+  private runCoordinator?: RunCoordinator;
 
-  constructor(private readonly config: RuntimeConfig) {
-    this.logger = new Logger({
+  constructor(private readonly config: RuntimeConfig) {}
+
+  private getLogger(): Logger {
+    return (this.logger ??= new Logger({
       source: 'fleet',
-      logDir: join(config.stateDir, 'logs'),
+      logDir: join(this.config.stateDir, 'logs'),
       level: 'info',
       console: true,
-    });
+    }));
+  }
 
-    this.provider = createPlatformProvider(config, this.logger);
+  private getProvider(): PlatformProvider {
+    return (this.provider ??= createPlatformProvider(this.config, this.getLogger()));
+  }
 
-    const notifications = new NotificationManager(config.notifications, config.stateDir);
+  private getNotifications(): NotificationManager {
+    return (this.notifications ??= new NotificationManager(this.config.notifications, this.config.stateDir));
+  }
 
-    this.statusService = new StatusService(config, this.logger);
-    this.resetService = new ResetService(config, this.logger);
-    this.reportService = new ReportService(config, this.logger);
-    this.worktreeLifecycleService = new WorktreeLifecycleService(config, this.logger, this.provider);
-    this.runCoordinator = new RunCoordinator(config, this.logger, this.provider, notifications);
+  private getStatusService(): StatusService {
+    return (this.statusService ??= new StatusService(this.config, this.getLogger()));
+  }
+
+  private getResetService(): ResetService {
+    return (this.resetService ??= new ResetService(this.config, this.getLogger()));
+  }
+
+  private getReportService(): ReportService {
+    return (this.reportService ??= new ReportService(this.config, this.getLogger()));
+  }
+
+  private getWorktreeLifecycleService(): WorktreeLifecycleService {
+    return (this.worktreeLifecycleService ??= new WorktreeLifecycleService(
+      this.config,
+      this.getLogger(),
+      this.getProvider(),
+    ));
+  }
+
+  private getRunCoordinator(): RunCoordinator {
+    return (this.runCoordinator ??= new RunCoordinator(
+      this.config,
+      this.getLogger(),
+      this.getProvider(),
+      this.getNotifications(),
+    ));
   }
 
   async validate(): Promise<boolean> {
-    return this.runCoordinator.validate();
+    return this.getRunCoordinator().validate();
   }
 
   async run(): Promise<FleetResult> {
-    return this.runCoordinator.run();
+    return this.getRunCoordinator().run();
   }
 
   async status(issueNumber?: number): Promise<void> {
-    return this.statusService.status(issueNumber);
+    return this.getStatusService().status(issueNumber);
   }
 
   async reset(issueNumber?: number, fromPhase?: number): Promise<void> {
-    return this.resetService.reset(issueNumber, fromPhase);
+    return this.getResetService().reset(issueNumber, fromPhase);
   }
 
   async report(options: { format?: 'json'; history?: boolean } = {}): Promise<void> {
-    return this.reportService.report(options);
+    return this.getReportService().report(options);
   }
 
   async listWorktrees(): Promise<void> {
-    return this.worktreeLifecycleService.listWorktrees();
+    return this.getWorktreeLifecycleService().listWorktrees();
   }
 
   async pruneWorktrees(): Promise<void> {
-    return this.worktreeLifecycleService.pruneWorktrees();
+    return this.getWorktreeLifecycleService().pruneWorktrees();
   }
 
   emptyResult(): FleetResult {

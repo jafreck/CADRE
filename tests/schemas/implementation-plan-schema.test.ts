@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { agentSessionSchema, implementationPlanSchema } from '../../src/agents/schemas/index.js';
+import { agentSessionSchema, implementationPlanSchema } from '../../src/agents/schemas.js';
 
 const makeValidSession = (id = 'session-001') => ({
   id,

@@ -2,8 +2,6 @@
  * Agent type definitions for CADRE.
  */
 
-import type { SessionReviewSummary } from './schemas/session-review-summary.schema.js';
-
 // Re-export generic agent runtime types from @cadre-dev/framework/runtime
 export type {
   AgentInvocation as _AgentInvocationBase,
@@ -16,7 +14,12 @@ export type {
   AgentContext as _AgentContextBase,
 } from '@cadre-dev/framework/runtime';
 
-import type { AgentInvocation as _AgentInvocationBase, AgentResult as _AgentResultBase, AgentContext as _AgentContextBase, AgentStep, AgentSession, TokenUsageDetail } from '@cadre-dev/framework/runtime';
+import type {
+  AgentInvocation as _AgentInvocationBase,
+  AgentResult as _AgentResultBase,
+  AgentContext as _AgentContextBase,
+  AgentSession,
+} from '@cadre-dev/framework/runtime';
 import type {
   AnalysisResult,
   ScoutReport,
@@ -25,7 +28,8 @@ import type {
   IntegrationReport,
   CommandResult,
   PRContent,
-} from './schemas/index.js';
+  SessionReviewSummary,
+} from './schemas.js';
 
 export type {
   AnalysisResult,
@@ -35,7 +39,10 @@ export type {
   IntegrationReport,
   CommandResult,
   PRContent,
+  SessionReviewSummary,
 };
+
+export { AGENT_REGISTRY, AGENT_DEFINITIONS } from './registry.js';
 
 /** All known agent names. */
 export type AgentName =
@@ -64,121 +71,10 @@ export interface AgentDefinition {
   templateFile: string;
 }
 
-/** Registry of all 13 CADRE agents with their metadata. */
-export const AGENT_DEFINITIONS: readonly AgentDefinition[] = [
-  {
-    name: 'issue-analyst',
-    phase: 1,
-    phaseName: 'Analysis & Scouting',
-    description: 'Analyzes a GitHub issue to extract requirements, classify change type, estimate scope, and identify affected areas.',
-    hasStructuredOutput: true,
-    templateFile: 'issue-analyst.md',
-  },
-  {
-    name: 'codebase-scout',
-    phase: 1,
-    phaseName: 'Analysis & Scouting',
-    description: 'Scans the repository to locate relevant files, map dependencies, and identify related tests.',
-    hasStructuredOutput: true,
-    templateFile: 'codebase-scout.md',
-  },
-  {
-    name: 'dependency-analyst',
-    phase: 1,
-    phaseName: 'Analysis & Scouting',
-    description: 'Analyzes a list of issues and infers their dependency relationships, producing a DAG with no cycles.',
-    hasStructuredOutput: true,
-    templateFile: 'dependency-analyst.md',
-  },
-  {
-    name: 'dep-conflict-resolver',
-    phase: 0,
-    phaseName: 'Orchestration',
-    description: 'Resolves merge conflicts while composing DAG dependency branches before issue implementation starts.',
-    hasStructuredOutput: false,
-    templateFile: 'dep-conflict-resolver.md',
-  },
-  {
-    name: 'implementation-planner',
-    phase: 2,
-    phaseName: 'Planning',
-    description: 'Breaks a GitHub issue into discrete implementation tasks with dependencies, ordering, and acceptance criteria.',
-    hasStructuredOutput: true,
-    templateFile: 'implementation-planner.md',
-  },
-  {
-    name: 'adjudicator',
-    phase: 2,
-    phaseName: 'Planning',
-    description: 'Evaluates competing implementation plans or design decisions and selects the best option.',
-    hasStructuredOutput: true,
-    templateFile: 'adjudicator.md',
-  },
-  {
-    name: 'code-writer',
-    phase: 3,
-    phaseName: 'Implementation',
-    description: 'Implements a single task from the implementation plan by modifying or creating source files.',
-    hasStructuredOutput: false,
-    templateFile: 'code-writer.md',
-  },
-  {
-    name: 'test-writer',
-    phase: 3,
-    phaseName: 'Implementation',
-    description: 'Writes unit and integration tests for changes made by the code-writer.',
-    hasStructuredOutput: false,
-    templateFile: 'test-writer.md',
-  },
-  {
-    name: 'code-reviewer',
-    phase: 3,
-    phaseName: 'Implementation',
-    description: 'Reviews code changes for correctness, style, and potential issues with a pass/fail verdict.',
-    hasStructuredOutput: true,
-    templateFile: 'code-reviewer.md',
-  },
-  {
-    name: 'fix-surgeon',
-    phase: 3,
-    phaseName: 'Implementation',
-    description: 'Applies targeted, minimal fixes to resolve issues identified by code review or failing tests.',
-    hasStructuredOutput: false,
-    templateFile: 'fix-surgeon.md',
-  },
-  {
-    name: 'integration-checker',
-    phase: 4,
-    phaseName: 'Integration Verification',
-    description: 'Verifies all changes integrate correctly by running build, test, and lint commands.',
-    hasStructuredOutput: true,
-    templateFile: 'integration-checker.md',
-  },
-  {
-    name: 'pr-composer',
-    phase: 5,
-    phaseName: 'PR Composition',
-    description: 'Writes a clear, informative pull request title and body summarizing all changes made.',
-    hasStructuredOutput: true,
-    templateFile: 'pr-composer.md',
-  },
-  {
-    name: 'conflict-resolver',
-    phase: 0,
-    phaseName: 'Orchestration',
-    description: 'Resolves merge conflict markers in files left by a paused git rebase, producing valid compilable code.',
-    hasStructuredOutput: false,
-    templateFile: 'conflict-resolver.md',
-  },
-  {
-    name: 'whole-pr-reviewer',
-    phase: 3,
-    phaseName: 'Implementation',
-    description: 'Reviews the full PR diff against main after all implementation sessions complete, catching cross-session bugs.',
-    hasStructuredOutput: true,
-    templateFile: 'whole-pr-reviewer.md',
-  },
-] as const;
+/** Complete static specification for a CADRE agent (metadata + context descriptor). */
+export interface AgentSpec extends AgentDefinition {
+  context: AgentContextDescriptor;
+}
 
 /** An invocation request for a CADRE agent (narrows agent to AgentName). */
 export interface AgentInvocation extends Omit<_AgentInvocationBase, 'agent'> {
@@ -189,9 +85,6 @@ export interface AgentInvocation extends Omit<_AgentInvocationBase, 'agent'> {
 export interface AgentResult extends Omit<_AgentResultBase, 'agent'> {
   agent: AgentName;
 }
-
-/** Summary produced by a whole-pr-reviewer or session-review agent. */
-export type { SessionReviewSummary } from './schemas/session-review-summary.schema.js';
 
 /** Arguments passed to the unified build() method for context construction. */
 export interface ContextBuildArgs {

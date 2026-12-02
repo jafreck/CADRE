@@ -1,12 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { makeRuntimeConfig } from './helpers/make-runtime-config.js';
 
-vi.mock('../src/util/process.js', () => ({
-  spawnProcess: vi.fn(),
-  stripVSCodeEnv: vi.fn((env: Record<string, string | undefined>) => ({ ...env })),
-  trackProcess: vi.fn(),
-}));
-
 vi.mock('../src/util/fs.js', () => ({
   exists: vi.fn(),
   ensureDir: vi.fn(),
@@ -16,14 +10,15 @@ vi.mock('node:fs/promises', () => ({
   writeFile: vi.fn(),
 }));
 
-import { CopilotBackend, ClaudeBackend } from '../src/agents/backend.js';
 import {
+  CopilotBackend,
+  ClaudeBackend,
   createAgentBackend,
   registerAgentBackendFactory,
   unregisterAgentBackendFactory,
   hasAgentBackendFactory,
   resetAgentBackendFactories,
-} from '../src/agents/backend-factory.js';
+} from '@cadre-dev/framework/runtime';
 
 function makeConfig(backend: 'copilot' | 'claude' | string = 'copilot') {
   return makeRuntimeConfig({

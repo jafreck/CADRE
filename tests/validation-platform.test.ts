@@ -1,11 +1,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { makeRuntimeConfig } from './helpers/make-runtime-config.js';
 
-vi.mock('../src/util/process.js', () => ({
-  exec: vi.fn(),
-}));
+vi.mock('@cadre-dev/framework/runtime', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@cadre-dev/framework/runtime')>();
+  return { ...actual, exec: vi.fn() };
+});
 
-import { exec } from '../src/util/process.js';
+import { exec } from '@cadre-dev/framework/runtime';
 import { platformValidator } from '../src/validation/platform-validator.js';
 
 const ok = { exitCode: 0, stdout: '/usr/local/bin/github-mcp-server', stderr: '', signal: null, timedOut: false } as const;

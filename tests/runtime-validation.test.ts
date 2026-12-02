@@ -110,7 +110,7 @@ describe('CadreRuntime.validate()', () => {
     expect(PreRunValidationSuite).toHaveBeenCalledOnce();
     const [validators] = (PreRunValidationSuite as unknown as ReturnType<typeof vi.fn>).mock.calls[0] as [unknown[]];
     expect(Array.isArray(validators)).toBe(true);
-    expect((validators as unknown[]).length).toBe(7);
+    expect((validators as unknown[]).length).toBe(6);
   });
 
   it('should pass config to the suite run method', async () => {

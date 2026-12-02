@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { scoutReportSchema } from '../../src/agents/schemas/index.js';
+import { scoutReportSchema } from '../../src/agents/schemas.js';
 
 describe('scoutReportSchema', () => {
   const valid = {

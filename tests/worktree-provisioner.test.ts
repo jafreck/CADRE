@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { simpleGit } from 'simple-git';
 import * as fsp from 'node:fs/promises';
-import { WorktreeProvisioner, RemoteBranchMissingError } from '../src/git/worktree-provisioner.js';
+import { WorktreeManager, RemoteBranchMissingError } from '../src/git/worktree.js';
 import { DependencyMergeConflictError } from '../src/errors.js';
 import { Logger } from '@cadre-dev/framework/core';
 import * as fsUtils from '../src/util/fs.js';
@@ -44,8 +44,8 @@ vi.mock('../src/util/fs.js', () => ({
   atomicWriteFile: vi.fn().mockResolvedValue(undefined),
 }));
 
-describe('WorktreeProvisioner', () => {
-  let provisioner: WorktreeProvisioner;
+describe('WorktreeManager (provisioning)', () => {
+  let provisioner: WorktreeManager;
   let mockLogger: Logger;
 
   beforeEach(() => {
@@ -55,7 +55,7 @@ describe('WorktreeProvisioner', () => {
       warn: vi.fn(),
       error: vi.fn(),
     } as unknown as Logger;
-    provisioner = new WorktreeProvisioner(
+    provisioner = new WorktreeManager(
       '/tmp/repo',
       '/tmp/worktrees',
       'main',
@@ -72,18 +72,18 @@ describe('WorktreeProvisioner', () => {
     });
 
     it('replaces {title} placeholder', () => {
-      const p = new WorktreeProvisioner('/tmp/repo', '/tmp/worktrees', 'main', 'cadre/{issue}-{title}', mockLogger);
+      const p = new WorktreeManager('/tmp/repo', '/tmp/worktrees', 'main', 'cadre/{issue}-{title}', mockLogger);
       expect(p.resolveBranchName(42, 'Fix Login Timeout')).toBe('cadre/42-fix-login-timeout');
     });
 
     it('sanitizes special characters from title', () => {
-      const p = new WorktreeProvisioner('/tmp/repo', '/tmp/worktrees', 'main', 'cadre/{issue}-{title}', mockLogger);
+      const p = new WorktreeManager('/tmp/repo', '/tmp/worktrees', 'main', 'cadre/{issue}-{title}', mockLogger);
       const name = p.resolveBranchName(42, 'Fix: weird @chars! (here)');
       expect(name).not.toMatch(/[@!()]/);
     });
 
     it('truncates long branch names to 100 chars', () => {
-      const p = new WorktreeProvisioner('/tmp/repo', '/tmp/worktrees', 'main', 'cadre/{issue}-{title}', mockLogger);
+      const p = new WorktreeManager('/tmp/repo', '/tmp/worktrees', 'main', 'cadre/{issue}-{title}', mockLogger);
       const name = p.resolveBranchName(42, 'a'.repeat(200));
       expect(name.length).toBeLessThanOrEqual(100);
     });

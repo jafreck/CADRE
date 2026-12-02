@@ -8,16 +8,12 @@ import { Logger } from '@cadre-dev/framework/core';
 import type { CadreConfig } from '../src/config/schema.js';
 import type { AgentInvocation } from '../src/agents/types.js';
 
-vi.mock('../src/agents/backend-factory.js', () => ({
-  createAgentBackend: vi.fn(),
-}));
-
 vi.mock('@cadre-dev/framework/runtime', async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();
-  return { ...actual, writeAgentLog: vi.fn().mockResolvedValue(undefined) };
+  return { ...actual, createAgentBackend: vi.fn(), writeAgentLog: vi.fn().mockResolvedValue(undefined) };
 });
 
-import { createAgentBackend } from '../src/agents/backend-factory.js';
+import { createAgentBackend } from '@cadre-dev/framework/runtime';
 const mockCreateAgentBackend = vi.mocked(createAgentBackend);
 
 function makeConfig(): CadreConfig {

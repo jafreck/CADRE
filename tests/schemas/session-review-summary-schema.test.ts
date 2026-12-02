@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { sessionReviewSummarySchema } from '../../src/agents/schemas/index.js';
+import { sessionReviewSummarySchema } from '../../src/agents/schemas.js';
 
 describe('sessionReviewSummarySchema', () => {
   const valid = {

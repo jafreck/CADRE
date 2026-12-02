@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import type { RuntimeConfig } from '../config/loader.js';
 import { exists } from '../util/fs.js';
-import { exec } from '../util/process.js';
+import { exec } from '@cadre-dev/framework/runtime';
 import type { PreRunValidator, ValidationResult } from './types.js';
 
 export const gitValidator: PreRunValidator = {

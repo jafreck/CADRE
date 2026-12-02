@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { stripVSCodeEnv, spawnProcess, exec, execShell, trackProcess, killAllTrackedProcesses, getTrackedProcessCount } from '../../src/util/process.js';
+import { stripVSCodeEnv, spawnProcess, exec, execShell, trackProcess, killAllTrackedProcesses, getTrackedProcessCount } from '@cadre-dev/framework/runtime';
 
 describe('stripVSCodeEnv', () => {
   it('should remove VSCODE_ prefixed keys', () => {

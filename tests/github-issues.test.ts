@@ -1,14 +1,14 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { GitHubAPI } from '../src/github/api.js';
+import { GitHubProvider } from '../src/platform/github-provider.js';
 import type { Octokit } from '@octokit/rest';
 import { Logger } from '@cadre-dev/framework/core';
 
-describe('GitHubAPI', () => {
-  let api: GitHubAPI;
+describe('GitHubProvider (Octokit REST operations)', () => {
+  let provider: GitHubProvider;
   let mockLogger: Logger;
   let mockOctokit: Octokit;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     mockLogger = {
       debug: vi.fn(),
       info: vi.fn(),
@@ -16,7 +16,6 @@ describe('GitHubAPI', () => {
       error: vi.fn(),
     } as unknown as Logger;
 
-    // Mock Octokit REST methods used by GitHubAPI
     mockOctokit = {
       rest: {
         issues: {
@@ -47,7 +46,8 @@ describe('GitHubAPI', () => {
       paginate: Object.assign(vi.fn(), { iterator: vi.fn() }),
     } as unknown as Octokit;
 
-    api = new GitHubAPI('owner/repo', mockLogger, mockOctokit);
+    provider = new GitHubProvider('owner/repo', mockLogger, mockOctokit);
+    await provider.connect();
   });
 
   describe('getIssue', () => {
@@ -65,9 +65,14 @@ describe('GitHubAPI', () => {
       vi.mocked(mockOctokit.rest.issues.get).mockResolvedValue({ data: issueData } as never);
       vi.mocked(mockOctokit.rest.issues.listComments).mockResolvedValue({ data: [] } as never);
 
-      const issue = await api.getIssue(42);
+      const issue = await provider.getIssue(42);
       expect(issue).toBeDefined();
       expect(issue.number).toBe(42);
+      expect(issue.title).toBe('Fix login');
+      expect(issue.labels).toEqual(['bug']);
+      expect(issue.assignees).toEqual(['dev1']);
+      expect(issue.createdAt).toBe('2024-01-01');
+      expect(issue.updatedAt).toBe('2024-01-02');
       expect(mockOctokit.rest.issues.get).toHaveBeenCalledWith({
         owner: 'owner',
         repo: 'repo',
@@ -81,15 +86,17 @@ describe('GitHubAPI', () => {
         data: [{ body: 'comment 1', user: { login: 'user1' }, created_at: '2024-01-01' }],
       } as never);
 
-      const issue = await api.getIssue(42);
-      expect(issue.comments).toHaveLength(1);
+      const issue = await provider.getIssue(42);
+      expect(issue.comments).toEqual([
+        { author: 'user1', body: 'comment 1', createdAt: '2024-01-01' },
+      ]);
     });
 
     it('should return issue with empty comments when listComments throws', async () => {
       vi.mocked(mockOctokit.rest.issues.get).mockResolvedValue({ data: { number: 42, title: 'Fix login' } } as never);
       vi.mocked(mockOctokit.rest.issues.listComments).mockRejectedValue(new Error('Network error'));
 
-      const issue = await api.getIssue(42);
+      const issue = await provider.getIssue(42);
       expect(issue.comments).toEqual([]);
       expect(mockLogger.debug).toHaveBeenCalledWith(expect.stringContaining('#42'));
     });
@@ -101,8 +108,12 @@ describe('GitHubAPI', () => {
         { number: 42, title: 'Issue 1', state: 'open' },
         { number: 57, title: 'Issue 2', state: 'open' },
       ] as never);
+      vi.mocked(mockOctokit.rest.issues.get)
+        .mockResolvedValueOnce({ data: { number: 42, title: 'Issue 1', state: 'open' } } as never)
+        .mockResolvedValueOnce({ data: { number: 57, title: 'Issue 2', state: 'open' } } as never);
+      vi.mocked(mockOctokit.rest.issues.listComments).mockResolvedValue({ data: [] } as never);
 
-      const issues = await api.listIssues({ labels: ['bug'], state: 'open' });
+      const issues = await provider.listIssues({ labels: ['bug'], state: 'open' });
       expect(issues).toHaveLength(2);
       expect(mockOctokit.paginate).toHaveBeenCalledWith(
         mockOctokit.rest.issues.listForRepo,
@@ -122,8 +133,12 @@ describe('GitHubAPI', () => {
           yield { data: mockData };
         })(),
       );
+      vi.mocked(mockOctokit.rest.issues.get).mockResolvedValueOnce({
+        data: { number: 42, title: 'Issue 1', state: 'open' },
+      } as never);
+      vi.mocked(mockOctokit.rest.issues.listComments).mockResolvedValue({ data: [] } as never);
 
-      const issues = await api.listIssues({ milestone: 'v1.0', assignee: 'dev1' });
+      const issues = await provider.listIssues({ milestone: 'v1.0', assignee: 'dev1' });
       expect(issues).toHaveLength(1);
       expect((mockOctokit.paginate as unknown as { iterator: ReturnType<typeof vi.fn> }).iterator).toHaveBeenCalledWith(
         mockOctokit.rest.search.issuesAndPullRequests,
@@ -138,8 +153,12 @@ describe('GitHubAPI', () => {
         { number: 1, title: 'Issue 1' },
         { number: 2, title: 'PR 2', pull_request: { url: 'https://api.github.com/pulls/2' } },
       ] as never);
+      vi.mocked(mockOctokit.rest.issues.get).mockResolvedValueOnce({
+        data: { number: 1, title: 'Issue 1', state: 'open' },
+      } as never);
+      vi.mocked(mockOctokit.rest.issues.listComments).mockResolvedValue({ data: [] } as never);
 
-      const issues = await api.listIssues({ state: 'open' });
+      const issues = await provider.listIssues({ state: 'open' });
 
       expect(issues).toHaveLength(1);
       expect(issues[0].number).toBe(1);
@@ -155,8 +174,12 @@ describe('GitHubAPI', () => {
           yield { data: mockData };
         })(),
       );
+      vi.mocked(mockOctokit.rest.issues.get).mockResolvedValueOnce({
+        data: { number: 10, title: 'Issue 10', state: 'open' },
+      } as never);
+      vi.mocked(mockOctokit.rest.issues.listComments).mockResolvedValue({ data: [] } as never);
 
-      const issues = await api.listIssues({ milestone: 'v1.0', assignee: 'dev1' });
+      const issues = await provider.listIssues({ milestone: 'v1.0', assignee: 'dev1' });
 
       expect(issues).toHaveLength(1);
       expect(issues[0].number).toBe(10);
@@ -167,24 +190,45 @@ describe('GitHubAPI', () => {
     it('should return true when Octokit is authenticated', async () => {
       vi.mocked(mockOctokit.rest.users.getAuthenticated).mockResolvedValue({ data: { login: 'user' } } as never);
 
-      const result = await api.checkAuth();
+      const result = await provider.checkAuth();
       expect(result).toBe(true);
     });
 
     it('should return false when Octokit authentication fails', async () => {
       vi.mocked(mockOctokit.rest.users.getAuthenticated).mockRejectedValue(new Error('Unauthorized'));
 
-      const result = await api.checkAuth();
+      const result = await provider.checkAuth();
       expect(result).toBe(false);
     });
   });
 
-  describe('getPRReviewComments', () => {
-    it('should call listReviewComments on pulls and return thread-shaped objects', async () => {
-      const mockComments = [{ id: 1, body: 'Looks good', in_reply_to_id: undefined, user: { login: 'reviewer' }, created_at: '2024-01-01', path: 'src/foo.ts', line: 10, original_line: 10 }];
+  describe('listPRReviewComments', () => {
+    it('should call listReviewComments on pulls and group comments into threads', async () => {
+      const mockComments = [
+        {
+          id: 1,
+          body: 'Looks good',
+          in_reply_to_id: undefined,
+          user: { login: 'reviewer' },
+          created_at: '2024-01-01',
+          path: 'src/foo.ts',
+          line: 10,
+          original_line: 10,
+        },
+        {
+          id: 2,
+          body: 'Thanks!',
+          in_reply_to_id: 1,
+          user: { login: 'author' },
+          created_at: '2024-01-02',
+          path: 'src/foo.ts',
+          line: 10,
+          original_line: 10,
+        },
+      ];
       vi.mocked(mockOctokit.rest.pulls.listReviewComments).mockResolvedValue({ data: mockComments } as never);
 
-      const result = await api.getPRReviewComments(42);
+      const result = await provider.listPRReviewComments(42);
 
       expect(mockOctokit.rest.pulls.listReviewComments).toHaveBeenCalledWith({
         owner: 'owner',
@@ -194,14 +238,23 @@ describe('GitHubAPI', () => {
       expect(result).toEqual([
         {
           id: '1',
+          prNumber: 42,
           isResolved: false,
           isOutdated: false,
           comments: [
             {
               id: '1',
-              author: { login: 'reviewer' },
+              author: 'reviewer',
               body: 'Looks good',
               createdAt: '2024-01-01',
+              path: 'src/foo.ts',
+              line: 10,
+            },
+            {
+              id: '2',
+              author: 'author',
+              body: 'Thanks!',
+              createdAt: '2024-01-02',
               path: 'src/foo.ts',
               line: 10,
             },
@@ -215,7 +268,7 @@ describe('GitHubAPI', () => {
     it('should call createLabel with default color when no color provided', async () => {
       vi.mocked(mockOctokit.rest.issues.createLabel).mockResolvedValue({ data: {} } as never);
 
-      await api.ensureLabel('cadre-generated');
+      await provider.ensureLabel('cadre-generated');
 
       expect(mockOctokit.rest.issues.createLabel).toHaveBeenCalledWith({
         owner: 'owner',
@@ -228,7 +281,7 @@ describe('GitHubAPI', () => {
     it('should call createLabel with provided color', async () => {
       vi.mocked(mockOctokit.rest.issues.createLabel).mockResolvedValue({ data: {} } as never);
 
-      await api.ensureLabel('bug', 'ff0000');
+      await provider.ensureLabel('bug', 'ff0000');
 
       expect(mockOctokit.rest.issues.createLabel).toHaveBeenCalledWith({
         owner: 'owner',
@@ -241,21 +294,21 @@ describe('GitHubAPI', () => {
     it('should silently ignore 422 already-exists errors', async () => {
       vi.mocked(mockOctokit.rest.issues.createLabel).mockRejectedValue(new Error('422 Unprocessable Entity'));
 
-      await expect(api.ensureLabel('bug')).resolves.toBeUndefined();
+      await expect(provider.ensureLabel('bug')).resolves.toBeUndefined();
       expect(mockLogger.warn).not.toHaveBeenCalled();
     });
 
     it('should silently ignore errors containing "already exists"', async () => {
       vi.mocked(mockOctokit.rest.issues.createLabel).mockRejectedValue(new Error('Label already exists'));
 
-      await expect(api.ensureLabel('bug')).resolves.toBeUndefined();
+      await expect(provider.ensureLabel('bug')).resolves.toBeUndefined();
       expect(mockLogger.warn).not.toHaveBeenCalled();
     });
 
     it('should warn for non-422 errors', async () => {
       vi.mocked(mockOctokit.rest.issues.createLabel).mockRejectedValue(new Error('Network error'));
 
-      await api.ensureLabel('bug');
+      await provider.ensureLabel('bug');
 
       expect(mockLogger.warn).toHaveBeenCalledWith(
         expect.stringContaining('Failed to create label "bug"'),
@@ -267,7 +320,7 @@ describe('GitHubAPI', () => {
     it('should call issues.addLabels with the given labels', async () => {
       vi.mocked(mockOctokit.rest.issues.addLabels).mockResolvedValue({ data: [] } as never);
 
-      await api.applyLabels(42, ['bug', 'enhancement']);
+      await provider.applyLabels(42, ['bug', 'enhancement']);
 
       expect(mockOctokit.rest.issues.addLabels).toHaveBeenCalledWith({
         owner: 'owner',
@@ -280,7 +333,7 @@ describe('GitHubAPI', () => {
     it('should add labels without clobbering existing ones (addLabels API handles this)', async () => {
       vi.mocked(mockOctokit.rest.issues.addLabels).mockResolvedValue({ data: [] } as never);
 
-      await api.applyLabels(42, ['cadre-generated']);
+      await provider.applyLabels(42, ['cadre-generated']);
 
       expect(mockOctokit.rest.issues.addLabels).toHaveBeenCalledWith(
         expect.objectContaining({ labels: ['cadre-generated'] }),
@@ -288,7 +341,7 @@ describe('GitHubAPI', () => {
     });
 
     it('should not call addLabels when labels array is empty', async () => {
-      await api.applyLabels(42, []);
+      await provider.applyLabels(42, []);
 
       expect(mockOctokit.rest.issues.addLabels).not.toHaveBeenCalled();
     });
@@ -296,7 +349,7 @@ describe('GitHubAPI', () => {
     it('should warn when addLabels fails', async () => {
       vi.mocked(mockOctokit.rest.issues.addLabels).mockRejectedValue(new Error('Forbidden'));
 
-      await api.applyLabels(42, ['bug']);
+      await provider.applyLabels(42, ['bug']);
 
       expect(mockLogger.warn).toHaveBeenCalledWith(
         expect.stringContaining('Failed to apply labels to PR #42'),
@@ -308,7 +361,7 @@ describe('GitHubAPI', () => {
     it('should call issues.createComment with the correct params', async () => {
       vi.mocked(mockOctokit.rest.issues.createComment).mockResolvedValue({ data: {} } as never);
 
-      await api.addIssueComment(42, 'Hello world');
+      await provider.addIssueComment(42, 'Hello world');
 
       expect(mockOctokit.rest.issues.createComment).toHaveBeenCalledWith({
         owner: 'owner',
@@ -320,13 +373,31 @@ describe('GitHubAPI', () => {
   });
 
   describe('getPullRequest', () => {
-    it('should return PR data via octokit.rest.pulls.get', async () => {
-      const prData = { number: 5, title: 'My PR', state: 'open' };
+    it('should return normalized PullRequestInfo via octokit.rest.pulls.get', async () => {
+      const prData = {
+        number: 5,
+        title: 'My PR',
+        state: 'open',
+        html_url: 'https://github.com/owner/repo/pull/5',
+        head: { ref: 'feature' },
+        base: { ref: 'main' },
+        merged: false,
+        merged_at: null,
+        mergeable_state: 'clean',
+      };
       vi.mocked(mockOctokit.rest.pulls.get).mockResolvedValue({ data: prData } as never);
 
-      const result = await api.getPullRequest(5);
+      const result = await provider.getPullRequest(5);
 
-      expect(result).toEqual(prData);
+      expect(result).toEqual({
+        number: 5,
+        url: 'https://github.com/owner/repo/pull/5',
+        title: 'My PR',
+        headBranch: 'feature',
+        baseBranch: 'main',
+        state: 'open',
+        mergeableState: 'clean',
+      });
       expect(mockOctokit.rest.pulls.get).toHaveBeenCalledWith({
         owner: 'owner',
         repo: 'repo',
@@ -339,7 +410,7 @@ describe('GitHubAPI', () => {
     it('should call octokit.rest.pulls.update with provided updates', async () => {
       vi.mocked(mockOctokit.rest.pulls.update).mockResolvedValue({ data: {} } as never);
 
-      await api.updatePullRequest(5, { title: 'New title', body: 'New body' });
+      await provider.updatePullRequest(5, { title: 'New title', body: 'New body' });
 
       expect(mockOctokit.rest.pulls.update).toHaveBeenCalledWith({
         owner: 'owner',
@@ -353,7 +424,7 @@ describe('GitHubAPI', () => {
     it('should call pulls.update with only title when body is omitted', async () => {
       vi.mocked(mockOctokit.rest.pulls.update).mockResolvedValue({ data: {} } as never);
 
-      await api.updatePullRequest(5, { title: 'New title' });
+      await provider.updatePullRequest(5, { title: 'New title' });
 
       expect(mockOctokit.rest.pulls.update).toHaveBeenCalledWith(
         expect.objectContaining({ pull_number: 5, title: 'New title' }),
@@ -361,14 +432,25 @@ describe('GitHubAPI', () => {
     });
   });
 
-  describe('getPRComments', () => {
-    it('should return issue comments for the given PR number', async () => {
-      const comments = [{ id: 1, body: 'LGTM' }];
+  describe('listPRComments', () => {
+    it('should return normalized issue comments for the given PR number', async () => {
+      const comments = [
+        { id: 1, body: 'LGTM', user: { login: 'alice', type: 'User' }, created_at: '2024-01-01', html_url: 'https://github.com/owner/repo/pull/5#issuecomment-1' },
+      ];
       vi.mocked(mockOctokit.rest.issues.listComments).mockResolvedValue({ data: comments } as never);
 
-      const result = await api.getPRComments(5);
+      const result = await provider.listPRComments(5);
 
-      expect(result).toEqual(comments);
+      expect(result).toEqual([
+        {
+          id: '1',
+          author: 'alice',
+          isBot: false,
+          body: 'LGTM',
+          createdAt: '2024-01-01',
+          url: 'https://github.com/owner/repo/pull/5#issuecomment-1',
+        },
+      ]);
       expect(mockOctokit.rest.issues.listComments).toHaveBeenCalledWith({
         owner: 'owner',
         repo: 'repo',
@@ -377,14 +459,25 @@ describe('GitHubAPI', () => {
     });
   });
 
-  describe('getPRReviews', () => {
-    it('should return reviews for the given PR number', async () => {
-      const reviews = [{ id: 1, state: 'APPROVED', body: 'Ship it' }];
+  describe('listPRReviews', () => {
+    it('should return normalized reviews for the given PR number', async () => {
+      const reviews = [
+        { id: 1, state: 'APPROVED', body: 'Ship it', user: { login: 'bob', type: 'User' }, submitted_at: '2024-01-02' },
+      ];
       vi.mocked(mockOctokit.rest.pulls.listReviews).mockResolvedValue({ data: reviews } as never);
 
-      const result = await api.getPRReviews(5);
+      const result = await provider.listPRReviews(5);
 
-      expect(result).toEqual(reviews);
+      expect(result).toEqual([
+        {
+          id: '1',
+          author: 'bob',
+          isBot: false,
+          body: 'Ship it',
+          state: 'APPROVED',
+          submittedAt: '2024-01-02',
+        },
+      ]);
       expect(mockOctokit.rest.pulls.listReviews).toHaveBeenCalledWith({
         owner: 'owner',
         repo: 'repo',
@@ -395,12 +488,17 @@ describe('GitHubAPI', () => {
 
   describe('listPullRequests', () => {
     it('should call pulls.list with no filters when none provided', async () => {
-      const prs = [{ number: 1 }, { number: 2 }];
+      const prs = [
+        { number: 1, title: 'PR 1', html_url: 'u1', state: 'open', head: { ref: 'a' }, base: { ref: 'main' }, merged_at: null },
+        { number: 2, title: 'PR 2', html_url: 'u2', state: 'closed', head: { ref: 'b' }, base: { ref: 'main' }, merged_at: '2024-01-01' },
+      ];
       vi.mocked(mockOctokit.rest.pulls.list).mockResolvedValue({ data: prs } as never);
 
-      const result = await api.listPullRequests();
+      const result = await provider.listPullRequests();
 
-      expect(result).toEqual(prs);
+      expect(result).toHaveLength(2);
+      expect(result[0].state).toBe('open');
+      expect(result[1].state).toBe('merged');
       expect(mockOctokit.rest.pulls.list).toHaveBeenCalledWith({
         owner: 'owner',
         repo: 'repo',
@@ -410,7 +508,7 @@ describe('GitHubAPI', () => {
     it('should prefix owner to head filter', async () => {
       vi.mocked(mockOctokit.rest.pulls.list).mockResolvedValue({ data: [] } as never);
 
-      await api.listPullRequests({ head: 'my-branch' });
+      await provider.listPullRequests({ head: 'my-branch' });
 
       expect(mockOctokit.rest.pulls.list).toHaveBeenCalledWith(
         expect.objectContaining({ head: 'owner:my-branch' }),
@@ -420,23 +518,11 @@ describe('GitHubAPI', () => {
     it('should pass base and state filters through unchanged', async () => {
       vi.mocked(mockOctokit.rest.pulls.list).mockResolvedValue({ data: [] } as never);
 
-      await api.listPullRequests({ base: 'main', state: 'closed' });
+      await provider.listPullRequests({ base: 'main', state: 'closed' });
 
       expect(mockOctokit.rest.pulls.list).toHaveBeenCalledWith(
         expect.objectContaining({ base: 'main', state: 'closed' }),
       );
-    });
-  });
-
-  describe('getIssue (error paths)', () => {
-    it('should return issue with empty comments when listComments throws', async () => {
-      vi.mocked(mockOctokit.rest.issues.get).mockResolvedValue({ data: { number: 1 } } as never);
-      vi.mocked(mockOctokit.rest.issues.listComments).mockRejectedValue(new Error('Not found'));
-
-      const issue = await api.getIssue(1);
-
-      expect(issue.comments).toEqual([]);
-      expect(mockLogger.debug).toHaveBeenCalled();
     });
   });
 
@@ -446,7 +532,7 @@ describe('GitHubAPI', () => {
       vi.mocked(mockOctokit.rest.issues.addLabels).mockRejectedValue(new Error('Forbidden'));
 
       await expect(
-        api.createPullRequest({ title: 'T', body: 'B', head: 'h', base: 'main', labels: ['bug'] }),
+        provider.createPullRequest({ title: 'T', body: 'B', head: 'h', base: 'main', labels: ['bug'] }),
       ).resolves.toBeDefined();
 
       expect(mockLogger.warn).toHaveBeenCalledWith(expect.stringContaining('Failed to set labels on PR #100'));
@@ -457,7 +543,7 @@ describe('GitHubAPI', () => {
       vi.mocked(mockOctokit.rest.pulls.requestReviewers).mockRejectedValue(new Error('Forbidden'));
 
       await expect(
-        api.createPullRequest({ title: 'T', body: 'B', head: 'h', base: 'main', reviewers: ['alice'] }),
+        provider.createPullRequest({ title: 'T', body: 'B', head: 'h', base: 'main', reviewers: ['alice'] }),
       ).resolves.toBeDefined();
 
       expect(mockLogger.warn).toHaveBeenCalledWith(expect.stringContaining('Failed to set reviewers on PR #101'));
@@ -474,7 +560,7 @@ describe('GitHubAPI', () => {
         },
       } as never);
 
-      const pr = await api.createPullRequest({
+      const pr = await provider.createPullRequest({
         title: 'Fix login (#42)',
         body: 'Closes #42',
         head: 'cadre/issue-42',
@@ -498,7 +584,7 @@ describe('GitHubAPI', () => {
       vi.mocked(mockOctokit.rest.pulls.create).mockResolvedValue({ data: { number: 88 } } as never);
       vi.mocked(mockOctokit.rest.issues.addLabels).mockResolvedValue({ data: [] } as never);
 
-      await api.createPullRequest({
+      await provider.createPullRequest({
         title: 'Add feature',
         body: 'Adds a feature',
         head: 'feature-branch',
@@ -506,11 +592,9 @@ describe('GitHubAPI', () => {
         labels: ['enhancement', 'cadre-generated'],
       });
 
-      // Labels are NOT passed to pulls.create
       expect(mockOctokit.rest.pulls.create).toHaveBeenCalledWith(
         expect.not.objectContaining({ labels: expect.anything() }),
       );
-      // Labels are applied via issues.addLabels
       expect(mockOctokit.rest.issues.addLabels).toHaveBeenCalledWith(
         expect.objectContaining({
           issue_number: 88,
@@ -523,7 +607,7 @@ describe('GitHubAPI', () => {
       vi.mocked(mockOctokit.rest.pulls.create).mockResolvedValue({ data: { number: 89 } } as never);
       vi.mocked(mockOctokit.rest.pulls.requestReviewers).mockResolvedValue({ data: {} } as never);
 
-      await api.createPullRequest({
+      await provider.createPullRequest({
         title: 'Add feature',
         body: 'Adds a feature',
         head: 'feature-branch',
@@ -531,11 +615,9 @@ describe('GitHubAPI', () => {
         reviewers: ['alice', 'bob'],
       });
 
-      // Reviewers are NOT passed to pulls.create
       expect(mockOctokit.rest.pulls.create).toHaveBeenCalledWith(
         expect.not.objectContaining({ reviewers: expect.anything() }),
       );
-      // Reviewers are requested via requestReviewers
       expect(mockOctokit.rest.pulls.requestReviewers).toHaveBeenCalledWith(
         expect.objectContaining({
           pull_number: 89,
@@ -549,7 +631,7 @@ describe('GitHubAPI', () => {
       vi.mocked(mockOctokit.rest.issues.addLabels).mockResolvedValue({ data: [] } as never);
       vi.mocked(mockOctokit.rest.pulls.requestReviewers).mockResolvedValue({ data: {} } as never);
 
-      await api.createPullRequest({
+      await provider.createPullRequest({
         title: 'Refactor module',
         body: 'Refactors the module',
         head: 'refactor-branch',
@@ -569,7 +651,7 @@ describe('GitHubAPI', () => {
     it('should omit labels from PR call when labels array is empty', async () => {
       vi.mocked(mockOctokit.rest.pulls.create).mockResolvedValue({ data: { number: 91 } } as never);
 
-      await api.createPullRequest({
+      await provider.createPullRequest({
         title: 'Fix bug',
         body: 'Fixes the bug',
         head: 'fix-branch',
@@ -585,7 +667,7 @@ describe('GitHubAPI', () => {
     it('should omit reviewers from PR call when reviewers array is empty', async () => {
       vi.mocked(mockOctokit.rest.pulls.create).mockResolvedValue({ data: { number: 92 } } as never);
 
-      await api.createPullRequest({
+      await provider.createPullRequest({
         title: 'Fix bug',
         body: 'Fixes the bug',
         head: 'fix-branch',
@@ -601,7 +683,7 @@ describe('GitHubAPI', () => {
     it('should omit labels and reviewers from PR call when neither is provided', async () => {
       vi.mocked(mockOctokit.rest.pulls.create).mockResolvedValue({ data: { number: 93 } } as never);
 
-      await api.createPullRequest({
+      await provider.createPullRequest({
         title: 'Fix bug',
         body: 'Fixes the bug',
         head: 'fix-branch',

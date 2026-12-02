@@ -35,18 +35,20 @@ At a high level, CADRE:
 
 ## Artifact Layout
 
-By default, CADRE keeps runtime state outside the target repository under `~/.cadre/<projectName>/`. Worktrees, checkpoints, reports, and per-issue artifacts are stored there so the repo under development stays clean.
+By default, CADRE keeps all runtime state outside the target repository under `~/.cadre/<projectName>/` (configurable via `stateDir`). Worktrees, checkpoints, reports, fleet logs, and unified per-issue artifacts live there so the repo under development stays clean.
 
 ```text
 ~/.cadre/<projectName>/
   fleet-checkpoint.json
   fleet-progress.json
+  agents/                           # scaffolded agent instruction templates
+  agents-cache-<backend>/           # enriched agent files symlinked into worktrees
+  logs/                             # fleet-level log files
   reports/
     run-report-<timestamp>.json
   worktrees/
     issue-<N>/                      # isolated git worktree for the issue
-      .github/agents/
-        *.agent.md
+      .github/agents/               # symlinks to agents-cache-copilot (or .claude/agents/)
   issues/
     <N>/
       checkpoint.json
@@ -66,6 +68,7 @@ By default, CADRE keeps runtime state outside the target repository under `~/.ca
       pr-content.md
       contexts/
         <agent>-<timestamp>.json
+      logs/                         # per-issue agent invocation logs
 ```
 
 The exact files present depend on how far a run has progressed, but this is the normal text-based layout for checkpoints, reports, and intermediate artifacts.
@@ -266,29 +269,38 @@ Each issue runs in its own git worktree. Multiple issues run in parallel up to y
 
 ### Built-in agent roster
 
-| Agent | Purpose |
-| --- | --- |
-| `issue-analyst` | Analyze issue requirements and scope |
-| `codebase-scout` | Locate relevant files in the codebase |
-| `implementation-planner` | Break work into dependency-aware tasks |
-| `adjudicator` | Choose between competing plans |
-| `code-writer` | Implement code changes |
-| `test-writer` | Write tests for the change |
-| `code-reviewer` | Review changes for correctness |
-| `fix-surgeon` | Repair issues found by review or tests |
-| `integration-checker` | Verify build and test commands pass |
-| `pr-composer` | Draft the pull request title and body |
+All 14 built-in agents are registered in the compile-time typed `AGENT_REGISTRY` (`src/agents/registry.ts`):
 
-## CADRE The Framework
+| Agent | Phase | Purpose |
+| --- | --- | --- |
+| `issue-analyst` | 1 | Analyze issue requirements, change type, and scope |
+| `codebase-scout` | 1 | Locate relevant files, dependencies, and tests |
+| `dependency-analyst` | 1 | Infer cross-issue dependency DAG relationships |
+| `implementation-planner` | 2 | Break work into dependency-aware sessions and steps |
+| `adjudicator` | 2 | Choose between competing implementation plans |
+| `code-writer` | 3 | Implement code changes for a session |
+| `test-writer` | 3 | Write unit and integration tests for session changes |
+| `code-reviewer` | 3 | Review session changes for correctness |
+| `whole-pr-reviewer` | 3 | Review the full PR diff across all sessions |
+| `fix-surgeon` | 3 / 4 | Apply targeted fixes for review, build, lint, or test failures |
+| `integration-checker` | 4 | Verify build, test, and lint commands pass |
+| `pr-composer` | 5 | Draft the pull request title, body, and labels |
+| `conflict-resolver` | 0 | Resolve git rebase/merge conflicts for PR branches |
+| `dep-conflict-resolver` | 0 | Resolve merge conflicts when composing DAG dependency branches |
 
-`@cadre-dev/framework` is the generic orchestration layer the CADRE application is built on top of. It exposes reusable subpaths for:
+## Packages & CADRE The Framework
 
-- `@cadre-dev/framework/core`: logging (`Logger`, `LoggerLike`, `RuntimeEvent`) and token cost estimation (`CostEstimator`)
-- `@cadre-dev/framework/runtime`: agent backends, launchers, retry logic, isolation provider registration, command diagnostics, and runtime contracts
-- `@cadre-dev/framework/flow`: a declarative flow DSL and the `FlowRunner` execution engine
-- `@cadre-dev/framework/util/fs`: atomic file/JSON write and directory utilities
+This repository is organized into three packages:
 
-Use the framework when you want to coordinate agents or workflow steps in any domain.
+- `@cadre-dev/cadre` (root): the CLI application, issue-to-PR pipeline, GitHub/Azure DevOps providers, git worktree management, and built-in agent templates
+- `@cadre-dev/framework`: the generic orchestration framework exposing four subpaths:
+  - `@cadre-dev/framework/core`: logging (`Logger`, `LoggerLike`, `RuntimeEvent`) and token cost estimation (`CostEstimator`)
+  - `@cadre-dev/framework/runtime`: agent backends, launchers, retry logic, process utilities, isolation providers (`HostProvider`, `ProviderRegistry`), command diagnostics, and token tracking
+  - `@cadre-dev/framework/flow`: a declarative flow DSL and the `FlowRunner` execution engine
+  - `@cadre-dev/framework/util/fs`: atomic file/JSON write and directory utilities
+- `@cadre-dev/runtime-provider-docker`: Docker container isolation provider plugin (`DockerProvider`) registered with `ProviderRegistry` when `isolation.provider` is `"docker"`
+
+Use `@cadre-dev/framework` when you want to coordinate agents or workflow steps in any domain.
 
 ## Framework Packages And Extension Points
 
@@ -438,10 +450,14 @@ For the full DSL reference, see `docs/flow-dsl.md`.
 
 ## CLI Commands
 
-- `cadre run`: process issues with the agent pipeline
-- `cadre status`: show fleet and issue progress
-- `cadre reset`: reset fleet or issue state
-- `cadre worktrees`: list or manage active worktrees
+- `cadre run`: process issues with the agent pipeline (`-c/--config`, `-r/--resume`, `-d/--dry-run`, `-i/--issue`, `-p/--parallel`, `--no-pr`, `--respond-to-reviews`, `--skip-agent-validation`, `--skip-validation`, `--no-autoscaffold`, `--refresh-agents`, `--dag`)
+- `cadre status`: show fleet and issue progress (`-c/--config`, `-i/--issue`)
+- `cadre reset`: reset fleet or issue state (`-c/--config`, `-i/--issue`, `-p/--phase`)
+- `cadre report`: show a summary report of pipeline runs (`-c/--config`, `-f/--format`, `--history`)
+- `cadre worktrees`: list or prune CADRE-managed worktrees (`-c/--config`, `--prune`)
+- `cadre init`: initialize CADRE in the current repository (`-y/--yes`, `--repo-path`)
+- `cadre agents list | scaffold | validate`: inspect, scaffold (`-f/--force`), or validate agent instruction files (`-c/--config`)
+- `cadre validate`: run pre-flight validation checks against the configuration (`-c/--config`)
 
 ## Design Principles
 
@@ -450,7 +466,7 @@ For the full DSL reference, see `docs/flow-dsl.md`.
 3. Worktree isolation. Each issue gets its own git worktree.
 4. Idempotent resume. Re-running with `--resume` is safe.
 5. Git operations belong to the runtime. Agents write files, while CADRE handles the git lifecycle.
-6. MCP-native GitHub access. GitHub interactions go through the GitHub MCP server.
+6. Flow-first pipeline execution. Per-issue phases, gates, retries, and commits are declared in `buildIssueFlow()` and executed by `FlowRunner`.
 
 ## Docs
 
