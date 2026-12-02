@@ -19,6 +19,8 @@ vi.mock('../../../src/runtime/commands/exec.js', () => ({
 
 vi.mock('node:fs/promises', () => ({
   writeFile: vi.fn(),
+  readFile: vi.fn().mockRejectedValue(new Error('ENOENT')),
+  unlink: vi.fn().mockResolvedValue(undefined),
   mkdir: vi.fn(),
   access: vi.fn(),
 }));

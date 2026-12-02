@@ -33,6 +33,7 @@ interface RunnerState<TContext> {
   nextOutputOrder: number;
   completedExecutionIds: Set<string>;
   failedExecutionIds: Set<string>;
+  checkpointMetadata?: Record<string, unknown>;
   hadError: boolean;
   lastError?: FlowExecutionError;
   startedAt: string;
@@ -236,6 +237,10 @@ export class FlowRunner<TContext = Record<string, unknown>> {
         state.outputOwners.set(nodeId, executionId);
       }
     }
+    // Restore consumer-owned metadata from checkpoint if present
+    if (snapshot.metadata !== undefined) {
+      state.checkpointMetadata = { ...snapshot.metadata };
+    }
     // Restore context from checkpoint if available
     if (snapshot.context !== undefined) {
       state.context = snapshot.context;
@@ -256,6 +261,7 @@ export class FlowRunner<TContext = Record<string, unknown>> {
       completedExecutionIds: [...state.completedExecutionIds],
       outputs: { ...state.outputs },
       executionOutputs: { ...state.executionOutputs },
+      ...(state.checkpointMetadata !== undefined ? { metadata: { ...state.checkpointMetadata } } : {}),
       context: state.context,
       error,
     };

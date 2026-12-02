@@ -29,11 +29,19 @@ export interface AgentInvocation {
 
 /** Detailed token usage split by input/output tokens and model. */
 export interface TokenUsageDetail {
+  /** Total input tokens (fresh + cached read + cached write). */
   input: number;
+  /** Output / completion tokens. */
   output: number;
   model: string;
-  /** Cached input tokens (prompt cache hits). Reported by Claude and GPT-4o. */
+  /** Cached input tokens read from prompt cache (subset of `input`). */
   cachedInput?: number;
+  /** Input tokens written to prompt cache (subset of `input`). */
+  cacheWriteInput?: number;
+  /** Reasoning / thinking tokens when reported separately. */
+  reasoning?: number;
+  /** Accuracy status of the reported token usage. */
+  status?: 'complete' | 'partial' | 'estimated';
 }
 
 /** Result of an agent invocation. */

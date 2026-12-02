@@ -12,6 +12,8 @@ vi.mock('../../../src/runtime/commands/exec.js', () => ({
 
 vi.mock('node:fs/promises', () => ({
   writeFile: vi.fn(),
+  readFile: vi.fn().mockRejectedValue(new Error('ENOENT')),
+  unlink: vi.fn().mockResolvedValue(undefined),
   mkdir: vi.fn(),
   access: vi.fn().mockRejectedValue(new Error('not found')),
 }));
@@ -24,8 +26,11 @@ import {
 import type { BackendRuntimeConfig, BackendLoggerLike, AgentBackend } from '../../../src/runtime/backend/contract.js';
 import type { AgentInvocation } from '../../../src/runtime/context/types.js';
 import { spawnProcess } from '../../../src/runtime/commands/exec.js';
+import { readFile, unlink } from 'node:fs/promises';
 
 const mockSpawnProcess = vi.mocked(spawnProcess);
+const mockReadFile = vi.mocked(readFile);
+const mockUnlink = vi.mocked(unlink);
 
 function makeConfig(overrides: Partial<BackendRuntimeConfig> = {}): BackendRuntimeConfig {
   return {
@@ -221,6 +226,7 @@ describe('CopilotBackend', () => {
       input: 0,
       output: 500,
       model: 'claude-sonnet-5.5',
+      status: 'partial',
     });
   });
 
@@ -238,11 +244,87 @@ describe('CopilotBackend', () => {
       output: 250,
       cachedInput: 400,
       model: 'gpt-6.2-sol',
+      status: 'complete',
     });
     expect(result.premiumRequests).toBe(1);
     const args = mockSpawnProcess.mock.calls[0][1] as string[];
     expect(args).toContain('--model');
     expect(args).toContain('gpt-6.2-sol');
+  });
+
+  it('should pass --usage-output-file, parse full Copilot CLI usage JSON, and clean up the temp file', async () => {
+    const usageJson = JSON.stringify({
+      totalPremiumRequestCost: 1,
+      currentModel: 'gpt-6.1-sol',
+      modelMetrics: {
+        'gpt-6.1-sol': {
+          usage: {
+            inputTokens: 20398,
+            outputTokens: 44,
+            cacheReadTokens: 17336,
+            cacheWriteTokens: 3056,
+            reasoningTokens: 0,
+          },
+        },
+      },
+    });
+    mockReadFile.mockResolvedValueOnce(usageJson as never);
+    mockProcessResult({
+      stdout: [
+        JSON.stringify({ type: 'assistant.message_delta', data: { messageId: 'm1', deltaContent: 'OK' } }),
+        JSON.stringify({ type: 'assistant.message', data: { messageId: 'm1', content: 'OK', outputTokens: 5 } }),
+        JSON.stringify({ type: 'result', exitCode: 0, usage: { premiumRequests: 1 } }),
+      ].join('\n'),
+      exitCode: 0,
+    });
+
+    const result = await backend.invoke(makeInvocation(), '/tmp/worktree');
+
+    const args = mockSpawnProcess.mock.calls[0][1] as string[];
+    const usageIdx = args.indexOf('--usage-output-file');
+    expect(usageIdx).toBeGreaterThanOrEqual(0);
+    const usageFilePath = args[usageIdx + 1];
+    expect(mockReadFile).toHaveBeenCalledWith(usageFilePath, 'utf-8');
+    expect(mockUnlink).toHaveBeenCalledWith(usageFilePath);
+    expect(result.stdout).toBe('OK');
+    expect(result.premiumRequests).toBe(1);
+    expect(result.tokenUsage).toEqual({
+      input: 20398,
+      output: 44,
+      cachedInput: 17336,
+      cacheWriteInput: 3056,
+      model: 'gpt-6.1-sol',
+      status: 'complete',
+    });
+  });
+
+  it('should retry without --usage-output-file when an older Copilot CLI rejects the option', async () => {
+    mockSpawnProcess
+      .mockReturnValueOnce({
+        promise: Promise.resolve({
+          stdout: '',
+          stderr: "error: unknown option '--usage-output-file'",
+          exitCode: 1,
+          timedOut: false,
+        }),
+        process: { pid: 1 },
+      } as never)
+      .mockReturnValueOnce({
+        promise: Promise.resolve({
+          stdout: JSON.stringify({ type: 'assistant.message', data: { messageId: 'm1', content: 'ok', outputTokens: 12 } }),
+          stderr: '',
+          exitCode: 0,
+          timedOut: false,
+        }),
+        process: { pid: 2 },
+      } as never);
+
+    const result = await backend.invoke(makeInvocation(), '/tmp/worktree');
+
+    expect(result.success).toBe(true);
+    expect(mockSpawnProcess).toHaveBeenCalledTimes(2);
+    expect(mockSpawnProcess.mock.calls[0][1]).toContain('--usage-output-file');
+    expect(mockSpawnProcess.mock.calls[1][1]).not.toContain('--usage-output-file');
   });
 
   it('should forward modelOverride and streaming/abort options to spawnProcess', async () => {

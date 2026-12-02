@@ -151,6 +151,24 @@ describe('CostEstimator', () => {
       expect(result.cachedInputCost).toBeGreaterThan(0);
       expect(result.inputCost).toBeGreaterThan(0);
     });
+
+    it('should bill cacheWriteTokens at cacheWriteMultiplier without double-charging fresh input', () => {
+      const est = new CostEstimator({
+        pricingUnit: 'per-1m',
+        cacheDiscount: 0.9,
+        cacheWriteMultiplier: 1.25,
+        models: { 'claude-sonnet-5': { input: 2.0, output: 10.0 } },
+      });
+      // Total input 1,000,000 = 500k cache read (0.1x = $0.10) + 300k cache write (1.25x = $0.75) + 200k fresh (1x = $0.40)
+      const result = est.estimateWithCache(1_000_000, 100_000, 500_000, 'claude-sonnet-5', 300_000);
+      expect(result.freshInputCost).toBeCloseTo(0.40, 6);
+      expect(result.cachedInputCost).toBeCloseTo(0.10, 6);
+      expect(result.cacheWriteInputTokens).toBe(300_000);
+      expect(result.cacheWriteCost).toBeCloseTo(0.75, 6);
+      expect(result.inputCost).toBeCloseTo(1.25, 6);
+      expect(result.outputCost).toBeCloseTo(1.00, 6);
+      expect(result.totalCost).toBeCloseTo(2.25, 6);
+    });
   });
 
   describe('pricingUnit, fallback safety, and helpers', () => {
