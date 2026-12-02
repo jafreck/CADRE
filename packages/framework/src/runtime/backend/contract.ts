@@ -1,12 +1,41 @@
 import type { AgentInvocation, AgentResult } from '../context/types.js';
-import type { LoggerLike } from '../retry/retry.js';
+import type { LoggerLike } from '../../core/logger.js';
+
+export type { LoggerLike };
 
 export type BackendOptions = Record<string, unknown>;
 
 export type CopilotEffortLevel = 'low' | 'medium' | 'high' | 'xhigh';
 
-export interface BackendLoggerLike extends LoggerLike {
-  debug(message: string, context?: Record<string, unknown>): void;
+export type CopilotContextTier = 'default' | 'long_context';
+
+export type BackendLoggerLike = LoggerLike;
+
+export interface CopilotBackendOptions extends BackendOptions {
+  cliCommand?: string;
+  agentDir?: string;
+  costOverrides?: Record<string, unknown>;
+  /** Pass --effort to the Copilot CLI. When omitted, the CLI default is used. */
+  effort?: CopilotEffortLevel;
+  /** Pass --allow-all-tools to the Copilot CLI. Must be explicitly enabled. */
+  allowAllTools?: boolean;
+  /** Pass --allow-all-paths to the Copilot CLI. Must be explicitly enabled. */
+  allowAllPaths?: boolean;
+  /** Pass --no-custom-instructions to the Copilot CLI. */
+  noCustomInstructions?: boolean;
+  /** Pass --disable-builtin-mcps to the Copilot CLI. */
+  disableBuiltinMcps?: boolean;
+  /** Pass --context <tier> to the Copilot CLI. */
+  context?: CopilotContextTier;
+}
+
+export interface ClaudeBackendOptions extends BackendOptions {
+  cliCommand?: string;
+  agentDir?: string;
+  /** Comma-separated tool names for --allowedTools. When omitted, --allowedTools is not passed. */
+  allowedTools?: string;
+  /** Pass --strict-mcp-config to the Claude CLI. */
+  strictMcpConfig?: boolean;
 }
 
 export interface BackendAgentConfig {
@@ -14,23 +43,8 @@ export interface BackendAgentConfig {
   model?: string;
   timeout?: number;
   backends?: Record<string, BackendOptions | undefined>;
-  copilot?: BackendOptions & {
-    cliCommand?: string;
-    agentDir?: string;
-    costOverrides?: Record<string, unknown>;
-    /** Pass --effort to the Copilot CLI. When omitted, the CLI default is used. */
-    effort?: CopilotEffortLevel;
-    /** Pass --allow-all-tools to the Copilot CLI. Must be explicitly enabled. */
-    allowAllTools?: boolean;
-    /** Pass --allow-all-paths to the Copilot CLI. Must be explicitly enabled. */
-    allowAllPaths?: boolean;
-  };
-  claude?: BackendOptions & {
-    cliCommand?: string;
-    agentDir?: string;
-    /** Comma-separated tool names for --allowedTools. When omitted, --allowedTools is not passed. */
-    allowedTools?: string;
-  };
+  copilot?: CopilotBackendOptions;
+  claude?: ClaudeBackendOptions;
 }
 
 export interface BackendRuntimeConfig {
@@ -57,7 +71,7 @@ export interface AgentBackend {
   invoke(invocation: AgentInvocation, worktreePath: string, options?: AgentInvocationOptions): Promise<AgentResult>;
 }
 
-export type BackendFactory = (config: BackendRuntimeConfig, logger: BackendLoggerLike) => AgentBackend;
+export type BackendFactory = (config: BackendRuntimeConfig, logger: LoggerLike) => AgentBackend;
 
 export function normalizeAgentBackendName(name: string): string {
   return name.trim().toLowerCase();

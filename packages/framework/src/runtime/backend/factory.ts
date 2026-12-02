@@ -3,11 +3,12 @@ import {
   type BackendFactory,
   type BackendRuntimeConfig,
   type BackendLoggerLike,
+  type LoggerLike,
   type AgentBackend,
 } from './contract.js';
 import { CopilotBackend, ClaudeBackend } from './backend.js';
 
-export type { BackendFactory, BackendRuntimeConfig, BackendLoggerLike, AgentBackend } from './contract.js';
+export type { BackendFactory, BackendRuntimeConfig, BackendLoggerLike, LoggerLike, AgentBackend } from './contract.js';
 
 export interface AgentBackendRegistration {
   name: string;
@@ -61,7 +62,7 @@ export function resetAgentBackendFactories(): void {
 /**
  * Creates and returns the appropriate agent backend based on `config.agent.backend`.
  */
-export function createAgentBackend(config: BackendRuntimeConfig, logger: BackendLoggerLike): AgentBackend {
+export function createAgentBackend(config: BackendRuntimeConfig, logger: LoggerLike): AgentBackend {
   ensureBuiltInBackendsRegistered();
 
   const backend = ensureValidAgentBackendName(config.agent.backend, 'selection');

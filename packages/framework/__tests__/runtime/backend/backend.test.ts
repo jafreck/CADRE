@@ -22,6 +22,7 @@ import {
   CopilotBackend,
   ClaudeBackend,
   isCopilotCliInvocationError,
+  parseClaudeJsonEnvelope,
 } from '../../../src/runtime/backend/backend.js';
 import type { BackendRuntimeConfig, BackendLoggerLike, AgentBackend } from '../../../src/runtime/backend/contract.js';
 import type { AgentInvocation } from '../../../src/runtime/context/types.js';
@@ -345,6 +346,58 @@ describe('CopilotBackend', () => {
     expect(args[args.indexOf('--model') + 1]).toBe('override-model');
     expect(spawnOpts).toMatchObject({ onData, signal: controller.signal });
   });
+
+  it('should support inline prompt, systemPrompt, tool restrictions, and Copilot CLI options', async () => {
+    mockProcessResult({ stdout: 'ok', exitCode: 0 });
+    const config = makeConfig();
+    config.agent.copilot = {
+      ...config.agent.copilot,
+      noCustomInstructions: true,
+      disableBuiltinMcps: true,
+      context: 'long_context',
+    };
+    backend = new CopilotBackend(config, logger);
+
+    await backend.invoke(
+      makeInvocation({
+        prompt: 'Analyze the diff',
+        systemPrompt: 'You are concise.',
+        excludedTools: ['web_search', 'fetch'],
+        denyTools: ['shell(git push)'],
+      }),
+      '/tmp/worktree',
+    );
+
+    const args = mockSpawnProcess.mock.calls[0][1] as string[];
+    expect(args).not.toContain('--agent');
+    expect(args[args.indexOf('-p') + 1]).toBe('You are concise.\n\nAnalyze the diff');
+    expect(args).toContain('--no-custom-instructions');
+    expect(args).toContain('--disable-builtin-mcps');
+    expect(args[args.indexOf('--context') + 1]).toBe('long_context');
+    expect(args).toContain('--excluded-tools=web_search');
+    expect(args).toContain('--excluded-tools=fetch');
+    expect(args).toContain('--deny-tool=shell(git push)');
+  });
+
+  it('should classify rate-limit and transport failures with retryAfterMs from JSONL sessionErrors and stderr', async () => {
+    const rateLimitJsonl = [
+      JSON.stringify({
+        type: 'session.error',
+        data: { errorType: 'rate_limit', statusCode: 429, message: 'Too many requests, retry after 12s' },
+      }),
+    ].join('\n');
+    mockProcessResult({ stdout: rateLimitJsonl, stderr: '', exitCode: 1 });
+
+    const rateResult = await backend.invoke(makeInvocation(), '/tmp/worktree');
+    expect(rateResult.success).toBe(false);
+    expect(rateResult.failureKind).toBe('rate-limit');
+    expect(rateResult.retryAfterMs).toBe(12_000);
+
+    mockProcessResult({ stdout: '', stderr: 'Error: fetch failed ECONNRESET', exitCode: 1 });
+    const transportResult = await backend.invoke(makeInvocation(), '/tmp/worktree');
+    expect(transportResult.success).toBe(false);
+    expect(transportResult.failureKind).toBe('transport');
+  });
 });
 
 describe('ClaudeBackend', () => {
@@ -384,17 +437,31 @@ describe('ClaudeBackend', () => {
     expect(result.error).toContain('claude error');
   });
 
-  it('should parse JSON token usage from stdout', async () => {
+  it('should parse structured JSON token usage and result text from stdout', async () => {
     const jsonOutput = JSON.stringify({
       result: 'ok',
-      usage: { input_tokens: 100, output_tokens: 50 },
+      usage: {
+        input_tokens: 100,
+        output_tokens: 50,
+        cache_read_input_tokens: 40,
+        cache_creation_input_tokens: 10,
+      },
     });
     mockProcessResult({ stdout: jsonOutput, exitCode: 0 });
 
     const result = await backend.invoke(makeInvocation(), '/tmp/worktree');
 
     expect(result.success).toBe(true);
-    expect(result.tokenUsage).toBe(150);
+    expect(result.stdout).toBe('ok');
+    expect(result.rawStdout).toBe(jsonOutput);
+    expect(result.tokenUsage).toEqual({
+      input: 150,
+      output: 50,
+      cachedInput: 40,
+      cacheWriteInput: 10,
+      model: 'unknown',
+      status: 'complete',
+    });
   });
 
   it('should include model flag when configured', async () => {
@@ -436,5 +503,87 @@ describe('ClaudeBackend', () => {
     const [, args, spawnOpts] = mockSpawnProcess.mock.calls[0];
     expect(args[args.indexOf('--model') + 1]).toBe('claude-opus-5.5');
     expect(spawnOpts).toMatchObject({ onData });
+  });
+
+  it('should forward inline prompt, systemPrompt, allowedTools, disallowedTools, and strictMcpConfig', async () => {
+    mockProcessResult({ stdout: JSON.stringify({ result: 'done' }), exitCode: 0 });
+    const config = makeConfig();
+    config.agent.claude = { cliCommand: 'claude', strictMcpConfig: true };
+    backend = new ClaudeBackend(config, logger);
+
+    await backend.invoke(
+      makeInvocation({
+        prompt: 'Summarize changes',
+        systemPrompt: 'Be terse.',
+        allowedTools: ['Read', 'Grep'],
+        disallowedTools: ['Bash'],
+      }),
+      '/tmp/worktree',
+    );
+
+    const args = mockSpawnProcess.mock.calls[0][1] as string[];
+    expect(args[args.indexOf('-p') + 1]).toBe('Summarize changes');
+    expect(args[args.indexOf('--append-system-prompt') + 1]).toBe('Be terse.');
+    expect(args[args.indexOf('--allowedTools') + 1]).toBe('Read,Grep');
+    expect(args[args.indexOf('--disallowedTools') + 1]).toBe('Bash');
+    expect(args).toContain('--strict-mcp-config');
+  });
+
+  it('should treat Claude JSON envelope is_error or subtype=error as failure even with exitCode 0', async () => {
+    const errEnvelope = JSON.stringify({
+      type: 'result',
+      subtype: 'error',
+      is_error: true,
+      result: 'Rate limit exceeded; retry after 5s',
+      usage: { input_tokens: 10, output_tokens: 0 },
+    });
+    mockProcessResult({ stdout: errEnvelope, exitCode: 0 });
+
+    const result = await backend.invoke(makeInvocation(), '/tmp/worktree');
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('Rate limit exceeded');
+    expect(result.failureKind).toBe('rate-limit');
+    expect(result.retryAfterMs).toBe(5_000);
+    expect(result.rawStdout).toBe(errEnvelope);
+  });
+});
+
+describe('parseClaudeJsonEnvelope', () => {
+  it('returns null for non-JSON or unrelated JSON objects', () => {
+    expect(parseClaudeJsonEnvelope('')).toBeNull();
+    expect(parseClaudeJsonEnvelope('plain text')).toBeNull();
+    expect(parseClaudeJsonEnvelope('{"foo": 1}')).toBeNull();
+  });
+
+  it('parses result, model, error flags, and structured TokenUsageDetail', () => {
+    const parsed = parseClaudeJsonEnvelope(
+      JSON.stringify({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        result: 'hello',
+        model: 'claude-sonnet-4.6',
+        usage: {
+          input_tokens: 200,
+          output_tokens: 80,
+          cache_read_input_tokens: 500,
+          cache_creation_input_tokens: 100,
+        },
+      }),
+    );
+
+    expect(parsed).toEqual({
+      result: 'hello',
+      isError: false,
+      model: 'claude-sonnet-4.6',
+      tokenUsage: {
+        input: 800,
+        output: 80,
+        cachedInput: 500,
+        cacheWriteInput: 100,
+        model: 'claude-sonnet-4.6',
+        status: 'complete',
+      },
+    });
   });
 });

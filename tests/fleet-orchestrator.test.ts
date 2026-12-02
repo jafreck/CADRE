@@ -103,11 +103,6 @@ vi.mock('@cadre-dev/framework/engine', () => ({
     };
   }),
   IssueProgressWriter: vi.fn(),
-  RetryExecutor: vi.fn().mockImplementation(function () {
-    return {
-      execute: vi.fn(),
-    };
-  }),
 }));
 vi.mock('../src/core/pipeline/issue-orchestrator.js', () => ({
   IssueOrchestrator: vi.fn().mockImplementation(function () {

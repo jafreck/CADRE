@@ -4,8 +4,9 @@ import { join } from 'node:path';
 
 import { Logger, CostEstimator, FleetEventBus } from '@cadre-dev/framework/core';
 import { NotificationManager } from '@cadre-dev/framework/notifications';
-import { SessionQueue, RetryExecutor } from '@cadre-dev/framework/engine';
+import { SessionQueue } from '@cadre-dev/framework/engine';
 import {
+  RetryExecutor,
   createAgentBackend,
   registerAgentBackendFactory,
   registerAgentBackends,
@@ -13,7 +14,7 @@ import {
   normalizeAgentBackendName,
 } from '@cadre-dev/framework/runtime';
 import { PreRunValidationSuite, diskValidator } from '@cadre-dev/framework/core';
-import { defineFlow, step, loop, parallel, conditional, gate, FlowRunner, fromStep, fromContext, fromSteps } from '@cadre-dev/framework/flow';
+import { defineFlow, step, loop, parallel, conditional, gate, FlowRunner } from '@cadre-dev/framework/flow';
 
 function walkTsFiles(dir: string): string[] {
   const out: string[] = [];
@@ -48,9 +49,6 @@ describe('package boundary usage', () => {
     expect(parallel).toBeTypeOf('function');
     expect(conditional).toBeTypeOf('function');
     expect(gate).toBeTypeOf('function');
-    expect(fromStep).toBeTypeOf('function');
-    expect(fromContext).toBeTypeOf('function');
-    expect(fromSteps).toBeTypeOf('function');
     expect(FlowRunner).toBeTypeOf('function');
 
     expect(createAgentBackend).toBeTypeOf('function');

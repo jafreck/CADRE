@@ -41,8 +41,8 @@
       "default": "./dist/notifications/index.js"
     },
     "./util/fs": {
-      "types": "./dist/engine/util/fs.d.ts",
-      "default": "./dist/engine/util/fs.js"
+      "types": "./dist/util/fs.d.ts",
+      "default": "./dist/util/fs.js"
     }
   },
   "typesVersions": {
@@ -63,7 +63,7 @@
         "dist/notifications/index.d.ts"
       ],
       "util/fs": [
-        "dist/engine/util/fs.d.ts"
+        "dist/util/fs.d.ts"
       ]
     }
   },

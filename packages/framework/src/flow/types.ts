@@ -1,50 +1,4 @@
-import type { ZodType } from 'zod';
-
 export type MaybePromise<T> = T | Promise<T>;
-
-export type DataRef<TValue = unknown> =
-  | ({ kind: 'fromStep'; stepId: string; path?: string } & { readonly __valueType?: TValue })
-  | ({ kind: 'fromSteps'; stepIds: readonly string[]; path?: string } & { readonly __valueType?: TValue })
-  | ({ kind: 'fromContext'; path?: string } & { readonly __valueType?: TValue });
-
-export type InputValue =
-  | string
-  | number
-  | boolean
-  | null
-  | undefined
-  | DataRef
-  | InputValue[]
-  | { [key: string]: InputValue };
-
-export type RoutedInput<T> = unknown extends T
-  ? InputValue
-  : T extends string | number | boolean | null | undefined
-    ? T | DataRef<T>
-    : T extends Array<infer TEntry>
-      ? Array<RoutedInput<TEntry>> | DataRef<T>
-      : T extends object
-        ? { [K in keyof T]: RoutedInput<T[K]> } | DataRef<T>
-        : T | DataRef<T>;
-
-export interface StepContract<TInput = unknown, TOutput = unknown> {
-  inputSchema?: ZodType<TInput>;
-  outputSchema?: ZodType<TOutput>;
-}
-
-export type FlowContracts = Record<string, StepContract<unknown, unknown>>;
-
-export interface FlowContractIssue {
-  fromStep: string;
-  toStep: string;
-  fieldPath: string;
-  reason: string;
-}
-
-export interface FlowContractValidationResult {
-  valid: boolean;
-  issues: FlowContractIssue[];
-}
 
 export interface FlowExecutionContext<TContext = Record<string, unknown>> {
   readonly flowId: string;
@@ -58,6 +12,8 @@ export interface FlowExecutionContext<TContext = Record<string, unknown>> {
   readonly executionOutputs: Readonly<Record<string, unknown>>;
   getStepOutput<T = unknown>(stepId: string): T | undefined;
   getExecutionOutput<T = unknown>(executionId: string): T | undefined;
+  getCheckpointMetadata<T = unknown>(key: string): T | undefined;
+  setCheckpointMetadata(key: string, value: unknown): void;
 }
 
 export interface FlowNodeBase<TContext = Record<string, unknown>> {
@@ -67,7 +23,6 @@ export interface FlowNodeBase<TContext = Record<string, unknown>> {
   /** Longer description of what this node does. */
   description?: string;
   dependsOn?: string[];
-  input?: unknown;
   checkpoint?: boolean;
   metadata?: Record<string, unknown>;
   /** Per-node timeout in milliseconds. When exceeded, the node is aborted and treated as failed. */
@@ -83,27 +38,20 @@ export interface FlowNodeBase<TContext = Record<string, unknown>> {
   };
 }
 
-export interface FlowStepNode<TContext = Record<string, unknown>, TInput = unknown, TOutput = unknown>
+export interface FlowStepNode<TContext = Record<string, unknown>, TOutput = unknown>
   extends FlowNodeBase<TContext> {
   kind: 'step';
-  input?: RoutedInput<TInput>;
-  inputSchema?: ZodType<TInput>;
-  outputSchema?: ZodType<TOutput>;
-  run: (ctx: FlowExecutionContext<TContext>, input: TInput) => MaybePromise<TOutput>;
+  run: (ctx: FlowExecutionContext<TContext>) => MaybePromise<TOutput>;
 }
 
-export interface FlowGateNode<TContext = Record<string, unknown>, TInput = unknown> extends FlowNodeBase<TContext> {
+export interface FlowGateNode<TContext = Record<string, unknown>> extends FlowNodeBase<TContext> {
   kind: 'gate';
-  input?: RoutedInput<TInput>;
-  inputSchema?: ZodType<TInput>;
-  evaluate: (ctx: FlowExecutionContext<TContext>, input: TInput) => MaybePromise<boolean>;
+  evaluate: (ctx: FlowExecutionContext<TContext>) => MaybePromise<boolean>;
 }
 
-export interface FlowConditionalNode<TContext = Record<string, unknown>, TInput = unknown> extends FlowNodeBase<TContext> {
+export interface FlowConditionalNode<TContext = Record<string, unknown>> extends FlowNodeBase<TContext> {
   kind: 'conditional';
-  input?: RoutedInput<TInput>;
-  inputSchema?: ZodType<TInput>;
-  when: (ctx: FlowExecutionContext<TContext>, input: TInput) => MaybePromise<boolean>;
+  when: (ctx: FlowExecutionContext<TContext>) => MaybePromise<boolean>;
   then: FlowNode<TContext>[];
   else?: FlowNode<TContext>[];
 }
@@ -143,17 +91,15 @@ export interface FlowSequenceNode<TContext = Record<string, unknown>> extends Fl
   nodes: FlowNode<TContext>[];
 }
 
-export interface FlowMapNode<TContext = Record<string, unknown>, TInput = unknown, TItemOutput = unknown>
+export interface FlowMapNode<TContext = Record<string, unknown>, TItem = unknown, TItemOutput = unknown>
   extends FlowNodeBase<TContext> {
   kind: 'map';
-  /** Input that resolves to an iterable collection. */
-  input?: RoutedInput<TInput[]>;
-  inputSchema?: ZodType<TInput[]>;
-  outputSchema?: ZodType<TItemOutput[]>;
+  /** Static array or resolver function that returns the collection to iterate over. */
+  items: TItem[] | ((ctx: FlowExecutionContext<TContext>) => MaybePromise<TItem[]>);
   /** Maximum concurrent items. Defaults to unbounded. */
   concurrency?: number;
-  /** Execute this step for each item in the input collection. */
-  do: (ctx: FlowExecutionContext<TContext>, item: TInput, index: number) => MaybePromise<TItemOutput>;
+  /** Execute this step for each item in the collection. */
+  do: (ctx: FlowExecutionContext<TContext>, item: TItem, index: number) => MaybePromise<TItemOutput>;
 }
 
 export interface FlowCatchNode<TContext = Record<string, unknown>> extends FlowNodeBase<TContext> {
@@ -166,17 +112,16 @@ export interface FlowCatchNode<TContext = Record<string, unknown>> extends FlowN
   finally?: FlowNode<TContext>[];
 }
 
-export interface FlowSubflowNode<TContext = Record<string, unknown>, TChildContext = Record<string, unknown>, TInput = unknown>
+export interface FlowSubflowNode<TContext = Record<string, unknown>, TChildContext = Record<string, unknown>>
   extends FlowNodeBase<TContext> {
   kind: 'subflow';
-  input?: RoutedInput<TInput>;
   /** The child flow definition, or a thunk that produces one. */
   flow: FlowDefinition<TChildContext> | ((ctx: FlowExecutionContext<TContext>) => MaybePromise<FlowDefinition<TChildContext>>);
-  /** Map parent context/inputs to the child flow's context. */
-  contextMap: (ctx: FlowExecutionContext<TContext>, input: TInput) => MaybePromise<TChildContext>;
+  /** Map parent context to the child flow's context. */
+  contextMap: (ctx: FlowExecutionContext<TContext>) => MaybePromise<TChildContext>;
   /** Optional runner options for the child flow. */
   runnerOptions?: FlowRunnerOptions<TChildContext>
-    | ((ctx: FlowExecutionContext<TContext>, input: TInput) => MaybePromise<FlowRunnerOptions<TChildContext>>);
+    | ((ctx: FlowExecutionContext<TContext>) => MaybePromise<FlowRunnerOptions<TChildContext>>);
 }
 
 export type FlowNode<TContext = Record<string, unknown>, TChildContext = any> =
@@ -194,7 +139,6 @@ export interface FlowDefinition<TContext = Record<string, unknown>> {
   id: string;
   description?: string;
   nodes: FlowNode<TContext>[];
-  contracts?: FlowContracts;
 }
 
 export type FlowRunStatus = 'completed' | 'failed' | 'running' | 'cancelled' | 'timed-out';
@@ -276,7 +220,12 @@ export interface FlowRunnerOptions<TContext = Record<string, unknown>> {
    */
   concurrentNodes?: boolean;
   checkpoint?: FlowCheckpointAdapter<TContext>;
-  contracts?: FlowContracts;
+  /**
+   * Whether to persist `context` into checkpoint snapshots and restore it on resume.
+   * Defaults to `false` so non-serializable context objects (loggers, services, clients)
+   * are not serialized unless explicitly opted in.
+   */
+  serializeContext?: boolean;
   hooks?: FlowLifecycleHooks<TContext>;
   /** Flow-level timeout in milliseconds. When exceeded the run is aborted with status 'timed-out'. */
   timeoutMs?: number;
@@ -326,36 +275,6 @@ export class FlowTimeoutError extends FlowExecutionError {
   constructor(message: string, flowId: string, nodeId: string, executionId: string, cause?: unknown) {
     super(message, flowId, nodeId, executionId, cause);
     this.name = 'FlowTimeoutError';
-  }
-}
-
-export class FlowContractError extends FlowExecutionError {
-  readonly fromStep: string;
-  readonly toStep: string;
-  readonly fieldPath: string;
-  readonly reason: string;
-
-  constructor(
-    flowId: string,
-    toStep: string,
-    executionId: string,
-    fromStep: string,
-    fieldPath: string,
-    reason: string,
-    cause?: unknown,
-  ) {
-    super(
-      `Contract mismatch from '${fromStep}' to '${toStep}' at '${fieldPath}': ${reason}`,
-      flowId,
-      toStep,
-      executionId,
-      cause,
-    );
-    this.name = 'FlowContractError';
-    this.fromStep = fromStep;
-    this.toStep = toStep;
-    this.fieldPath = fieldPath;
-    this.reason = reason;
   }
 }
 

@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'vitest';
-import { z } from 'zod';
 import {
   defineFlow,
   step,
@@ -39,17 +38,6 @@ describe('flow DSL builders', () => {
       expect(node.kind).toBe('step');
       expect(node.id).toBe('s1');
       expect(node.name).toBe('Step One');
-    });
-
-    it('supports input/output schemas', () => {
-      const node = step({
-        id: 's2',
-        inputSchema: z.object({ x: z.number() }),
-        outputSchema: z.string(),
-        run: (_ctx, input) => `got ${input.x}`,
-      });
-      expect(node.inputSchema).toBeDefined();
-      expect(node.outputSchema).toBeDefined();
     });
 
     it('supports retry and timeout options', () => {
@@ -143,9 +131,10 @@ describe('flow DSL builders', () => {
   });
 
   describe('map', () => {
-    it('creates a map node with do function', () => {
+    it('creates a map node with items and do function', () => {
       const node = map({
         id: 'm1',
+        items: ['a', 'b'],
         concurrency: 3,
         do: (_ctx, item: string, _idx) => item.toUpperCase(),
       });

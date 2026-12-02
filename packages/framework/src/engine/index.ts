@@ -4,7 +4,7 @@
 
 // Shared types
 export type {
-  Logger,
+  LoggerLike,
   GateResult,
   TokenRecord,
   PhaseResult,
@@ -70,4 +70,3 @@ export {
 
 // === From execution ===
 export { SessionQueue, TaskQueue, type TaskLike } from './executors/task-queue.js';
-export { RetryExecutor, RETRY_ORIGINAL, type RetryOriginal, type RetryOptions, type RetryResult, type LoggerLike } from './executors/retry.js';

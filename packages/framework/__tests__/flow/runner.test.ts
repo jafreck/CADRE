@@ -1,18 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
-import { z } from 'zod';
 import {
-  FlowContractError,
   FlowRunner,
   conditional,
   defineFlow,
-  fromContext,
-  fromStep,
-  fromSteps,
   gate,
   loop,
   parallel,
   step,
-  validateFlowContracts,
   type FlowCheckpointAdapter,
   type FlowCheckpointSnapshot,
 } from '@cadre-dev/framework/flow';
@@ -180,7 +174,7 @@ describe('@cadre/flow FlowRunner', () => {
     let started = 0;
     const flow = defineFlow('map-quiescence', [
       {
-        kind: 'map', id: 'items', input: [0, 1, 2, 3], concurrency: 2,
+        kind: 'map', id: 'items', items: [0, 1, 2, 3], concurrency: 2,
         do: async (ctx, item) => {
           started++;
           if (item === 0) {
@@ -452,7 +446,7 @@ describe('@cadre/flow FlowRunner', () => {
   it('treats an undefined map rejection as a fatal error', async () => {
     const flow = defineFlow('undefined-map-rejection', [
       {
-        kind: 'map', id: 'items', input: [1],
+        kind: 'map', id: 'items', items: [1],
         do: () => Promise.reject(undefined),
       },
     ]);
@@ -718,7 +712,7 @@ describe('@cadre/flow FlowRunner', () => {
         })
       : ({
           kind: 'map' as const, id: 'retrying', retry: { maxAttempts: 1, delayMs: 0 },
-          input: [1],
+          items: [1],
           do: () => { attempts++; if (attempts === 1) throw new Error('first attempt'); return 'ok'; },
         });
 
@@ -929,26 +923,23 @@ describe('@cadre/flow FlowRunner', () => {
     expect(observedDuringBackoff).toBe('fallback-output');
   });
 
-  it('runs a linear flow with data routing from context and prior steps', async () => {
+  it('runs a linear flow reading context and prior step outputs', async () => {
     const runner = new FlowRunner<{ numbers: number[] }>({});
 
-    const flow = defineFlow(
+    const flow = defineFlow<{ numbers: number[] }>(
       'linear',
       [
         step({
           id: 'sum',
-          input: fromContext('numbers'),
-          run: (_ctx, input) => (input as number[]).reduce((total, n) => total + n, 0),
+          run: (ctx) => ctx.context.numbers.reduce((total, n) => total + n, 0),
         }),
         gate({
           id: 'positive-check',
-          input: fromStep('sum'),
-          evaluate: (_ctx, input) => Number(input) > 0,
+          evaluate: (ctx) => Number(ctx.getStepOutput('sum')) > 0,
         }),
         step({
           id: 'double',
-          input: { value: fromStep('sum') },
-          run: (_ctx, input) => Number((input as { value: number }).value) * 2,
+          run: (ctx) => Number(ctx.getStepOutput('sum')) * 2,
         }),
       ],
     );
@@ -964,7 +955,7 @@ describe('@cadre/flow FlowRunner', () => {
   it('supports conditional branching from runtime state and step outputs', async () => {
     const runner = new FlowRunner<{ threshold: number }>({});
 
-    const flow = defineFlow(
+    const flow = defineFlow<{ threshold: number }>(
       'conditional-flow',
       [
         step({
@@ -973,14 +964,7 @@ describe('@cadre/flow FlowRunner', () => {
         }),
         conditional({
           id: 'branch',
-          input: {
-            seed: fromStep('seed'),
-            threshold: fromContext('threshold'),
-          },
-          when: (_ctx, input) => {
-            const payload = input as { seed: number; threshold: number };
-            return payload.seed > payload.threshold;
-          },
+          when: (ctx) => Number(ctx.getStepOutput('seed')) > ctx.context.threshold,
           then: [
             step({
               id: 'high',
@@ -1061,9 +1045,8 @@ describe('@cadre/flow FlowRunner', () => {
       }),
       step({
         id: 'fan-in',
-        input: fromStep('fan-out'),
-        run: (_ctx, input) => {
-          const branches = input as Record<string, Record<string, number>>;
+        run: (ctx) => {
+          const branches = ctx.getStepOutput<Record<string, Record<string, number>>>('fan-out')!;
           return branches.a.a1 + branches.b.b1 + branches.c.c1;
         },
       }),
@@ -1076,10 +1059,10 @@ describe('@cadre/flow FlowRunner', () => {
     expect(peak).toBe(2);
   });
 
-  it('supports nested constructs and fromSteps aggregation', async () => {
+  it('supports nested constructs and multi-step output aggregation', async () => {
     const runner = new FlowRunner<{ enabled: boolean }>({});
 
-    const flow = defineFlow('nested', [
+    const flow = defineFlow<{ enabled: boolean }>('nested', [
       parallel({
         id: 'prep',
         branches: {
@@ -1097,11 +1080,8 @@ describe('@cadre/flow FlowRunner', () => {
             then: [
               step({
                 id: 'merge',
-                input: fromSteps(['leftValue', 'rightValue']),
-                run: (_ctx, input) => {
-                  const values = input as Record<string, number>;
-                  return values.leftValue + values.rightValue;
-                },
+                run: (ctx) =>
+                  Number(ctx.getStepOutput('leftValue')) + Number(ctx.getStepOutput('rightValue')),
               }),
             ],
             else: [step({ id: 'merge', run: () => 0 })],
@@ -1186,7 +1166,7 @@ describe('@cadre/flow FlowRunner', () => {
     const runner = new FlowRunner({ checkpoint });
     const flow = defineFlow('resume-flow', [
       step({ id: 'already', run: runSpy }),
-      step({ id: 'next', input: fromStep('already'), run: (_ctx, input) => Number(input) + 1 }),
+      step({ id: 'next', run: (ctx) => Number(ctx.getStepOutput('already')) + 1 }),
     ]);
 
     const result = await runner.run(flow, {});
@@ -1194,124 +1174,6 @@ describe('@cadre/flow FlowRunner', () => {
     expect(result.status).toBe('completed');
     expect(runSpy).not.toHaveBeenCalled();
     expect(result.outputs.next).toBe(43);
-  });
-
-  it('validates compatible contracts across fromStep and fromSteps routing', async () => {
-    const flow = defineFlow('contracts-valid', [
-      step({
-        id: 'producerA',
-        outputSchema: z.object({ score: z.number() }),
-        run: () => ({ score: 5 }),
-      }),
-      step({
-        id: 'producerB',
-        outputSchema: z.object({ score: z.number() }),
-        run: () => ({ score: 7 }),
-      }),
-      step({
-        id: 'consumerOne',
-        inputSchema: z.object({ score: z.number() }),
-        input: fromStep('producerA'),
-        run: (_ctx, input) => (input as { score: number }).score,
-      }),
-      step({
-        id: 'consumerMany',
-        inputSchema: z.object({ producerA: z.object({ score: z.number() }), producerB: z.object({ score: z.number() }) }),
-        input: fromSteps(['producerA', 'producerB']),
-        run: (_ctx, input) => {
-          const payload = input as { producerA: { score: number }; producerB: { score: number } };
-          return payload.producerA.score + payload.producerB.score;
-        },
-      }),
-    ]);
-
-    const staticValidation = validateFlowContracts(flow);
-    expect(staticValidation.valid).toBe(true);
-
-    const result = await new FlowRunner().run(flow, {});
-    expect(result.status).toBe('completed');
-    expect(result.outputs.consumerOne).toBe(5);
-    expect(result.outputs.consumerMany).toBe(12);
-  });
-
-  it('reports type mismatch with from-step and to-step details', async () => {
-    const flow = defineFlow('contracts-type-mismatch', [
-      step({
-        id: 'producer',
-        outputSchema: z.object({ score: z.number() }),
-        run: () => ({ score: 5 }),
-      }),
-      step({
-        id: 'consumer',
-        inputSchema: z.object({ score: z.string() }),
-        input: fromStep('producer'),
-        run: (_ctx, input) => input,
-      }),
-    ]);
-
-    const staticValidation = validateFlowContracts(flow);
-    expect(staticValidation.valid).toBe(false);
-    expect(staticValidation.issues[0]).toMatchObject({
-      fromStep: 'producer',
-      toStep: 'consumer',
-      fieldPath: 'input',
-    });
-
-    await expect(new FlowRunner().run(flow, {})).rejects.toMatchObject({
-      name: 'FlowContractError',
-      fromStep: 'producer',
-      toStep: 'consumer',
-      fieldPath: 'input',
-    } satisfies Partial<FlowContractError>);
-  });
-
-  it('reports missing producer field/path mismatch', async () => {
-    const flow = defineFlow('contracts-missing-field', [
-      step({
-        id: 'producer',
-        outputSchema: z.object({ score: z.number() }),
-        run: () => ({ score: 5 }),
-      }),
-      step({
-        id: 'consumer',
-        inputSchema: z.object({ score: z.number() }),
-        input: fromStep('producer', 'score.value'),
-        run: (_ctx, input) => input,
-      }),
-    ]);
-
-    const staticValidation = validateFlowContracts(flow);
-    expect(staticValidation.valid).toBe(false);
-    expect(staticValidation.issues[0]?.reason).toContain('does not exist');
-
-    await expect(new FlowRunner().run(flow, {})).rejects.toMatchObject({
-      name: 'FlowContractError',
-      fromStep: 'producer',
-      toStep: 'consumer',
-    } satisfies Partial<FlowContractError>);
-  });
-
-  it('detects schema evolution incompatibility between producer and consumer versions', async () => {
-    const flow = defineFlow('contracts-schema-evolution', [
-      step({
-        id: 'producerV2',
-        outputSchema: z.object({ score: z.string() }),
-        run: () => ({ score: '5' }),
-      }),
-      step({
-        id: 'consumerV1',
-        inputSchema: z.object({ score: z.number() }),
-        input: fromStep('producerV2'),
-        run: (_ctx, input) => input,
-      }),
-    ]);
-
-    const staticValidation = validateFlowContracts(flow);
-    expect(staticValidation.valid).toBe(false);
-    expect(staticValidation.issues[0]).toMatchObject({
-      fromStep: 'producerV2',
-      toStep: 'consumerV1',
-    });
   });
 
   describe('onUpstreamFailure hook', () => {

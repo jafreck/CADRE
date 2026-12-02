@@ -67,7 +67,6 @@ vi.mock('@cadre-dev/framework/engine', async (importOriginal) => {
         write: vi.fn().mockResolvedValue(undefined),
       };
     }),
-    RetryExecutor: vi.fn(function () { return { execute: mockRetryExecutorExecute }; }),
     TaskQueue: vi.fn(function () {
       return {
         topologicalSort: vi.fn().mockReturnValue([]),
@@ -133,6 +132,7 @@ vi.mock('@cadre-dev/framework/runtime', async (importOriginal) => {
         checkWorkItemBudget: vi.fn().mockReturnValue('ok'),
       };
     }),
+    RetryExecutor: vi.fn(function () { return { execute: mockRetryExecutorExecute }; }),
   };
 });
 

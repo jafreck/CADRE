@@ -483,7 +483,14 @@ describe('ClaudeBackend', () => {
     const backend = new ClaudeBackend(config, logger as never);
     setupSpawn(makeProcessResult({ stdout: claudeOutput }));
     const result = await backend.invoke(makeInvocation(), '/tmp/worktree');
-    expect(result.tokenUsage).toBe(1800); // 1000 + 500 + 200 + 100
+    expect(result.tokenUsage).toEqual({
+      input: 1300,
+      output: 500,
+      cachedInput: 200,
+      cacheWriteInput: 100,
+      model: 'unknown',
+      status: 'complete',
+    });
   });
 
   it('should parse token usage from text patterns when stdout is not JSON', async () => {
@@ -612,7 +619,12 @@ describe('parseTokenUsage (via invoke)', () => {
     const backend = new ClaudeBackend(config, logger as never);
     setupSpawn(makeProcessResult({ stdout: partialJson }));
     const result = await backend.invoke(makeInvocation(), '/tmp/worktree');
-    expect(result.tokenUsage).toBe(500); // only input_tokens, others default to 0
+    expect(result.tokenUsage).toEqual({
+      input: 500,
+      output: 0,
+      model: 'unknown',
+      status: 'complete',
+    });
   });
 
   it('should return 0 for invalid JSON that is not a plain text token pattern', async () => {

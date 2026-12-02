@@ -36,13 +36,7 @@ export interface WorkItem {
   linkedPRs: number[];
 }
 
-/** Minimal logger interface for engine consumers. */
-export interface Logger {
-  info(message: string, context?: Record<string, unknown>): void;
-  warn(message: string, context?: Record<string, unknown>): void;
-  error(message: string, context?: Record<string, unknown>): void;
-  debug(message: string, context?: Record<string, unknown>): void;
-}
+export type { LoggerLike } from '../core/logger.js';
 
 /** Error thrown when the issue dependency graph contains a cycle. */
 export class CyclicDependencyError extends Error {

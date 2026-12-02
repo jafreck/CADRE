@@ -2,8 +2,6 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   FlowRunner,
   defineFlow,
-  fromContext,
-  fromStep,
   step,
   subflow,
 } from '@cadre-dev/framework/flow';
@@ -137,7 +135,6 @@ describe('subflow node', () => {
     expect(result.status).toBe('completed');
     expect(optionsFactory).toHaveBeenCalledWith(
       expect.objectContaining({ executionId: 'options-parent/nested', attempt: 1 }),
-      undefined,
     );
   });
 
@@ -145,8 +142,7 @@ describe('subflow node', () => {
     const childFlow = defineFlow<{ value: number }>('child', [
       step({
         id: 'double',
-        input: fromContext('value'),
-        run: (_ctx, input) => (input as number) * 2,
+        run: (ctx) => ctx.context.value * 2,
       }),
     ]);
 
@@ -167,12 +163,11 @@ describe('subflow node', () => {
     expect(nestedOutput.outputs['double']).toBe(42);
   });
 
-  it('passes resolved input to contextMap', async () => {
+  it('passes prior step outputs via contextMap', async () => {
     const childFlow = defineFlow<{ data: string }>('child-input', [
       step({
         id: 'echo',
-        input: fromContext('data'),
-        run: (_ctx, input) => input,
+        run: (ctx) => ctx.context.data,
       }),
     ]);
 
@@ -184,8 +179,7 @@ describe('subflow node', () => {
       subflow({
         id: 'nested',
         flow: childFlow,
-        input: fromStep('prepare'),
-        contextMap: (_ctx, input) => ({ data: input as string }),
+        contextMap: (ctx) => ({ data: ctx.getStepOutput<string>('prepare')! }),
         dependsOn: ['prepare'],
       }),
     ]);
@@ -201,12 +195,11 @@ describe('subflow node', () => {
     const parentFlow = defineFlow<{ multiplier: number }>('parent-thunk', [
       subflow({
         id: 'lazy-nested',
-        flow: (ctx) =>
+        flow: () =>
           defineFlow<{ mult: number }>('dynamic-child', [
             step({
               id: 'compute',
-              input: fromContext('mult'),
-              run: (_ctx, input) => (input as number) * 10,
+              run: (ctx) => ctx.context.mult * 10,
             }),
           ]),
         contextMap: (ctx) => ({ mult: ctx.context.multiplier }),
@@ -283,8 +276,7 @@ describe('subflow node', () => {
     const childFlow = defineFlow<{ prefix: string }>('child', [
       step({
         id: 'shared-name',
-        input: fromContext('prefix'),
-        run: (_ctx, input) => `child:${input}`,
+        run: (ctx) => `child:${ctx.context.prefix}`,
       }),
     ]);
 
@@ -296,8 +288,7 @@ describe('subflow node', () => {
       subflow({
         id: 'nested',
         flow: childFlow,
-        input: fromStep('shared-name'),
-        contextMap: (_ctx, input) => ({ prefix: input as string }),
+        contextMap: (ctx) => ({ prefix: ctx.getStepOutput<string>('shared-name')! }),
         dependsOn: ['shared-name'],
       }),
     ]);
@@ -344,10 +335,10 @@ describe('subflow node', () => {
     const { parallel } = await import('@cadre-dev/framework/flow');
 
     const childA = defineFlow<{ label: string }>('child-a', [
-      step({ id: 'tag', input: fromContext('label'), run: (_ctx, input) => `a:${input}` }),
+      step({ id: 'tag', run: (ctx) => `a:${ctx.context.label}` }),
     ]);
     const childB = defineFlow<{ label: string }>('child-b', [
-      step({ id: 'tag', input: fromContext('label'), run: (_ctx, input) => `b:${input}` }),
+      step({ id: 'tag', run: (ctx) => `b:${ctx.context.label}` }),
     ]);
 
     const parentFlow = defineFlow('parent-parallel', [
