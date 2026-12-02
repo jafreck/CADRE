@@ -13,19 +13,25 @@ const DEFAULT_COSTS: Record<string, { input: number; output: number }> = {
 /** Cache hits are discounted by 90% for both Claude and GPT-4o. */
 const DEFAULT_CACHE_DISCOUNT = 0.9;
 
+export type PricingUnit = 'per-1k' | 'per-1m';
+
 export interface CostEstimatorConfig {
   /**
    * Complete model pricing table. When provided, replaces the built-in
    * defaults entirely (caller owns the full table).
-   * Should include a 'default' entry as fallback.
+   * Should include a 'default' entry as fallback (if omitted, built-in default is used).
    */
   models?: Record<string, { input: number; output: number }>;
   /** Merge-style overrides applied on top of the base table (built-in or `models`). */
   costOverrides?: Record<string, { input: number; output: number }>;
+  /** Unit of prices in `models` and `costOverrides`. Defaults to `'per-1k'` for backward compatibility. */
+  pricingUnit?: PricingUnit;
   /** Default input/output token split ratio when only total tokens are known. Defaults to 0.75. */
   defaultInputRatio?: number;
   /** Discount multiplier for cached input tokens (0-1). Defaults to 0.9 (90% off). */
   cacheDiscount?: number;
+  /** Optional callback invoked once per unknown model identifier that falls back to default pricing. */
+  onUnknownModel?: (model: string) => void;
 }
 
 export interface CostEstimate {
@@ -33,6 +39,10 @@ export interface CostEstimate {
   inputTokens: number;
   outputTokens: number;
   cachedInputTokens?: number;
+  /** Cost of non-cached (fresh) input tokens when cached tokens are evaluated. */
+  freshInputCost?: number;
+  /** Cost of cached input tokens after discount when cached tokens are evaluated. */
+  cachedInputCost?: number;
   inputCost: number;
   outputCost: number;
   cacheSavings?: number;
@@ -44,22 +54,53 @@ export class CostEstimator {
   private readonly costs: Record<string, { input: number; output: number }>;
   private readonly inputRatio: number;
   private readonly cacheDiscount: number;
+  private readonly onUnknownModel?: (model: string) => void;
+  private readonly warnedModels = new Set<string>();
 
   constructor(config: CostEstimatorConfig = {}) {
-    // If `models` is provided, use it as the base; otherwise use built-in defaults.
-    this.costs = config.models ? { ...config.models } : { ...DEFAULT_COSTS };
+    const unitScale = config.pricingUnit === 'per-1m' ? 1 / 1000 : 1;
+
+    // Normalize all stored entries internally to USD per 1K tokens.
+    if (config.models) {
+      this.costs = {};
+      for (const [model, pricing] of Object.entries(config.models)) {
+        this.costs[model] = { input: pricing.input * unitScale, output: pricing.output * unitScale };
+      }
+      if (!this.costs['default']) {
+        this.costs['default'] = { ...DEFAULT_COSTS['default'] };
+      }
+    } else {
+      this.costs = { ...DEFAULT_COSTS };
+    }
+
     this.inputRatio = config.defaultInputRatio ?? 0.75;
     this.cacheDiscount = config.cacheDiscount ?? DEFAULT_CACHE_DISCOUNT;
+    this.onUnknownModel = config.onUnknownModel;
 
     if (config.costOverrides) {
       for (const [model, cost] of Object.entries(config.costOverrides)) {
-        this.costs[model] = cost;
+        this.costs[model] = { input: cost.input * unitScale, output: cost.output * unitScale };
       }
     }
   }
 
+  private resolvePricing(model?: string): { input: number; output: number } {
+    if (!model || model === 'default') {
+      return this.costs['default'];
+    }
+    const found = this.costs[model];
+    if (found) {
+      return found;
+    }
+    if (this.onUnknownModel && !this.warnedModels.has(model)) {
+      this.warnedModels.add(model);
+      this.onUnknownModel(model);
+    }
+    return this.costs['default'];
+  }
+
   estimate(totalTokens: number, model?: string): CostEstimate {
-    const cost = this.costs[model ?? 'default'] ?? this.costs['default'];
+    const cost = this.resolvePricing(model);
     const inputTokens = Math.round(totalTokens * this.inputRatio);
     const outputTokens = totalTokens - inputTokens;
 
@@ -82,7 +123,7 @@ export class CostEstimator {
     outputTokens: number,
     model?: string,
   ): CostEstimate {
-    const cost = this.costs[model ?? 'default'] ?? this.costs['default'];
+    const cost = this.resolvePricing(model);
     const inputCost = (inputTokens / 1000) * cost.input;
     const outputCost = (outputTokens / 1000) * cost.output;
 
@@ -107,10 +148,11 @@ export class CostEstimator {
     cachedInputTokens: number,
     model?: string,
   ): CostEstimate {
-    const cost = this.costs[model ?? 'default'] ?? this.costs['default'];
-    const freshInputTokens = inputTokens - cachedInputTokens;
+    const cost = this.resolvePricing(model);
+    const clampedCached = Math.max(0, Math.min(cachedInputTokens, inputTokens));
+    const freshInputTokens = Math.max(0, inputTokens - clampedCached);
     const freshInputCost = (freshInputTokens / 1000) * cost.input;
-    const cachedInputCost = (cachedInputTokens / 1000) * cost.input * (1 - this.cacheDiscount);
+    const cachedInputCost = (clampedCached / 1000) * cost.input * (1 - this.cacheDiscount);
     const inputCost = freshInputCost + cachedInputCost;
     const outputCost = (outputTokens / 1000) * cost.output;
     const fullPriceInputCost = (inputTokens / 1000) * cost.input;
@@ -120,7 +162,9 @@ export class CostEstimator {
       totalTokens: inputTokens + outputTokens,
       inputTokens,
       outputTokens,
-      cachedInputTokens,
+      cachedInputTokens: clampedCached,
+      freshInputCost,
+      cachedInputCost,
       inputCost,
       outputCost,
       cacheSavings,
@@ -129,12 +173,27 @@ export class CostEstimator {
     };
   }
 
+  /** Project cost for an expected total token count and model before invocation. */
+  projectCost(totalTokens: number, model?: string): CostEstimate {
+    return this.estimate(totalTokens, model);
+  }
+
+  /** Return all model identifiers with configured pricing (excluding `'default'`). */
+  getSupportedModels(): string[] {
+    return Object.keys(this.costs).filter((k) => k !== 'default');
+  }
+
   estimateIssueTokens(historicalAvgTokens?: number): number {
     const DEFAULT_ISSUE_TOKENS = 200_000;
     return historicalAvgTokens ?? DEFAULT_ISSUE_TOKENS;
   }
 
   format(estimate: CostEstimate): string {
-    return `$${estimate.totalCost.toFixed(4)} (${estimate.totalTokens.toLocaleString()} tokens)`;
+    return `${CostEstimator.formatCost(estimate.totalCost)} (${estimate.totalTokens.toLocaleString()} tokens)`;
+  }
+
+  /** Format a numeric USD cost value to four decimal places. */
+  static formatCost(cost: number): string {
+    return `$${cost.toFixed(4)}`;
   }
 }

@@ -11,9 +11,11 @@ jobs:
     env:
       CADRE_E2E: "1"
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
-      - run: npm ci
+          cache: "npm"
+      - run: npm ci --strict-peer-deps --legacy-peer-deps=false
+      - run: npm run build
       - run: npm run test:e2e

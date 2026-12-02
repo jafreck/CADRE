@@ -60,17 +60,13 @@ export class SlackProvider implements NotificationProvider {
       payload['channel'] = this.config.channel;
     }
 
-    try {
-      const response = await fetch(webhookUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      if (!response.ok) {
-        console.error(`[SlackProvider] HTTP ${response.status} posting to Slack webhook`);
-      }
-    } catch (err) {
-      console.error('[SlackProvider] Failed to post notification:', err);
+    const response = await fetch(webhookUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!response.ok) {
+      throw new Error(`SlackProvider: HTTP ${response.status} posting to Slack webhook`);
     }
   }
 }

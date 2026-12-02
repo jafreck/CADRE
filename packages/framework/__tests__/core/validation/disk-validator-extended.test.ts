@@ -1,16 +1,18 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-vi.mock('../../../src/runtime/commands/exec.js', () => ({
-  exec: vi.fn(),
-}));
-
 vi.mock('node:fs/promises', () => ({
   stat: vi.fn(),
 }));
 
-import { exec } from '../../../src/runtime/commands/exec.js';
 import { stat } from 'node:fs/promises';
-import { diskValidator, type DiskValidatorConfig } from '../../../src/core/validation/disk-validator.js';
+import {
+  createDiskValidator,
+  type DiskCommandRunner,
+  type DiskValidatorConfig,
+} from '../../../src/core/validation/disk-validator.js';
+
+const exec = vi.fn<DiskCommandRunner>();
+const diskValidator = createDiskValidator(exec);
 
 const makeConfig = (
   overrides: Partial<{ repoPath: string; maxParallelIssues: number }> = {},

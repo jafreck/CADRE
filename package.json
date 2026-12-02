@@ -24,12 +24,17 @@
     "@cadre-dev/runtime-provider-docker",
     "@cadre-dev/runtime-provider-kata"
   ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
   "bin": {
     "cadre": "dist/index.js"
   },
   "scripts": {
-    "build": "npm run build --workspaces --if-present && tsc",
+    "clean": "rm -rf dist packages/*/dist packages/*/tsconfig.tsbuildinfo",
+    "build": "npm run build --workspaces --if-present && rm -rf dist && tsc",
     "postbuild": "mkdir -p dist/agents && rm -rf dist/agents/templates && cp -r src/agents/templates dist/agents/templates",
+    "typecheck": "npm run build --workspaces --if-present && npm run typecheck --workspaces --if-present && tsc --noEmit",
     "dev": "tsx src/index.ts",
     "test": "vitest run",
     "test:watch": "vitest",
@@ -41,7 +46,7 @@
     "@cadre-dev/runtime-provider-docker": "*",
     "@cadre-dev/runtime-provider-kata": "*",
     "@inquirer/prompts": "^8.8.1",
-    "@jafreck/lore": "^0.4.2",
+    "@jafreck/lore": "^0.4.3",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@octokit/rest": "^22.0.1",
     "chalk": "^6.0.1",
@@ -59,10 +64,5 @@
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
-  },
-  "bundleDependencies": [
-    "@cadre-dev/framework",
-    "@cadre-dev/runtime-provider-docker",
-    "@cadre-dev/runtime-provider-kata"
-  ]
+  }
 }

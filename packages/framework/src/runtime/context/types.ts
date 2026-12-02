@@ -48,12 +48,16 @@ export interface AgentResult {
   timedOut: boolean;
   /** Duration in ms. */
   duration: number;
-  /** Full stdout from the agent process. */
+  /** Full stdout from the agent process (reconstructed assistant text for JSONL backends). */
   stdout: string;
+  /** Raw unparsed stdout when the backend emitted structured JSONL events. */
+  rawStdout?: string;
   /** Full stderr from the agent process. */
   stderr: string;
   /** Token usage (parsed from output if available), or null if not reported. */
   tokenUsage: TokenUsageDetail | number | null;
+  /** Estimated premium requests consumed (Copilot CLI only). */
+  premiumRequests?: number;
   /** Path to the output file(s) the agent produced. */
   outputPath: string;
   /** Whether the expected output file exists. */

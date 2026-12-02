@@ -111,40 +111,18 @@ describe('WebhookProvider', () => {
   });
 
   describe('error handling', () => {
-    it('should not throw when fetch rejects', async () => {
+    it('should throw when fetch rejects so NotificationManager can retry', async () => {
       mockFetch.mockRejectedValue(new Error('network error'));
       const provider = new WebhookProvider({ url: 'https://example.com/hook' });
 
-      await expect(provider.notify(sampleEvent)).resolves.toBeUndefined();
+      await expect(provider.notify(sampleEvent)).rejects.toThrow('network error');
     });
 
-    it('should write fetch errors to stderr', async () => {
-      const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
-      mockFetch.mockRejectedValue(new Error('network error'));
-
-      const provider = new WebhookProvider({ url: 'https://example.com/hook' });
-      await provider.notify(sampleEvent);
-
-      expect(stderrSpy).toHaveBeenCalledWith(expect.stringContaining('network error'));
-      stderrSpy.mockRestore();
-    });
-
-    it('should not throw on HTTP error response', async () => {
-      mockFetch.mockResolvedValue(makeErrorResponse(500));
-      const provider = new WebhookProvider({ url: 'https://example.com/hook' });
-
-      await expect(provider.notify(sampleEvent)).resolves.toBeUndefined();
-    });
-
-    it('should write HTTP error status to stderr', async () => {
-      const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    it('should throw on HTTP error response with status code', async () => {
       mockFetch.mockResolvedValue(makeErrorResponse(503));
-
       const provider = new WebhookProvider({ url: 'https://example.com/hook' });
-      await provider.notify(sampleEvent);
 
-      expect(stderrSpy).toHaveBeenCalledWith(expect.stringContaining('503'));
-      stderrSpy.mockRestore();
+      await expect(provider.notify(sampleEvent)).rejects.toThrow('503');
     });
   });
 

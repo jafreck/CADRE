@@ -104,5 +104,23 @@ describe('NotificationManager', () => {
       expect(notifyFn).toHaveBeenCalledTimes(2);
       expect(logger.warn).toHaveBeenCalled();
     });
+
+    it('retries WebhookProvider on HTTP 503 and succeeds on subsequent 200', async () => {
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce({ ok: false, status: 503 } as Response)
+        .mockResolvedValueOnce({ ok: true, status: 200 } as Response);
+      vi.stubGlobal('fetch', fetchMock);
+      try {
+        const mgr = new NotificationManager(
+          { enabled: true, providers: [{ type: 'webhook', url: 'https://example.com/hook' }] },
+          undefined,
+          { maxRetries: 2, retryDelayMs: 1 },
+        );
+        await mgr.dispatch(makeEvent('fleet-started'));
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
   });
 });
