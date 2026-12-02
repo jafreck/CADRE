@@ -40,24 +40,29 @@
     "@cadre-dev/framework": "*",
     "@cadre-dev/runtime-provider-docker": "*",
     "@cadre-dev/runtime-provider-kata": "*",
-    "@inquirer/prompts": "^8",
-    "@jafreck/lore": "^0.4.0",
-    "@modelcontextprotocol/sdk": "^1.30",
-    "@octokit/rest": "^22",
-    "chalk": "^6",
-    "commander": "^15",
-    "date-fns": "^4",
-    "ora": "^9",
-    "p-limit": "^7",
-    "p-queue": "^9",
-    "simple-git": "^3.36",
-    "zod": "^4.5"
+    "@inquirer/prompts": "^8.8.1",
+    "@jafreck/lore": "^0.4.2",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@octokit/rest": "^22.0.1",
+    "chalk": "^6.0.1",
+    "commander": "^15.1.0",
+    "date-fns": "^4.4.0",
+    "ora": "^10.0.0",
+    "p-limit": "^7.3.3",
+    "p-queue": "^10.0.0",
+    "simple-git": "^4.1.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@types/node": "^26",
-    "@vitest/coverage-v8": "^5",
-    "tsx": "^4",
-    "typescript": "^7.0",
-    "vitest": "^5"
-  }
+    "@types/node": "^26.6.11",
+    "@vitest/coverage-v8": "^5.1.2",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  },
+  "bundleDependencies": [
+    "@cadre-dev/framework",
+    "@cadre-dev/runtime-provider-docker",
+    "@cadre-dev/runtime-provider-kata"
+  ]
 }
