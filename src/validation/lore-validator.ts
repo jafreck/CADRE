@@ -1,4 +1,4 @@
-import { exec } from '../util/process.js';
+import { exec } from '@cadre-dev/framework/runtime';
 import type { PreRunValidator, ValidationResult } from './types.js';
 import type { RuntimeConfig } from '../config/loader.js';
 

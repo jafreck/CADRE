@@ -1,22 +1,22 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { makeRuntimeConfig } from './helpers/make-runtime-config.js';
 
-vi.mock('../src/util/process.js', () => ({
-  exec: vi.fn(),
-}));
+vi.mock('@cadre-dev/framework/runtime', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@cadre-dev/framework/runtime')>();
+  return {
+    ...actual,
+    exec: vi.fn(),
+    hasAgentBackendFactory: vi.fn(() => true),
+    listAgentBackendFactories: vi.fn(() => ['claude', 'copilot']),
+  };
+});
 
 vi.mock('../src/util/fs.js', () => ({
   exists: vi.fn(),
 }));
 
-vi.mock('../src/agents/backend-factory.js', () => ({
-  hasAgentBackendFactory: vi.fn(() => true),
-  listAgentBackendFactories: vi.fn(() => ['claude', 'copilot']),
-}));
-
-import { exec } from '../src/util/process.js';
+import { exec, hasAgentBackendFactory, listAgentBackendFactories } from '@cadre-dev/framework/runtime';
 import { exists } from '../src/util/fs.js';
-import { hasAgentBackendFactory, listAgentBackendFactories } from '../src/agents/backend-factory.js';
 import { agentBackendValidator } from '../src/validation/agent-backend-validator.js';
 
 const makeConfig = (overrides: Partial<{ cliCommand: string; agentDir: string }> = {}) =>

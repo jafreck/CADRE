@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { baselineResultsSchema } from '../../src/agents/schemas/index.js';
+import { baselineResultsSchema } from '../../src/agents/schemas.js';
 
 describe('baselineResultsSchema', () => {
   const valid = {

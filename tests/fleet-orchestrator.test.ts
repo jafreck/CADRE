@@ -1845,7 +1845,7 @@ describe('FleetOrchestrator — DAG per-dependency execution', () => {
       notifications,
     );
 
-    const resolved = await (fleet as any).resolveDagDependencyMergeConflict(issue, {
+    const resolved = await (fleet as any).mergeConflictResolver.resolveDagDependencyMergeConflict(issue, {
       issueNumber: issue.number,
       conflictingBranch: 'cadre/issue-1',
       depsBranch: 'cadre/deps-2',
@@ -1893,7 +1893,7 @@ describe('FleetOrchestrator — DAG per-dependency execution', () => {
       notifications,
     );
 
-    const resolved = await (fleet as any).resolveDagDependencyMergeConflict(issue, {
+    const resolved = await (fleet as any).mergeConflictResolver.resolveDagDependencyMergeConflict(issue, {
       issueNumber: issue.number,
       conflictingBranch: 'cadre/issue-1',
       depsBranch: 'cadre/deps-3',

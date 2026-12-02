@@ -1,62 +1,39 @@
-import { describe, it, expect, beforeEach } from 'vitest';
-import {
-  defineAgent,
-  getRegisteredAgent,
-  listRegisteredAgents,
-  registerAgent,
-  unregisterAgent,
-  resetRegisteredAgents,
-} from '../src/agents/registry.js';
-import type { AgentContextDescriptor } from '../src/agents/types.js';
+import { describe, it, expect } from 'vitest';
+import { existsSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { AGENT_REGISTRY, AGENT_DEFINITIONS } from '../src/agents/registry.js';
+import type { AgentName } from '../src/agents/types.js';
 
-const descriptor: AgentContextDescriptor = {
-  phase: 0,
-  outputFile: () => '/tmp/out.md',
-  inputFiles: async () => [],
-};
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = dirname(__filename);
+const TEMPLATES_DIR = join(__dirname, '..', 'src', 'agents', 'templates');
 
-describe('agent registry', () => {
-  beforeEach(() => {
-    resetRegisteredAgents();
+describe('static AGENT_REGISTRY', () => {
+  it('contains all 14 agents with matching keys and names', () => {
+    const entries = Object.entries(AGENT_REGISTRY);
+    expect(entries).toHaveLength(14);
+    expect(AGENT_DEFINITIONS).toHaveLength(14);
+
+    for (const [key, spec] of entries) {
+      expect(spec.name).toBe(key as AgentName);
+      expect(spec.context).toBeDefined();
+      expect(typeof spec.context.outputFile).toBe('function');
+      expect(typeof spec.context.inputFiles).toBe('function');
+    }
   });
 
-  it('defineAgent creates normalized registration defaults', () => {
-    const registration = defineAgent({
-      definition: {
-        name: 'conflict-resolver',
-        phase: 0,
-        phaseName: 'Orchestration',
-        description: 'Resolve conflicts',
-        hasStructuredOutput: false,
-        templateFile: 'conflict-resolver.md',
-      },
-      context: descriptor,
-    });
-
-    expect(registration.name).toBe('conflict-resolver');
-    expect(registration.defaults.phase).toBe(0);
-    expect(registration.defaults.templateFile).toBe('conflict-resolver.md');
+  it('provides an outputSchema for every structured-output agent', () => {
+    for (const spec of Object.values(AGENT_REGISTRY)) {
+      if (spec.hasStructuredOutput) {
+        expect(spec.context.outputSchema).toBeDefined();
+      }
+    }
   });
 
-  it('supports runtime registration and lookup', () => {
-    const registration = defineAgent({
-      definition: {
-        name: 'conflict-resolver',
-        phase: 0,
-        phaseName: 'Orchestration',
-        description: 'Resolve conflicts',
-        hasStructuredOutput: false,
-        templateFile: 'conflict-resolver.md',
-      },
-      context: descriptor,
-    });
-
-    registerAgent(registration);
-
-    expect(getRegisteredAgent('conflict-resolver')).toBeDefined();
-    expect(listRegisteredAgents().find((entry) => entry.name === 'conflict-resolver')).toBeDefined();
-
-    unregisterAgent('conflict-resolver');
-    expect(getRegisteredAgent('conflict-resolver')).toBeUndefined();
+  it('references an existing template file for every registered agent', () => {
+    for (const spec of Object.values(AGENT_REGISTRY)) {
+      expect(existsSync(join(TEMPLATES_DIR, spec.templateFile))).toBe(true);
+    }
   });
 });

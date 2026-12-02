@@ -135,6 +135,7 @@ vi.mock('@cadre-dev/framework/runtime', () => ({
   RetryExecutor: vi.fn().mockImplementation(function () {
     return {};
   }),
+  execShell: vi.fn().mockResolvedValue({ exitCode: 0, stdout: '', stderr: '' }),
 }));
 
 vi.mock('../src/util/fs.js', () => ({
@@ -142,10 +143,6 @@ vi.mock('../src/util/fs.js', () => ({
   ensureDir: vi.fn().mockResolvedValue(undefined),
   exists: vi.fn().mockResolvedValue(false),
   listFilesRecursive: vi.fn().mockResolvedValue([]),
-}));
-
-vi.mock('../src/util/process.js', () => ({
-  execShell: vi.fn().mockResolvedValue({ exitCode: 0, stdout: '', stderr: '' }),
 }));
 
 vi.mock('node:fs/promises', async (importOriginal) => {

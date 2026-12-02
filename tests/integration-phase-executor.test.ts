@@ -8,9 +8,13 @@ const { sharedExecShell } = vi.hoisted(() => ({
   sharedExecShell: vi.fn().mockResolvedValue({ exitCode: 0, stdout: '', stderr: '', signal: null, timedOut: false }),
 }));
 
-vi.mock('../src/util/process.js', () => ({
-  execShell: sharedExecShell,
-}));
+vi.mock('@cadre-dev/framework/runtime', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@cadre-dev/framework/runtime')>();
+  return {
+    ...actual,
+    execShell: sharedExecShell,
+  };
+});
 
 vi.mock('../packages/framework/src/runtime/commands/exec.js', () => ({
   execShell: sharedExecShell,
@@ -27,7 +31,7 @@ vi.mock('node:fs/promises', () => ({
   readFile: vi.fn().mockRejectedValue(new Error('ENOENT: no such file')),
 }));
 
-import { execShell } from '../src/util/process.js';
+import { execShell } from '@cadre-dev/framework/runtime';
 import { writeFile, readFile } from 'node:fs/promises';
 
 function makeSuccessAgentResult(agent: string): AgentResult {

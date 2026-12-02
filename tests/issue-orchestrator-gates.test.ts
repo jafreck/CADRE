@@ -185,6 +185,7 @@ vi.mock('@cadre-dev/framework/runtime', async (importOriginal) => ({
       execute: mockRetryExecutorExecute,
     };
   }),
+  execShell: mockExecShell,
 }));
 
 vi.mock('../src/util/fs.js', () => ({
@@ -193,10 +194,6 @@ vi.mock('../src/util/fs.js', () => ({
   exists: mockExists,
   listFilesRecursive: mockListFilesRecursive,
   readJSON: vi.fn().mockResolvedValue(null),
-}));
-
-vi.mock('../src/util/process.js', () => ({
-  execShell: mockExecShell,
 }));
 
 vi.mock('node:fs/promises', () => ({

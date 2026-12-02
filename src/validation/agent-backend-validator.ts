@@ -1,8 +1,7 @@
-import { exec } from '../util/process.js';
+import { exec, hasAgentBackendFactory, listAgentBackendFactories } from '@cadre-dev/framework/runtime';
 import { exists } from '../util/fs.js';
 import type { PreRunValidator, ValidationResult } from './types.js';
 import type { RuntimeConfig } from '../config/loader.js';
-import { hasAgentBackendFactory, listAgentBackendFactories } from '../agents/backend-factory.js';
 
 export const agentBackendValidator: PreRunValidator = {
   name: 'agent-backend-validator',

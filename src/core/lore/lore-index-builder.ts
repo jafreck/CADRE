@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { exec } from '../../util/process.js';
+import { exec } from '@cadre-dev/framework/runtime';
 import type { Logger } from '@cadre-dev/framework/core';
 import type { CadreConfig } from '../../config/schema.js';
 

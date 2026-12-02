@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { prContentSchema } from '../../src/agents/schemas/index.js';
+import { prContentSchema } from '../../src/agents/schemas.js';
 
 describe('prContentSchema', () => {
   const valid = {

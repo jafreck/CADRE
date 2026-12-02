@@ -28,7 +28,7 @@ function makeMockChild(pid = 12345): ChildProcess {
 }
 
 // Import after mocks are set up
-import { spawnProcess, trackProcess, killAllTrackedProcesses, getTrackedProcessCount } from '../../src/util/process.js';
+import { spawnProcess, trackProcess, killAllTrackedProcesses, getTrackedProcessCount } from '@cadre-dev/framework/runtime';
 
 describe('spawnProcess — timeout kills process group with SIGTERM then SIGKILL', () => {
   let processKillSpy: ReturnType<typeof vi.spyOn>;

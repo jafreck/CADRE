@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { analysisSchema } from '../../src/agents/schemas/index.js';
+import { analysisSchema } from '../../src/agents/schemas.js';
 
 describe('analysisSchema', () => {
   const valid = {

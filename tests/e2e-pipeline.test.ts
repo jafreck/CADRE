@@ -53,8 +53,8 @@ vi.mock('simple-git', () => ({
 // Mock execShell so Phase 4 integration verification can run build/test
 // commands without actually executing them. This allows the integration
 // report to include build/test sections (required by gate 4).
-vi.mock('../src/util/process.js', async (importOriginal) => {
-  const original = await importOriginal<typeof import('../src/util/process.js')>();
+vi.mock('@cadre-dev/framework/runtime', async (importOriginal) => {
+  const original = await importOriginal<typeof import('@cadre-dev/framework/runtime')>();
   return {
     ...original,
     execShell: vi.fn().mockResolvedValue({ exitCode: 0, stdout: 'OK', stderr: '' }),

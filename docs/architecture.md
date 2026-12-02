@@ -6,46 +6,58 @@
 
 ## 1. High-Level Component Architecture
 
-### Package Boundaries (Extracted Framework Modules)
+### Package Boundaries
 
-Cadre publishes generic framework primitives under `@cadre-dev/framework`:
+This monorepo is split into three packages with clear boundaries:
 
-- `@cadre-dev/framework/core`: logger (with `flush()`), generic `RuntimeEvent`, and `CostEstimator` (configurable input/output split and cache pricing)
-- `@cadre-dev/framework/runtime`: agent backends, launcher, retry executor, isolation providers (`HostProvider`, `ProviderRegistry`), command diagnostics, contract validation, token tracking
-- `@cadre-dev/framework/flow`: declarative flow/graph DSL and `FlowRunner` with loops, conditionals, parallel fan-out/fan-in, `map` (dynamic fan-out), `catchError` (try/catch/finally), `sequence`, `gatedStep`, per-node timeout/retry, flow-level timeout, abort/cancellation, and checkpoint snapshots
-- `@cadre-dev/framework/util/fs`: atomic JSON/file write and directory filesystem helpers
+- **`@cadre-dev/cadre`** (`src/`): the CADRE CLI and software-delivery application (issue-to-PR pipeline, GitHub/Azure DevOps providers, git worktree management, Lore integration, notifications, validation, and built-in agent templates).
+- **`@cadre-dev/framework`** (`packages/framework/`): generic agent orchestration primitives published under four subpaths:
+  - `@cadre-dev/framework/core`: logger (with `flush()`), generic `RuntimeEvent`, and `CostEstimator` (configurable input/output split and cache pricing)
+  - `@cadre-dev/framework/runtime`: agent backends (`CopilotBackend`, `ClaudeBackend`), backend factory registry, launcher, retry executor, process utilities (`exec`, `execShell`, `spawnProcess`, `killAllTrackedProcesses`), isolation providers (`HostProvider`, `ProviderRegistry`), command diagnostics, contract validation, and token tracking
+  - `@cadre-dev/framework/flow`: declarative flow/graph DSL and `FlowRunner` with loops, conditionals, parallel fan-out/fan-in, `map` (dynamic fan-out), `catchError` (try/catch/finally), `sequence`, `gatedStep`, per-node timeout/retry, flow-level timeout, abort/cancellation, and checkpoint snapshots
+  - `@cadre-dev/framework/util/fs`: atomic JSON/file write and directory filesystem helpers
+- **`@cadre-dev/runtime-provider-docker`** (`packages/runtime-provider-docker/`): Docker container isolation provider (`DockerProvider`) loaded via `src/platform/provider-loader.ts` when `isolation.provider` is `"docker"`.
 
-Cadre-specific subsystems live in `src/`: checkpoints (`src/core/checkpoint.ts`), progress writers (`src/core/progress.ts`), task/session queues (`src/core/task-queue.ts`), work-item DAG scheduling (`src/core/fleet/work-item-dag.ts`), fleet event dispatch (`src/core/fleet/fleet-event-bus.ts`), CADRE events (`src/core/events.ts`), pipeline phase registry/gates/executors (`src/core/pipeline/`), notifications (`src/notifications/`), and pre-run validation (`src/validation/`).
+Cadre-specific subsystems live in `src/`:
+- **CLI & runtime wiring**: `src/index.ts`, `src/cli/` (`agents.ts`, `init.ts`, `prompts.ts`, `status-renderer.ts`, `command-error-handler.ts`), `src/core/runtime.ts` (lazy service wiring for all commands), `src/core/run-coordinator.ts`, `src/core/services/` (`status-service.ts`, `reset-service.ts`, `report-service.ts`, `worktree-lifecycle-service.ts`)
+- **Fleet orchestration**: `src/core/fleet/` (`fleet-orchestrator.ts`, `fleet-scheduler.ts`, `fleet-reporter.ts`, `fleet-event-bus.ts`, `checkpoint-reconciler.ts`, `merge-conflict-resolver.ts`, `dependency-resolver.ts`, `work-item-dag.ts`) and `src/core/merge/` (`pr-completion-queue.ts`, `merge-retry.ts`)
+- **Flow-first per-issue pipeline**: `src/core/pipeline/` (`issue-orchestrator.ts`, `issue-flow.ts`, `phase-registry.ts`, `phase-executor.ts`, `phase-gate.ts`), `src/executors/` (5 phase executors), `src/core/issue/` (`issue-budget-guard.ts`, `issue-notifier.ts`), `src/core/checkpoint.ts`, `src/core/progress.ts`, `src/core/task-queue.ts`
+- **Agents & schemas**: `src/agents/registry.ts` (single compile-time typed `AGENT_REGISTRY` + derived `AGENT_DEFINITIONS`), `src/agents/schemas.ts` (consolidated Zod schemas), `src/agents/context-builder.ts`, `src/agents/result-parser.ts`, `src/agents/types.ts`, `src/core/agent-launcher.ts`
+- **Platform & Git**: `src/platform/` (`github-provider.ts` directly backed by `@octokit/rest`, `azure-devops-provider.ts`, `factory.ts`, `provider.ts`, `provider-loader.ts`) and `src/git/` (`worktree.ts` with canonical `WorktreeManager`, `agent-file-sync.ts`, `worktree-cleaner.ts`, `dependency-branch-merger.ts`, `commit.ts`)
+- **Lore, notifications, validation**: `src/core/lore/` (`lore-index-builder.ts`, `lore-mcp-config.ts`), `src/notifications/`, `src/validation/`
 
 ### Extension Model (Plugin APIs)
 
 Cadre exposes extension points across the framework and application:
 
-- **Agent backends**: register backend factories with `registerAgentBackendFactory()` and resolve via `createAgentBackend()`.
-- **Isolation providers**: register instances/factories via `ProviderRegistry`, discover capabilities (`describe()`, `getCapabilities()`), and optionally expose readiness probes via `healthCheck()`.
+- **Agent backends**: register backend factories with `registerAgentBackendFactory()` and resolve via `createAgentBackend()` from `@cadre-dev/framework/runtime`.
+- **Isolation providers**: register instances/factories via `ProviderRegistry` (`HostProvider` built in; `DockerProvider` via `@cadre-dev/runtime-provider-docker`), discover capabilities (`describe()`, `getCapabilities()`), and optionally expose readiness probes via `healthCheck()`.
 - **Checkpoint storage**: `CheckpointManager` / `FleetCheckpointManager` accept a pluggable `CheckpointStore`; default is `FileSystemCheckpointStore`.
 - **Notifications**: register provider factories with `registerNotificationProviderFactory()` (built-ins remain `webhook`, `slack`, `log`).
-- **Phase manifest**: `PHASE_MANIFEST` in `src/core/pipeline/phase-registry.ts` declares all 5 phases, executors, and gates; `buildIssueFlow()` in `src/core/pipeline/issue-flow.ts` wires them directly into a `FlowRunner` flow.
-- **Agent registry**: `defineAgent()` and registry discovery APIs unify agent definition + context contract lookup.
+- **Phase manifest & flow**: `PHASE_MANIFEST` in `src/core/pipeline/phase-registry.ts` declares all 5 phases, executors, and gates; `buildIssueFlow()` in `src/core/pipeline/issue-flow.ts` wires them directly into a `FlowRunner` flow.
+- **Static agent registry**: `AGENT_REGISTRY: Readonly<Record<AgentName, AgentSpec>>` in `src/agents/registry.ts` enforces at compile time that every `AgentName` defines both agent metadata and its context descriptor.
 
 ```mermaid
 graph TD
-    CLI["CLI<br/>(index.ts · agents.ts · init.ts)"]
+    CLI["CLI<br/>(index.ts · cli/agents.ts · cli/init.ts)"]
 
     subgraph Config
-        CL["ConfigLoader"]
-        Schema["CadreConfig Schema (Zod)"]
+        CL["ConfigLoader<br/>(config/loader.ts)"]
+        Schema["CadreConfig Schema<br/>(config/schema.ts)"]
     end
 
     subgraph Runtime ["Core Runtime"]
-        CR["CadreRuntime"]
+        CR["CadreRuntime (lazy)<br/>(core/runtime.ts)"]
+        RC["RunCoordinator"]
         FO["FleetOrchestrator"]
-        IO["IssueOrchestrator"]
+        FRec["CheckpointReconciler"]
+        MCR["MergeConflictResolver"]
+        IO["IssueOrchestrator<br/>(FlowRunner + buildIssueFlow)"]
         RRO["ReviewResponseOrchestrator"]
-        PR["PhaseRegistry"]
+        PM["PHASE_MANIFEST<br/>(core/pipeline/phase-registry.ts)"]
         FCM["FleetCheckpointManager"]
         CM["CheckpointManager"]
-        PRG["PhaseGates (x5)"]
+        PRG["PhaseGates (x4)"]
     end
 
     subgraph Executors ["Phase Executors (1-5)"]
@@ -57,7 +69,9 @@ graph TD
     end
 
     subgraph Agents ["Agent Layer"]
-        AB["AgentBackend (interface)"]
+        REG["AGENT_REGISTRY<br/>(agents/registry.ts)"]
+        SCH["Zod Schemas<br/>(agents/schemas.ts)"]
+        AB["AgentBackend (@cadre-dev/framework/runtime)"]
         CB["ClaudeBackend"]
         CPB["CopilotBackend"]
         AL["AgentLauncher"]
@@ -67,14 +81,15 @@ graph TD
     end
 
     subgraph Platform
-        PP["PlatformProvider (interface)"]
-        GHP["GitHubProvider"]
+        PP["PlatformProvider"]
+        GHP["GitHubProvider (Octokit)"]
         ADOP["AzureDevOpsProvider"]
+        ISO["Isolation (Host / Docker)"]
     end
 
     subgraph Git
-        WM["WorktreeManager"]
-        BC["Branch / Commit / PR helpers"]
+        WM["WorktreeManager<br/>(git/worktree.ts)"]
+        AFS["AgentFileSync · WorktreeCleaner<br/>DependencyBranchMerger · CommitManager"]
     end
 
     subgraph Support
@@ -87,29 +102,26 @@ graph TD
 
     CLI --> CL
     CLI --> CR
-    CR --> FO
-    CR --> RRO
-    CR --> WM
-    CR --> PP
+    CR --> RC
+    RC --> FO & WM & PP
 
-    FO --> IO
-    FO --> FCM
-    IO --> PR
-    IO --> CM
-    IO --> PRG
-    PR --> APE & PPE & IPE & IVE & PCE
+    FO --> IO & RRO & FCM & FRec & MCR
+    IO --> PM & CM & PRG
+    PM --> APE & PPE & IPE & IVE & PCE
 
-    APE & PPE & IPE & IVE & PCE --> AL
-    AL --> AB
+    APE & PPE & IPE & IVE & PCE --> AL & CTX & RP
+    CTX --> REG
+    REG --> SCH
+    RP --> SCH
+    AL --> AB & ISO
     AB --> CB & CPB
-    AL --> CTX & RP
     IPE --> SQ
 
     PP --> GHP & ADOP
-    WM --> BC
+    WM --> AFS
 
     IO --> CE & LOG
-    CR --> NM & RW & FPW
+    RC --> NM & RW & FPW
 ```
 
 ---
@@ -252,42 +264,58 @@ graph LR
 classDiagram
     class CadreRuntime {
         -config RuntimeConfig
-        -provider PlatformProvider
-        -worktreeManager WorktreeManager
+        +validate() boolean
         +run() FleetResult
-        +runReviewResponse() FleetResult
+        +status(issueNumber?) void
+        +reset(issueNumber?, fromPhase?) void
+        +report(options?) void
+        +listWorktrees() void
+        +pruneWorktrees() void
+    }
+
+    class RunCoordinator {
+        -config RuntimeConfig
+        -provider PlatformProvider
+        -notifications NotificationManager
+        +validate() boolean
+        +run() FleetResult
     }
 
     class FleetOrchestrator {
         -issues IssueDetail[]
-        -checkpoint FleetCheckpointManager
+        -fleetCheckpoint FleetCheckpointManager
+        -mergeConflictResolver MergeConflictResolver
         +run() FleetResult
-        +runReviewResponse() FleetResult
+        +runReviewResponse(issueNumbers?) FleetResult
         -processIssue(issue) IssueResult
+    }
+
+    class CheckpointReconciler {
+        +reconcile() void
+    }
+
+    class MergeConflictResolver {
+        +buildCompletionQueueConflictResolver() MergeConflictResolverFn
+        +resolveDagDependencyMergeConflict(issue, ctx) boolean
     }
 
     class IssueOrchestrator {
         -issue IssueDetail
-        -registry PhaseRegistry
+        -executors Map~number, PhaseExecutor~
         -checkpoint CheckpointManager
-        -budget CostEstimator
         +run() IssueResult
-        -executePhase(executor) PhaseResult
-        -runGate(phaseId) pass|warn|fail
-        -commitPhase(phase) void
     }
 
     class ReviewResponseOrchestrator {
-        +REVIEW_RESPONSE_PHASES: number[]
         +run(issueNumbers?) ReviewResponseResult
     }
 
     class CheckpointManager {
-        -statePath string
-        +load(issueNumber) CheckpointState
+        -progressDir string
+        +load(workItemId) CheckpointState
         +startPhase(id) void
         +completePhase(id, output) void
-        +startTask / completeTask / failTask()
+        +startSubTask / completeSubTask / failSubTask()
         +resetPhases(ids) void
         +recordTokenUsage()
         +recordGateResult()
@@ -295,24 +323,19 @@ classDiagram
 
     class FleetCheckpointManager {
         +load() FleetCheckpointState
-        +setIssueStatus(number, status) void
-        +recordTokenUsage(issue, tokens) void
-    }
-
-    class PhaseRegistry {
-        -executors PhaseExecutor[]
-        +register(executor) void
-        +getAll() PhaseExecutor[]
+        +setWorkItemStatus(id, status) void
+        +recordTokenUsage(id, tokens) void
     }
 
     class PhaseExecutor {
         <<interface>>
-        +phaseId number
-        +execute(ctx PhaseContext) PhaseResult
+        +id number
+        +name string
+        +execute(ctx PhaseContext) string
     }
 
     class AgentLauncher {
-        -backend AgentBackend
+        -inner FrameworkAgentLauncher
         +init() void
         +launchAgent(invocation, worktreePath) AgentResult
         +validateAgentFiles(dir) string[]
@@ -320,49 +343,43 @@ classDiagram
 
     class AgentBackend {
         <<interface>>
-        +launch(invocation, worktreePath) AgentResult
+        +invoke(invocation, worktreePath) AgentResult
     }
 
     class ClaudeBackend {
-        +launch(invocation, worktreePath) AgentResult
+        +invoke(invocation, worktreePath) AgentResult
     }
 
     class CopilotBackend {
-        +launch(invocation, worktreePath) AgentResult
+        +invoke(invocation, worktreePath) AgentResult
     }
 
     class PlatformProvider {
         <<interface>>
         +listIssues(params) IssueDetail[]
         +createPullRequest(params) PullRequestInfo
-        +getPRReviews(number) PRReview[]
+        +listPRReviews(number) PRReview[]
         +applyLabels(number, labels) void
     }
 
     class SessionQueue {
         -sessions AgentSession[]
-        +next() AgentSession|null
+        +getReady() AgentSession[]
         +complete(sessionId) void
-        +fail(sessionId, err) void
-        +isFinished() boolean
+        +fail(sessionId) void
+        +isComplete() boolean
     }
 
-    class CostEstimator {
-        -budget number
-        +record(tokens) void
-        +isExceeded() boolean
-        +estimate() CostEstimate
-    }
-
-    CadreRuntime --> FleetOrchestrator
-    CadreRuntime --> ReviewResponseOrchestrator
-    CadreRuntime --> PlatformProvider
+    CadreRuntime --> RunCoordinator
+    RunCoordinator --> FleetOrchestrator
+    RunCoordinator --> PlatformProvider
     FleetOrchestrator --> IssueOrchestrator
+    FleetOrchestrator --> ReviewResponseOrchestrator
     FleetOrchestrator --> FleetCheckpointManager
-    IssueOrchestrator --> PhaseRegistry
+    FleetOrchestrator --> CheckpointReconciler
+    FleetOrchestrator --> MergeConflictResolver
+    IssueOrchestrator --> PhaseExecutor
     IssueOrchestrator --> CheckpointManager
-    IssueOrchestrator --> CostEstimator
-    PhaseRegistry --> PhaseExecutor
     PhaseExecutor <|.. AnalysisPhaseExecutor
     PhaseExecutor <|.. PlanningPhaseExecutor
     PhaseExecutor <|.. ImplementationPhaseExecutor
@@ -380,7 +397,7 @@ classDiagram
 
 ## 5. Artifact / Data Flow Through the Pipeline
 
-Each phase produces structured JSON or Markdown artifacts consumed by the next gate and phase. The checkpoint tracks all of this durably.
+Each phase produces structured Markdown artifacts (with embedded `cadre-json` blocks validated against `src/agents/schemas.ts`) consumed by the next gate and phase. The checkpoint tracks all of this durably under `<stateDir>/issues/<N>/`.
 
 ```mermaid
 flowchart LR
@@ -389,7 +406,7 @@ flowchart LR
     subgraph Phase1["Phase 1 · Analysis"]
         P1A["issue-analyst"]
         P1B["codebase-scout"]
-        P1O[/"analysis-report.json\nscout-report.json"/]
+        P1O[/"analysis.md\nscout-report.md"/]
     end
 
     subgraph G12["Gate 1→2\nAmbiguity check"]
@@ -411,7 +428,7 @@ flowchart LR
         P3C["code-reviewer"]
         P3D["fix-surgeon"]
         P3E["whole-pr-reviewer"]
-        P3O[/"source diff\ntest files\nreview-result.json"/]
+        P3O[/"diff-&lt;id&gt;.patch\nreview-&lt;id&gt;.md\nwhole-pr-review.md"/]
     end
 
     subgraph G34["Gate 3→4\nDiff present check"]
@@ -420,7 +437,7 @@ flowchart LR
 
     subgraph Phase4["Phase 4 · Integration"]
         P4["integration-checker"]
-        P4O[/"integration-report.json"/]
+        P4O[/"integration-report.md"/]
     end
 
     subgraph G45["Gate 4→5\nIntegration clean"]
@@ -429,11 +446,11 @@ flowchart LR
 
     subgraph Phase5["Phase 5 · PR Composition"]
         P5["pr-composer"]
-        P5O[/"pr-content.json\nPull Request (platform)"/]
+        P5O[/"pr-content.md\nPull Request (platform)"/]
     end
 
     subgraph CP["Checkpoint (per phase)"]
-        CPS[("checkpoint.json\n- completedPhases\n- completedTasks\n- tokenUsage\n- gateResults")]
+        CPS[("checkpoint.json\n- completedPhases\n- completedSubTasks\n- tokenUsage\n- gateResults")]
     end
 
     ISSUE --> P1A & P1B --> P1O
@@ -508,6 +525,8 @@ stateDiagram-v2
 
 ## 7. Runtime Filesystem Layout
 
+All per-issue artifacts, checkpoints, contexts, and agent invocation logs live under the unified `<stateDir>/issues/<N>/` directory (resolved via `issueStateDir()` in `src/config/loader.ts`).
+
 ```mermaid
 graph TD
     ROOT["~/.cadre/&lt;projectName&gt;/"]
@@ -515,22 +534,25 @@ graph TD
     ROOT --> WT["worktrees/"]
     ROOT --> ISS["issues/"]
     ROOT --> AG["agents/   (templates)"]
+    ROOT --> AGC["agents-cache-&lt;backend&gt;/"]
+    ROOT --> FLOG["logs/   (fleet logs)"]
+    ROOT --> REPS["reports/\n  run-report-&lt;timestamp&gt;.json"]
 
     WT --> WTN["issue-&lt;N&gt;/   (git worktree)"]
-    WTN --> GHA[".github/agents/\n*.agent.md"]
+    WTN --> GHA[".github/agents/\n*.agent.md (symlinks)"]
 
     ISS --> CADRE["&lt;N&gt;/"]
 
-    CADRE --> CP["checkpoint.json\n  completedPhases[]\n  completedTasks[]\n  tokenUsage{}\n  gateResults{}"]
-    CADRE --> AR["analysis-report.json"]
-    CADRE --> SR["scout-report.json"]
+    CADRE --> CP["checkpoint.json\n  completedPhases[]\n  completedSubTasks[]\n  tokenUsage{}\n  gateResults{}"]
+    CADRE --> AR["analysis.md"]
+    CADRE --> SR["scout-report.md"]
     CADRE --> IP["implementation-plan.md"]
-    CADRE --> IR["integration-report.json"]
-    CADRE --> PRC["pr-content.json"]
+    CADRE --> IR["integration-report.md"]
+    CADRE --> PRC["pr-content.md"]
     CADRE --> CTX["contexts/\n  &lt;agent&gt;-&lt;timestamp&gt;.json"]
+    CADRE --> ILOG["logs/\n  &lt;agent&gt; invocation logs"]
 
-    ROOT --> FCP["fleet-checkpoint.json\n  issueStatuses{}\n  tokenUsage{}\n  startedAt / completedAt"]
-    ROOT --> FRP["fleet-report.json"]
+    ROOT --> FCP["fleet-checkpoint.json\n  workItems{}\n  tokenUsage{}\n  startedAt / updatedAt"]
     ROOT --> FP["fleet-progress.json"]
 
     style ROOT fill:#f5f5f5,stroke:#888
@@ -541,17 +563,15 @@ graph TD
 
 ---
 
-## 8. Manifest-Driven Pipeline Configuration
+## 8. Manifest-Driven Flow-First Pipeline
 
-`PHASE_MANIFEST` in `src/core/phase-registry.ts` is the **single source of truth** for all pipeline phase metadata. Rather than scattering phase registrations, gate assignments, and review-response membership across multiple files, every piece of per-phase configuration lives in one typed array entry.
-
-The shared phase primitives are consumed from the workspace package boundary, `@cadre/pipeline-engine`. Runtime modules should import from `@cadre/pipeline-engine` (or CADRE core wrappers such as `src/core/phase-registry.ts`) rather than `packages/pipeline-engine/src/*` paths.
+`PHASE_MANIFEST` in `src/core/pipeline/phase-registry.ts` is the **single source of truth** for all pipeline phase metadata. Rather than scattering phase registrations, gate assignments, and review-response membership across multiple files, every piece of per-phase configuration lives in one typed array entry and is compiled into a `@cadre-dev/framework/flow` `FlowDefinition` by `buildIssueFlow()` in `src/core/pipeline/issue-flow.ts`.
 
 ### `PhaseManifestEntry` Fields
 
 | Field | Type | Purpose |
 |-------|------|---------|
-| `phaseId` | `number` | 1-based phase number (execution order) |
+| `id` | `number` | 1-based phase number (execution order) |
 | `name` | `string` | Human-readable phase label |
 | `executorFactory` | `() => PhaseExecutor` | Factory that instantiates the phase executor |
 | `gate` | `PhaseGate \| null` | Post-phase gate for output validation; `null` for the final phase |
@@ -568,7 +588,7 @@ All downstream constructs are computed directly from `PHASE_MANIFEST`:
 
 - **`buildGateMap()`** — iterates `PHASE_MANIFEST` and collects entries where `gate !== null` into a `Record<number, PhaseGate>` keyed by `id`.
 
-- **`buildIssueFlow()`** — builds the declarative `FlowDefinition` in `src/core/pipeline/issue-flow.ts` directly from `PHASE_MANIFEST`, wiring resume skip checks, gate validation & retries, phase-1 ambiguity checks, and per-phase commit/finalize steps.
+- **`buildIssueFlow()`** — builds the declarative `FlowDefinition` in `src/core/pipeline/issue-flow.ts` directly from `PHASE_MANIFEST`, wiring resume skip checks, gate validation & retries, phase-1 ambiguity checks, and per-phase commit/finalize steps for `FlowRunner`.
 
 - **Review-response phases** — computed by filtering `PHASE_MANIFEST` on `includeInReviewResponse === true` and mapping to `id`.
 
@@ -589,15 +609,26 @@ Adding a new phase requires only a single new object in `PHASE_MANIFEST`; all de
 
 ---
 
-## 9. IssueOrchestrator Flow Decomposition
+## 9. Orchestrator Decomposition
 
-`IssueOrchestrator` is a **thin coordinator** backed by `@cadre-dev/framework/flow`:
+### `IssueOrchestrator` (Flow-First Per-Issue Coordinator)
 
 | Module | File | Responsibility |
 |--------|------|---------------|
 | `PHASE_MANIFEST` | `src/core/pipeline/phase-registry.ts` | Static phase metadata, executor factories, gates, commit templates, and lookup helpers |
-| `buildIssueFlow()` | `src/core/pipeline/issue-flow.ts` | Declarative flow definition wiring resume skip, gate validation & retry, ambiguity checks, and per-phase commit/finalize |
+| `buildIssueFlow()` | `src/core/pipeline/issue-flow.ts` | Declarative `@cadre-dev/framework/flow` definition wiring resume skip, gate validation & retry, ambiguity checks, and per-phase commit/finalize |
 | `IssueBudgetGuard` | `src/core/issue/issue-budget-guard.ts` | Per-issue token recording, budget-exceeded detection, and one-shot budget-warning notification dispatch |
+
+### `FleetOrchestrator` (Multi-Issue Fleet Coordinator)
+
+| Module | File | Responsibility |
+|--------|------|---------------|
+| `FleetOrchestrator` | `src/core/fleet/fleet-orchestrator.ts` | Single-issue lifecycle, completion queue promotion, reporting, and fleet budget enforcement |
+| `FleetScheduler` | `src/core/fleet/fleet-scheduler.ts` | Bounded-concurrency and DAG wave scheduling across issues |
+| `CheckpointReconciler` | `src/core/fleet/checkpoint-reconciler.ts` | 4-phase resume reconciliation of stale checkpoint statuses against live PR state |
+| `MergeConflictResolver` | `src/core/fleet/merge-conflict-resolver.ts` | PR completion-queue and DAG dependency merge conflict resolution |
+| `FleetReporter` | `src/core/fleet/fleet-reporter.ts` | Result aggregation, run report persistence, and fleet progress updates |
+| `FleetEventBus` | `src/core/fleet/fleet-event-bus.ts` | Fleet progress event appending and notification dispatching |
 | `IssueNotifier` | `src/core/issue/issue-notifier.ts` | Issue-started, phase-completed, issue-failed, and issue-completed notification events |
 
 ---

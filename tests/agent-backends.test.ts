@@ -29,7 +29,7 @@ vi.mock('node:fs/promises', () => ({
 import { spawnProcess, trackProcess } from '../packages/framework/src/runtime/commands/exec.js';
 import { exists, ensureDir } from '../src/util/fs.js';
 import { writeFile, mkdir, access } from 'node:fs/promises';
-import { AgentBackend, CopilotBackend, ClaudeBackend } from '../src/agents/backend.js';
+import { AgentBackend, CopilotBackend, ClaudeBackend } from '@cadre-dev/framework/runtime';
 
 const mockSpawnProcess = vi.mocked(spawnProcess);
 const mockTrackProcess = vi.mocked(trackProcess);

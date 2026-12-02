@@ -5,9 +5,13 @@ import type { CadreConfig } from '../src/config/schema.js';
 
 // ── Mocks ──
 
-vi.mock('../src/util/process.js', () => ({
-  exec: vi.fn(),
-}));
+vi.mock('@cadre-dev/framework/runtime', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@cadre-dev/framework/runtime')>();
+  return {
+    ...actual,
+    exec: vi.fn(),
+  };
+});
 
 vi.mock('../src/util/fs.js', () => ({
   ensureDir: vi.fn().mockResolvedValue(undefined),
@@ -19,7 +23,7 @@ vi.mock('node:fs/promises', () => ({
   writeFile: vi.fn().mockResolvedValue(undefined),
 }));
 
-import { exec } from '../src/util/process.js';
+import { exec } from '@cadre-dev/framework/runtime';
 import { exists } from '../src/util/fs.js';
 import { readFile, writeFile } from 'node:fs/promises';
 

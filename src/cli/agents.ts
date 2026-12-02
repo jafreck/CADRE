@@ -3,7 +3,7 @@ import { resolve, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Command } from 'commander';
 import chalk from 'chalk';
-import { loadConfig, applyOverrides } from '../config/loader.js';
+import { loadConfig } from '../config/loader.js';
 import { AGENT_DEFINITIONS } from '../agents/types.js';
 import { withCommandHandler } from './command-error-handler.js';
 import { exists, statOrNull } from '../util/fs.js';
@@ -109,10 +109,8 @@ export function registerAgentsCommand(program: Command): void {
     .command('list')
     .description('List all CADRE agents and their file status')
     .option('-c, --config <path>', 'Path to cadre.config.json', 'cadre.config.json')
-    .option('--provider <name>', 'Override the isolation provider')
-    .action(withCommandHandler(async (opts: { config: string; provider?: string }) => {
-      let config = await loadConfig(opts.config);
-      if (opts.provider != null) config = applyOverrides(config, { provider: opts.provider });
+    .action(withCommandHandler(async (opts: { config: string }) => {
+      const config = await loadConfig(opts.config);
       const agentDir = resolve(resolveAgentDir(config));
 
       // Header row
@@ -139,11 +137,9 @@ export function registerAgentsCommand(program: Command): void {
     .command('scaffold')
     .description('Scaffold missing agent instruction files from bundled templates')
     .option('-c, --config <path>', 'Path to cadre.config.json', 'cadre.config.json')
-    .option('--provider <name>', 'Override the isolation provider')
     .option('-f, --force', 'Overwrite existing agent instruction files from bundled templates', false)
-    .action(withCommandHandler(async (opts: { config: string; provider?: string; force?: boolean }) => {
-      let config = await loadConfig(opts.config);
-      if (opts.provider != null) config = applyOverrides(config, { provider: opts.provider });
+    .action(withCommandHandler(async (opts: { config: string; force?: boolean }) => {
+      const config = await loadConfig(opts.config);
       const agentDir = resolve(resolveAgentDir(config));
       const written = opts.force
         ? await refreshAgentsFromTemplates(agentDir)
@@ -162,10 +158,8 @@ export function registerAgentsCommand(program: Command): void {
     .command('validate')
     .description('Validate that all agent instruction files exist and are non-empty')
     .option('-c, --config <path>', 'Path to cadre.config.json', 'cadre.config.json')
-    .option('--provider <name>', 'Override the isolation provider')
-    .action(withCommandHandler(async (opts: { config: string; provider?: string }) => {
-      let config = await loadConfig(opts.config);
-      if (opts.provider != null) config = applyOverrides(config, { provider: opts.provider });
+    .action(withCommandHandler(async (opts: { config: string }) => {
+      const config = await loadConfig(opts.config);
       const agentDir = resolve(resolveAgentDir(config));
       const issues: string[] = [];
 

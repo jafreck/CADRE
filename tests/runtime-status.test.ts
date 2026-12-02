@@ -63,9 +63,10 @@ vi.mock('../src/core/agent-launcher.js', () => ({
   }),
 }));
 
-vi.mock('../src/util/process.js', () => ({ killAllTrackedProcesses: vi.fn() }));
-
-vi.mock('@cadre-dev/framework/runtime', () => ({ TokenTracker: vi.fn() }));
+vi.mock('@cadre-dev/framework/runtime', () => ({
+  TokenTracker: vi.fn(),
+  killAllTrackedProcesses: vi.fn(),
+}));
 
 vi.mock('../src/reporting/report-writer.js', () => ({
   ReportWriter: { listReports: vi.fn().mockResolvedValue([]), readReport: vi.fn() },

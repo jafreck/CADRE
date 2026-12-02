@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { ContextBuilder, AGENT_CONTEXT_REGISTRY } from '../src/agents/context-builder.js';
+import { ContextBuilder } from '../src/agents/context-builder.js';
+import { AGENT_REGISTRY } from '../src/agents/registry.js';
 import type { CadreConfig } from '../src/config/schema.js';
 import type { IssueDetail, ReviewThread } from '../src/platform/provider.js';
 import type { AgentSession, AgentName } from '../src/agents/types.js';
@@ -697,7 +698,7 @@ describe('ContextBuilder', () => {
     });
   });
 
-  describe('AGENT_CONTEXT_REGISTRY', () => {
+  describe('AGENT_REGISTRY context descriptors', () => {
     const EXPECTED_AGENTS: AgentName[] = [
       'issue-analyst',
       'codebase-scout',
@@ -717,13 +718,14 @@ describe('ContextBuilder', () => {
 
     it('should contain descriptors for all 14 agents', () => {
       for (const agent of EXPECTED_AGENTS) {
-        expect(AGENT_CONTEXT_REGISTRY[agent]).toBeDefined();
+        expect(AGENT_REGISTRY[agent]?.context).toBeDefined();
       }
-      expect(Object.keys(AGENT_CONTEXT_REGISTRY)).toHaveLength(EXPECTED_AGENTS.length);
+      expect(Object.keys(AGENT_REGISTRY)).toHaveLength(EXPECTED_AGENTS.length);
     });
 
     it('should have required fields on every descriptor', () => {
-      for (const [name, desc] of Object.entries(AGENT_CONTEXT_REGISTRY)) {
+      for (const [, spec] of Object.entries(AGENT_REGISTRY)) {
+        const desc = spec.context;
         expect(typeof desc.phase === 'number' || typeof desc.phase === 'function').toBe(true);
         expect(typeof desc.outputFile).toBe('function');
         expect(typeof desc.inputFiles).toBe('function');

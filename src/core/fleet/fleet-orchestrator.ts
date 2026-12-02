@@ -1,8 +1,6 @@
 import { join } from 'node:path';
-import { writeFile } from 'node:fs/promises';
-import { simpleGit } from 'simple-git';
 import { issueStateDir, type RuntimeConfig } from '../../config/loader.js';
-import type { IssueDetail, PullRequestInfo } from '../../platform/provider.js';
+import type { IssueDetail, PullRequestInfo, PullRequestMergeMethod } from '../../platform/provider.js';
 import type { PlatformProvider } from '../../platform/provider.js';
 import { WorktreeManager, RemoteBranchMissingError, type WorktreeInfo } from '../../git/worktree.js';
 import { AgentLauncher } from '../agent-launcher.js';
@@ -17,14 +15,14 @@ import { NotificationManager } from '../../notifications/index.js';
 import { ReviewResponseOrchestrator } from '../review-response-orchestrator.js';
 import { DependencyMergeConflictError } from '../../errors.js';
 import { ContextBuilder } from '../../agents/context-builder.js';
-import { ensureDir, exists } from '../../util/fs.js';
 import type { DependencyMergeConflictContext } from '../../git/dependency-branch-merger.js';
 import { FleetReporter } from './fleet-reporter.js';
 import { FleetScheduler } from './fleet-scheduler.js';
-import { PullRequestCompletionQueue, type CompletionFailure, type MergeConflictResolverFn } from '../merge/pr-completion-queue.js';
-import { MergeRetryHelper } from '../merge/merge-retry.js';
-import type { PullRequestMergeMethod } from '../../platform/provider.js';
-import { LoreIndexBuilder, LoreMcpConfigWriter, resolveLoreConfig, type LoreConfig } from '../lore/index.js';
+import { CheckpointReconciler } from './checkpoint-reconciler.js';
+import { MergeConflictResolver } from './merge-conflict-resolver.js';
+import { PullRequestCompletionQueue, type CompletionFailure } from '../merge/pr-completion-queue.js';
+import { LoreIndexBuilder, resolveLoreConfig, type LoreConfig } from '../lore/lore-index-builder.js';
+import { LoreMcpConfigWriter } from '../lore/lore-mcp-config.js';
 
 export interface FleetResult {
   /** Whether all issues were resolved successfully. */
@@ -59,6 +57,7 @@ export class FleetOrchestrator {
   private readonly tokenTracker: TokenTracker;
   private readonly costEstimator: CostEstimator;
   private readonly contextBuilder: ContextBuilder;
+  private readonly mergeConflictResolver: MergeConflictResolver;
   private readonly loreConfig: LoreConfig;
   private readonly loreIndexBuilder: LoreIndexBuilder | undefined;
   private readonly loreMcpConfigWriter: LoreMcpConfigWriter | undefined;
@@ -85,6 +84,13 @@ export class FleetOrchestrator {
     this.tokenTracker = new TokenTracker();
     this.costEstimator = new CostEstimator(config.agent.copilot);
     this.contextBuilder = new ContextBuilder(config, logger);
+    this.mergeConflictResolver = new MergeConflictResolver(
+      config,
+      worktreeManager,
+      this.contextBuilder,
+      launcher,
+      logger,
+    );
 
     // Lore knowledge-base integration
     this.loreConfig = resolveLoreConfig(config);
@@ -100,18 +106,13 @@ export class FleetOrchestrator {
       this.logger,
       this.config.baseBranch,
       autoComplete.mergeMethod,
-      autoComplete.enabled,  // Fix 2: Always enabled when auto-complete is on, not just on resume.
+      autoComplete.enabled,
       (dependencyIssueNumber) => {
-        // Check both the fleet checkpoint AND the completion queue's own
-        // completedIssueNumbers set.  During drain(), items merged earlier in
-        // the same cycle are not yet promoted to 'completed' in the fleet
-        // checkpoint, so without this combined check, Wave-1 PRs would be
-        // incorrectly blocked when Wave-0 PRs merged in the same drain.
         const status = this.fleetCheckpoint.getWorkItemStatus(String(dependencyIssueNumber))?.status;
         if (status === 'completed') return true;
         return this.prCompletionQueue.isIssueCompleted(dependencyIssueNumber);
       },
-      autoComplete.enabled ? this.buildCompletionQueueConflictResolver() : undefined,
+      autoComplete.enabled ? this.mergeConflictResolver.buildCompletionQueueConflictResolver() : undefined,
     );
   }
 
@@ -126,10 +127,18 @@ export class FleetOrchestrator {
     await this.fleetCheckpoint.load();
 
     // On resume, reconcile stale checkpoint entries against actual PR state.
-    // Issues whose PRs merged since the last run are promoted to 'completed'
-    // so the scheduler doesn't re-process them or block their dependents.
     if (this.config.options.resume) {
-      await this.reconcileCheckpoint();
+      const reconciler = new CheckpointReconciler(
+        this.config,
+        this.issues,
+        this.fleetCheckpoint,
+        this.worktreeManager,
+        this.platform,
+        this.prCompletionQueue,
+        this.logger,
+        this.dagDepMap,
+      );
+      await reconciler.reconcile();
     }
 
     const eventBus = new FleetEventBus(this.notifications, this.fleetProgress);
@@ -240,407 +249,6 @@ export class FleetOrchestrator {
       enabled: autoComplete.enabled ?? false,
       mergeMethod: autoComplete.merge_method ?? 'squash',
     };
-  }
-
-  /**
-   * Reconcile stale checkpoint statuses against the actual platform state.
-   *
-   * On resume, the checkpoint may contain failure statuses (dep-merge-conflict,
-   * dep-blocked, failed, etc.) that are no longer accurate — for example, a PR
-   * may have been merged manually, or a retry succeeded after the checkpoint was
-   * written.
-   *
-   * Phase 1 — Promote merged PRs:  For each reconcilable issue with a branch,
-   *   query the platform.  If a merged PR is found, promote to 'completed'.
-   *
-   * Phase 2 — Retry merge for dep-merge-conflict:  For dep-merge-conflict issues
-   *   whose PRs are still open, attempt to merge again (upstream changes may have
-   *   resolved the conflict).  Only promote on success.
-   *
-   * Phase 3 — Clear dep-blocked:  For dep-blocked issues, check whether all
-   *   dependencies are now completed.  If so, delete the checkpoint entry so the
-   *   issue is scheduled for fresh processing.
-   */
-  private async reconcileCheckpoint(): Promise<void> {
-    const reconcilableStatuses = new Set([
-      'dep-merge-conflict',
-      'dep-failed',
-      'dep-build-broken',
-      'failed',
-    ]);
-
-    const allStatuses = this.fleetCheckpoint.getAllWorkItemStatuses();
-
-    // Helper: resolve branchName from checkpoint or derive from issue metadata
-    const issueMap = new Map(this.issues.map((i) => [i.number, i]));
-    const resolveBranch = (workItemId: string, stored: string): string => {
-      if (stored) return stored;
-      const issueNum = Number(workItemId);
-      const issue = issueMap.get(issueNum);
-      return this.worktreeManager.resolveBranchName(issueNum, issue?.title);
-    };
-
-    const toReconcile = allStatuses.filter(
-      ([num, s]) => reconcilableStatuses.has(s.status) && resolveBranch(num, s.branchName),
-    );
-
-    // Also include code-complete issues that have an error — these are stuck
-    // and need reconciliation against actual PR state.
-    const codeCompleteWithError = allStatuses.filter(
-      ([num, s]) => s.status === 'code-complete' && s.error && resolveBranch(num, s.branchName),
-    );
-
-    // ── Phase 1: Promote issues whose PRs have been merged ──
-    let promoted = 0;
-    const allReconcilable = [...toReconcile, ...codeCompleteWithError];
-    if (allReconcilable.length > 0) {
-      this.logger.info(
-        `Resume reconciliation: checking ${allReconcilable.length} issues against actual PR state`,
-      );
-
-      for (const [issueNumber, issueStatus] of allReconcilable) {
-        const branch = resolveBranch(issueNumber, issueStatus.branchName);
-        try {
-          const prs = await this.platform.listPullRequests({
-            head: branch,
-            state: 'all',
-          });
-          const merged = prs.find((pr) => pr.state === 'merged');
-          if (merged) {
-            this.logger.info(
-              `Reconciliation: issue #${issueNumber} has merged PR #${merged.number} — promoting '${issueStatus.status}' → 'completed'`,
-              { workItemId: issueNumber },
-            );
-            await this.fleetCheckpoint.setWorkItemStatus(
-              issueNumber,
-              'completed',
-              issueStatus.worktreePath,
-              branch,
-              issueStatus.lastPhase,
-              issueStatus.issueTitle,
-            );
-            promoted++;
-          }
-        } catch (err) {
-          this.logger.warn(
-            `Reconciliation: could not check PR state for issue #${issueNumber}: ${err}`,
-            { workItemId: issueNumber },
-          );
-        }
-      }
-    }
-
-    // ── Phase 2: Retry merge for dep-merge-conflict issues with open PRs ──
-    const conflictIssues = allStatuses.filter(
-      ([num, s]) => s.status === 'dep-merge-conflict' && resolveBranch(num, s.branchName),
-    );
-    let mergeRetried = 0;
-    for (const [issueNumber, issueStatus] of conflictIssues) {
-      // Skip if already promoted in Phase 1
-      if (this.fleetCheckpoint.isWorkItemCompleted(issueNumber)) continue;
-      const branch = resolveBranch(issueNumber, issueStatus.branchName);
-      try {
-        const prs = await this.platform.listPullRequests({
-          head: branch,
-          state: 'open',
-        });
-        const openPR = prs[0];
-        if (!openPR) continue;
-
-        this.logger.info(
-          `Reconciliation: retrying merge for issue #${issueNumber} PR #${openPR.number}`,
-          { workItemId: issueNumber },
-        );
-        const helper = new MergeRetryHelper(this.platform, this.logger, this.config.baseBranch);
-        const merged = await helper.mergeWithRetry({
-          prNumber: openPR.number,
-          prUrl: openPR.url,
-          branch,
-          issueNumber: Number(issueNumber),
-        });
-        if (merged) {
-          this.logger.info(
-            `Reconciliation: merge succeeded for issue #${issueNumber} PR #${openPR.number} — promoting to 'completed'`,
-            { workItemId: issueNumber },
-          );
-          await this.fleetCheckpoint.setWorkItemStatus(
-            issueNumber,
-            'completed',
-            issueStatus.worktreePath,
-            branch,
-            issueStatus.lastPhase,
-            issueStatus.issueTitle,
-          );
-          promoted++;
-          mergeRetried++;
-        } else {
-          this.logger.info(
-            `Reconciliation: merge still failing for issue #${issueNumber} PR #${openPR.number}; will re-process`,
-            { workItemId: issueNumber },
-          );
-          // Backfill the resolved branchName into the checkpoint so future
-          // reconciliation cycles don't need to re-derive it.
-          if (!issueStatus.branchName && branch) {
-            await this.fleetCheckpoint.setWorkItemStatus(
-              issueNumber,
-              issueStatus.status,
-              issueStatus.worktreePath,
-              branch,
-              issueStatus.lastPhase,
-              issueStatus.issueTitle,
-            );
-          }
-        }
-      } catch (err) {
-        this.logger.warn(
-          `Reconciliation: could not retry merge for issue #${issueNumber}: ${err}`,
-          { workItemId: issueNumber },
-        );
-      }
-    }
-
-    // ── Phase 3: Clear dep-blocked when dependencies are resolved ──
-    const depBlockedIssues = allStatuses.filter(
-      ([_, s]) => s.status === 'dep-blocked',
-    );
-    let cleared = 0;
-    if (depBlockedIssues.length > 0 && this.dagDepMap) {
-      for (const [issueNumber] of depBlockedIssues) {
-        const deps = this.dagDepMap[Number(issueNumber)] ?? [];
-        const allDepsCompleted = deps.every((dep) => this.fleetCheckpoint.isWorkItemCompleted(String(dep)));
-        if (allDepsCompleted) {
-          this.logger.info(
-            `Reconciliation: clearing dep-blocked for issue #${issueNumber} — all dependencies now completed`,
-            { workItemId: issueNumber },
-          );
-          await this.fleetCheckpoint.clearWorkItemStatus(issueNumber);
-          cleared++;
-        }
-      }
-    }
-
-    // ── Phase 4: Reconcile code-complete issues with errors ──
-    // For code-complete issues with errors, check actual PR state:
-    //   - If merged → promote to 'completed'
-    //   - If open PR exists → re-enqueue to completion queue
-    //   - If no PR exists → clear fleet status + reset per-issue checkpoint phase 5
-    let codeCompleteReconciled = 0;
-    for (const [issueNumber, issueStatus] of codeCompleteWithError) {
-      // Skip if already promoted in Phase 1
-      if (this.fleetCheckpoint.isWorkItemCompleted(issueNumber)) continue;
-      const branch = resolveBranch(issueNumber, issueStatus.branchName);
-      try {
-        const prs = await this.platform.listPullRequests({ head: branch, state: 'all' });
-        const merged = prs.find((pr) => pr.state === 'merged');
-        if (merged) {
-          // Already promoted in Phase 1 — skip
-          continue;
-        }
-
-        const openPR = prs.find((pr) => pr.state === 'open');
-        if (openPR) {
-          // Re-enqueue to completion queue for merge
-          this.logger.info(
-            `Reconciliation: re-enqueuing code-complete issue #${issueNumber} (PR #${openPR.number}) to completion queue`,
-            { workItemId: issueNumber },
-          );
-          this.prCompletionQueue.enqueue({
-            issueNumber: Number(issueNumber),
-            issueTitle: issueStatus.issueTitle,
-            prNumber: openPR.number,
-            prUrl: openPR.url,
-            branch,
-            dependencyIssueNumbers: this.dagDepMap?.[Number(issueNumber)] ?? [],
-          });
-          // Clear the error so it won't be re-reconciled
-          await this.fleetCheckpoint.setWorkItemStatus(
-            issueNumber,
-            'code-complete',
-            issueStatus.worktreePath,
-            branch,
-            issueStatus.lastPhase,
-            issueStatus.issueTitle,
-          );
-          codeCompleteReconciled++;
-        } else {
-          // No PR exists — clear fleet status and reset per-issue phase 5
-          // so the pipeline re-runs PR creation on the next resume.
-          this.logger.info(
-            `Reconciliation: no PR found for code-complete issue #${issueNumber}; clearing for re-entry`,
-            { workItemId: issueNumber },
-          );
-          await this.fleetCheckpoint.clearWorkItemStatus(issueNumber);
-
-          // Also reset per-issue checkpoint phase 5 if the progress dir exists
-          const progressDir = issueStateDir(this.cadreDir, issueNumber);
-          if (await exists(progressDir)) {
-            try {
-              const issueCheckpoint = new CheckpointManager(progressDir, this.logger);
-              await issueCheckpoint.load(issueNumber);
-              await issueCheckpoint.resetPhases([5]);
-              this.logger.info(
-                `Reconciliation: reset phase 5 for issue #${issueNumber}`,
-                { workItemId: issueNumber },
-              );
-            } catch (cpErr) {
-              this.logger.warn(
-                `Reconciliation: could not reset per-issue checkpoint for issue #${issueNumber}: ${cpErr}`,
-                { workItemId: issueNumber },
-              );
-            }
-          }
-          codeCompleteReconciled++;
-        }
-      } catch (err) {
-        this.logger.warn(
-          `Reconciliation: could not reconcile code-complete issue #${issueNumber}: ${err}`,
-          { workItemId: issueNumber },
-        );
-      }
-    }
-
-    if (promoted > 0 || cleared > 0 || codeCompleteReconciled > 0) {
-      this.logger.info(
-        `Resume reconciliation complete: promoted ${promoted} issues to 'completed'${mergeRetried > 0 ? ` (${mergeRetried} via merge retry)` : ''}, cleared ${cleared} dep-blocked, reconciled ${codeCompleteReconciled} code-complete`,
-      );
-    }
-  }
-
-  /**
-   * Build a conflict resolver callback for the PR completion queue.
-   *
-   * When a pre-existing PR cannot merge due to dirty state, this callback
-   * resolves the conflict using the same approach as the PR composition phase:
-   * fetch base, attempt merge, detect conflicted files, launch conflict-resolver
-   * agent, commit, and push.
-   */
-  private buildCompletionQueueConflictResolver(): MergeConflictResolverFn {
-    /** Cadre artifact path patterns used to detect cadre-only conflicts. */
-    const cadreArtifactPatterns = ['.cadre/', 'task-', '.github/agents/', '.claude/agents/'];
-    const isCadreArtifact = (f: string) => cadreArtifactPatterns.some((p) => f.includes(p));
-
-    return async (item, errorDetails) => {
-      let worktreePath = this.worktreeManager.getWorktreePath(item.issueNumber);
-      const progressDir = issueStateDir(this.cadreDir, item.issueNumber);
-      await ensureDir(progressDir);
-
-      // For existing-PR issues, no worktree was provisioned during the run.
-      // Provision one from the branch so we can perform local conflict resolution.
-      if (!(await exists(worktreePath))) {
-        this.logger.info(
-          `Provisioning worktree for conflict resolution on PR #${item.prNumber} (issue #${item.issueNumber})`,
-          { workItemId: String(item.issueNumber) },
-        );
-        const wtInfo = await this.worktreeManager.provisionFromBranch(item.issueNumber, item.branch);
-        worktreePath = wtInfo.path;
-      }
-
-      const git = simpleGit(worktreePath);
-      await git.fetch('origin', this.config.baseBranch);
-
-      try {
-        await git.merge([`origin/${this.config.baseBranch}`, '--no-edit']);
-      } catch {
-        const conflictedFiles = await this.getConflictedFiles(git);
-        if (conflictedFiles.length === 0) {
-          this.logger.warn(
-            `PR #${item.prNumber} reported dirty merge state, but no conflicted files were detected`,
-            { workItemId: String(item.issueNumber) },
-          );
-          return false;
-        }
-
-        // Fix 3: If all conflicts are cadre artifacts, auto-resolve without an agent.
-        const realConflicts = conflictedFiles.filter((f) => !isCadreArtifact(f));
-        if (realConflicts.length === 0) {
-          this.logger.info(
-            `All ${conflictedFiles.length} conflicted file(s) for PR #${item.prNumber} are cadre artifacts — auto-resolving`,
-            { workItemId: String(item.issueNumber) },
-          );
-          for (const f of conflictedFiles) {
-            await git.raw(['checkout', '--theirs', f]).catch(() => {});
-          }
-          await git.add(['-A']);
-          // Unstage cadre artifacts so they are never committed/pushed.
-          for (const p of cadreArtifactPatterns) {
-            await git.raw(['restore', '--staged', '--', p]).catch(() => {});
-          }
-          await git.raw(['commit', '--no-edit']);
-        } else {
-          const conflictDetailsPath = join(progressDir, 'merge-conflict-details.txt');
-          await writeFile(conflictDetailsPath, errorDetails, 'utf-8');
-
-          const contextPath = await this.contextBuilder.build('conflict-resolver', {
-            issueNumber: item.issueNumber,
-            worktreePath,
-            conflictedFiles,
-            progressDir,
-          });
-
-          const resolverResult = await this.launcher.launchAgent(
-            {
-              agent: 'conflict-resolver',
-              workItemId: String(item.issueNumber),
-              phase: 5,
-              contextPath,
-              outputPath: join(progressDir, 'merge-conflict-resolution-report.md'),
-            },
-            worktreePath,
-          );
-
-          if (!resolverResult.success) {
-            this.logger.warn(
-              `conflict-resolver failed for PR #${item.prNumber}`,
-              { workItemId: String(item.issueNumber) },
-            );
-            return false;
-          }
-
-          // Stage the files the agent edited — the agent resolves conflict
-          // markers in the working tree but may not `git add` them, so git
-          // still reports them as "Unmerged".  Staging first lets the
-          // remaining-conflicts check (--diff-filter=U) see the true state.
-          await git.add(conflictedFiles);
-
-          const remaining = await this.getConflictedFiles(git);
-          if (remaining.length > 0) {
-            this.logger.warn(
-              `conflict-resolver left ${remaining.length} unresolved file(s) for PR #${item.prNumber}`,
-              { workItemId: String(item.issueNumber) },
-            );
-            return false;
-          }
-
-          await git.add(['-A']);
-          // Unstage cadre artifacts so they are never committed/pushed.
-          for (const p of cadreArtifactPatterns) {
-            await git.raw(['restore', '--staged', '--', p]).catch(() => {});
-          }
-          await git.raw(['commit', '--no-edit']);
-        }
-      }
-
-      // Push the resolved merge
-      await git.push('origin', item.branch, ['--force-with-lease']);
-      this.logger.info(
-        `Resolved merge conflicts for PR #${item.prNumber} and pushed`,
-        { workItemId: String(item.issueNumber) },
-      );
-      return true;
-    };
-  }
-
-  private async getConflictedFiles(git: ReturnType<typeof simpleGit>): Promise<string[]> {
-    try {
-      const output = await git.raw(['diff', '--name-only', '--diff-filter=U']);
-      return output
-        .trim()
-        .split('\n')
-        .map((file) => file.trim())
-        .filter((file) => file.length > 0);
-    } catch {
-      return [];
-    }
   }
 
   /**
@@ -812,7 +420,8 @@ export class FleetOrchestrator {
               transitiveDeps,
               this.config.options.resume,
               this.config.dag?.onDependencyMergeConflict === 'resolve'
-                ? (ctx: DependencyMergeConflictContext) => this.resolveDagDependencyMergeConflict(issue, ctx)
+                ? (ctx: DependencyMergeConflictContext) =>
+                    this.mergeConflictResolver.resolveDagDependencyMergeConflict(issue, ctx)
                 : undefined,
             );
           } catch (err) {
@@ -1034,60 +643,6 @@ export class FleetOrchestrator {
         error,
       };
     }
-  }
-
-  private async resolveDagDependencyMergeConflict(
-    issue: IssueDetail,
-    context: DependencyMergeConflictContext,
-  ): Promise<boolean> {
-    const progressDir = issueStateDir(this.cadreDir, issue.number);
-    await ensureDir(progressDir);
-
-    this.logger.info(
-      `DAG dependency merge conflict detected for issue #${issue.number}; launching dep-conflict-resolver`,
-      { workItemId: String(issue.number), data: { conflictedFiles: context.conflictedFiles, conflictingBranch: context.conflictingBranch } },
-    );
-
-    const conflictContextPath = await this.contextBuilder.build('dep-conflict-resolver', {
-      issueNumber: issue.number,
-      worktreePath: context.depsWorktreePath,
-      conflictedFiles: context.conflictedFiles,
-      conflictingBranch: context.conflictingBranch,
-      depsBranch: context.depsBranch,
-      progressDir,
-    });
-
-    const resolverResult = await this.launcher.launchAgent(
-      {
-        agent: 'dep-conflict-resolver',
-        workItemId: String(issue.number),
-        phase: 0,
-        contextPath: conflictContextPath,
-        outputPath: join(progressDir, 'dep-conflict-resolution-report.md'),
-      },
-      context.depsWorktreePath,
-    );
-
-    if (!resolverResult.success || !resolverResult.outputExists) {
-      this.logger.warn(
-        `dep-conflict-resolver failed for issue #${issue.number}; proceeding with dep-merge-conflict fallback`,
-        {
-          workItemId: String(issue.number),
-          data: {
-            timedOut: resolverResult.timedOut,
-            exitCode: resolverResult.exitCode,
-            outputExists: resolverResult.outputExists,
-          },
-        },
-      );
-      return false;
-    }
-
-    this.logger.info(`dep-conflict-resolver completed for issue #${issue.number}`, {
-      workItemId: String(issue.number),
-      data: { outputPath: resolverResult.outputPath },
-    });
-    return true;
   }
 
   /**

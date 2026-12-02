@@ -15,9 +15,9 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import type { Octokit } from '@octokit/rest';
 import { GitHubProvider } from '../src/platform/github-provider.js';
 import { AzureDevOpsProvider } from '../src/platform/azure-devops-provider.js';
-import { GitHubAPI } from '../src/github/api.js';
 import type {
   IssueDetail,
   PullRequestInfo,
@@ -25,27 +25,6 @@ import type {
   PRReview,
   ReviewThread,
 } from '../src/platform/provider.js';
-
-// ── GitHubAPI is fully mocked so GitHubProvider can be tested without network ──
-vi.mock('../src/github/api.js', () => ({
-  GitHubAPI: vi.fn().mockImplementation(function () {
-    return {
-      getIssue: vi.fn(),
-      listIssues: vi.fn(),
-      createPullRequest: vi.fn(),
-      getPullRequest: vi.fn(),
-      updatePullRequest: vi.fn(),
-      getPRComments: vi.fn(),
-      getPRReviewComments: vi.fn(),
-      getPRReviews: vi.fn(),
-      listPullRequests: vi.fn(),
-      ensureLabel: vi.fn(),
-      applyLabels: vi.fn(),
-      addIssueComment: vi.fn(),
-      checkAuth: vi.fn().mockResolvedValue(true),
-    };
-  }),
-}));
 
 const mockLogger = {
   info: vi.fn(),
@@ -55,23 +34,44 @@ const mockLogger = {
   child: vi.fn().mockReturnThis(),
 } as any;
 
-/** Returns the GitHubAPI mock instance created during the last GitHubProvider.connect(). */
-function getGitHubApiMock() {
-  return vi.mocked(GitHubAPI).mock.results[0]?.value as {
-    getIssue: ReturnType<typeof vi.fn>;
-    listIssues: ReturnType<typeof vi.fn>;
-    createPullRequest: ReturnType<typeof vi.fn>;
-    getPullRequest: ReturnType<typeof vi.fn>;
-    updatePullRequest: ReturnType<typeof vi.fn>;
-    getPRComments: ReturnType<typeof vi.fn>;
-    getPRReviewComments: ReturnType<typeof vi.fn>;
-    getPRReviews: ReturnType<typeof vi.fn>;
-    listPullRequests: ReturnType<typeof vi.fn>;
-    ensureLabel: ReturnType<typeof vi.fn>;
-    applyLabels: ReturnType<typeof vi.fn>;
-    addIssueComment: ReturnType<typeof vi.fn>;
-    checkAuth: ReturnType<typeof vi.fn>;
+function makeMockOctokit() {
+  return {
+    rest: {
+      issues: {
+        get: vi.fn(),
+        listComments: vi.fn(),
+        createComment: vi.fn(),
+        createLabel: vi.fn(),
+        addLabels: vi.fn(),
+        listForRepo: vi.fn(),
+      },
+      pulls: {
+        create: vi.fn(),
+        get: vi.fn(),
+        update: vi.fn(),
+        list: vi.fn(),
+        listReviewComments: vi.fn(),
+        listReviews: vi.fn(),
+        requestReviewers: vi.fn(),
+      },
+      users: {
+        getAuthenticated: vi.fn().mockResolvedValue({ data: { login: 'bot' } }),
+      },
+      search: {
+        issuesAndPullRequests: vi.fn(),
+      },
+    },
+    paginate: Object.assign(vi.fn(), { iterator: vi.fn() }),
   };
+}
+
+let mockOctokit: ReturnType<typeof makeMockOctokit>;
+
+async function makeConnectedGitHubProvider(): Promise<GitHubProvider> {
+  mockOctokit = makeMockOctokit();
+  const provider = new GitHubProvider('owner/repo', mockLogger, mockOctokit as unknown as Octokit);
+  await provider.connect();
+  return provider;
 }
 
 function okJson(data: unknown): Response {
@@ -129,22 +129,25 @@ describe('Contract: getIssue returns normalized IssueDetail', () => {
 
     beforeEach(async () => {
       vi.clearAllMocks();
-      provider = new GitHubProvider('owner/repo', mockLogger);
-      await provider.connect();
+      provider = await makeConnectedGitHubProvider();
     });
 
     it('returns IssueDetail with all required fields', async () => {
-      getGitHubApiMock().getIssue.mockResolvedValue({
-        number: 42,
-        title: 'Contract test issue',
-        body: 'Issue body',
-        state: 'open',
-        createdAt: '2024-01-01T00:00:00Z',
-        updatedAt: '2024-01-02T00:00:00Z',
-        labels: [{ name: 'bug' }, { name: 'enhancement' }],
-        assignees: [{ login: 'alice' }],
-        comments: [
-          { author: { login: 'bob' }, body: 'A comment', createdAt: '2024-01-03T00:00:00Z' },
+      mockOctokit.rest.issues.get.mockResolvedValue({
+        data: {
+          number: 42,
+          title: 'Contract test issue',
+          body: 'Issue body',
+          state: 'open',
+          created_at: '2024-01-01T00:00:00Z',
+          updated_at: '2024-01-02T00:00:00Z',
+          labels: [{ name: 'bug' }, { name: 'enhancement' }],
+          assignees: [{ login: 'alice' }],
+        },
+      });
+      mockOctokit.rest.issues.listComments.mockResolvedValue({
+        data: [
+          { user: { login: 'bob' }, body: 'A comment', created_at: '2024-01-03T00:00:00Z' },
         ],
       });
 
@@ -166,7 +169,8 @@ describe('Contract: getIssue returns normalized IssueDetail', () => {
     });
 
     it('normalizes closed state correctly', async () => {
-      getGitHubApiMock().getIssue.mockResolvedValue({ number: 1, state: 'closed', comments: [] });
+      mockOctokit.rest.issues.get.mockResolvedValue({ data: { number: 1, state: 'closed' } });
+      mockOctokit.rest.issues.listComments.mockResolvedValue({ data: [] });
 
       const issue = await provider.getIssue(1);
 
@@ -254,20 +258,21 @@ describe('Contract: getPullRequest returns PullRequestInfo with valid state', ()
 
     beforeEach(async () => {
       vi.clearAllMocks();
-      provider = new GitHubProvider('owner/repo', mockLogger);
-      await provider.connect();
+      provider = await makeConnectedGitHubProvider();
     });
 
     it('returns state "open" for an open PR', async () => {
-      getGitHubApiMock().getPullRequest.mockResolvedValue({
-        number: 1,
-        html_url: 'https://github.com/owner/repo/pull/1',
-        title: 'Open PR',
-        state: 'open',
-        head: { ref: 'feature' },
-        base: { ref: 'main' },
-        merged: false,
-        merged_at: null,
+      mockOctokit.rest.pulls.get.mockResolvedValue({
+        data: {
+          number: 1,
+          html_url: 'https://github.com/owner/repo/pull/1',
+          title: 'Open PR',
+          state: 'open',
+          head: { ref: 'feature' },
+          base: { ref: 'main' },
+          merged: false,
+          merged_at: null,
+        },
       });
 
       const pr = await provider.getPullRequest(1);
@@ -277,15 +282,17 @@ describe('Contract: getPullRequest returns PullRequestInfo with valid state', ()
     });
 
     it('returns state "merged" for a merged PR', async () => {
-      getGitHubApiMock().getPullRequest.mockResolvedValue({
-        number: 2,
-        html_url: 'https://github.com/owner/repo/pull/2',
-        title: 'Merged PR',
-        state: 'closed',
-        head: { ref: 'feature' },
-        base: { ref: 'main' },
-        merged: true,
-        merged_at: '2024-01-01T00:00:00Z',
+      mockOctokit.rest.pulls.get.mockResolvedValue({
+        data: {
+          number: 2,
+          html_url: 'https://github.com/owner/repo/pull/2',
+          title: 'Merged PR',
+          state: 'closed',
+          head: { ref: 'feature' },
+          base: { ref: 'main' },
+          merged: true,
+          merged_at: '2024-01-01T00:00:00Z',
+        },
       });
 
       const pr = await provider.getPullRequest(2);
@@ -295,15 +302,17 @@ describe('Contract: getPullRequest returns PullRequestInfo with valid state', ()
     });
 
     it('returns state "closed" for a closed unmerged PR', async () => {
-      getGitHubApiMock().getPullRequest.mockResolvedValue({
-        number: 3,
-        html_url: 'https://github.com/owner/repo/pull/3',
-        title: 'Closed PR',
-        state: 'closed',
-        head: { ref: 'feature' },
-        base: { ref: 'main' },
-        merged: false,
-        merged_at: null,
+      mockOctokit.rest.pulls.get.mockResolvedValue({
+        data: {
+          number: 3,
+          html_url: 'https://github.com/owner/repo/pull/3',
+          title: 'Closed PR',
+          state: 'closed',
+          head: { ref: 'feature' },
+          base: { ref: 'main' },
+          merged: false,
+          merged_at: null,
+        },
       });
 
       const pr = await provider.getPullRequest(3);
@@ -386,16 +395,17 @@ describe('Contract: listPullRequests returns PullRequestInfo[] with valid states
 
     beforeEach(async () => {
       vi.clearAllMocks();
-      provider = new GitHubProvider('owner/repo', mockLogger);
-      await provider.connect();
+      provider = await makeConnectedGitHubProvider();
     });
 
     it('every element has state in {open, closed, merged}', async () => {
-      getGitHubApiMock().listPullRequests.mockResolvedValue([
-        { number: 1, html_url: 'u1', title: 'Open', state: 'open', head: { ref: 'f' }, base: { ref: 'main' }, merged_at: null },
-        { number: 2, html_url: 'u2', title: 'Merged', state: 'closed', head: { ref: 'g' }, base: { ref: 'main' }, merged_at: '2024-01-01T00:00:00Z' },
-        { number: 3, html_url: 'u3', title: 'Closed', state: 'closed', head: { ref: 'h' }, base: { ref: 'main' }, merged_at: null },
-      ]);
+      mockOctokit.rest.pulls.list.mockResolvedValue({
+        data: [
+          { number: 1, html_url: 'u1', title: 'Open', state: 'open', head: { ref: 'f' }, base: { ref: 'main' }, merged_at: null },
+          { number: 2, html_url: 'u2', title: 'Merged', state: 'closed', head: { ref: 'g' }, base: { ref: 'main' }, merged_at: '2024-01-01T00:00:00Z' },
+          { number: 3, html_url: 'u3', title: 'Closed', state: 'closed', head: { ref: 'h' }, base: { ref: 'main' }, merged_at: null },
+        ],
+      });
 
       const prs = await provider.listPullRequests();
 
@@ -455,22 +465,23 @@ describe('Contract: findOpenPR returns matching PullRequestInfo or null', () => 
 
     beforeEach(async () => {
       vi.clearAllMocks();
-      provider = new GitHubProvider('owner/repo', mockLogger);
-      await provider.connect();
+      provider = await makeConnectedGitHubProvider();
     });
 
     it('returns matching PullRequestInfo when an open PR exists for the given branch', async () => {
-      getGitHubApiMock().listPullRequests.mockResolvedValue([
-        {
-          number: 10,
-          html_url: 'https://github.com/owner/repo/pull/10',
-          title: 'Feature PR',
-          state: 'open',
-          head: { ref: 'feature-branch' },
-          base: { ref: 'main' },
-          merged_at: null,
-        },
-      ]);
+      mockOctokit.rest.pulls.list.mockResolvedValue({
+        data: [
+          {
+            number: 10,
+            html_url: 'https://github.com/owner/repo/pull/10',
+            title: 'Feature PR',
+            state: 'open',
+            head: { ref: 'feature-branch' },
+            base: { ref: 'main' },
+            merged_at: null,
+          },
+        ],
+      });
 
       const pr = await provider.findOpenPR(1, 'feature-branch');
 
@@ -481,7 +492,7 @@ describe('Contract: findOpenPR returns matching PullRequestInfo or null', () => 
     });
 
     it('returns null when no open PR exists for the given branch', async () => {
-      getGitHubApiMock().listPullRequests.mockResolvedValue([]);
+      mockOctokit.rest.pulls.list.mockResolvedValue({ data: [] });
 
       const pr = await provider.findOpenPR(1, 'non-existent-branch');
 
@@ -545,26 +556,32 @@ describe('Contract: applyLabels is additive and does not introduce duplicates', 
 
     beforeEach(async () => {
       vi.clearAllMocks();
-      provider = new GitHubProvider('owner/repo', mockLogger);
-      await provider.connect();
+      provider = await makeConnectedGitHubProvider();
     });
 
     it('is additive: calling twice with different labels issues two separate API calls (neither replaces the other)', async () => {
-      // GitHub uses the addLabels endpoint (not replaceLabels) which is additive by design.
-      // Each applyLabels call appends; existing labels are preserved.
-      getGitHubApiMock().applyLabels.mockResolvedValue(undefined);
+      mockOctokit.rest.issues.addLabels.mockResolvedValue({ data: [] });
 
       await provider.applyLabels(1, ['bug']);
       await provider.applyLabels(1, ['enhancement']);
 
-      expect(getGitHubApiMock().applyLabels).toHaveBeenCalledTimes(2);
-      expect(getGitHubApiMock().applyLabels).toHaveBeenNthCalledWith(1, 1, ['bug']);
-      expect(getGitHubApiMock().applyLabels).toHaveBeenNthCalledWith(2, 1, ['enhancement']);
+      expect(mockOctokit.rest.issues.addLabels).toHaveBeenCalledTimes(2);
+      expect(mockOctokit.rest.issues.addLabels).toHaveBeenNthCalledWith(1, {
+        owner: 'owner',
+        repo: 'repo',
+        issue_number: 1,
+        labels: ['bug'],
+      });
+      expect(mockOctokit.rest.issues.addLabels).toHaveBeenNthCalledWith(2, {
+        owner: 'owner',
+        repo: 'repo',
+        issue_number: 1,
+        labels: ['enhancement'],
+      });
     });
 
     it('does not throw when called with duplicate labels (deduplication is handled by the GitHub API)', async () => {
-      // GitHub's addLabels endpoint is idempotent: adding an already-present label is a no-op.
-      getGitHubApiMock().applyLabels.mockResolvedValue(undefined);
+      mockOctokit.rest.issues.addLabels.mockResolvedValue({ data: [] });
 
       await expect(
         provider.applyLabels(1, ['bug', 'bug', 'enhancement']),
@@ -614,27 +631,28 @@ describe('Contract: listPRComments returns PRComment[] with required fields', ()
 
     beforeEach(async () => {
       vi.clearAllMocks();
-      provider = new GitHubProvider('owner/repo', mockLogger);
-      await provider.connect();
+      provider = await makeConnectedGitHubProvider();
     });
 
     it('returns PRComment[] with id, author, isBot, body, createdAt, url fields', async () => {
-      getGitHubApiMock().getPRComments.mockResolvedValue([
-        {
-          id: 101,
-          user: { login: 'alice', type: 'User' },
-          body: 'Great work!',
-          created_at: '2024-01-01T00:00:00Z',
-          html_url: 'https://github.com/owner/repo/pull/1#issuecomment-101',
-        },
-        {
-          id: 102,
-          user: { login: 'codecov[bot]', type: 'Bot' },
-          body: 'Coverage 95%.',
-          created_at: '2024-01-02T00:00:00Z',
-          html_url: 'https://github.com/owner/repo/pull/1#issuecomment-102',
-        },
-      ]);
+      mockOctokit.rest.issues.listComments.mockResolvedValue({
+        data: [
+          {
+            id: 101,
+            user: { login: 'alice', type: 'User' },
+            body: 'Great work!',
+            created_at: '2024-01-01T00:00:00Z',
+            html_url: 'https://github.com/owner/repo/pull/1#issuecomment-101',
+          },
+          {
+            id: 102,
+            user: { login: 'codecov[bot]', type: 'Bot' },
+            body: 'Coverage 95%.',
+            created_at: '2024-01-02T00:00:00Z',
+            html_url: 'https://github.com/owner/repo/pull/1#issuecomment-102',
+          },
+        ],
+      });
 
       const comments: PRComment[] = await provider.listPRComments(1);
 
@@ -693,27 +711,28 @@ describe('Contract: listPRReviews returns PRReview[] with required fields', () =
 
     beforeEach(async () => {
       vi.clearAllMocks();
-      provider = new GitHubProvider('owner/repo', mockLogger);
-      await provider.connect();
+      provider = await makeConnectedGitHubProvider();
     });
 
     it('returns PRReview[] with id, author, isBot, body, state, submittedAt fields', async () => {
-      getGitHubApiMock().getPRReviews.mockResolvedValue([
-        {
-          id: 201,
-          user: { login: 'alice', type: 'User' },
-          body: 'LGTM',
-          state: 'APPROVED',
-          submitted_at: '2024-01-01T00:00:00Z',
-        },
-        {
-          id: 202,
-          user: { login: 'review-bot[bot]', type: 'Bot' },
-          body: '',
-          state: 'COMMENTED',
-          submitted_at: '2024-01-02T00:00:00Z',
-        },
-      ]);
+      mockOctokit.rest.pulls.listReviews.mockResolvedValue({
+        data: [
+          {
+            id: 201,
+            user: { login: 'alice', type: 'User' },
+            body: 'LGTM',
+            state: 'APPROVED',
+            submitted_at: '2024-01-01T00:00:00Z',
+          },
+          {
+            id: 202,
+            user: { login: 'review-bot[bot]', type: 'Bot' },
+            body: '',
+            state: 'COMMENTED',
+            submitted_at: '2024-01-02T00:00:00Z',
+          },
+        ],
+      });
 
       const reviews: PRReview[] = await provider.listPRReviews(1);
 
@@ -773,28 +792,24 @@ describe('Contract: listPRReviewComments returns ReviewThread[] with required fi
 
     beforeEach(async () => {
       vi.clearAllMocks();
-      provider = new GitHubProvider('owner/repo', mockLogger);
-      await provider.connect();
+      provider = await makeConnectedGitHubProvider();
     });
 
     it('returns ReviewThread[] with id, prNumber, isResolved, isOutdated, comments fields', async () => {
-      getGitHubApiMock().getPRReviewComments.mockResolvedValue([
-        {
-          id: 't1',
-          isResolved: false,
-          isOutdated: false,
-          comments: [
-            {
-              id: 'c1',
-              author: { login: 'alice' },
-              body: 'Consider refactoring.',
-              createdAt: '2024-01-01T00:00:00Z',
-              path: 'src/index.ts',
-              line: 42,
-            },
-          ],
-        },
-      ]);
+      mockOctokit.rest.pulls.listReviewComments.mockResolvedValue({
+        data: [
+          {
+            id: 1,
+            in_reply_to_id: undefined,
+            user: { login: 'alice' },
+            body: 'Consider refactoring.',
+            created_at: '2024-01-01T00:00:00Z',
+            path: 'src/index.ts',
+            line: 42,
+            original_line: 42,
+          },
+        ],
+      });
 
       const threads: ReviewThread[] = await provider.listPRReviewComments(1);
 

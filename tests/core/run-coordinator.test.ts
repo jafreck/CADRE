@@ -19,9 +19,13 @@ vi.mock('../../src/util/fs.js', () => ({
   ensureDir: vi.fn().mockResolvedValue(undefined),
 }));
 
-vi.mock('../../src/util/process.js', () => ({
-  killAllTrackedProcesses: vi.fn(),
-}));
+vi.mock('@cadre-dev/framework/runtime', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@cadre-dev/framework/runtime')>();
+  return {
+    ...actual,
+    killAllTrackedProcesses: vi.fn(),
+  };
+});
 
 vi.mock('../../src/core/fleet/fleet-orchestrator.js', () => ({
   FleetOrchestrator: vi.fn().mockImplementation(function () {
@@ -118,7 +122,7 @@ import { PreRunValidationSuite } from '../../src/validation/suite.js';
 import { checkStaleState } from '../../src/validation/stale-state-validator.js';
 import { ensureDir } from '../../src/util/fs.js';
 import { DependencyResolutionError, StaleStateError, RuntimeInterruptedError } from '../../src/errors.js';
-import { killAllTrackedProcesses } from '../../src/util/process.js';
+import { killAllTrackedProcesses } from '@cadre-dev/framework/runtime';
 import type { RuntimeConfig } from '../../src/config/loader.js';
 import type { PlatformProvider } from '../../src/platform/provider.js';
 import type { NotificationManager } from '../../src/notifications/index.js';

@@ -8,7 +8,7 @@ import type { IssueDetail } from '../platform/provider.js';
 import type { PlatformProvider } from '../platform/provider.js';
 import { CostEstimator } from '@cadre-dev/framework/core';
 import type { Logger } from '@cadre-dev/framework/core';
-import { killAllTrackedProcesses } from '../util/process.js';
+import { killAllTrackedProcesses } from '@cadre-dev/framework/runtime';
 import { FleetProgressWriter } from './progress.js';
 import type { WorkItemDag } from './fleet/work-item-dag.js';
 import { PreRunValidationSuite } from '../validation/suite.js';
@@ -18,7 +18,6 @@ import { agentBackendValidator } from '../validation/agent-backend-validator.js'
 import { platformValidator } from '../validation/platform-validator.js';
 import { commandValidator } from '../validation/command-validator.js';
 import { loreValidator } from '../validation/lore-validator.js';
-import { registryCompletenessValidator } from '../validation/registry-completeness-validator.js';
 import { checkStaleState } from '../validation/stale-state-validator.js';
 import type { NotificationManager } from '../notifications/index.js';
 import { DependencyResolver } from './fleet/dependency-resolver.js';
@@ -55,7 +54,6 @@ export class RunCoordinator {
       commandValidator,
       loreValidator,
       diskValidator,
-      registryCompletenessValidator,
     ]);
     return suite.run(this.config);
   }

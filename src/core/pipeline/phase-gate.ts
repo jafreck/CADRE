@@ -6,7 +6,7 @@ import {
   analysisSchema,
   scoutReportSchema,
   integrationReportSchema,
-} from '../../agents/schemas/index.js';
+} from '../../agents/schemas.js';
 import { SessionQueue } from '../task-queue.js';
 import { extractCadreJson } from '@cadre-dev/framework/runtime';
 

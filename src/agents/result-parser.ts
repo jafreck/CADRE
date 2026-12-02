@@ -16,7 +16,7 @@ import {
   reviewSchema,
   integrationReportSchema,
   prContentSchema,
-} from './schemas/index.js';
+} from './schemas.js';
 /**
  * Parses structured output files produced by agents.
  */

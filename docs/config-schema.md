@@ -9,11 +9,12 @@ All fields are optional unless marked **required**.
 | Field | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `projectName` | `string` | ✓ | — | Human-readable project name used for directory naming. Lowercase alphanumeric and hyphens only (`^[a-z0-9-]+$`). |
-| `platform` | `"github" \| "azure-devops"` | | `"github"` | Issue-tracking and PR platform. |
+| `platform` | `"github" \| "azure-devops"` | ✓ | — | Issue-tracking and PR platform. |
 | `repository` | `string` | ✓ | — | Repository identifier. GitHub: `"owner/repo"`. Azure DevOps: `"project/repo"` or just the repo name. |
 | `repoPath` | `string` | ✓ | — | Path to the local clone of the repository (the main worktree). Use `"."` when running from the repo root. |
 | `baseBranch` | `string` | | `"main"` | Branch that issue worktrees are created from. |
-| `worktreeRoot` | `string` | | `.cadre/worktrees/` | Directory where per-issue git worktrees are placed. |
+| `stateDir` | `string` | | `~/.cadre/<projectName>/` | Directory where all CADRE runtime state is stored (fleet logs, checkpoints, reports, agents, worktrees, and unified per-issue directories under `<stateDir>/issues/<N>/`). |
+| `worktreeRoot` | `string` | | `<stateDir>/worktrees/` | Directory where per-issue git worktrees are placed. |
 | `branchTemplate` | `string` | | `"cadre/issue-{issue}"` | Branch naming template. Supports `{issue}` (issue number) and `{title}` (slugified title) placeholders. |
 
 ---
@@ -97,9 +98,14 @@ Selects which issues to work on. Provide **one** of the two forms below.
 | `perTaskBuildCheck` | `boolean` | `true` | Run a build check after each individual task completes. |
 | `maxBuildFixRounds` | `number` (1–5) | `2` | Maximum fix-surgeon rounds per failing per-task build check. |
 | `maxIntegrationFixRounds` | `number` (1–5) | `1` | Maximum fix-surgeon rounds per failing end-of-phase build/test command. |
+| `skipBaseline` | `boolean` | `false` | Skip baseline capture and treat all failures as regressions. |
 | `skipValidation` | `boolean` | `false` | Skip pre-run validation checks (agent files, git state, etc.). |
 | `ambiguityThreshold` | `number` | `5` | Number of ambiguous tasks required to trigger the ambiguity gate. |
 | `haltOnAmbiguity` | `boolean` | `false` | Halt the pipeline when the ambiguity gate fires instead of continuing. |
+| `respondToReviews` | `boolean` | `false` | Address open PR review comments instead of starting a new pipeline. |
+| `maxWholePrReviewRetries` | `number` (1–5) | `2` | Maximum fix-surgeon retries for the whole-PR review. |
+| `maxGateRetries` | `number` (1–5) | `1` | Maximum gate-retry iterations per phase. |
+| `postCostComment` | `boolean` | `false` | Post an issue comment with the cost summary when the pipeline finishes. |
 
 ---
 
@@ -118,19 +124,22 @@ Shell commands executed inside the issue worktree.
 
 ## `isolation`
 
-Optional. Configures workload isolation for agent sessions. **Omitting this block leaves behaviour unchanged** — no isolation provider is selected and sessions run without sandboxing.
+Optional. Configures workload isolation for agent sessions. Built-in providers are `"host"` (`@cadre-dev/framework/runtime`) and `"docker"` (`@cadre-dev/runtime-provider-docker`).
 
 | Field | Type | Default | Description |
 |---|---|---|---|
+| `enabled` | `boolean` | `false` | Enable isolation for agent invocations. |
 | `provider` | `string` | `"host"` | Isolation provider identifier. Built-ins: `"host"`, `"docker"`. Plugin providers may register additional identifiers. |
-
-> **Note:** When `isolation` is omitted, no isolation provider is activated and sessions inherit the default execution environment. This preserves backward compatibility for all existing configurations.
+| `policyProfile` | `string` | `"default"` | Isolation policy profile name to apply. |
+| `allowFallbackToHost` | `boolean` | `false` | Fall back to host execution if the configured provider is unavailable. |
+| `dockerOptions.image` | `string` | — | Docker image to use when `provider` is `"docker"` (e.g. `"node:22-slim"`). |
+| `dockerOptions.extraArgs` | `string[]` | — | Extra arguments passed to `docker run`. |
 
 ---
 
 ## `agent`
 
-Advanced agent backend configuration.
+Agent backend configuration.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
@@ -138,10 +147,14 @@ Advanced agent backend configuration.
 | `model` | `string` | `"claude-sonnet-4.6"` | Model identifier override (takes precedence over backend-specific default). |
 | `timeout` | `number` | `300000` | Timeout in ms override for all agents. |
 | `copilot.cliCommand` | `string` | `"copilot"` | Copilot CLI executable. |
-| `copilot.agentDir` | `string` | `".github/agents"` | Agent file directory. |
+| `copilot.agentDir` | `string` | `"agents"` | Agent file directory (bare names resolve under `<stateDir>/`; paths like `".github/agents"` resolve under `repoPath`). |
+| `copilot.allowAllTools` | `boolean` | `true` | Pass `--allow-all-tools` to Copilot CLI. |
+| `copilot.allowAllPaths` | `boolean` | `true` | Pass `--allow-all-paths` to Copilot CLI. |
 | `copilot.effort` | `"low" \| "medium" \| "high" \| "xhigh"` | — | Optional Copilot reasoning effort passed through as `--effort`. |
 | `copilot.costOverrides` | `Record<string, { input, output }>` | — | Per-model cost overrides. |
 | `claude.cliCommand` | `string` | `"claude"` | Claude CLI executable. |
+| `claude.agentDir` | `string` | `"agents"` | Directory where Claude subagent files live (resolved with the same rules as `copilot.agentDir`). |
+| `claude.allowedTools` | `string` | `"Bash,Read,Write,Edit,MultiEdit,Glob,Grep,TodoRead,TodoWrite,mcp__*"` | Comma-separated allowed tools passed to Claude CLI. |
 
 ---
 
@@ -234,7 +247,7 @@ Out-of-band notifications sent independently of issue comments.
 
 **`slack`**
 ```json
-{ "type": "slack", "webhookUrl": "${SLACK_WEBHOOK_URL}", "channel": "#builds", "events": ["fleet.completed", "issue.failed"] }
+{ "type": "slack", "url": "${SLACK_WEBHOOK_URL}", "channel": "#builds", "events": ["fleet-completed", "issue-failed"] }
 ```
 
 **`log`**
@@ -245,11 +258,45 @@ Out-of-band notifications sent independently of issue comments.
 | Field | Type | Description |
 |---|---|---|
 | `type` | `string` | Provider type identifier. Built-ins: `"webhook"`, `"slack"`, `"log"`; plugin providers can register additional types. |
-| `url` | `string` | Webhook URL (`webhook` provider). Supports `${ENV_VAR}`. |
-| `webhookUrl` | `string` | Webhook URL (`slack` provider). Supports `${ENV_VAR}`. |
+| `url` | `string` | Webhook URL (`webhook` and `slack` providers). Supports `${ENV_VAR}`. |
 | `channel` | `string` | Slack channel (`slack` provider). |
 | `logFile` | `string` | Log file path (`log` provider). |
-| `events` | `string[]` | Events to subscribe to. Omit to receive all events. Common values: `issue.completed`, `issue.failed`, `fleet.completed`. |
+| `events` | `string[]` | Events to subscribe to. Omit to receive all events. |
+
+---
+
+## `dag`
+
+Dependency-graph scheduling for ordering issues that depend on one another.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | `boolean` | `false` | Enable DAG-based dependency ordering (can also be enabled with `--dag`). |
+| `verifyDepsBuild` | `boolean` | `false` | Run build verification on composed dependency branches before starting issue work. |
+| `autoMerge` | `boolean` | `false` | Automatically merge dependency branches when ready. |
+| `onDependencyMergeConflict` | `"fail" \| "resolve"` | `"fail"` | Strategy when dependency-branch merge conflicts occur (`"resolve"` launches `dep-conflict-resolver`). |
+
+---
+
+## `reviewResponse`
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `autoReplyOnResolved` | `boolean` | `false` | Automatically post a reply comment when a review thread is resolved. |
+
+---
+
+## `lore`
+
+Optional Lore knowledge-base integration. When enabled, CADRE builds a Lore index once per issue and writes a worktree MCP config so agents can query the pre-built index.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | `boolean` | `false` | Enable the Lore knowledge-base integration. |
+| `command` | `string` | `"lore"` | Lore CLI command. |
+| `indexArgs` | `string[]` | `[]` | Extra arguments appended to `lore index --root <worktree> --db <db>`. |
+| `serveArgs` | `string[]` | `["mcp"]` | Arguments for the Lore MCP server command. |
+| `indexTimeout` | `number` (min `1000`) | `120000` | Timeout in milliseconds for the index build step. |
 
 ---
 
@@ -258,6 +305,7 @@ Out-of-band notifications sent independently of issue comments.
 ```json
 {
   "projectName": "my-app",
+  "platform": "github",
   "repository": "myorg/my-app",
   "repoPath": ".",
   "issues": { "ids": [12, 15] },

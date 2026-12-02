@@ -3,11 +3,12 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 // ─── Module mocks (hoisted) ───────────────────────────────────────────────────
 
 const mockReport = vi.fn().mockResolvedValue(undefined);
-const mockReportServiceInstance = {
+const mockRuntimeInstance = {
+  run: vi.fn().mockResolvedValue({ success: true }),
   report: mockReport,
 };
-const MockReportService = vi.fn().mockImplementation(function () {
-  return mockReportServiceInstance;
+const MockCadreRuntime = vi.fn().mockImplementation(function () {
+  return mockRuntimeInstance;
 });
 
 const mockConfig = {
@@ -35,39 +36,7 @@ vi.mock('../src/config/loader.js', async (importOriginal) => {
 });
 
 vi.mock('../src/core/runtime.js', () => ({
-  CadreRuntime: vi.fn().mockImplementation(function () {
-    return {
-      run: vi.fn().mockResolvedValue({ success: true }),
-    };
-  }),
-}));
-
-vi.mock('../src/core/services/report-service.js', () => ({
-  ReportService: MockReportService,
-}));
-
-vi.mock('@cadre-dev/framework/core', () => ({
-  Logger: vi.fn().mockImplementation(function () {
-    return {
-      info: vi.fn(),
-      warn: vi.fn(),
-      error: vi.fn(),
-      child: vi.fn().mockReturnThis(),
-    };
-  }),
-}));
-
-vi.mock('../src/platform/factory.js', () => ({
-  createPlatformProvider: vi.fn().mockReturnValue({
-    name: 'mock',
-    connect: vi.fn(),
-    disconnect: vi.fn(),
-    checkAuth: vi.fn().mockResolvedValue(true),
-    getIssue: vi.fn(),
-    listIssues: vi.fn(),
-    createPullRequest: vi.fn(),
-    getPullRequest: vi.fn(),
-  }),
+  CadreRuntime: MockCadreRuntime,
 }));
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -94,8 +63,8 @@ describe('cadre report CLI command', () => {
     mockLoadConfig.mockResolvedValue(mockConfig);
     mockApplyOverrides.mockImplementation((c: unknown) => c);
     mockReport.mockResolvedValue(undefined);
-    MockReportService.mockImplementation(function () {
-      return mockReportServiceInstance;
+    MockCadreRuntime.mockImplementation(function () {
+      return mockRuntimeInstance;
     });
 
     exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never);
@@ -175,9 +144,9 @@ describe('cadre report CLI command', () => {
       expect(mockLoadConfig).toHaveBeenCalledWith('custom.config.json');
     });
 
-    it('should construct ReportService with the loaded config', async () => {
+    it('should construct CadreRuntime with the loaded config', async () => {
       await runCli(['report']);
-      expect(MockReportService).toHaveBeenCalledWith(mockConfig, expect.anything());
+      expect(MockCadreRuntime).toHaveBeenCalledWith(mockConfig);
     });
   });
 

@@ -9,7 +9,7 @@ import {
   type AgentInvocationOptions,
   type AgentLauncherOptions,
 } from '@cadre-dev/framework/runtime';
-import { createAgentBackend } from '../agents/backend-factory.js';
+import { createAgentBackend } from '@cadre-dev/framework/runtime';
 
 /**
  * CADRE-specific AgentLauncher wrapping the framework's AgentLauncher with
