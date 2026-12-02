@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import { mkdir, writeFile } from 'node:fs/promises';
-import type { RuntimeConfig } from '../config/loader.js';
+import { issueStateDir, type RuntimeConfig } from '../config/loader.js';
 import type { IssueDetail } from '../platform/provider.js';
 import type { PlatformProvider } from '../platform/provider.js';
 import { WorktreeManager } from '../git/worktree.js';
@@ -106,7 +106,7 @@ export class ReviewResponseOrchestrator {
 
         // 7. Prepare progressDir early — needed for both rebase conflict context
         //    and the review-response context written below.
-        const progressDir = join(worktree.path, '.cadre', 'issues', String(issueNumber));
+        const progressDir = issueStateDir(this.cadreDir, issueNumber);
         await mkdir(progressDir, { recursive: true });
 
         // 6b. Rebase onto the latest base branch and resolve any conflicts.

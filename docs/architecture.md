@@ -25,7 +25,7 @@ Cadre exposes extension points across the framework and application:
 - **Isolation providers**: register instances/factories via `ProviderRegistry`, discover capabilities (`describe()`, `getCapabilities()`), and optionally expose readiness probes via `healthCheck()`.
 - **Checkpoint storage**: `CheckpointManager` / `FleetCheckpointManager` accept a pluggable `CheckpointStore`; default is `FileSystemCheckpointStore`.
 - **Notifications**: register provider factories with `registerNotificationProviderFactory()` (built-ins remain `webhook`, `slack`, `log`).
-- **Phase gates**: register gate plugins with `registerGatePlugin()`; `buildGateMap()` overlays plugin gates by phase.
+- **Phase manifest**: `PHASE_MANIFEST` in `src/core/pipeline/phase-registry.ts` declares all 5 phases, executors, and gates; `buildIssueFlow()` in `src/core/pipeline/issue-flow.ts` wires them directly into a `FlowRunner` flow.
 - **Agent registry**: `defineAgent()` and registry discovery APIs unify agent definition + context contract lookup.
 
 ```mermaid
@@ -510,15 +510,16 @@ stateDiagram-v2
 
 ```mermaid
 graph TD
-    ROOT["~/.cadre/"]
+    ROOT["~/.cadre/&lt;projectName&gt;/"]
 
     ROOT --> WT["worktrees/"]
+    ROOT --> ISS["issues/"]
     ROOT --> AG["agents/   (templates)"]
 
     WT --> WTN["issue-&lt;N&gt;/   (git worktree)"]
-
     WTN --> GHA[".github/agents/\n*.agent.md"]
-    WTN --> CADRE[".cadre/issues/&lt;N&gt;/"]
+
+    ISS --> CADRE["&lt;N&gt;/"]
 
     CADRE --> CP["checkpoint.json\n  completedPhases[]\n  completedTasks[]\n  tokenUsage{}\n  gateResults{}"]
     CADRE --> AR["analysis-report.json"]
@@ -561,24 +562,26 @@ The shared phase primitives are consumed from the workspace package boundary, `@
 
 ### Derived Constructs
 
-All downstream constructs are computed from `PHASE_MANIFEST` at module load time — no imperative setup code is needed at call sites:
+All downstream constructs are computed directly from `PHASE_MANIFEST`:
 
-- **`buildRegistry()`** — iterates `PHASE_MANIFEST` in order, calls each `executorFactory()`, and appends the result to a new `PhaseRegistry`. `IssueOrchestrator` calls this once during construction instead of five individual `registry.register()` calls.
+- **`IssueOrchestrator` executors** — maps `PHASE_MANIFEST` in order via each `executorFactory()` into an ID-keyed executor map.
 
-- **`buildGateMap()`** — iterates `PHASE_MANIFEST` and collects entries where `gate !== null` into a `Record<number, PhaseGate>` keyed by `phaseId`. `IssueOrchestrator` uses this map to look up the correct gate after each phase completes.
+- **`buildGateMap()`** — iterates `PHASE_MANIFEST` and collects entries where `gate !== null` into a `Record<number, PhaseGate>` keyed by `id`.
 
-- **`REVIEW_RESPONSE_PHASES`** — a derived `readonly number[]` computed by filtering `PHASE_MANIFEST` on `includeInReviewResponse === true` and mapping to `phaseId`. `ReviewResponseOrchestrator` imports this constant directly instead of maintaining a separate, duplicated list.
+- **`buildIssueFlow()`** — builds the declarative `FlowDefinition` in `src/core/pipeline/issue-flow.ts` directly from `PHASE_MANIFEST`, wiring resume skip checks, gate validation & retries, phase-1 ambiguity checks, and per-phase commit/finalize steps.
+
+- **Review-response phases** — computed by filtering `PHASE_MANIFEST` on `includeInReviewResponse === true` and mapping to `id`.
 
 ```mermaid
 flowchart TD
     M["PHASE_MANIFEST\n(PhaseManifestEntry[])"]
 
-    M -->|"buildRegistry()"| R["PhaseRegistry\n(executors in order)"]
-    M -->|"buildGateMap()"| G["Record&lt;number, PhaseGate&gt;"]
-    M -->|"filter includeInReviewResponse"| RRP["REVIEW_RESPONSE_PHASES\nnumber[]"]
+    M -->|"executorFactory()"| E["Map&lt;number, PhaseExecutor&gt;"]
+    M -->|"buildIssueFlow()"| F["FlowDefinition\n(FlowRunner)"]
+    M -->|"filter includeInReviewResponse"| RRP["Review-response phase IDs\n[3, 4, 5]"]
 
-    R --> IO["IssueOrchestrator"]
-    G --> IO
+    E --> IO["IssueOrchestrator"]
+    F --> IO
     RRP --> RRO["ReviewResponseOrchestrator"]
 ```
 
@@ -586,59 +589,16 @@ Adding a new phase requires only a single new object in `PHASE_MANIFEST`; all de
 
 ---
 
-## 9. IssueOrchestrator Service Decomposition
+## 9. IssueOrchestrator Flow Decomposition
 
-`IssueOrchestrator` is a **thin coordinator**: it constructs the four services below, wires their dependencies, and delegates to them. It contains no business logic of its own.
+`IssueOrchestrator` is a **thin coordinator** backed by `@cadre-dev/framework/flow`:
 
-### Extracted Services
-
-| Service | File | Responsibility |
-|---------|------|---------------|
-| `PhaseRunner` | `src/core/phase-runner.ts` | Single-phase execution and the gate-retry loop (execute → runGate → optional retry → abort on second failure) |
-| `GateCoordinator` | `src/core/gate-coordinator.ts` | Gate validation, ambiguity gate merging for phase 1, gate-result recording on the checkpoint |
-| `IssueBudgetGuard` | `src/core/issue-budget-guard.ts` | Per-issue token recording, budget-exceeded detection, and one-shot budget-warning notification dispatch |
-| `IssueLifecycleNotifier` | `src/core/issue-lifecycle-notifier.ts` | Issue-started, phase-completed, issue-failed, and issue-completed notification events |
-
-### Dependency Relationships
-
-```mermaid
-graph TD
-    IO["IssueOrchestrator\n(thin coordinator)"]
-
-    PR["PhaseRunner"]
-    GC["GateCoordinator"]
-    IBG["IssueBudgetGuard"]
-    ILN["IssueLifecycleNotifier"]
-
-    CM["CheckpointManager"]
-    TT["TokenTracker"]
-    NM["NotificationManager"]
-    PW["IssueProgressWriter"]
-    LOG["Logger"]
-
-    IO --> PR
-    IO --> GC
-    IO --> IBG
-    IO --> ILN
-
-    PR --> GC
-    PR --> CM
-    PR --> PW
-    PR --> TT
-    PR --> LOG
-
-    GC --> CM
-    GC --> PW
-    GC --> LOG
-
-    IBG --> TT
-    IBG --> NM
-    IBG --> CM
-
-    ILN --> NM
-```
-
-`PhaseRunner` holds a reference to `GateCoordinator` so that gate validation and the retry decision remain encapsulated away from the orchestrator loop. `IssueBudgetGuard` owns budget state (`_budgetExceeded`, `budgetWarningSent`) so that `IssueOrchestrator` never inspects raw token counts directly.
+| Module | File | Responsibility |
+|--------|------|---------------|
+| `PHASE_MANIFEST` | `src/core/pipeline/phase-registry.ts` | Static phase metadata, executor factories, gates, commit templates, and lookup helpers |
+| `buildIssueFlow()` | `src/core/pipeline/issue-flow.ts` | Declarative flow definition wiring resume skip, gate validation & retry, ambiguity checks, and per-phase commit/finalize |
+| `IssueBudgetGuard` | `src/core/issue/issue-budget-guard.ts` | Per-issue token recording, budget-exceeded detection, and one-shot budget-warning notification dispatch |
+| `IssueNotifier` | `src/core/issue/issue-notifier.ts` | Issue-started, phase-completed, issue-failed, and issue-completed notification events |
 
 ---
 

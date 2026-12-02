@@ -72,10 +72,6 @@ vi.mock('../src/core/pipeline/phase-gate.js', () => {
     ImplementationToIntegrationGate: vi.fn(function () { return makeGate(); }),
     IntegrationToPRGate: vi.fn(function () { return makeGate(); }),
     AnalysisAmbiguityGate: vi.fn(function () { return makeGate(); }),
-    listGatePlugins: vi.fn(() => []),
-    registerGatePlugin: vi.fn(),
-    unregisterGatePlugin: vi.fn(),
-    clearGatePlugins: vi.fn(),
   };
 });
 

@@ -57,7 +57,7 @@ vi.mock('../src/agents/context-builder.js', () => ({
   ContextBuilder: vi.fn().mockImplementation(function () {
     return {
       buildForReviewResponse: vi.fn().mockReturnValue('# Review context'),
-      build: vi.fn().mockResolvedValue('/tmp/worktree/1/.cadre/issues/1/contexts/conflict-resolver-123.json'),
+      build: vi.fn().mockResolvedValue('/tmp/cadre-state/issues/1/contexts/conflict-resolver-123.json'),
     };
   }),
 }));
@@ -1155,5 +1155,28 @@ describe('ReviewResponseOrchestrator — isCadreSelfRun label guarantee', () => 
 
     expect(ensureLabel).not.toHaveBeenCalled();
     expect(applyLabels).not.toHaveBeenCalled();
+  });
+
+  it('uses <stateDir>/issues/<N> for per-issue checkpoints and progress artifacts', async () => {
+    const { CheckpointManager } = await import('../src/core/checkpoint.js');
+    const config = makeConfig();
+    const { worktreeManager, launcher, platform, logger } = makeMockDeps();
+    platform.listPullRequests.mockResolvedValue([makePR({ number: 10 })]);
+    platform.listPRReviewComments.mockResolvedValue([makeThread()]);
+
+    const orchestrator = new ReviewResponseOrchestrator(
+      config,
+      worktreeManager as any,
+      launcher as any,
+      platform as any,
+      logger as any,
+    );
+
+    await orchestrator.run([1]);
+
+    expect(CheckpointManager).toHaveBeenCalledWith(
+      '/tmp/cadre-state/issues/1',
+      logger,
+    );
   });
 });

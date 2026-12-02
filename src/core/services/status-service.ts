@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import type { RuntimeConfig } from '../../config/loader.js';
+import { issueStateDir, type RuntimeConfig } from '../../config/loader.js';
 import { FleetCheckpointManager, CheckpointManager } from '../checkpoint.js';
 import { exists } from '../../util/fs.js';
 import { renderFleetStatus, renderIssueDetail } from '../../cli/status-renderer.js';
@@ -38,7 +38,7 @@ export class StatusService {
         return;
       }
 
-      const issueProgressDir = join(this.cadreDir, 'issues', String(issueNumber));
+      const issueProgressDir = issueStateDir(this.cadreDir, issueNumber);
       const issueCheckpointPath = join(issueProgressDir, 'checkpoint.json');
 
       if (!(await exists(issueCheckpointPath))) {

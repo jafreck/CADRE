@@ -1,11 +1,10 @@
-import { join } from 'node:path';
-import type { RuntimeConfig } from '../../config/loader.js';
+import { issueStateDir, type RuntimeConfig } from '../../config/loader.js';
 import type { PhaseResult } from '../../agents/types.js';
 import type { IssueDetail, PullRequestInfo, PlatformProvider } from '../../platform/provider.js';
 import type { WorktreeInfo } from '../../git/worktree.js';
 import { CheckpointManager } from '../checkpoint.js';
 import { IssueProgressWriter } from '../progress.js';
-import { PhaseRegistry, buildRegistry } from './phase-registry.js';
+import { PHASE_MANIFEST } from './phase-registry.js';
 import { type PhaseExecutor, type PhaseContext } from './phase-executor.js';
 import { NotificationManager } from '../../notifications/index.js';
 import { AgentLauncher } from '../agent-launcher.js';
@@ -16,12 +15,9 @@ import { TokenTracker, RetryExecutor } from '@cadre-dev/framework/runtime';
 import { Logger } from '@cadre-dev/framework/core';
 import { IssueNotifier } from '../issue/issue-notifier.js';
 import { IssueBudgetGuard, BudgetExceededError } from '../issue/issue-budget-guard.js';
-import { GateCoordinator } from './gate-coordinator.js';
-import { FlowRunner, defineFlow } from '@cadre-dev/framework/flow';
+import { FlowRunner } from '@cadre-dev/framework/flow';
 import type { FlowLifecycleHooks } from '@cadre-dev/framework/flow';
-import { createPhaseActions, PipelineHaltError } from './phase-action-callbacks.js';
-import type { PipelineFlowContext } from './phase-action-callbacks.js';
-import { buildPipelineTopology } from './pipeline-topology.js';
+import { buildIssueFlow, PipelineHaltError, type IssueFlowContext } from './issue-flow.js';
 
 export { BudgetExceededError } from '../issue/issue-budget-guard.js';
 
@@ -41,11 +37,9 @@ export interface IssueResult {
 /**
  * Runs the 5-phase pipeline for a single issue within its worktree.
  *
- * The pipeline topology is declared inline in `run()` using flow DSL
- * primitives (`sequence`, `loop`, `step`, `gate`).  Callback logic lives
- * in {@link createPhaseActions} — small, named factories that return the
- * function for each DSL node.  Lifecycle hooks on the FlowRunner handle
- * cross-cutting concerns (progress updates, notifications).
+ * Delegates flow graph construction to {@link buildIssueFlow} and executes it
+ * via `FlowRunner`, with lifecycle hooks handling cross-cutting progress and
+ * notification updates.
  */
 export class IssueOrchestrator {
   private readonly progressDir: string;
@@ -56,7 +50,7 @@ export class IssueOrchestrator {
   private readonly progressWriter: IssueProgressWriter;
   private readonly tokenTracker: TokenTracker;
   private readonly notificationManager: NotificationManager;
-  private readonly registry: PhaseRegistry;
+  private readonly executors: ReadonlyMap<number, PhaseExecutor>;
   private ctx!: PhaseContext;
   private readonly phases: PhaseResult[] = [];
   private createdPR: PullRequestInfo | undefined;
@@ -72,11 +66,7 @@ export class IssueOrchestrator {
     notificationManager?: NotificationManager,
     private readonly resyncAgentFiles?: () => Promise<void>,
   ) {
-    this.progressDir = join(
-      config.stateDir,
-      'issues',
-      String(issue.number),
-    );
+    this.progressDir = issueStateDir(config.stateDir, issue.number);
     this.commitManager = new CommitManager(
       worktree.path,
       config.commits,
@@ -103,15 +93,13 @@ export class IssueOrchestrator {
       });
     }
 
-    this.registry = buildRegistry();
+    this.executors = new Map(
+      PHASE_MANIFEST.map((entry) => [entry.id, entry.executorFactory()]),
+    );
   }
 
   /**
-   * Run the full 5-phase pipeline.
-   *
-   * The flow graph is declared inline so the pipeline topology is visible.
-   * Cross-cutting concerns (progress, notifications) are handled by
-   * FlowLifecycleHooks on the runner rather than per-phase step nodes.
+   * Run the full 5-phase pipeline (or phases 1–2 in dry-run mode).
    */
   async run(): Promise<IssueResult> {
     const startTime = Date.now();
@@ -123,19 +111,6 @@ export class IssueOrchestrator {
       this.checkpoint,
       this.issue.number,
       this.config.options.tokenBudget,
-    );
-    const gateCoordinator = new GateCoordinator(
-      this.checkpoint,
-      this.progressWriter,
-      this.logger,
-      {
-        ambiguityThreshold: this.config.options.ambiguityThreshold,
-        haltOnAmbiguity: this.config.options.haltOnAmbiguity,
-      },
-      this.progressDir,
-      this.worktree.path,
-      this.worktree.baseCommit,
-      this.issue.number,
     );
 
     this.ctx = {
@@ -180,35 +155,7 @@ export class IssueOrchestrator {
       worktreePath: this.worktree.path,
     });
 
-    const executorMap = new Map(
-      this.registry.getAll()
-        .filter((executor) => !(this.config.options.dryRun && executor.id > 2))
-        .map((e) => [e.id, e]),
-    );
-
-    const actions = createPhaseActions({
-      config: this.config,
-      issue: this.issue,
-      worktree: this.worktree,
-      checkpoint: this.checkpoint,
-      logger: this.logger,
-      progressWriter: this.progressWriter,
-      notificationManager: this.notificationManager,
-      commitManager: this.commitManager,
-      phases: this.phases,
-      phaseHooks: {
-        4: {
-          beforeCommit: () => this.commitManager.stripCadreFiles(this.worktree.baseCommit),
-          ...(this.resyncAgentFiles ? { afterFinalize: this.resyncAgentFiles } : {}),
-        },
-      },
-    });
-
-    const maxGateRetries = this.config.options.maxGateRetries ?? 1;
-    const exec = (executor: PhaseExecutor) => this.executePhase(executor);
-
-    // ── Lifecycle hooks: progress + notifications on phase completion ──
-    const lifecycleHooks: FlowLifecycleHooks<PipelineFlowContext> = {
+    const lifecycleHooks: FlowLifecycleHooks<IssueFlowContext> = {
       onNodeComplete: async (nodeId) => {
         if (!nodeId.startsWith('phase-')) return;
         const last = this.phases[this.phases.length - 1] as PhaseResult & { skipped?: boolean };
@@ -224,28 +171,26 @@ export class IssueOrchestrator {
       },
     };
 
-    // ── Build pipeline topology from PHASE_MANIFEST ──────────────────────
-    //
-    // Each manifest entry becomes a sequence: gatedStep + finalize (or
-    // step + finalize for ungated phases).  Phase 1 additionally gets
-    // an ambiguity gate.  Phases chain via dependsOn in manifest order.
-    //
-    const flowNodes = buildPipelineTopology({
-      executorMap,
-      actions,
-      gateCoordinator,
+    const flow = buildIssueFlow({
+      config: this.config,
+      issue: this.issue,
+      worktree: this.worktree,
+      progressDir: this.progressDir,
+      checkpoint: this.checkpoint,
+      progressWriter: this.progressWriter,
+      notificationManager: this.notificationManager,
+      commitManager: this.commitManager,
+      logger: this.logger,
       phaseCtx: this.ctx,
-      executePhase: exec,
-      maxGateRetries,
+      executors: this.executors,
+      phases: this.phases,
+      executePhase: (executor) => this.executePhase(executor),
+      resyncAgentFiles: this.resyncAgentFiles,
     });
 
     try {
-      await new FlowRunner<PipelineFlowContext>().run(
-        defineFlow<PipelineFlowContext>(
-          `cadre-issue-${this.issue.number}`,
-          flowNodes,
-          'Cadre issue execution pipeline',
-        ),
+      await new FlowRunner<IssueFlowContext>().run(
+        flow,
         { gatesPassed: {}, gateAttempts: {} },
         { hooks: lifecycleHooks },
       );

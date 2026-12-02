@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import type { SimpleGit } from 'simple-git';
-import type { RuntimeConfig } from '../config/loader.js';
+import { issueStateDir, type RuntimeConfig } from '../config/loader.js';
 import type { PlatformProvider } from '../platform/provider.js';
 import { exists } from '../util/fs.js';
 
@@ -105,7 +105,7 @@ export async function checkStaleState(
     }
 
     // 4. Checkpoint directory check
-    const checkpointDir = join(config.stateDir, 'issues', String(issueNumber));
+    const checkpointDir = issueStateDir(config.stateDir, issueNumber);
     if (await exists(checkpointDir)) {
       issueConflicts.push({
         kind: 'checkpoint-dir',

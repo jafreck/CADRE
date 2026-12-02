@@ -90,10 +90,6 @@ vi.mock('../src/core/pipeline/phase-gate.js', () => ({
   PlanningToImplementationGate: vi.fn(function () { return { validate: mockPlanningGateValidate }; }),
   ImplementationToIntegrationGate: vi.fn(function () { return { validate: mockImplGateValidate }; }),
   IntegrationToPRGate: vi.fn(function () { return { validate: mockIntegrationGateValidate }; }),
-  listGatePlugins: vi.fn(() => []),
-  registerGatePlugin: vi.fn(),
-  unregisterGatePlugin: vi.fn(),
-  clearGatePlugins: vi.fn(),
 }));
 
 vi.mock('../src/agents/context-builder.js', () => ({
