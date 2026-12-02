@@ -1,5 +1,5 @@
 import type { RuntimeConfig } from '../../config/loader.js';
-import { FleetCheckpointManager } from '@cadre-dev/framework/engine';
+import { FleetCheckpointManager } from '../checkpoint.js';
 import type { Logger } from '@cadre-dev/framework/core';
 
 export class ResetService {

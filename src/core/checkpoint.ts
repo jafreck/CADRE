@@ -3,8 +3,9 @@
  */
 
 import { join } from 'node:path';
-import { atomicWriteJSON, readJSON, exists, ensureDir, copyFile } from '../../util/fs.js';
-import type { LoggerLike, GateResult, TokenRecord } from '../types.js';
+import { atomicWriteJSON, readJSON, exists, ensureDir, copyFile } from '@cadre-dev/framework/util/fs';
+import type { LoggerLike } from '@cadre-dev/framework/core';
+import type { GateResult, TokenRecord } from '@cadre-dev/framework/runtime';
 
 export interface CheckpointStore {
   ensureDir(path: string): Promise<void>;

@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { FleetScheduler, type ProcessIssueFn, type MarkDepBlockedFn } from '../src/core/fleet/fleet-scheduler.js';
 import type { IssueDetail } from '../src/platform/provider.js';
 import type { IssueResult } from '../src/core/pipeline/issue-orchestrator.js';
-import type { WorkItemDag } from '@cadre-dev/framework/engine';
+import type { WorkItemDag } from '../src/core/fleet/work-item-dag.js';
 
 function makeIssue(number: number): IssueDetail {
   return {

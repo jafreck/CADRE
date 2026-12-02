@@ -96,16 +96,6 @@ vi.mock('../src/core/pipeline/phase-gate.js', () => ({
   clearGatePlugins: vi.fn(),
 }));
 
-vi.mock('@cadre-dev/framework/engine', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@cadre-dev/framework/engine')>()),
-  IssueProgressWriter: vi.fn(function () {
-    return {
-      appendEvent: mockProgressAppendEvent,
-      write: mockProgressWrite,
-    };
-  }),
-}));
-
 vi.mock('../src/agents/context-builder.js', () => ({
   ContextBuilder: vi.fn(function () {
     return {
@@ -139,8 +129,18 @@ vi.mock('../src/git/commit.js', () => ({
   }),
 }));
 
-vi.mock('@cadre-dev/framework/engine', async (importOriginal) => {
-  const original = await importOriginal<typeof import('@cadre-dev/framework/engine')>();
+vi.mock('../src/core/progress.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/core/progress.js')>()),
+  IssueProgressWriter: vi.fn(function () {
+    return {
+      appendEvent: mockProgressAppendEvent,
+      write: mockProgressWrite,
+    };
+  }),
+}));
+
+vi.mock('../src/core/task-queue.js', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../src/core/task-queue.js')>();
   // selectNonOverlappingBatch is a static method on the TaskQueue class, so it must be
   // attached to the mock constructor function itself (not as a module-level export).
   const QueueFactory = vi.fn(function () {
@@ -172,12 +172,6 @@ vi.mock('@cadre-dev/framework/engine', async (importOriginal) => {
     ...original,
     TaskQueue: TaskQueueMock,
     SessionQueue: SessionQueueMock,
-    IssueProgressWriter: vi.fn(function () {
-      return {
-        appendEvent: mockProgressAppendEvent,
-        write: mockProgressWrite,
-      };
-    }),
   };
 });
 

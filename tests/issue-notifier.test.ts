@@ -4,7 +4,7 @@ import { makeRuntimeConfig } from './helpers/make-runtime-config.js';
 import type { RuntimeConfig } from '../src/config/loader.js';
 import type { PlatformProvider } from '../src/platform/provider.js';
 import type { Logger } from '@cadre-dev/framework/core';
-import type { CadreEvent } from '@cadre-dev/framework/core';
+import type { CadreEvent } from '../src/core/events.js';
 
 function makeMockLogger(): Logger {
   return {

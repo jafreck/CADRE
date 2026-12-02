@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { IssueOrchestrator, BudgetExceededError } from '../src/core/pipeline/issue-orchestrator.js';
-import { NotificationManager } from '@cadre-dev/framework/notifications';
+import { NotificationManager } from '../src/notifications/index.js';
 import { AnalysisAmbiguityGate } from '../src/core/pipeline/phase-gate.js';
 import * as fsUtils from '../src/util/fs.js';
 import { mkdir, rm } from 'node:fs/promises';
@@ -11,7 +11,7 @@ import { makeMockIssue } from './helpers/make-mock-issue.js';
 import { makeMockWorktree } from './helpers/make-mock-worktree.js';
 import { makeMockLogger } from './helpers/make-mock-logger.js';
 import { makeMockCheckpoint } from './helpers/make-mock-checkpoint.js';
-import type { CheckpointManager } from '@cadre-dev/framework/engine';
+import type { CheckpointManager } from '../src/core/checkpoint.js';
 import type { AgentLauncher } from '../src/agents/types.js';
 import type { Logger } from '@cadre-dev/framework/core';
 
@@ -80,8 +80,8 @@ vi.mock('../src/core/pipeline/phase-gate.js', () => {
 });
 
 // Mock heavy I/O and pipeline dependencies so unit tests stay fast and deterministic.
-vi.mock('@cadre-dev/framework/engine', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@cadre-dev/framework/engine')>();
+vi.mock('../src/core/progress.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/core/progress.js')>();
   return {
     ...actual,
     IssueProgressWriter: vi.fn().mockImplementation(function () {
@@ -90,6 +90,13 @@ vi.mock('@cadre-dev/framework/engine', async (importOriginal) => {
         write: vi.fn().mockResolvedValue(undefined),
       };
     }),
+  };
+});
+
+vi.mock('../src/core/task-queue.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/core/task-queue.js')>();
+  return {
+    ...actual,
     TaskQueue: vi.fn().mockImplementation(function () {
       return {};
     }),

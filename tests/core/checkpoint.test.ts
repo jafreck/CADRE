@@ -2,11 +2,11 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mkdir, writeFile, readFile, access, rename, readdir, stat, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { CheckpointManager, FleetCheckpointManager } from '../../../src/engine/checkpoint/checkpoint.js';
-import type { CheckpointState, FleetCheckpointState, FleetIssueStatus } from '../../../src/engine/checkpoint/checkpoint.js';
-import type { CheckpointStore } from '../../../src/engine/checkpoint/checkpoint.js';
-import { Logger } from '../../../src/core/logger.js';
-import type { GateResult } from '../../../src/engine/types.js';
+import { CheckpointManager, FleetCheckpointManager } from '../../src/core/checkpoint.js';
+import type { CheckpointState, FleetCheckpointState, FleetIssueStatus } from '../../src/core/checkpoint.js';
+import type { CheckpointStore } from '../../src/core/checkpoint.js';
+import { Logger } from '@cadre-dev/framework/core';
+import type { GateResult } from '@cadre-dev/framework/runtime';
 
 describe('CheckpointManager', () => {
   let mockLogger: Logger;

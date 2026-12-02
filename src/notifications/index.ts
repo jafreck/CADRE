@@ -1,4 +1,4 @@
-// @cadre-dev/framework/notifications — notification dispatch framework
+// CADRE notification dispatch subsystem
 
 export type {
   NotificationEvent,

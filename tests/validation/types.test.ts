@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import type { ValidationResult, PreRunValidator } from '../../../src/core/validation/types.js';
+import type { ValidationResult, PreRunValidator } from '../../src/validation/types.js';
 
 describe('ValidationResult', () => {
   it('should allow a passing result with no errors or warnings', () => {

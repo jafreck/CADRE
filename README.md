@@ -281,13 +281,12 @@ Each issue runs in its own git worktree. Multiple issues run in parallel up to y
 
 ## CADRE The Framework
 
-`@cadre-dev/framework` is the generic orchestration layer the CADRE application is built on top of. It exposes reusable packages for:
+`@cadre-dev/framework` is the generic orchestration layer the CADRE application is built on top of. It exposes reusable subpaths for:
 
-- `@cadre-dev/framework/core`: logging, events, validation, and shared runtime types
-- `@cadre-dev/framework/engine`: queues, executors, retry logic, phase orchestration, and checkpointing
-- `@cadre-dev/framework/runtime`: agent backends, launchers, provider registration, and runtime contracts
+- `@cadre-dev/framework/core`: logging (`Logger`, `LoggerLike`, `RuntimeEvent`) and token cost estimation (`CostEstimator`)
+- `@cadre-dev/framework/runtime`: agent backends, launchers, retry logic, isolation provider registration, command diagnostics, and runtime contracts
 - `@cadre-dev/framework/flow`: a declarative flow DSL and the `FlowRunner` execution engine
-- `@cadre-dev/framework/notifications`: log, webhook, and Slack-style notification plumbing
+- `@cadre-dev/framework/util/fs`: atomic file/JSON write and directory utilities
 
 Use the framework when you want to coordinate agents or workflow steps in any domain.
 
@@ -296,11 +295,8 @@ Use the framework when you want to coordinate agents or workflow steps in any do
 The framework exposes reusable extension points without patching CADRE core:
 
 - `@cadre-dev/framework/runtime`: `registerAgentBackendFactory()` for backend plugins
-- `@cadre-dev/framework/runtime`: provider registration and capability discovery
-- `@cadre-dev/framework/engine`: pluggable `CheckpointStore` support
-- `@cadre-dev/framework/notifications`: `registerNotificationProviderFactory()` for notification plugins
-- `@cadre-dev/framework/engine`: `registerGatePlugin()` for custom phase gates
-- `@cadre-dev/framework/core`: `FleetEventBus.use()` middleware hooks for lifecycle interception
+- `@cadre-dev/framework/runtime`: `ProviderRegistry` for isolation provider registration and capability discovery
+- `@cadre-dev/framework/flow`: composable declarative flow nodes (`defineFlow`, `step`, `parallel`, `loop`, `conditional`, `gate`, `subflow`)
 
 The application uses those primitives to build the software-development workflow. The framework lets you use the same primitives for a completely different workflow.
 

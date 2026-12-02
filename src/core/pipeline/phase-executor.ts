@@ -1,16 +1,12 @@
 /**
  * Phase executor types for CADRE's per-issue pipeline.
- *
- * The generic PhaseExecutor interface is provided by @cadre-dev/framework/engine.
- * Cadre-specific context types are defined here for full type safety.
  */
-
-import type { PhaseExecutor as EnginePhaseExecutor } from '@cadre-dev/framework/engine';
 
 import type { RuntimeConfig } from '../../config/loader.js';
 import type { IssueDetail, PlatformProvider, PullRequestInfo } from '../../platform/provider.js';
 import type { WorktreeInfo } from '../../git/worktree.js';
-import type { CheckpointManager, IssueProgressWriter } from '@cadre-dev/framework/engine';
+import type { CheckpointManager } from '../checkpoint.js';
+import type { IssueProgressWriter } from '../progress.js';
 import type { AgentLauncher } from '../agent-launcher.js';
 import type { ContextBuilder } from '../../agents/context-builder.js';
 import type { ResultParser } from '../../agents/result-parser.js';
@@ -67,4 +63,22 @@ export type PhaseContext = {
   callbacks: PhaseCallbacks;
 };
 
-export type PhaseExecutor = EnginePhaseExecutor<PhaseContext>;
+/**
+ * Contract for a single phase in the CADRE pipeline.
+ */
+export interface PhaseExecutor<TContext = PhaseContext> {
+  /** Pipeline phase number (1-based). */
+  id: number;
+  /** Human-readable phase name. */
+  name: string;
+  /** Execute the phase and return the path to the primary output file. */
+  execute(ctx: TContext): Promise<string>;
+  /**
+   * Optional: validate that a previously-completed run of this phase is still
+   * valid.  Return `true` if the prior result is still good and the phase can
+   * be skipped; return `false` to force re-execution.
+   *
+   * When not implemented, completed phases are always skipped on resume.
+   */
+  validatePriorCompletion?(ctx: TContext): Promise<boolean>;
+}

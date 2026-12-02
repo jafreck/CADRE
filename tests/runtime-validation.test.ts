@@ -14,17 +14,18 @@ vi.mock('@cadre-dev/framework/core', async (importOriginal) => ({
       agentLogger: vi.fn().mockReturnValue({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }),
     };
   }),
-  PreRunValidationSuite: vi.fn(),
-  gitValidator: { name: 'git', validate: vi.fn() },
-  agentBackendValidator: { name: 'agent-backend', validate: vi.fn() },
-  platformValidator: { name: 'platform', validate: vi.fn() },
-  commandValidator: { name: 'command', validate: vi.fn() },
-  diskValidator: { name: 'disk', validate: vi.fn() },
-  registryCompletenessValidator: { name: 'registry-completeness', validate: vi.fn() },
 }));
 
-vi.mock('@cadre-dev/framework/notifications', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@cadre-dev/framework/notifications')>()),
+vi.mock('../src/validation/suite.js', () => ({
+  PreRunValidationSuite: vi.fn(),
+}));
+
+vi.mock('../src/validation/disk-validator.js', () => ({
+  diskValidator: { name: 'disk', validate: vi.fn() },
+}));
+
+vi.mock('../src/notifications/index.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/notifications/index.js')>()),
   NotificationManager: vi.fn().mockImplementation(function () {
     return {
       dispatch: vi.fn().mockResolvedValue(undefined),
@@ -44,7 +45,7 @@ vi.mock('../src/platform/factory.js', () => ({
 }));
 
 import { CadreRuntime } from '../src/core/runtime.js';
-import { PreRunValidationSuite } from '@cadre-dev/framework/core';
+import { PreRunValidationSuite } from '../src/validation/suite.js';
 
 const makeConfig = (skipValidation = false) =>
   makeRuntimeConfig({

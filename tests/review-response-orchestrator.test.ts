@@ -27,7 +27,7 @@ vi.mock('../src/agents/result-parser.js', () => ({
   }),
 }));
 
-vi.mock('@cadre-dev/framework/engine', () => ({
+vi.mock('../src/core/checkpoint.js', () => ({
   CheckpointManager: vi.fn().mockImplementation(function () {
     return {
       load: vi.fn().mockResolvedValue(undefined),
@@ -66,7 +66,7 @@ vi.mock('@cadre-dev/framework/core', () => ({
   Logger: vi.fn(),
 }));
 
-vi.mock('@cadre-dev/framework/notifications', () => ({
+vi.mock('../src/notifications/index.js', () => ({
   NotificationManager: vi.fn().mockImplementation(function () {
     return {
       dispatch: vi.fn().mockResolvedValue(undefined),

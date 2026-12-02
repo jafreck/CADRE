@@ -6,7 +6,38 @@
  * A work item in wave N means all its dependencies appear in waves 0..N-1.
  */
 
-import { CyclicDependencyError, type WorkItem } from '../types.js';
+/** Comment on a work item. */
+export interface WorkItemComment {
+  author: string;
+  body: string;
+  createdAt: string;
+}
+
+/** Normalized representation of a schedulable work item. */
+export interface WorkItem {
+  number: number;
+  title: string;
+  body: string;
+  labels: string[];
+  assignees: string[];
+  milestone?: string;
+  comments: WorkItemComment[];
+  state: 'open' | 'closed';
+  createdAt: string;
+  updatedAt: string;
+  linkedPRs: number[];
+}
+
+/** Error thrown when the issue dependency graph contains a cycle. */
+export class CyclicDependencyError extends Error {
+  issueNumbers: number[];
+
+  constructor(message: string, issueNumbers: number[]) {
+    super(message);
+    this.name = 'CyclicDependencyError';
+    this.issueNumbers = issueNumbers;
+  }
+}
 
 export class WorkItemDag<TWorkItem extends WorkItem = WorkItem> {
   private readonly items: Map<number, TWorkItem>;

@@ -4,31 +4,31 @@ import {
   registerNotificationProviderFactory,
   hasNotificationProviderFactory,
   resetNotificationProviderFactories,
-} from '../packages/framework/src/notifications/manager.js';
-import type { CadreEvent, NotificationsConfig } from '../packages/framework/src/notifications/types.js';
+} from '../src/notifications/manager.js';
+import type { CadreEvent, NotificationsConfig } from '../src/notifications/types.js';
 import { makeRuntimeConfig } from './helpers/make-runtime-config.js';
 
-vi.mock('../packages/framework/src/notifications/webhook-provider.js', () => ({
+vi.mock('../src/notifications/webhook-provider.js', () => ({
   WebhookProvider: vi.fn().mockImplementation(function () {
     return { notify: vi.fn().mockResolvedValue(undefined) };
   }),
 }));
 
-vi.mock('../packages/framework/src/notifications/slack-provider.js', () => ({
+vi.mock('../src/notifications/slack-provider.js', () => ({
   SlackProvider: vi.fn().mockImplementation(function () {
     return { notify: vi.fn().mockResolvedValue(undefined) };
   }),
 }));
 
-vi.mock('../packages/framework/src/notifications/log-provider.js', () => ({
+vi.mock('../src/notifications/log-provider.js', () => ({
   LogProvider: vi.fn().mockImplementation(function () {
     return { notify: vi.fn().mockResolvedValue(undefined) };
   }),
 }));
 
-import { WebhookProvider } from '../packages/framework/src/notifications/webhook-provider.js';
-import { SlackProvider } from '../packages/framework/src/notifications/slack-provider.js';
-import { LogProvider } from '../packages/framework/src/notifications/log-provider.js';
+import { WebhookProvider } from '../src/notifications/webhook-provider.js';
+import { SlackProvider } from '../src/notifications/slack-provider.js';
+import { LogProvider } from '../src/notifications/log-provider.js';
 
 const MockWebhookProvider = WebhookProvider as unknown as ReturnType<typeof vi.fn>;
 const MockSlackProvider = SlackProvider as unknown as ReturnType<typeof vi.fn>;

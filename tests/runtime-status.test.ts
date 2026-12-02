@@ -35,7 +35,7 @@ vi.mock('../src/platform/factory.js', () => ({
   }),
 }));
 
-vi.mock('@cadre-dev/framework/notifications', () => ({
+vi.mock('../src/notifications/index.js', () => ({
   NotificationManager: vi.fn(),
   createNotificationManager: vi.fn().mockReturnValue({ dispatch: vi.fn().mockResolvedValue(undefined) }),
 }));
@@ -79,8 +79,8 @@ vi.mock('../src/util/fs.js', () => ({
   readJSON: vi.fn(),
 }));
 
-vi.mock('@cadre-dev/framework/engine', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@cadre-dev/framework/engine')>();
+vi.mock('../src/core/progress.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/core/progress.js')>();
   return {
     ...actual,
     FleetProgressWriter: vi.fn().mockImplementation(function () {
@@ -88,6 +88,13 @@ vi.mock('@cadre-dev/framework/engine', async (importOriginal) => {
         appendEvent: vi.fn().mockResolvedValue(undefined),
       };
     }),
+  };
+});
+
+vi.mock('../src/core/checkpoint.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/core/checkpoint.js')>();
+  return {
+    ...actual,
     FleetCheckpointManager: vi.fn().mockImplementation(function () {
       return {
         load: vi.fn().mockResolvedValue({
@@ -132,7 +139,7 @@ vi.mock('../src/cli/status-renderer.js', () => ({
 }));
 
 import { CadreRuntime } from '../src/core/runtime.js';
-import { FleetCheckpointManager, CheckpointManager } from '@cadre-dev/framework/engine';
+import { FleetCheckpointManager, CheckpointManager } from '../src/core/checkpoint.js';
 import { exists } from '../src/util/fs.js';
 import { renderFleetStatus, renderIssueDetail } from '../src/cli/status-renderer.js';
 

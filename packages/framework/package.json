@@ -28,17 +28,9 @@
       "types": "./dist/runtime/index.d.ts",
       "default": "./dist/runtime/index.js"
     },
-    "./engine": {
-      "types": "./dist/engine/index.d.ts",
-      "default": "./dist/engine/index.js"
-    },
     "./flow": {
       "types": "./dist/flow/index.d.ts",
       "default": "./dist/flow/index.js"
-    },
-    "./notifications": {
-      "types": "./dist/notifications/index.d.ts",
-      "default": "./dist/notifications/index.js"
     },
     "./util/fs": {
       "types": "./dist/util/fs.d.ts",
@@ -53,14 +45,8 @@
       "runtime": [
         "dist/runtime/index.d.ts"
       ],
-      "engine": [
-        "dist/engine/index.d.ts"
-      ],
       "flow": [
         "dist/flow/index.d.ts"
-      ],
-      "notifications": [
-        "dist/notifications/index.d.ts"
       ],
       "util/fs": [
         "dist/util/fs.d.ts"

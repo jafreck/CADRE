@@ -1,7 +1,8 @@
 import pLimit from 'p-limit';
 import type { IssueDetail, PullRequestInfo } from '../../platform/provider.js';
 import type { IssueResult } from '../pipeline/issue-orchestrator.js';
-import type { WorkItemDag, FleetCheckpointManager } from '@cadre-dev/framework/engine';
+import type { WorkItemDag } from './work-item-dag.js';
+import type { FleetCheckpointManager } from '../checkpoint.js';
 import type { PlatformProvider } from '../../platform/provider.js';
 import type { RuntimeConfig } from '../../config/loader.js';
 import { Logger } from '@cadre-dev/framework/core';

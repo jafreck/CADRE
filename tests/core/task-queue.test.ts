@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { SessionQueue, TaskQueue } from '../../../src/engine/executors/task-queue.js';
-import type { AgentSession } from '../../../src/runtime/context/types.js';
+import { SessionQueue, TaskQueue } from '../../src/core/task-queue.js';
+import type { AgentSession } from '@cadre-dev/framework/runtime';
 
 function makeSession(
   id: string,

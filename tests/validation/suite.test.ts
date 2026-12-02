@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import type { PreRunValidator, ValidationResult } from '../../../src/core/validation/types.js';
-import { PreRunValidationSuite } from '../../../src/core/validation/suite.js';
+import type { PreRunValidator, ValidationResult } from '../../src/validation/types.js';
+import { PreRunValidationSuite } from '../../src/validation/suite.js';
 
 const makeConfig = () => ({ projectName: 'test' });
 

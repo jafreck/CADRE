@@ -1,8 +1,8 @@
 import type { RuntimeConfig } from '../../config/loader.js';
 import type { PlatformProvider } from '../../platform/provider.js';
 import type { Logger } from '@cadre-dev/framework/core';
-import type { CadreEvent } from '@cadre-dev/framework/core';
-import type { NotificationProvider } from '@cadre-dev/framework/notifications';
+import type { CadreEvent } from '../events.js';
+import type { NotificationProvider } from '../../notifications/index.js';
 
 /**
  * Posts lifecycle comments to issues via the platform provider.

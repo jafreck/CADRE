@@ -4,7 +4,7 @@ vi.mock('../../src/util/fs.js', () => ({
   exists: vi.fn(),
 }));
 
-vi.mock('@cadre-dev/framework/engine', () => ({
+vi.mock('../../src/core/checkpoint.js', () => ({
   FleetCheckpointManager: vi.fn().mockImplementation(function () {
     return {
       load: vi.fn().mockResolvedValue({
@@ -47,7 +47,7 @@ vi.mock('../../src/cli/status-renderer.js', () => ({
 }));
 
 import { StatusService } from '../../src/core/services/status-service.js';
-import { FleetCheckpointManager, CheckpointManager } from '@cadre-dev/framework/engine';
+import { FleetCheckpointManager, CheckpointManager } from '../../src/core/checkpoint.js';
 import { exists } from '../../src/util/fs.js';
 import { renderFleetStatus, renderIssueDetail } from '../../src/cli/status-renderer.js';
 import type { RuntimeConfig } from '../../src/config/loader.js';

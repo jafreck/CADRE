@@ -1,6 +1,6 @@
 import type { CadreConfig } from '../config/schema.js';
-import type { FleetCheckpointState, FleetIssueStatus, CheckpointState } from '@cadre-dev/framework/engine';
-import { phaseNames } from '@cadre-dev/framework/engine';
+import type { FleetCheckpointState, FleetIssueStatus, CheckpointState } from '../core/checkpoint.js';
+import { phaseNames } from '../core/progress.js';
 import { CostEstimator } from '@cadre-dev/framework/core';
 
 const STATUS_EMOJI: Record<FleetIssueStatus['status'], string> = {

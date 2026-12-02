@@ -3,8 +3,9 @@
  */
 
 import { join } from 'node:path';
-import { atomicWriteFile, ensureDir } from '../../util/fs.js';
-import type { LoggerLike, PhaseResult } from '../types.js';
+import { atomicWriteFile, ensureDir } from '@cadre-dev/framework/util/fs';
+import type { LoggerLike } from '@cadre-dev/framework/core';
+import type { PhaseResult } from '@cadre-dev/framework/runtime';
 
 export const phaseNames = [
   'Analysis & Scouting',

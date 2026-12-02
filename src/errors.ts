@@ -46,7 +46,7 @@ export class SchemaValidationError extends Error {
   }
 }
 
-export { CyclicDependencyError } from '@cadre-dev/framework/engine';
+export { CyclicDependencyError } from './core/fleet/work-item-dag.js';
 
 export class DependencyResolutionError extends Error {
   constructor(message: string) {

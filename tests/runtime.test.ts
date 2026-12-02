@@ -3,13 +3,6 @@ import { makeRuntimeConfig } from './helpers/make-runtime-config.js';
 
 // Mock all heavy dependencies
 vi.mock('@cadre-dev/framework/core', () => ({
-  gitValidator: { name: 'git', validate: vi.fn().mockResolvedValue({ passed: true, errors: [], warnings: [] }) },
-  diskValidator: { name: 'disk', validate: vi.fn().mockResolvedValue({ passed: true, errors: [], warnings: [] }) },
-  agentBackendValidator: { name: 'agentBackend', validate: vi.fn().mockResolvedValue({ passed: true, errors: [], warnings: [] }) },
-  platformValidator: { name: 'platform', validate: vi.fn().mockResolvedValue({ passed: true, errors: [], warnings: [] }) },
-  commandValidator: { name: 'command', validate: vi.fn().mockResolvedValue({ passed: true, errors: [], warnings: [] }) },
-  loreValidator: { name: 'lore', validate: vi.fn().mockResolvedValue({ passed: true, errors: [], warnings: [] }) },
-  registryCompletenessValidator: { name: 'registryCompleteness', validate: vi.fn().mockResolvedValue({ passed: true, errors: [], warnings: [] }) },
   Logger: vi.fn().mockImplementation(function () {
     return {
       info: vi.fn(),
@@ -25,11 +18,18 @@ vi.mock('@cadre-dev/framework/core', () => ({
       format: vi.fn().mockReturnValue('$0.00'),
     };
   }),
+}));
+
+vi.mock('../src/validation/suite.js', () => ({
   PreRunValidationSuite: vi.fn().mockImplementation(function () {
     return {
       run: vi.fn().mockResolvedValue(true),
     };
   }),
+}));
+
+vi.mock('../src/validation/disk-validator.js', () => ({
+  diskValidator: { name: 'disk', validate: vi.fn().mockResolvedValue({ passed: true, errors: [], warnings: [] }) },
 }));
 
 vi.mock('../src/platform/factory.js', () => ({
@@ -54,7 +54,7 @@ vi.mock('../src/platform/factory.js', () => ({
   }),
 }));
 
-vi.mock('@cadre-dev/framework/notifications', () => ({
+vi.mock('../src/notifications/index.js', () => ({
   NotificationManager: vi.fn().mockImplementation(function () {
     return {
       dispatch: vi.fn().mockResolvedValue(undefined),
@@ -111,39 +111,6 @@ vi.mock('../src/core/agent-launcher.js', () => ({
   }),
 }));
 
-vi.mock('@cadre-dev/framework/engine', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@cadre-dev/framework/engine')>()),
-  FleetCheckpointManager: vi.fn().mockImplementation(function () {
-    return {
-      load: vi.fn().mockResolvedValue({ issues: {}, tokenUsage: { total: 0, byWorkItem: {} }, lastCheckpoint: '', resumeCount: 0, projectName: 'test', version: 1, startedAt: '' }),
-      setWorkItemStatus: vi.fn().mockResolvedValue(undefined),
-    };
-  }),
-  CheckpointManager: vi.fn().mockImplementation(function () {
-    return {
-      load: vi.fn().mockResolvedValue({
-        issueNumber: 1,
-        currentPhase: 1,
-        completedPhases: [],
-        tokenUsage: { total: 0, byPhase: {}, byAgent: {} },
-        gateResults: {},
-        currentTask: null,
-        completedTasks: [],
-        failedTasks: [],
-        blockedTasks: [],
-        phaseOutputs: {},
-        version: 1,
-        worktreePath: '',
-        branchName: '',
-        baseCommit: '',
-        startedAt: '',
-        lastCheckpoint: '',
-        resumeCount: 0,
-      }),
-    };
-  }),
-}));
-
 vi.mock('../src/util/fs.js', () => ({
   exists: vi.fn().mockResolvedValue(false),
   ensureDir: vi.fn().mockResolvedValue(undefined),
@@ -151,8 +118,8 @@ vi.mock('../src/util/fs.js', () => ({
   atomicWriteJSON: vi.fn().mockResolvedValue(undefined),
 }));
 
-vi.mock('@cadre-dev/framework/engine', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@cadre-dev/framework/engine')>()),
+vi.mock('../src/core/checkpoint.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/core/checkpoint.js')>()),
   FleetCheckpointManager: vi.fn().mockImplementation(function () {
     return {
       load: vi.fn().mockResolvedValue({ issues: {}, tokenUsage: { total: 0, byWorkItem: {} }, lastCheckpoint: '', resumeCount: 0, projectName: 'test', version: 1, startedAt: '' }),
@@ -182,6 +149,10 @@ vi.mock('@cadre-dev/framework/engine', async (importOriginal) => ({
       }),
     };
   }),
+}));
+
+vi.mock('../src/core/progress.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/core/progress.js')>()),
   FleetProgressWriter: vi.fn().mockImplementation(function () {
     return {
       appendEvent: vi.fn().mockResolvedValue(undefined),
@@ -194,36 +165,6 @@ vi.mock('@cadre-dev/framework/engine', async (importOriginal) => ({
     'Integration Verification',
     'PR Composition',
   ],
-}));
-
-vi.mock('@cadre-dev/framework/core', () => ({
-  gitValidator: { name: 'git', validate: vi.fn().mockResolvedValue({ passed: true, errors: [], warnings: [] }) },
-  diskValidator: { name: 'disk', validate: vi.fn().mockResolvedValue({ passed: true, errors: [], warnings: [] }) },
-  agentBackendValidator: { name: 'agentBackend', validate: vi.fn().mockResolvedValue({ passed: true, errors: [], warnings: [] }) },
-  platformValidator: { name: 'platform', validate: vi.fn().mockResolvedValue({ passed: true, errors: [], warnings: [] }) },
-  commandValidator: { name: 'command', validate: vi.fn().mockResolvedValue({ passed: true, errors: [], warnings: [] }) },
-  loreValidator: { name: 'lore', validate: vi.fn().mockResolvedValue({ passed: true, errors: [], warnings: [] }) },
-  registryCompletenessValidator: { name: 'registryCompleteness', validate: vi.fn().mockResolvedValue({ passed: true, errors: [], warnings: [] }) },
-  Logger: vi.fn().mockImplementation(function () {
-    return {
-      info: vi.fn(),
-      debug: vi.fn(),
-      warn: vi.fn(),
-      error: vi.fn(),
-      child: vi.fn().mockReturnThis(),
-    };
-  }),
-  CostEstimator: vi.fn().mockImplementation(function () {
-    return {
-      estimate: vi.fn().mockReturnValue(0),
-      format: vi.fn().mockReturnValue('$0.00'),
-    };
-  }),
-  PreRunValidationSuite: vi.fn().mockImplementation(function () {
-    return {
-      run: vi.fn().mockResolvedValue(true),
-    };
-  }),
 }));
 
 vi.mock('@cadre-dev/framework/runtime', () => ({
@@ -249,25 +190,6 @@ vi.mock('simple-git', () => {
   };
 });
 
-vi.mock('@cadre-dev/framework/core', async (importActual) => {
-  const actual = await importActual<typeof import('@cadre-dev/framework/core')>();
-  const passResult = { passed: true, errors: [], warnings: [] as string[] };
-  return {
-    ...actual,
-    gitValidator: { name: 'git', validate: vi.fn().mockResolvedValue(passResult) },
-    diskValidator: { name: 'disk', validate: vi.fn().mockResolvedValue(passResult) },
-    agentBackendValidator: { name: 'agentBackend', validate: vi.fn().mockResolvedValue(passResult) },
-    platformValidator: { name: 'platform', validate: vi.fn().mockResolvedValue(passResult) },
-    commandValidator: { name: 'command', validate: vi.fn().mockResolvedValue(passResult) },
-    registryCompletenessValidator: { name: 'registryCompleteness', validate: vi.fn().mockResolvedValue(passResult) },
-    PreRunValidationSuite: vi.fn().mockImplementation(function () {
-      return {
-        run: vi.fn().mockResolvedValue(true),
-      };
-    }),
-  };
-});
-
 vi.mock('../src/validation/stale-state-validator.js', () => ({
   checkStaleState: vi.fn().mockResolvedValue({ hasConflicts: false, conflicts: new Map() }),
 }));
@@ -287,17 +209,17 @@ vi.mock('../src/reporting/report-writer.js', () => ({
 }));
 
 import { CadreRuntime } from '../src/core/runtime.js';
-import { NotificationManager } from '@cadre-dev/framework/notifications';
+import { NotificationManager } from '../src/notifications/index.js';
 import { FleetOrchestrator } from '../src/core/fleet/fleet-orchestrator.js';
 import { createPlatformProvider } from '../src/platform/factory.js';
-import { FleetProgressWriter } from '@cadre-dev/framework/engine';
-import { FleetCheckpointManager, CheckpointManager } from '@cadre-dev/framework/engine';
+import { FleetProgressWriter } from '../src/core/progress.js';
+import { FleetCheckpointManager, CheckpointManager } from '../src/core/checkpoint.js';
 import { exists } from '../src/util/fs.js';
 import { checkStaleState } from '../src/validation/stale-state-validator.js';
 import { DependencyResolver } from '../src/core/fleet/dependency-resolver.js';
 import { DependencyResolutionError, StaleStateError, RuntimeInterruptedError } from '../src/errors.js';
 import { ReportWriter } from '../src/reporting/report-writer.js';
-import { PreRunValidationSuite } from '@cadre-dev/framework/core';
+import { PreRunValidationSuite } from '../src/validation/suite.js';
 import { WorktreeManager } from '../src/git/worktree.js';
 
 const MockFleetOrchestrator = FleetOrchestrator as unknown as ReturnType<typeof vi.fn>;

@@ -10,7 +10,7 @@ import {
   buildGateMap,
 } from '../src/core/pipeline/phase-registry.js';
 import type { PhaseExecutor } from '../src/core/pipeline/phase-executor.js';
-import { registerGatePlugin, clearGatePlugins } from '@cadre-dev/framework/engine';
+import { registerGatePlugin, clearGatePlugins } from '../src/core/pipeline/phase-gate.js';
 
 describe('PhaseRegistry', () => {
   describe('PHASE_MANIFEST', () => {
