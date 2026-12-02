@@ -3,8 +3,8 @@
  */
 
 import { join } from 'node:path';
-import { atomicWriteFile, ensureDir } from '../util/fs.js';
-import type { Logger, PhaseResult } from '../types.js';
+import { atomicWriteFile, ensureDir } from '../../util/fs.js';
+import type { LoggerLike, PhaseResult } from '../types.js';
 
 export const phaseNames = [
   'Analysis & Scouting',
@@ -40,7 +40,7 @@ export class FleetProgressWriter {
 
   constructor(
     private readonly cadreDir: string,
-    private readonly logger: Logger,
+    private readonly logger: LoggerLike,
   ) {
     this.progressPath = join(cadreDir, 'progress.md');
   }
@@ -136,7 +136,7 @@ export class IssueProgressWriter {
     private readonly progressDir: string,
     private readonly workItemId: string,
     private readonly issueTitle: string,
-    private readonly logger: Logger,
+    private readonly logger: LoggerLike,
   ) {
     this.progressPath = join(progressDir, 'progress.md');
   }

@@ -3,24 +3,29 @@ import { stat } from 'node:fs/promises';
 import type { AgentInvocation, AgentResult } from '../context/types.js';
 import type {
   BackendRuntimeConfig,
-  BackendLoggerLike,
+  LoggerLike,
   AgentBackend,
   AgentInvocationOptions,
   BackendFactory,
 } from '../backend/contract.js';
 import { createAgentBackend } from '../backend/factory.js';
+import type { RateLimitGate } from './rate-limit-gate.js';
 
 /** Metadata describing a single agent (for validateAgentFiles). */
 export interface AgentDefinitionLike {
   name: string;
 }
 
-/** Optional dependency-injection overrides for AgentLauncher (avoids mutating global backend registry). */
+/** Optional dependency-injection and runtime controls for AgentLauncher. */
 export interface AgentLauncherOptions {
   /** Pre-constructed AgentBackend instance to use for this launcher. */
   backend?: AgentBackend;
   /** Scoped BackendFactory invoked for this launcher without touching global factories. */
   backendFactory?: BackendFactory;
+  /** Optional shared rate-limit / transport-storm backoff gate across concurrent launches. */
+  rateLimitGate?: RateLimitGate;
+  /** Optional hook invoked after every launch completes (e.g. to persist agent logs). */
+  onLog?: (invocation: AgentInvocation, result: AgentResult) => Promise<void> | void;
 }
 
 async function statOrNull(filePath: string): Promise<{ size: number } | null> {
@@ -36,10 +41,12 @@ async function statOrNull(filePath: string): Promise<{ size: number } | null> {
  */
 export class AgentLauncher {
   private readonly backend: AgentBackend;
+  private readonly rateLimitGate?: RateLimitGate;
+  private readonly onLog?: (invocation: AgentInvocation, result: AgentResult) => Promise<void> | void;
 
   constructor(
     private readonly config: BackendRuntimeConfig,
-    private readonly logger: BackendLoggerLike,
+    private readonly logger: LoggerLike,
     options?: AgentLauncherOptions,
   ) {
     if (options?.backend) {
@@ -49,6 +56,8 @@ export class AgentLauncher {
     } else {
       this.backend = createAgentBackend(config, logger);
     }
+    this.rateLimitGate = options?.rateLimitGate;
+    this.onLog = options?.onLog;
   }
 
   /**
@@ -87,8 +96,28 @@ export class AgentLauncher {
     worktreePath: string,
     options?: AgentInvocationOptions,
   ): Promise<AgentResult> {
-    return options !== undefined
-      ? this.backend.invoke(invocation, worktreePath, options)
-      : this.backend.invoke(invocation, worktreePath);
+    if (this.rateLimitGate) {
+      await this.rateLimitGate.waitIfPaused(options?.signal);
+    }
+
+    const result = options !== undefined
+      ? await this.backend.invoke(invocation, worktreePath, options)
+      : await this.backend.invoke(invocation, worktreePath);
+
+    if (this.rateLimitGate) {
+      if (result.success) {
+        this.rateLimitGate.recordSuccess();
+      } else if (result.failureKind === 'rate-limit') {
+        this.rateLimitGate.recordRateLimit(result.retryAfterMs);
+      } else if (result.failureKind === 'transport') {
+        this.rateLimitGate.recordTransportFailure(result.retryAfterMs);
+      }
+    }
+
+    if (this.onLog) {
+      await this.onLog(invocation, result);
+    }
+
+    return result;
   }
 }

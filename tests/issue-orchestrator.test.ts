@@ -90,9 +90,6 @@ vi.mock('@cadre-dev/framework/engine', async (importOriginal) => {
         write: vi.fn().mockResolvedValue(undefined),
       };
     }),
-    RetryExecutor: vi.fn().mockImplementation(function () {
-      return {};
-    }),
     TaskQueue: vi.fn().mockImplementation(function () {
       return {};
     }),
@@ -131,6 +128,9 @@ vi.mock('@cadre-dev/framework/runtime', () => ({
       getTotal: vi.fn().mockReturnValue(0),
       record: vi.fn(),
     };
+  }),
+  RetryExecutor: vi.fn().mockImplementation(function () {
+    return {};
   }),
 }));
 

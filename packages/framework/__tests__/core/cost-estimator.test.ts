@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { CostEstimator } from '../../src/core/cost-estimator.js';
+import { CostEstimator, DEFAULT_MODEL_PRICING } from '../../src/core/cost-estimator.js';
 
 describe('CostEstimator', () => {
   let estimator: CostEstimator;
@@ -210,6 +210,27 @@ describe('CostEstimator', () => {
       expect(estimator.getSupportedModels()).toContain('gpt-4o');
       expect(estimator.getSupportedModels()).not.toContain('default');
       expect(CostEstimator.formatCost(1.23456)).toBe('$1.2346');
+    });
+
+    it('should include current Claude 4.x/5.x, GPT-5.x/6.x, and Gemini 3.x/4.x families in DEFAULT_MODEL_PRICING', () => {
+      for (const model of [
+        'claude-sonnet-4.6',
+        'claude-sonnet-4-6',
+        'claude-opus-4.6',
+        'claude-opus-4-6',
+        'claude-sonnet-5.5',
+        'claude-sonnet-5-5',
+        'claude-opus-5.5',
+        'gpt-5',
+        'gpt-5.3-codex',
+        'gpt-6.2',
+        'gemini-3-pro',
+        'gemini-4-pro',
+      ]) {
+        expect(DEFAULT_MODEL_PRICING[model]).toBeDefined();
+        expect(DEFAULT_MODEL_PRICING[model].input).toBeGreaterThan(0);
+        expect(DEFAULT_MODEL_PRICING[model].output).toBeGreaterThan(0);
+      }
     });
   });
 });

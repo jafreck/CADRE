@@ -187,11 +187,6 @@ vi.mock('@cadre-dev/framework/engine', async (importOriginal) => ({
       appendEvent: vi.fn().mockResolvedValue(undefined),
     };
   }),
-  RetryExecutor: vi.fn().mockImplementation(function () {
-    return {
-      execute: vi.fn(),
-    };
-  }),
   phaseNames: [
     'Analysis & Scouting',
     'Planning',
@@ -233,6 +228,11 @@ vi.mock('@cadre-dev/framework/core', () => ({
 
 vi.mock('@cadre-dev/framework/runtime', () => ({
   TokenTracker: vi.fn(),
+  RetryExecutor: vi.fn().mockImplementation(function () {
+    return {
+      execute: vi.fn(),
+    };
+  }),
 }));
 
 vi.mock('../src/util/process.js', () => ({

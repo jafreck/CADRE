@@ -22,21 +22,21 @@ export function defineFlow<TContext = Record<string, unknown>>(
   return { id, nodes, description };
 }
 
-export function step<TContext = Record<string, unknown>, TInput = unknown, TOutput = unknown>(
-  config: Omit<FlowStepNode<TContext, TInput, TOutput>, 'kind'>,
-): FlowStepNode<TContext, TInput, TOutput> {
+export function step<TContext = Record<string, unknown>, TOutput = unknown>(
+  config: Omit<FlowStepNode<TContext, TOutput>, 'kind'>,
+): FlowStepNode<TContext, TOutput> {
   return { kind: 'step', ...config };
 }
 
-export function gate<TContext = Record<string, unknown>, TInput = unknown>(
-  config: Omit<FlowGateNode<TContext, TInput>, 'kind'>,
-): FlowGateNode<TContext, TInput> {
+export function gate<TContext = Record<string, unknown>>(
+  config: Omit<FlowGateNode<TContext>, 'kind'>,
+): FlowGateNode<TContext> {
   return { kind: 'gate', ...config };
 }
 
-export function conditional<TContext = Record<string, unknown>, TInput = unknown>(
-  config: Omit<FlowConditionalNode<TContext, TInput>, 'kind'>,
-): FlowConditionalNode<TContext, TInput> {
+export function conditional<TContext = Record<string, unknown>>(
+  config: Omit<FlowConditionalNode<TContext>, 'kind'>,
+): FlowConditionalNode<TContext> {
   return { kind: 'conditional', ...config };
 }
 
@@ -74,9 +74,9 @@ export function sequence<TContext = Record<string, unknown>>(
  * item (up to `concurrency` in parallel). The node output is the collected
  * array of results.
  */
-export function map<TContext = Record<string, unknown>, TInput = unknown, TItemOutput = unknown>(
-  config: Omit<FlowMapNode<TContext, TInput, TItemOutput>, 'kind'>,
-): FlowMapNode<TContext, TInput, TItemOutput> {
+export function map<TContext = Record<string, unknown>, TItem = unknown, TItemOutput = unknown>(
+  config: Omit<FlowMapNode<TContext, TItem, TItemOutput>, 'kind'>,
+): FlowMapNode<TContext, TItem, TItemOutput> {
   return { kind: 'map', ...config };
 }
 
@@ -110,9 +110,9 @@ export function catchError<TContext = Record<string, unknown>>(
  * })
  * ```
  */
-export function subflow<TContext = Record<string, unknown>, TChildContext = Record<string, unknown>, TInput = unknown>(
-  config: Omit<FlowSubflowNode<TContext, TChildContext, TInput>, 'kind'>,
-): FlowSubflowNode<TContext, TChildContext, TInput> {
+export function subflow<TContext = Record<string, unknown>, TChildContext = Record<string, unknown>>(
+  config: Omit<FlowSubflowNode<TContext, TChildContext>, 'kind'>,
+): FlowSubflowNode<TContext, TChildContext> {
   return { kind: 'subflow', ...config };
 }
 

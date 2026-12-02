@@ -104,11 +104,6 @@ vi.mock('@cadre-dev/framework/engine', async (importOriginal) => ({
       write: mockProgressWrite,
     };
   }),
-  RetryExecutor: vi.fn(function () {
-    return {
-      execute: mockRetryExecutorExecute,
-    };
-  }),
 }));
 
 vi.mock('../src/agents/context-builder.js', () => ({
@@ -140,15 +135,6 @@ vi.mock('../src/git/commit.js', () => ({
       push: mockCommitPush,
       squash: mockCommitSquash,
       stripCadreFiles: mockCommitStripCadreFiles,
-    };
-  }),
-}));
-
-vi.mock('@cadre-dev/framework/engine', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@cadre-dev/framework/engine')>()),
-  RetryExecutor: vi.fn(function () {
-    return {
-      execute: mockRetryExecutorExecute,
     };
   }),
 }));
@@ -192,11 +178,6 @@ vi.mock('@cadre-dev/framework/engine', async (importOriginal) => {
         write: mockProgressWrite,
       };
     }),
-    RetryExecutor: vi.fn(function () {
-      return {
-        execute: mockRetryExecutorExecute,
-      };
-    }),
   };
 });
 
@@ -209,6 +190,11 @@ vi.mock('@cadre-dev/framework/runtime', async (importOriginal) => ({
       checkIssueBudget: vi.fn().mockReturnValue('ok'),
       getSummary: vi.fn().mockReturnValue({}),
       exportRecords: vi.fn().mockReturnValue([]),
+    };
+  }),
+  RetryExecutor: vi.fn(function () {
+    return {
+      execute: mockRetryExecutorExecute,
     };
   }),
 }));

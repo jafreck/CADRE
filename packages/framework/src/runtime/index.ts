@@ -10,6 +10,7 @@ export * from './backend/contract.js';
 export * from './backend/backend.js';
 export * from './backend/factory.js';
 export * from './launcher/agent-launcher.js';
+export * from './launcher/rate-limit-gate.js';
 export * from './process/index.js';
 
 export type {

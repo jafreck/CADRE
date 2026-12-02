@@ -1,12 +1,6 @@
-/**
- * Minimal logger interface accepted by RetryExecutor.
- * Any logger with warn/info/error methods satisfies this contract.
- */
-export interface LoggerLike {
-  warn(message: string, context?: Record<string, unknown>): void;
-  info(message: string, context?: Record<string, unknown>): void;
-  error(message: string, context?: Record<string, unknown>): void;
-}
+import type { LoggerLike } from '../../core/logger.js';
+
+export type { LoggerLike };
 
 /**
  * Branded sentinel returned by onExhausted to request one more attempt

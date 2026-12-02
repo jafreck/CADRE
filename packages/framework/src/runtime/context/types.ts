@@ -25,6 +25,18 @@ export interface AgentInvocation {
   modelOverride?: string;
   /** MCP servers to forward to the agent CLI subprocess. Key = server name, value = backend-specific server config. */
   mcpServers?: Record<string, Record<string, unknown>>;
+  /** Inline prompt text. When provided, overrides the default context-file prompt (and skips `--agent` on Copilot). */
+  prompt?: string;
+  /** Optional system prompt instructions appended/prepended to the invocation. */
+  systemPrompt?: string;
+  /** Copilot CLI `--excluded-tools` entries to exclude from the model's tool list. */
+  excludedTools?: string[];
+  /** Per-invocation allowed tools (Claude CLI `--allowedTools`). */
+  allowedTools?: string[];
+  /** Per-invocation disallowed tools (Claude CLI `--disallowedTools`). */
+  disallowedTools?: string[];
+  /** Per-invocation deny tool rules (Copilot CLI `--deny-tool`). */
+  denyTools?: string[];
 }
 
 /** Detailed token usage split by input/output tokens and model. */
@@ -72,6 +84,10 @@ export interface AgentResult {
   outputExists: boolean;
   /** Error message if the agent failed. */
   error?: string;
+  /** Classified transient failure kind when the invocation failed due to rate limiting or transport errors. */
+  failureKind?: 'rate-limit' | 'transport';
+  /** Suggested retry delay in ms parsed from rate-limit / transient error output, if available. */
+  retryAfterMs?: number;
 }
 
 /** A discrete unit of work within an agent session. */

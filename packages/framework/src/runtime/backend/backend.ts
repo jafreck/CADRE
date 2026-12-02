@@ -11,11 +11,30 @@ import {
   type BackendLoggerLike,
   type BackendRuntimeConfig,
   type AgentBackend,
+  type CopilotBackendOptions,
+  type ClaudeBackendOptions,
+  type CopilotContextTier,
   type CopilotEffortLevel,
+  type LoggerLike,
 } from './contract.js';
-import { parseCopilotJsonl, parseCopilotUsageFile } from './copilot-jsonl.js';
+import {
+  parseCopilotJsonl,
+  parseCopilotUsageFile,
+  type CopilotSessionError,
+  type ParsedCopilotUsageFile,
+} from './copilot-jsonl.js';
 
-export type { AgentBackend, AgentInvocationOptions, BackendLoggerLike, BackendRuntimeConfig } from './contract.js';
+export type {
+  AgentBackend,
+  AgentInvocationOptions,
+  BackendLoggerLike,
+  BackendRuntimeConfig,
+  CopilotBackendOptions,
+  ClaudeBackendOptions,
+  CopilotContextTier,
+  CopilotEffortLevel,
+  LoggerLike,
+} from './contract.js';
 export {
   parseCopilotJsonl,
   parseCopilotUsageFile,
@@ -28,20 +47,66 @@ export {
   type ParsedCopilotUsageFile,
 } from './copilot-jsonl.js';
 
-interface CopilotBackendOptions {
-  cliCommand?: string;
-  agentDir?: string;
-  effort?: CopilotEffortLevel;
-  allowAllTools?: boolean;
-  allowAllPaths?: boolean;
+/** Parsed result of a Claude CLI `--output-format json` envelope. */
+export interface ParsedClaudeJsonEnvelope {
+  /** Extracted assistant response text from `result`, when present. */
+  result?: string;
+  /** True when the envelope signals an error (`is_error === true` or `subtype === 'error'`). */
+  isError: boolean;
+  /** Error message extracted from the envelope when `isError` is true. */
+  errorMessage?: string;
+  /** Structured token usage parsed from `usage`, or null when absent. */
+  tokenUsage: TokenUsageDetail | null;
+  /** Resolved model identifier. */
+  model?: string;
 }
 
-interface ClaudeBackendOptions {
-  cliCommand?: string;
-  allowedTools?: string;
+/** Parameters for the shared CLI invocation pipeline helper. */
+export interface CliInvocationParams {
+  cliCommand: string;
+  args: string[];
+  invocation: AgentInvocation;
+  worktreePath: string;
+  config: BackendRuntimeConfig;
+  logger: LoggerLike;
+  backendName: string;
+  timeout: number;
+  options?: AgentInvocationOptions;
+  effectiveModel?: string;
+  usageFilePath?: string;
+  /** Backend-specific parser/classifier turning raw process output into AgentResult fields. */
+  parseResult?: (
+    processResult: ProcessResult,
+    usageFileResult: ParsedCopilotUsageFile | null,
+  ) => {
+    success: boolean;
+    stdout?: string;
+    rawStdout?: string;
+    tokenUsage?: TokenUsageDetail | number | null;
+    premiumRequests?: number;
+    error?: string;
+    failureMessage?: string;
+    failureKind?: 'rate-limit' | 'transport';
+    retryAfterMs?: number;
+  };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function readFiniteNumber(record: Record<string, unknown>, keys: readonly string[]): number | undefined {
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      return value;
+    }
+  }
+  return undefined;
 }
 
 async function fsExists(path: string): Promise<boolean> {
+  if (!path) return false;
   try {
     await access(path, constants.F_OK);
     return true;
@@ -85,24 +150,185 @@ function buildEnv(
 }
 
 /**
+ * Parse a Claude CLI `--output-format json` stdout envelope.
+ *
+ * Extracts `result` text, detects `is_error === true || subtype === 'error'`,
+ * and converts `usage` into a structured `TokenUsageDetail` (with `input` equal
+ * to fresh + cache-read + cache-write input tokens).
+ */
+export function parseClaudeJsonEnvelope(
+  stdout: string,
+  fallbackModel?: string,
+): ParsedClaudeJsonEnvelope | null {
+  const trimmed = stdout.trim();
+  if (!trimmed) return null;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+
+  if (!isRecord(parsed)) return null;
+
+  const hasEnvelopeField =
+    'result' in parsed
+    || 'usage' in parsed
+    || 'is_error' in parsed
+    || 'subtype' in parsed
+    || parsed['type'] === 'result';
+  if (!hasEnvelopeField) return null;
+
+  const isError =
+    parsed['is_error'] === true
+    || parsed['subtype'] === 'error'
+    || (typeof parsed['subtype'] === 'string' && parsed['subtype'].startsWith('error_'));
+
+  const resultText = typeof parsed['result'] === 'string' ? parsed['result'] : undefined;
+  const errorMessage = isError
+    ? (resultText?.trim() || (typeof parsed['error'] === 'string' ? parsed['error'].trim() : undefined))
+    : undefined;
+
+  let observedModel: string | undefined;
+  if (typeof parsed['model'] === 'string' && parsed['model'].trim().length > 0) {
+    observedModel = parsed['model'].trim();
+  } else if (isRecord(parsed['modelUsage'])) {
+    const modelKeys = Object.keys(parsed['modelUsage']);
+    if (modelKeys.length > 0) observedModel = modelKeys[0];
+  }
+  const resolvedModel = observedModel ?? fallbackModel ?? 'unknown';
+
+  let tokenUsage: TokenUsageDetail | null = null;
+  if (isRecord(parsed['usage'])) {
+    const usage = parsed['usage'];
+    const freshInput = readFiniteNumber(usage, ['input_tokens', 'inputTokens']) ?? 0;
+    const output = readFiniteNumber(usage, ['output_tokens', 'outputTokens']) ?? 0;
+    const cacheRead = readFiniteNumber(usage, ['cache_read_input_tokens', 'cacheReadInputTokens']) ?? 0;
+    const cacheWrite = readFiniteNumber(usage, ['cache_creation_input_tokens', 'cacheCreationInputTokens']) ?? 0;
+    const totalInput = freshInput + cacheRead + cacheWrite;
+
+    tokenUsage = {
+      input: totalInput,
+      output,
+      model: resolvedModel,
+      ...(cacheRead > 0 ? { cachedInput: cacheRead } : {}),
+      ...(cacheWrite > 0 ? { cacheWriteInput: cacheWrite } : {}),
+      status: 'complete',
+    };
+  }
+
+  return {
+    ...(resultText !== undefined ? { result: resultText } : {}),
+    isError,
+    ...(errorMessage !== undefined ? { errorMessage } : {}),
+    tokenUsage,
+    model: resolvedModel,
+  };
+}
+
+function parseRetryAfterMsFromText(text: string): number | undefined {
+  const retryAfterMatch = text.match(
+    /retry[-_\s]?after(?:([-_\s]?ms))?[:=\s]+(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec|seconds?|m|min|minutes?)?/i,
+  );
+  if (retryAfterMatch) {
+    const isMsKey = Boolean(retryAfterMatch[1]);
+    const numeric = Number(retryAfterMatch[2]);
+    const unit = retryAfterMatch[3]?.toLowerCase();
+    if (Number.isFinite(numeric) && numeric > 0) {
+      if (isMsKey || unit === 'ms' || unit?.startsWith('millisecond')) return Math.round(numeric);
+      if (unit === 'm' || unit?.startsWith('min')) return Math.round(numeric * 60_000);
+      return Math.round(numeric * 1_000);
+    }
+  }
+
+  const tryAgainMatch = text.match(
+    /try again in\s+(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec|seconds?|m|min|minutes?)/i,
+  );
+  if (tryAgainMatch) {
+    const numeric = Number(tryAgainMatch[1]);
+    const unit = tryAgainMatch[2].toLowerCase();
+    if (Number.isFinite(numeric) && numeric > 0) {
+      if (unit === 'ms' || unit.startsWith('millisecond')) return Math.round(numeric);
+      if (unit === 'm' || unit.startsWith('min')) return Math.round(numeric * 60_000);
+      return Math.round(numeric * 1_000);
+    }
+  }
+
+  return undefined;
+}
+
+function classifyTransientFailure(
+  stderr: string,
+  sessionErrors: readonly CopilotSessionError[] = [],
+  extraText = '',
+): { failureKind?: 'rate-limit' | 'transport'; retryAfterMs?: number } {
+  const RATE_LIMIT_RE = /\b429\b|rate[\s_-]?limit|too many requests|quota exceeded|throttl/i;
+  const TRANSPORT_RE =
+    /\b(?:502|503|504|529)\b|econnreset|econnrefused|etimedout|epipe|enotfound|eai_again|socket hang up|fetch failed|network error|connection reset|connection refused|bad gateway|service unavailable|gateway timeout|overloaded|transport/i;
+  const TRANSPORT_STATUS_CODES = new Set([500, 502, 503, 504, 520, 522, 524, 529]);
+
+  let failureKind: 'rate-limit' | 'transport' | undefined;
+  let retryAfterMs: number | undefined;
+
+  for (const err of sessionErrors) {
+    if (retryAfterMs === undefined && err.data) {
+      const msVal = readFiniteNumber(err.data, ['retryAfterMs', 'retry_after_ms']);
+      if (msVal !== undefined && msVal > 0) {
+        retryAfterMs = Math.round(msVal);
+      } else {
+        const secVal = readFiniteNumber(err.data, ['retryAfter', 'retry_after']);
+        if (secVal !== undefined && secVal > 0) {
+          retryAfterMs = Math.round(secVal * 1_000);
+        }
+      }
+    }
+
+    const combinedErrText = [err.errorType, err.message].filter(Boolean).join(' ');
+    if (retryAfterMs === undefined && combinedErrText) {
+      retryAfterMs = parseRetryAfterMsFromText(combinedErrText);
+    }
+
+    if (err.statusCode === 429 || (combinedErrText && RATE_LIMIT_RE.test(combinedErrText))) {
+      failureKind = 'rate-limit';
+    } else if (
+      failureKind === undefined
+      && (
+        (err.statusCode !== undefined && TRANSPORT_STATUS_CODES.has(err.statusCode))
+        || (combinedErrText && TRANSPORT_RE.test(combinedErrText))
+      )
+    ) {
+      failureKind = 'transport';
+    }
+  }
+
+  const combinedText = [stderr, extraText].filter(Boolean).join('\n');
+  if (combinedText) {
+    if (retryAfterMs === undefined) {
+      retryAfterMs = parseRetryAfterMsFromText(combinedText);
+    }
+    if (failureKind !== 'rate-limit' && RATE_LIMIT_RE.test(combinedText)) {
+      failureKind = 'rate-limit';
+    } else if (failureKind === undefined && TRANSPORT_RE.test(combinedText)) {
+      failureKind = 'transport';
+    }
+  }
+
+  return {
+    ...(failureKind !== undefined ? { failureKind } : {}),
+    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+  };
+}
+
+/**
  * Shared helper: parse token usage from agent output.
  * Supports single-JSON output (Claude CLI), JSONL streams (Copilot CLI),
  * and plain text regex patterns as a fallback.
  */
 function parseTokenUsage(result: ProcessResult, model?: string): TokenUsageDetail | number {
-  // Try single JSON object output (Claude CLI --output-format json)
-  try {
-    const parsed = JSON.parse(result.stdout) as Record<string, unknown>;
-    if (parsed['usage'] && typeof parsed['usage'] === 'object') {
-      const usage = parsed['usage'] as Record<string, unknown>;
-      const input = typeof usage['input_tokens'] === 'number' ? usage['input_tokens'] : 0;
-      const output = typeof usage['output_tokens'] === 'number' ? usage['output_tokens'] : 0;
-      const cacheRead = typeof usage['cache_read_input_tokens'] === 'number' ? usage['cache_read_input_tokens'] : 0;
-      const cacheCreate = typeof usage['cache_creation_input_tokens'] === 'number' ? usage['cache_creation_input_tokens'] : 0;
-      return input + output + cacheRead + cacheCreate;
-    }
-  } catch {
-    // Not a single JSON object — try JSONL before text patterns
+  const claudeEnvelope = parseClaudeJsonEnvelope(result.stdout, model);
+  if (claudeEnvelope?.tokenUsage) {
+    return claudeEnvelope.tokenUsage;
   }
 
   const jsonl = parseCopilotJsonl(result.stdout, model);
@@ -167,28 +393,28 @@ export async function writeAgentLog(
 }
 
 /**
- * Shared invoke pipeline: handles process spawn, token parsing, and result
- * construction. Backend-specific arg building and success detection are
- * injected as parameters.
+ * Shared CLI invocation helper for agent backends.
  *
- * @param detectSuccess - Returns `{ success, error, failureMessage? }` where
- *   `failureMessage` overrides the default logger message on failure.
+ * Handles environment sanitization (`stripVSCodeEnv`), subprocess spawning,
+ * process tracking, timeout/abort forwarding, optional Copilot usage-file read
+ * & cleanup, output existence check, and structured lifecycle logging.
  */
-async function runInvokePipeline(
-  cliCommand: string,
-  args: string[],
-  invocation: AgentInvocation,
-  worktreePath: string,
-  config: BackendRuntimeConfig,
-  logger: BackendLoggerLike,
-  backendName: string,
-  timeout: number,
-  detectSuccess: (r: ProcessResult) => { success: boolean; error?: string; failureMessage?: string },
-  options?: AgentInvocationOptions,
-  effectiveModel?: string,
-  parseJsonlStdout = false,
-  usageFilePath?: string,
-): Promise<AgentResult> {
+export async function runCliInvocation(params: CliInvocationParams): Promise<AgentResult> {
+  const {
+    cliCommand,
+    args,
+    invocation,
+    worktreePath,
+    config,
+    logger,
+    backendName,
+    timeout,
+    options,
+    effectiveModel,
+    usageFilePath,
+    parseResult,
+  } = params;
+
   const startTime = Date.now();
 
   logger.info(`Launching agent (${backendName}): ${invocation.agent}`, {
@@ -209,12 +435,7 @@ async function runInvokePipeline(
   trackProcess(child);
   const processResult = await promise;
 
-  let stdout = processResult.stdout;
-  let rawStdout: string | undefined;
-  let tokenUsage: TokenUsageDetail | number;
-  let premiumRequests: number | undefined;
-
-  let usageFileResult: ReturnType<typeof parseCopilotUsageFile> = null;
+  let usageFileResult: ParsedCopilotUsageFile | null = null;
   if (usageFilePath) {
     try {
       const usageJson = await readFile(usageFilePath, 'utf-8');
@@ -230,28 +451,28 @@ async function runInvokePipeline(
     }
   }
 
-  if (parseJsonlStdout) {
-    const jsonl = parseCopilotJsonl(processResult.stdout, effectiveModel);
-    if (jsonl.isJsonl) {
-      rawStdout = processResult.stdout;
-      stdout = jsonl.textContent;
-      premiumRequests = usageFileResult?.premiumRequests ?? jsonl.premiumRequests;
-      tokenUsage = usageFileResult?.tokenUsage
-        ?? jsonl.tokenUsage
-        ?? parseTokenUsage({ ...processResult, stdout }, effectiveModel);
-    } else {
-      premiumRequests = usageFileResult?.premiumRequests;
-      tokenUsage = usageFileResult?.tokenUsage ?? parseTokenUsage(processResult, effectiveModel);
-    }
-  } else {
-    tokenUsage = parseTokenUsage(processResult, effectiveModel);
-  }
+  const parsed = parseResult
+    ? parseResult(processResult, usageFileResult)
+    : {
+        success: processResult.exitCode === 0 && !processResult.timedOut,
+        tokenUsage: usageFileResult?.tokenUsage ?? parseTokenUsage(processResult, effectiveModel),
+        premiumRequests: usageFileResult?.premiumRequests,
+        error:
+          processResult.exitCode === 0 && !processResult.timedOut
+            ? undefined
+            : processResult.stderr || `Exit code: ${processResult.exitCode}`,
+      };
 
+  const stdout = parsed.stdout ?? processResult.stdout;
+  const rawStdout = parsed.rawStdout;
+  const tokenUsage = parsed.tokenUsage !== undefined
+    ? parsed.tokenUsage
+    : (usageFileResult?.tokenUsage ?? parseTokenUsage(processResult, effectiveModel));
+  const premiumRequests = parsed.premiumRequests;
   const outputExists = await fsExists(invocation.outputPath);
   const duration = Date.now() - startTime;
-  const { success, error, failureMessage } = detectSuccess(processResult);
 
-  if (success) {
+  if (parsed.success) {
     logger.info(`Agent ${invocation.agent} completed in ${duration}ms`, {
       workItemId: invocation.workItemId,
       phase: invocation.phase,
@@ -260,19 +481,23 @@ async function runInvokePipeline(
     });
   } else {
     logger.error(
-      failureMessage ?? `Agent ${invocation.agent} failed (exit: ${processResult.exitCode}, timeout: ${processResult.timedOut})`,
+      parsed.failureMessage ?? `Agent ${invocation.agent} failed (exit: ${processResult.exitCode}, timeout: ${processResult.timedOut})`,
       {
         workItemId: invocation.workItemId,
         phase: invocation.phase,
         sessionId: invocation.sessionId,
-        data: { stderr: processResult.stderr.slice(0, 500) },
+        data: {
+          stderr: processResult.stderr.slice(0, 500),
+          ...(parsed.failureKind !== undefined ? { failureKind: parsed.failureKind } : {}),
+          ...(parsed.retryAfterMs !== undefined ? { retryAfterMs: parsed.retryAfterMs } : {}),
+        },
       },
     );
   }
 
   return {
     agent: invocation.agent,
-    success,
+    success: parsed.success,
     exitCode: processResult.exitCode,
     timedOut: processResult.timedOut,
     duration,
@@ -283,7 +508,9 @@ async function runInvokePipeline(
     ...(premiumRequests !== undefined ? { premiumRequests } : {}),
     outputPath: invocation.outputPath,
     outputExists,
-    error,
+    error: parsed.error,
+    ...(parsed.failureKind !== undefined ? { failureKind: parsed.failureKind } : {}),
+    ...(parsed.retryAfterMs !== undefined ? { retryAfterMs: parsed.retryAfterMs } : {}),
   };
 }
 
@@ -310,11 +537,14 @@ export class CopilotBackend implements AgentBackend {
   private readonly effort: CopilotEffortLevel | undefined;
   private readonly allowAllTools: boolean;
   private readonly allowAllPaths: boolean;
+  private readonly noCustomInstructions: boolean;
+  private readonly disableBuiltinMcps: boolean;
+  private readonly contextTier: CopilotContextTier | undefined;
   private supportsUsageOutputFile = true;
 
   constructor(
     private readonly config: BackendRuntimeConfig,
-    private readonly logger: BackendLoggerLike,
+    private readonly logger: LoggerLike,
   ) {
     const options = getAgentBackendOptions<CopilotBackendOptions>(config, this.name);
     this.cliCommand = options?.cliCommand?.trim() || 'copilot';
@@ -324,6 +554,9 @@ export class CopilotBackend implements AgentBackend {
     this.effort = options?.effort;
     this.allowAllTools = options?.allowAllTools ?? false;
     this.allowAllPaths = options?.allowAllPaths ?? false;
+    this.noCustomInstructions = options?.noCustomInstructions ?? false;
+    this.disableBuiltinMcps = options?.disableBuiltinMcps ?? false;
+    this.contextTier = options?.context;
   }
 
   async init(): Promise<void> {
@@ -331,23 +564,45 @@ export class CopilotBackend implements AgentBackend {
   }
 
   private buildCopilotArgs(invocation: AgentInvocation, model: string | undefined, usageFilePath?: string): string[] {
-    const prompt = `Read your context file at: ${invocation.contextPath}`;
-    const args = [
-      '--agent', invocation.agent,
-      '-p', prompt,
-      '--no-ask-user',
-      '--output-format', 'json',
-    ];
+    const args: string[] = [];
+
+    if (invocation.prompt !== undefined) {
+      const effectivePrompt = invocation.systemPrompt
+        ? `${invocation.systemPrompt}\n\n${invocation.prompt}`
+        : invocation.prompt;
+      args.push('-p', effectivePrompt);
+    } else {
+      const prompt = `Read your context file at: ${invocation.contextPath}`;
+      args.push('--agent', invocation.agent, '-p', prompt);
+    }
+
+    args.push('--no-ask-user', '--output-format', 'json');
+
     if (usageFilePath) {
       args.push('--usage-output-file', usageFilePath);
     }
     if (this.allowAllTools) args.push('--allow-all-tools');
     if (this.allowAllPaths) args.push('--allow-all-paths');
+    if (this.noCustomInstructions) args.push('--no-custom-instructions');
+    if (this.disableBuiltinMcps) args.push('--disable-builtin-mcps');
+    if (this.contextTier) {
+      args.push('--context', this.contextTier);
+    }
     if (this.effort) {
       args.push('--effort', this.effort);
     }
     if (model) {
       args.push('--model', model);
+    }
+    if (invocation.excludedTools && invocation.excludedTools.length > 0) {
+      for (const tool of invocation.excludedTools) {
+        args.push(`--excluded-tools=${tool}`);
+      }
+    }
+    if (invocation.denyTools && invocation.denyTools.length > 0) {
+      for (const tool of invocation.denyTools) {
+        args.push(`--deny-tool=${tool}`);
+      }
     }
     // Forward MCP server configs to agent subprocess
     if (invocation.mcpServers) {
@@ -370,31 +625,61 @@ export class CopilotBackend implements AgentBackend {
       : undefined;
 
     const runWith = (uPath?: string): Promise<AgentResult> =>
-      runInvokePipeline(
-        this.cliCommand,
-        this.buildCopilotArgs(invocation, model, uPath),
+      runCliInvocation({
+        cliCommand: this.cliCommand,
+        args: this.buildCopilotArgs(invocation, model, uPath),
         invocation,
         worktreePath,
-        this.config,
-        this.logger,
-        'copilot',
+        config: this.config,
+        logger: this.logger,
+        backendName: 'copilot',
         timeout,
-        (r) => {
+        options,
+        effectiveModel: model,
+        usageFilePath: uPath,
+        parseResult: (r, usageFileResult) => {
+          const jsonl = parseCopilotJsonl(r.stdout, model);
+          let stdout = r.stdout;
+          let rawStdout: string | undefined;
+          let tokenUsage: TokenUsageDetail | number;
+          let premiumRequests: number | undefined;
+
+          if (jsonl.isJsonl) {
+            rawStdout = r.stdout;
+            stdout = jsonl.textContent;
+            premiumRequests = usageFileResult?.premiumRequests ?? jsonl.premiumRequests;
+            tokenUsage = usageFileResult?.tokenUsage
+              ?? jsonl.tokenUsage
+              ?? parseTokenUsage({ ...r, stdout }, model);
+          } else {
+            premiumRequests = usageFileResult?.premiumRequests;
+            tokenUsage = usageFileResult?.tokenUsage ?? parseTokenUsage(r, model);
+          }
+
           const invocationError = isCopilotCliInvocationError(r.stderr);
           const success = r.exitCode === 0 && !r.timedOut && !invocationError;
+          const transient = success ? {} : classifyTransientFailure(r.stderr, jsonl.sessionErrors);
+          const sessionErrorMsg = jsonl.sessionErrors
+            .map((e) => e.message)
+            .filter(Boolean)
+            .join('; ');
+
           return {
             success,
-            error: success ? undefined : r.stderr.trim() || `Exit code: ${r.exitCode}`,
+            stdout,
+            ...(rawStdout !== undefined ? { rawStdout } : {}),
+            tokenUsage,
+            ...(premiumRequests !== undefined ? { premiumRequests } : {}),
+            error: success
+              ? undefined
+              : (r.stderr.trim() || sessionErrorMsg || `Exit code: ${r.exitCode}`),
             failureMessage: r.stderr.includes('No such agent:')
               ? `Agent ${invocation.agent} not found in Copilot agent directory — run 'cadre agents scaffold' or check agentDir config`
               : undefined,
+            ...transient,
           };
         },
-        options,
-        model,
-        true,
-        uPath,
-      );
+      });
 
     const result = await runWith(usageFilePath);
     if (
@@ -421,16 +706,18 @@ export class ClaudeBackend implements AgentBackend {
   private readonly defaultTimeout: number;
   private readonly defaultModel: string | undefined;
   private readonly allowedTools: string | undefined;
+  private readonly strictMcpConfig: boolean;
 
   constructor(
     private readonly config: BackendRuntimeConfig,
-    private readonly logger: BackendLoggerLike,
+    private readonly logger: LoggerLike,
   ) {
     const options = getAgentBackendOptions<ClaudeBackendOptions>(config, this.name);
     this.cliCommand = options?.cliCommand?.trim() || 'claude';
     this.defaultTimeout = config.agent.timeout ?? 120_000;
     this.defaultModel = config.agent.model;
     this.allowedTools = options?.allowedTools;
+    this.strictMcpConfig = options?.strictMcpConfig ?? false;
   }
 
   async init(): Promise<void> {
@@ -442,13 +729,24 @@ export class ClaudeBackend implements AgentBackend {
     worktreePath: string,
     options?: AgentInvocationOptions,
   ): Promise<AgentResult> {
-    const prompt = `Read your context file at: ${invocation.contextPath}`;
-    const args = [
-      '-p', prompt,
-    ];
-    if (this.allowedTools) {
+    const prompt = invocation.prompt ?? `Read your context file at: ${invocation.contextPath}`;
+    const args = ['-p', prompt];
+
+    if (invocation.systemPrompt) {
+      args.push('--append-system-prompt', invocation.systemPrompt);
+    }
+    if (invocation.allowedTools && invocation.allowedTools.length > 0) {
+      args.push('--allowedTools', invocation.allowedTools.join(','));
+    } else if (this.allowedTools) {
       args.push('--allowedTools', this.allowedTools);
     }
+    if (invocation.disallowedTools && invocation.disallowedTools.length > 0) {
+      args.push('--disallowedTools', invocation.disallowedTools.join(','));
+    }
+    if (this.strictMcpConfig) {
+      args.push('--strict-mcp-config');
+    }
+
     args.push('--output-format', 'json');
     const model = invocation.modelOverride ?? this.defaultModel;
     if (model) {
@@ -461,25 +759,47 @@ export class ClaudeBackend implements AgentBackend {
       }
     }
     const timeout = invocation.timeout ?? this.defaultTimeout;
-    return runInvokePipeline(
-      this.cliCommand,
+
+    return runCliInvocation({
+      cliCommand: this.cliCommand,
       args,
       invocation,
       worktreePath,
-      this.config,
-      this.logger,
-      'claude',
+      config: this.config,
+      logger: this.logger,
+      backendName: 'claude',
       timeout,
-      (r) => {
+      options,
+      effectiveModel: model,
+      parseResult: (r) => {
+        const envelope = parseClaudeJsonEnvelope(r.stdout, model);
+        if (envelope) {
+          const success = r.exitCode === 0 && !r.timedOut && !envelope.isError;
+          const error = success
+            ? undefined
+            : (envelope.errorMessage || r.stderr.trim() || `Exit code: ${r.exitCode}`);
+          const transient = success
+            ? {}
+            : classifyTransientFailure(r.stderr, undefined, envelope.errorMessage);
+          return {
+            success,
+            stdout: envelope.result ?? r.stdout,
+            rawStdout: r.stdout,
+            tokenUsage: envelope.tokenUsage ?? parseTokenUsage(r, model),
+            error,
+            ...transient,
+          };
+        }
+
         const success = r.exitCode === 0 && !r.timedOut;
+        const transient = success ? {} : classifyTransientFailure(r.stderr);
         return {
           success,
-          error: success ? undefined : r.stderr || `Exit code: ${r.exitCode}`,
+          tokenUsage: parseTokenUsage(r, model),
+          error: success ? undefined : (r.stderr || `Exit code: ${r.exitCode}`),
+          ...transient,
         };
       },
-      options,
-      model,
-      false,
-    );
+    });
   }
 }

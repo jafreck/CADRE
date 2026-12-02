@@ -39,8 +39,8 @@ const expectedExports: Record<string, { types: string; default: string }> = {
     default: './dist/notifications/index.js',
   },
   './util/fs': {
-    types: './dist/engine/util/fs.d.ts',
-    default: './dist/engine/util/fs.js',
+    types: './dist/util/fs.d.ts',
+    default: './dist/util/fs.js',
   },
 };
 
@@ -51,7 +51,7 @@ const expectedTypesVersions = {
     engine: ['dist/engine/index.d.ts'],
     flow: ['dist/flow/index.d.ts'],
     notifications: ['dist/notifications/index.d.ts'],
-    'util/fs': ['dist/engine/util/fs.d.ts'],
+    'util/fs': ['dist/util/fs.d.ts'],
   },
 };
 
@@ -115,11 +115,11 @@ describe('framework package contract', () => {
       'CopilotBackend',
       'CostEstimator',
       'CyclicDependencyError',
+      'DEFAULT_MODEL_PRICING',
       'FileSystemCheckpointStore',
       'FleetCheckpointManager',
       'FleetEventBus',
       'FleetProgressWriter',
-      'FlowContractError',
       'FlowCycleError',
       'FlowExecutionError',
       'FlowLoopExhaustionError',
@@ -136,6 +136,7 @@ describe('framework package contract', () => {
       'ProcessTracker',
       'ProviderRegistry',
       'RETRY_ORIGINAL',
+      'RateLimitGate',
       'RetryExecutor',
       'SessionQueue',
       'SlackProvider',
@@ -162,9 +163,6 @@ describe('framework package contract', () => {
       'extractCadreJson',
       'extractCadreJsonWithError',
       'extractFailures',
-      'fromContext',
-      'fromStep',
-      'fromSteps',
       'gate',
       'gatedStep',
       'getAgentBackendOptions',
@@ -187,6 +185,7 @@ describe('framework package contract', () => {
       'map',
       'normalizeAgentBackendName',
       'parallel',
+      'parseClaudeJsonEnvelope',
       'parseCopilotJsonl',
       'parseCopilotUsageFile',
       'phaseNames',
@@ -197,6 +196,7 @@ describe('framework package contract', () => {
       'resetAgentBackendFactories',
       'resetNotificationProviderFactories',
       'resolveLoginShellEnv',
+      'runCliInvocation',
       'sequence',
       'spawnProcess',
       'step',
@@ -207,13 +207,13 @@ describe('framework package contract', () => {
       'unregisterAgentBackendFactory',
       'unregisterGatePlugin',
       'unregisterNotificationProviderFactory',
-      'validateFlowContracts',
       'verifyCommand',
       'writeAgentLog',
     ]);
 
     expect(Object.keys(coreApi).sort()).toEqual([
       'CostEstimator',
+      'DEFAULT_MODEL_PRICING',
       'FleetEventBus',
       'Logger',
       'PreRunValidationSuite',
@@ -230,6 +230,7 @@ describe('framework package contract', () => {
       'ProcessTracker',
       'ProviderRegistry',
       'RETRY_ORIGINAL',
+      'RateLimitGate',
       'RetryExecutor',
       'TokenTracker',
       '_resetLoginShellEnvCache',
@@ -252,12 +253,14 @@ describe('framework package contract', () => {
       'killAllTrackedProcessesAsync',
       'listAgentBackendFactories',
       'normalizeAgentBackendName',
+      'parseClaudeJsonEnvelope',
       'parseCopilotJsonl',
       'parseCopilotUsageFile',
       'registerAgentBackendFactory',
       'registerAgentBackends',
       'resetAgentBackendFactories',
       'resolveLoginShellEnv',
+      'runCliInvocation',
       'spawnProcess',
       'stripVSCodeEnv',
       'terminateProcessGroup',
@@ -275,8 +278,6 @@ describe('framework package contract', () => {
       'FleetProgressWriter',
       'IssueProgressWriter',
       'PhaseRegistry',
-      'RETRY_ORIGINAL',
-      'RetryExecutor',
       'SessionQueue',
       'TaskQueue',
       'WorkItemDag',
@@ -294,7 +295,6 @@ describe('framework package contract', () => {
     ]);
 
     expect(Object.keys(flowApi).sort()).toEqual([
-      'FlowContractError',
       'FlowCycleError',
       'FlowExecutionError',
       'FlowLoopExhaustionError',
@@ -303,9 +303,6 @@ describe('framework package contract', () => {
       'catchError',
       'conditional',
       'defineFlow',
-      'fromContext',
-      'fromStep',
-      'fromSteps',
       'gate',
       'gatedStep',
       'invalidateFlowSnapshot',
@@ -315,7 +312,6 @@ describe('framework package contract', () => {
       'sequence',
       'step',
       'subflow',
-      'validateFlowContracts',
     ]);
 
     expect(Object.keys(notificationsApi).sort()).toEqual([

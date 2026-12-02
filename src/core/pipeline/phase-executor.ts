@@ -15,8 +15,7 @@ import type { AgentLauncher } from '../agent-launcher.js';
 import type { ContextBuilder } from '../../agents/context-builder.js';
 import type { ResultParser } from '../../agents/result-parser.js';
 import type { CommitManager } from '../../git/commit.js';
-import type { RetryExecutor } from '@cadre-dev/framework/engine';
-import type { TokenTracker } from '@cadre-dev/framework/runtime';
+import type { RetryExecutor, TokenTracker } from '@cadre-dev/framework/runtime';
 import type { Logger } from '@cadre-dev/framework/core';
 import type { TokenUsageDetail } from '../../agents/types.js';
 

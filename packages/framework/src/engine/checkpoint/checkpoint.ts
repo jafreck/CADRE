@@ -3,8 +3,8 @@
  */
 
 import { join } from 'node:path';
-import { atomicWriteJSON, readJSON, exists, ensureDir, copyFile } from '../util/fs.js';
-import type { Logger, GateResult, TokenRecord } from '../types.js';
+import { atomicWriteJSON, readJSON, exists, ensureDir, copyFile } from '../../util/fs.js';
+import type { LoggerLike, GateResult, TokenRecord } from '../types.js';
 
 export interface CheckpointStore {
   ensureDir(path: string): Promise<void>;
@@ -112,7 +112,7 @@ export class CheckpointManager {
 
   constructor(
     private readonly progressDir: string,
-    private readonly logger: Logger,
+    private readonly logger: LoggerLike,
     store: CheckpointStore = new FileSystemCheckpointStore(),
   ) {
     this.checkpointPath = join(progressDir, 'checkpoint.json');
@@ -474,7 +474,7 @@ export class FleetCheckpointManager {
   constructor(
     private readonly cadreDir: string,
     private readonly projectName: string,
-    private readonly logger: Logger,
+    private readonly logger: LoggerLike,
     store: CheckpointStore = new FileSystemCheckpointStore(),
   ) {
     this.checkpointPath = join(cadreDir, 'fleet-checkpoint.json');

@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { RetryExecutor, RETRY_ORIGINAL, type LoggerLike, type RetryOptions, type RetryResult } from '../../../src/runtime/retry/retry.js';
 
 function makeLogger(): LoggerLike {
-  return { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+  return { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
 }
 
 describe('RetryExecutor', () => {

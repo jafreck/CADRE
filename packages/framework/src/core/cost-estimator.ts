@@ -1,12 +1,55 @@
 /**
- * Default cost per 1K tokens for common models.
- * Values in USD.
+ * Default cost per 1K tokens for common models (USD per 1,000 tokens).
  */
-const DEFAULT_COSTS: Record<string, { input: number; output: number }> = {
+export const DEFAULT_MODEL_PRICING: Readonly<Record<string, { input: number; output: number }>> = {
+  // OpenAI GPT-4o / GPT-5.x / GPT-6.x
   'gpt-4o': { input: 0.005, output: 0.015 },
   'gpt-4o-mini': { input: 0.00015, output: 0.0006 },
+  'gpt-5': { input: 0.00125, output: 0.01 },
+  'gpt-5-mini': { input: 0.00025, output: 0.002 },
+  'gpt-5.1': { input: 0.00125, output: 0.01 },
+  'gpt-5.2': { input: 0.00175, output: 0.014 },
+  'gpt-5.3-codex': { input: 0.00175, output: 0.014 },
+  'gpt-5.4': { input: 0.0025, output: 0.015 },
+  'gpt-6': { input: 0.0025, output: 0.015 },
+  'gpt-6.1': { input: 0.0025, output: 0.015 },
+  'gpt-6.2': { input: 0.0025, output: 0.015 },
+
+  // Anthropic Claude 4.x (dot & dash notation)
+  'claude-sonnet-4': { input: 0.003, output: 0.015 },
   'claude-sonnet-4-20250514': { input: 0.003, output: 0.015 },
+  'claude-sonnet-4.5': { input: 0.003, output: 0.015 },
+  'claude-sonnet-4-5': { input: 0.003, output: 0.015 },
+  'claude-sonnet-4.6': { input: 0.003, output: 0.015 },
+  'claude-sonnet-4-6': { input: 0.003, output: 0.015 },
+  'claude-opus-4': { input: 0.015, output: 0.075 },
   'claude-opus-4-20250514': { input: 0.015, output: 0.075 },
+  'claude-opus-4.5': { input: 0.005, output: 0.025 },
+  'claude-opus-4-5': { input: 0.005, output: 0.025 },
+  'claude-opus-4.6': { input: 0.005, output: 0.025 },
+  'claude-opus-4-6': { input: 0.005, output: 0.025 },
+  'claude-haiku-4.5': { input: 0.001, output: 0.005 },
+  'claude-haiku-4-5': { input: 0.001, output: 0.005 },
+
+  // Anthropic Claude 5.x (dot & dash notation)
+  'claude-sonnet-5': { input: 0.003, output: 0.015 },
+  'claude-sonnet-5.5': { input: 0.003, output: 0.015 },
+  'claude-sonnet-5-5': { input: 0.003, output: 0.015 },
+  'claude-opus-5': { input: 0.015, output: 0.075 },
+  'claude-opus-5.5': { input: 0.015, output: 0.075 },
+  'claude-opus-5-5': { input: 0.015, output: 0.075 },
+  'claude-haiku-5': { input: 0.001, output: 0.005 },
+  'claude-haiku-5.5': { input: 0.001, output: 0.005 },
+  'claude-haiku-5-5': { input: 0.001, output: 0.005 },
+
+  // Google Gemini 3.x / 4.x
+  'gemini-3-pro': { input: 0.002, output: 0.012 },
+  'gemini-3-flash': { input: 0.0005, output: 0.003 },
+  'gemini-3.5-pro': { input: 0.002, output: 0.012 },
+  'gemini-3.5-flash': { input: 0.0005, output: 0.003 },
+  'gemini-4-pro': { input: 0.002, output: 0.012 },
+  'gemini-4-flash': { input: 0.0005, output: 0.003 },
+
   'default': { input: 0.003, output: 0.015 },
 };
 
@@ -74,10 +117,10 @@ export class CostEstimator {
         this.costs[model] = { input: pricing.input * unitScale, output: pricing.output * unitScale };
       }
       if (!this.costs['default']) {
-        this.costs['default'] = { ...DEFAULT_COSTS['default'] };
+        this.costs['default'] = { ...DEFAULT_MODEL_PRICING['default'] };
       }
     } else {
-      this.costs = { ...DEFAULT_COSTS };
+      this.costs = { ...DEFAULT_MODEL_PRICING };
     }
 
     this.inputRatio = config.defaultInputRatio ?? 0.75;

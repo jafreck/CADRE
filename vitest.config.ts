@@ -7,7 +7,7 @@ export default defineConfig({
   resolve: {
     alias: [
       { find: /^@cadre-dev\/framework$/, replacement: resolve(rootDir, 'packages/framework/src/index.ts') },
-      { find: /^@cadre-dev\/framework\/util\/fs$/, replacement: resolve(rootDir, 'packages/framework/src/engine/util/fs.ts') },
+      { find: /^@cadre-dev\/framework\/util\/fs$/, replacement: resolve(rootDir, 'packages/framework/src/util/fs.ts') },
       {
         find: /^@cadre-dev\/framework\/(.+)$/,
         replacement: `${resolve(rootDir, 'packages/framework/src')}/$1/index.ts`,

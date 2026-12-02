@@ -149,6 +149,64 @@ describe('AgentLauncher', () => {
     expect(customFactory).toHaveBeenCalledWith(config, logger);
     expect(mockCreateAgentBackend).not.toHaveBeenCalled();
   });
+
+  it('should invoke onLog hook and coordinate with rateLimitGate', async () => {
+    let clock = 0;
+    const sleeps: number[] = [];
+    const { RateLimitGate } = await import('../../../src/runtime/launcher/rate-limit-gate.js');
+    const gate = new RateLimitGate({
+      baseDelayMs: 1_000,
+      now: () => clock,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        clock += ms;
+      },
+    });
+    const onLog = vi.fn();
+
+    mockBackend.invoke
+      .mockResolvedValueOnce({
+        agent: 'code-writer',
+        success: false,
+        exitCode: 1,
+        timedOut: false,
+        duration: 100,
+        stdout: '',
+        stderr: '429 rate limit',
+        tokenUsage: 0,
+        outputPath: '/tmp/output.md',
+        outputExists: false,
+        error: '429 rate limit',
+        failureKind: 'rate-limit',
+        retryAfterMs: 1_500,
+      } satisfies AgentResult)
+      .mockResolvedValueOnce({
+        agent: 'code-writer',
+        success: true,
+        exitCode: 0,
+        timedOut: false,
+        duration: 100,
+        stdout: 'ok',
+        stderr: '',
+        tokenUsage: 10,
+        outputPath: '/tmp/output.md',
+        outputExists: true,
+      } satisfies AgentResult);
+
+    const launcher = new AgentLauncher(makeConfig(), makeLogger(), {
+      rateLimitGate: gate,
+      onLog,
+    });
+
+    const first = await launcher.launchAgent(makeInvocation(), '/tmp/worktree');
+    expect(first.success).toBe(false);
+    expect(gate.isPaused()).toBe(true);
+
+    const second = await launcher.launchAgent(makeInvocation(), '/tmp/worktree');
+    expect(second.success).toBe(true);
+    expect(sleeps).toEqual([1_500]);
+    expect(onLog).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe('AgentLauncher.validateAgentFiles', () => {

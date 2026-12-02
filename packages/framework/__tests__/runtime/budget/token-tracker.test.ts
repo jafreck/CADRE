@@ -239,15 +239,20 @@ describe('TokenTracker (agent-runtime)', () => {
       expect(tracker.checkFleetBudget(1000)).toBe('warning');
     });
 
-    it('should round-trip cachedInput and byWorkItem via toCheckpointData / loadFromAggregates', () => {
+    it('should round-trip cachedInput, byWorkItem, and byTask via toCheckpointData / loadFromAggregates', () => {
       const tracker = new TokenTracker();
-      tracker.record('task-1', 'migrator', 4, 1200, 800, 400, 300);
-      tracker.record('task-2', 'verifier', 4, 800, 600, 200, 150);
+      tracker.record('task-1', 'migrator', 4, 1200, 800, 400, 300, 't-a');
+      tracker.record('task-2', 'verifier', 4, 800, 600, 200, 150, 't-b');
 
       const snapshot = tracker.toCheckpointData();
       expect(snapshot.total).toBe(2000);
       expect(snapshot.cachedInput).toBe(450);
       expect(snapshot.byWorkItem).toEqual({ 'task-1': 1200, 'task-2': 800 });
+      expect(snapshot.byTask).toEqual({ 't-a': 1200, 't-b': 800 });
+      expect(tracker.getByTask()).toEqual({ 't-a': 1200, 't-b': 800 });
+      expect(tracker.checkThreshold(3000)).toBe('ok');
+      expect(tracker.checkThreshold(2400)).toBe('warning');
+      expect(tracker.checkThreshold(2000)).toBe('exceeded');
 
       const restored = new TokenTracker();
       restored.loadFromAggregates(snapshot);
@@ -255,6 +260,7 @@ describe('TokenTracker (agent-runtime)', () => {
       expect(restored.getCachedInput()).toBe(450);
       expect(restored.getWorkItemTotal('task-1')).toBe(1200);
       expect(restored.getByWorkItem()).toEqual({ 'task-1': 1200, 'task-2': 800 });
+      expect(restored.getByTask()).toEqual({ 't-a': 1200, 't-b': 800 });
       expect(restored.isWithinBudget(2000)).toBe(true);
       expect(restored.isWithinBudget(1999)).toBe(false);
     });

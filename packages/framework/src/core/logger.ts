@@ -3,6 +3,13 @@ import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import type { LogLevel, LogEntry, RuntimeEvent } from './events.js';
 
+export interface LoggerLike {
+  debug(message: string, context?: Record<string, unknown>): void;
+  info(message: string, context?: Record<string, unknown>): void;
+  warn(message: string, context?: Record<string, unknown>): void;
+  error(message: string, context?: Record<string, unknown>): void;
+}
+
 export interface LoggerOptions {
   logDir: string;
   level: LogLevel;
@@ -17,7 +24,7 @@ const LOG_LEVELS: Record<LogLevel, number> = {
   error: 3,
 };
 
-export class Logger {
+export class Logger implements LoggerLike {
   private readonly opts: LoggerOptions;
   private readonly logFile: string;
   private initPromise: Promise<unknown> | null = null;
@@ -99,30 +106,30 @@ export class Logger {
   private buildEntry(
     level: LogLevel,
     message: string,
-    context?: { workItemId?: string; phase?: number; taskId?: string; sessionId?: string; data?: Record<string, unknown> },
+    context?: Record<string, unknown>,
   ): LogEntry {
     return {
       timestamp: new Date().toISOString(),
       level,
       source: this.opts.source,
       message,
-      ...context,
+      ...(context as Partial<LogEntry> | undefined),
     };
   }
 
-  debug(message: string, context?: { workItemId?: string; phase?: number; taskId?: string; sessionId?: string; data?: Record<string, unknown> }): void {
+  debug(message: string, context?: Record<string, unknown>): void {
     void this.writeEntry(this.buildEntry('debug', message, context));
   }
 
-  info(message: string, context?: { workItemId?: string; phase?: number; taskId?: string; sessionId?: string; data?: Record<string, unknown> }): void {
+  info(message: string, context?: Record<string, unknown>): void {
     void this.writeEntry(this.buildEntry('info', message, context));
   }
 
-  warn(message: string, context?: { workItemId?: string; phase?: number; taskId?: string; sessionId?: string; data?: Record<string, unknown> }): void {
+  warn(message: string, context?: Record<string, unknown>): void {
     void this.writeEntry(this.buildEntry('warn', message, context));
   }
 
-  error(message: string, context?: { workItemId?: string; phase?: number; taskId?: string; sessionId?: string; data?: Record<string, unknown> }): void {
+  error(message: string, context?: Record<string, unknown>): void {
     void this.writeEntry(this.buildEntry('error', message, context));
   }
 

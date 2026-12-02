@@ -1,14 +1,10 @@
 import pLimit from 'p-limit';
-import { getContractForStep, mergeContracts, schemaAtPath, validateFlowContracts, type IndexedFlow } from './contracts.js';
 import {
-  FlowContractError,
   FlowCycleError,
   FlowExecutionError,
   FlowLoopExhaustionError,
   FlowTimeoutError,
-  type DataRef,
   type FlowCheckpointSnapshot,
-  type FlowContracts,
   type FlowDefinition,
   type FlowExecutionContext,
   type FlowNode,
@@ -23,8 +19,6 @@ interface RunnerState<TContext> {
   flow: FlowDefinition<TContext>;
   checkpointId: string;
   executionRoot: string[];
-  indexedNodes: Map<string, FlowNode<TContext>>;
-  contracts: FlowContracts;
   context: TContext;
   outputs: Record<string, unknown>;
   outputOwners: Map<string, string>;
@@ -44,7 +38,7 @@ interface RunnerState<TContext> {
   checkpointWriteTail: Promise<void>;
   options: Required<Pick<FlowRunnerOptions<TContext>, 'concurrency' | 'continueOnError'>>
     & Pick<FlowRunnerOptions<TContext>, 'checkpoint' | 'hooks' | 'timeoutMs' | 'signal' | 'executionPathPrefix'>
-    & { concurrentNodes: boolean };
+    & { concurrentNodes: boolean; serializeContext: boolean };
 }
 
 interface NodeExecutionOutcome {
@@ -75,6 +69,7 @@ export class FlowRunner<TContext = Record<string, unknown>> {
       concurrency: options.concurrency ?? this.defaults.concurrency ?? Number.POSITIVE_INFINITY,
       continueOnError: options.continueOnError ?? this.defaults.continueOnError ?? false,
       concurrentNodes: options.concurrentNodes ?? this.defaults.concurrentNodes ?? false,
+      serializeContext: options.serializeContext ?? this.defaults.serializeContext ?? false,
       checkpoint: options.checkpoint ?? this.defaults.checkpoint,
       hooks: options.hooks ?? this.defaults.hooks,
       timeoutMs: options.timeoutMs ?? this.defaults.timeoutMs,
@@ -93,8 +88,6 @@ export class FlowRunner<TContext = Record<string, unknown>> {
       flow,
       checkpointId: [...(merged.executionPathPrefix ?? []), flow.id].join('/'),
       executionRoot: [...(merged.executionPathPrefix ?? []), flow.id],
-      indexedNodes: this.indexNodes(flow.nodes),
-      contracts: mergeContracts(flow.contracts, options.contracts ?? this.defaults.contracts),
       context,
       outputs: {},
       outputOwners: new Map(),
@@ -112,21 +105,6 @@ export class FlowRunner<TContext = Record<string, unknown>> {
     };
 
     await this.loadCheckpoint(state);
-
-    if (Object.keys(state.contracts).length > 0) {
-      const validation = validateFlowContracts(flow, state.contracts);
-      if (!validation.valid) {
-        const first = validation.issues[0];
-        throw new FlowContractError(
-          flow.id,
-          first.toStep,
-          `${flow.id}/${first.toStep}`,
-          first.fromStep,
-          first.fieldPath,
-          first.reason,
-        );
-      }
-    }
 
     // Wire up external abort signal
     let removeExternalAbortListener: (() => void) | undefined;
@@ -241,8 +219,8 @@ export class FlowRunner<TContext = Record<string, unknown>> {
     if (snapshot.metadata !== undefined) {
       state.checkpointMetadata = { ...snapshot.metadata };
     }
-    // Restore context from checkpoint if available
-    if (snapshot.context !== undefined) {
+    // Restore context from checkpoint only when serializeContext is enabled
+    if (state.options.serializeContext && snapshot.context !== undefined) {
       state.context = snapshot.context;
     }
   }
@@ -262,7 +240,7 @@ export class FlowRunner<TContext = Record<string, unknown>> {
       outputs: { ...state.outputs },
       executionOutputs: { ...state.executionOutputs },
       ...(state.checkpointMetadata !== undefined ? { metadata: { ...state.checkpointMetadata } } : {}),
-      context: state.context,
+      ...(state.options.serializeContext ? { context: state.context } : {}),
       error,
     };
     const write = state.checkpointWriteTail.then(() => state.options.checkpoint!.save(snapshot));
@@ -290,6 +268,11 @@ export class FlowRunner<TContext = Record<string, unknown>> {
       executionOutputs: state.executionOutputs,
       getStepOutput: <T = unknown>(stepId: string): T | undefined => state.outputs[stepId] as T | undefined,
       getExecutionOutput: <T = unknown>(executionId: string): T | undefined => state.executionOutputs[executionId] as T | undefined,
+      getCheckpointMetadata: <T = unknown>(key: string): T | undefined =>
+        state.checkpointMetadata?.[key] as T | undefined,
+      setCheckpointMetadata: (key: string, value: unknown): void => {
+        state.checkpointMetadata = { ...(state.checkpointMetadata ?? {}), [key]: value };
+      },
     };
   }
 
@@ -791,24 +774,20 @@ export class FlowRunner<TContext = Record<string, unknown>> {
     onFatal?: FatalHandler,
   ): Promise<unknown> {
     const context = this.buildExecutionContext(state, executionPath, executionId, attempt, signal, startedAt);
-    const resolvedInput = this.resolveInput(state, node.input, context, node.id, executionId, 'input');
-    this.validateConsumerInput(state, node.id, executionId, resolvedInput, 'input', 'flow-input');
 
     switch (node.kind) {
       case 'step': {
-        const output = await node.run(context, resolvedInput);
-        this.validateProducerOutput(state, node.id, executionId, output);
-        return output;
+        return await node.run(context);
       }
       case 'gate': {
-        const passed = await node.evaluate(context, resolvedInput);
+        const passed = await node.evaluate(context);
         if (!passed) {
           throw new Error(`Gate ${node.id} failed`);
         }
         return { passed: true };
       }
       case 'conditional': {
-        const matches = await node.when(context, resolvedInput);
+        const matches = await node.when(context);
         const branch = matches ? node.then : (node.else ?? []);
         const branchKey = matches ? 'then' : 'else';
         const branchOutputs = await this.executeNodeList(
@@ -985,10 +964,10 @@ export class FlowRunner<TContext = Record<string, unknown>> {
         return branchResults;
       }
       case 'map': {
-        const items = resolvedInput as unknown[];
+        const items = typeof node.items === 'function' ? await node.items(context) : node.items;
         if (!Array.isArray(items)) {
           throw new FlowExecutionError(
-            `Map node '${node.id}' requires array input, got ${typeof items}`,
+            `Map node '${node.id}' requires array items, got ${typeof items}`,
             state.flow.id,
             node.id,
             executionId,
@@ -1068,10 +1047,10 @@ export class FlowRunner<TContext = Record<string, unknown>> {
         const childFlow = typeof node.flow === 'function'
           ? await node.flow(context)
           : node.flow;
-        const childContext = await node.contextMap(context, resolvedInput);
+        const childContext = await node.contextMap(context);
         const childRunner = new FlowRunner();
         const configuredChildOptions = typeof node.runnerOptions === 'function'
-          ? await node.runnerOptions(context, resolvedInput)
+          ? await node.runnerOptions(context)
           : (node.runnerOptions ?? {});
         const childOptions: FlowRunnerOptions = { ...configuredChildOptions };
         const combinedSignal = this.combineSignals([signal, childOptions.signal]);
@@ -1278,222 +1257,6 @@ export class FlowRunner<TContext = Record<string, unknown>> {
     event: FlowLifecycleEvent<TContext>,
   ): Promise<void> {
     await state.options.hooks?.onEvent?.(event);
-  }
-
-  private resolveInput(
-    state: RunnerState<TContext>,
-    value: unknown,
-    context: FlowExecutionContext<TContext>,
-    toStepId: string,
-    executionId: string,
-    inputPath: string,
-  ): unknown {
-    if (value === undefined) return undefined;
-    if (value === null) return null;
-    if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
-      return value;
-    }
-
-    if (Array.isArray(value)) {
-      return value.map((entry, index) => this.resolveInput(state, entry, context, toStepId, executionId, `${inputPath}.${index}`));
-    }
-
-    if (this.isDataRef(value)) {
-      return this.resolveDataRef(state, value, context, toStepId, executionId, inputPath);
-    }
-
-    const out: Record<string, unknown> = {};
-    for (const [key, entry] of Object.entries(value)) {
-      out[key] = this.resolveInput(state, entry, context, toStepId, executionId, `${inputPath}.${key}`);
-    }
-    return out;
-  }
-
-  private resolveDataRef(
-    state: RunnerState<TContext>,
-    ref: DataRef,
-    context: FlowExecutionContext<TContext>,
-    toStepId: string,
-    executionId: string,
-    inputPath: string,
-  ): unknown {
-    switch (ref.kind) {
-      case 'fromStep': {
-        const value = this.getAtPath(context.getStepOutput(ref.stepId), ref.path);
-        this.validateProducerRefPath(state, executionId, ref.stepId, toStepId, ref.path, value, inputPath);
-        this.validateConsumerInput(state, toStepId, executionId, value, inputPath, ref.stepId);
-        return value;
-      }
-      case 'fromSteps': {
-        const out: Record<string, unknown> = {};
-        for (const stepId of ref.stepIds) {
-          const value = this.getAtPath(context.getStepOutput(stepId), ref.path);
-          this.validateProducerRefPath(state, executionId, stepId, toStepId, ref.path, value, `${inputPath}.${stepId}`);
-          this.validateConsumerInput(state, toStepId, executionId, value, `${inputPath}.${stepId}`, stepId);
-          out[stepId] = value;
-        }
-        this.validateConsumerInput(state, toStepId, executionId, out, inputPath, ref.stepIds.join(','));
-        return out;
-      }
-      case 'fromContext': {
-        const source = context.context as unknown;
-        return this.getAtPath(source, ref.path);
-      }
-      default: {
-        const exhaustive: never = ref;
-        throw new Error(`Unsupported data ref ${(exhaustive as { kind?: string }).kind ?? 'unknown'}`);
-      }
-    }
-  }
-
-  private getAtPath(source: unknown, path?: string): unknown {
-    if (!path || path.trim().length === 0) {
-      return source;
-    }
-
-    const parts = path.split('.').filter(Boolean);
-    let cursor: unknown = source;
-    for (const part of parts) {
-      if (cursor === null || cursor === undefined) {
-        return undefined;
-      }
-      if (Array.isArray(cursor)) {
-        const index = Number(part);
-        cursor = Number.isNaN(index) ? undefined : cursor[index];
-      } else if (typeof cursor === 'object') {
-        cursor = (cursor as Record<string, unknown>)[part];
-      } else {
-        return undefined;
-      }
-    }
-
-    return cursor;
-  }
-
-  private isDataRef(value: unknown): value is DataRef {
-    if (!value || typeof value !== 'object') {
-      return false;
-    }
-    const candidate = value as { kind?: string };
-    return candidate.kind === 'fromStep' || candidate.kind === 'fromSteps' || candidate.kind === 'fromContext';
-  }
-
-  private validateProducerOutput(
-    state: RunnerState<TContext>,
-    stepId: string,
-    executionId: string,
-    output: unknown,
-  ): void {
-    const contract = getContractForStep(stepId, this.asIndexedFlow(state), state.contracts);
-    if (!contract.outputSchema) {
-      return;
-    }
-    const parsed = contract.outputSchema.safeParse(output);
-    if (!parsed.success) {
-      const issue = parsed.error.issues[0];
-      const path = issue.path.length > 0 ? issue.path.join('.') : '<root>';
-      throw new FlowContractError(state.flow.id, stepId, executionId, stepId, path, issue.message, parsed.error);
-    }
-  }
-
-  private validateProducerRefPath(
-    state: RunnerState<TContext>,
-    executionId: string,
-    fromStepId: string,
-    toStepId: string,
-    producerPath: string | undefined,
-    value: unknown,
-    inputPath: string,
-  ): void {
-    const contract = getContractForStep(fromStepId, this.asIndexedFlow(state), state.contracts);
-    if (!contract.outputSchema) {
-      return;
-    }
-    const expectedSchema = schemaAtPath(contract.outputSchema, producerPath);
-    if (!expectedSchema) {
-      const refPath = producerPath && producerPath.length > 0 ? producerPath : '<root>';
-      throw new FlowContractError(state.flow.id, toStepId, executionId, fromStepId, inputPath, `Producer schema path '${refPath}' does not exist`);
-    }
-    const parsed = expectedSchema.safeParse(value);
-    if (!parsed.success) {
-      const issue = parsed.error.issues[0];
-      throw new FlowContractError(state.flow.id, toStepId, executionId, fromStepId, inputPath, issue.message, parsed.error);
-    }
-  }
-
-  private validateConsumerInput(
-    state: RunnerState<TContext>,
-    toStepId: string,
-    executionId: string,
-    value: unknown,
-    inputPath: string,
-    fromStepId: string,
-  ): void {
-    const contract = getContractForStep(toStepId, this.asIndexedFlow(state), state.contracts);
-    if (!contract.inputSchema) {
-      return;
-    }
-    const targetSchema = schemaAtPath(contract.inputSchema, inputPath.replace(/^input\.?/, ''));
-    if (!targetSchema) {
-      throw new FlowContractError(
-        state.flow.id,
-        toStepId,
-        executionId,
-        fromStepId,
-        inputPath,
-        `Consumer schema path '${inputPath.replace(/^input\.?/, '') || '<root>'}' does not exist`,
-      );
-    }
-    const parsed = targetSchema.safeParse(value);
-    if (!parsed.success) {
-      const issue = parsed.error.issues[0];
-      throw new FlowContractError(state.flow.id, toStepId, executionId, fromStepId, inputPath, issue.message, parsed.error);
-    }
-  }
-
-  private asIndexedFlow(state: RunnerState<TContext>): IndexedFlow {
-    const nodes: IndexedFlow['nodes'] = new Map();
-    for (const [id, node] of state.indexedNodes) {
-      nodes.set(id, {
-        id,
-        inputSchema: 'inputSchema' in node ? node.inputSchema : undefined,
-        outputSchema: 'outputSchema' in node ? node.outputSchema : undefined,
-      });
-    }
-    return { nodes };
-  }
-
-  private indexNodes(nodes: FlowNode<TContext>[]): Map<string, FlowNode<TContext>> {
-    const indexed = new Map<string, FlowNode<TContext>>();
-    const visit = (items: FlowNode<TContext>[]): void => {
-      for (const node of items) {
-        if (!indexed.has(node.id)) {
-          indexed.set(node.id, node);
-        }
-        if (node.kind === 'conditional') {
-          visit(node.then);
-          visit(node.else ?? []);
-        }
-        if (node.kind === 'loop') {
-          visit(node.do);
-        }
-        if (node.kind === 'sequence') {
-          visit(node.nodes);
-        }
-        if (node.kind === 'parallel') {
-          for (const branch of Object.values(node.branches)) {
-            visit(branch);
-          }
-        }
-        if (node.kind === 'catch') {
-          visit(node.try);
-          if (node.finally) visit(node.finally);
-        }
-        // subflow nodes are opaque — child flow nodes are not indexed in parent
-      }
-    };
-    visit(nodes);
-    return indexed;
   }
 
   /**

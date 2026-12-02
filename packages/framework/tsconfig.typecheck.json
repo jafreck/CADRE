@@ -5,6 +5,6 @@
     "composite": false,
     "rootDir": "."
   },
-  "include": ["src/**/*", "__tests__/flow/contracts.typecheck.ts"],
+  "include": ["src/**/*"],
   "exclude": ["node_modules", "dist"]
 }

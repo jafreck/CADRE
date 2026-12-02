@@ -17,10 +17,11 @@ export class TokenTracker {
     byPhase: {} as Record<number, number>,
     byAgent: {} as Record<string, number>,
     byWorkItem: {} as Record<string, number>,
+    byTask: {} as Record<string, number>,
   };
 
   /**
-   * Record usage for an agent + phase, optionally scoped to a work item.
+   * Record usage for an agent + phase, optionally scoped to a work item and/or task.
    */
   record(
     workItemId: string | undefined,
@@ -30,6 +31,7 @@ export class TokenTracker {
     input?: number,
     output?: number,
     cachedInput?: number,
+    taskId?: string,
   ): void {
     assertFiniteNonNegative('tokens', tokens);
     if (input !== undefined) assertFiniteNonNegative('input', input);
@@ -45,6 +47,7 @@ export class TokenTracker {
       input,
       output,
       cachedInput,
+      ...(taskId !== undefined ? { taskId } : {}),
     });
   }
 
@@ -97,6 +100,19 @@ export class TokenTracker {
   }
 
   /**
+   * Get usage broken down by task ID.
+   */
+  getByTask(): Record<string, number> {
+    const byTask: Record<string, number> = { ...this.baseline.byTask };
+    for (const r of this.records) {
+      if (r.taskId != null) {
+        byTask[r.taskId] = (byTask[r.taskId] ?? 0) + r.tokens;
+      }
+    }
+    return byTask;
+  }
+
+  /**
    * Get usage broken down by phase.
    */
   getByPhase(): Record<number, number> {
@@ -105,6 +121,13 @@ export class TokenTracker {
       byPhase[r.phase] = (byPhase[r.phase] ?? 0) + r.tokens;
     }
     return byPhase;
+  }
+
+  /**
+   * Check whether total usage is within a budget threshold (`'ok' | 'warning' | 'exceeded'`).
+   */
+  checkThreshold(budget?: number): 'ok' | 'warning' | 'exceeded' {
+    return this.checkFleetBudget(budget);
   }
 
   /**
@@ -151,6 +174,7 @@ export class TokenTracker {
       total: this.getTotal(),
       cachedInput: this.getCachedInput(),
       byWorkItem: this.getByWorkItem(),
+      byTask: this.getByTask(),
       byAgent: this.getByAgent(),
       byPhase: this.getByPhase(),
       recordCount: this.records.length,
@@ -161,12 +185,14 @@ export class TokenTracker {
    * Export aggregated counters for compact checkpoint persistence.
    */
   toCheckpointData(): TokenAggregateData {
+    const byTask = this.getByTask();
     return {
       total: this.getTotal(),
       cachedInput: this.getCachedInput(),
       byPhase: this.getByPhase(),
       byAgent: this.getByAgent(),
       byWorkItem: this.getByWorkItem(),
+      ...(Object.keys(byTask).length > 0 ? { byTask } : {}),
     };
   }
 
@@ -215,6 +241,11 @@ export class TokenTracker {
         this.baseline.byWorkItem[workItemId] = (this.baseline.byWorkItem[workItemId] ?? 0) + tokens;
       }
     }
+    if (data.byTask) {
+      for (const [taskId, tokens] of Object.entries(data.byTask)) {
+        this.baseline.byTask[taskId] = (this.baseline.byTask[taskId] ?? 0) + tokens;
+      }
+    }
   }
 }
 
@@ -224,10 +255,12 @@ export interface TokenAggregateData {
   byPhase?: Record<number, number>;
   byAgent?: Record<string, number>;
   byWorkItem?: Record<string, number>;
+  byTask?: Record<string, number>;
 }
 
 export interface TokenRecord {
   workItemId?: string;
+  taskId?: string;
   agent: string;
   phase: number;
   tokens: number;
@@ -241,6 +274,7 @@ export interface TokenSummary {
   total: number;
   cachedInput?: number;
   byWorkItem: Record<string, number>;
+  byTask?: Record<string, number>;
   byAgent: Record<string, number>;
   byPhase: Record<number, number>;
   recordCount: number;
