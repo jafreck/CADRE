@@ -8,4 +8,9 @@ export * from './model-router.js';
 
 export type { ValidationResult, PreRunValidator } from './validation/types.js';
 export { PreRunValidationSuite, type ValidationSuiteOutput } from './validation/suite.js';
-export { diskValidator, type DiskValidatorConfig } from './validation/disk-validator.js';
+export {
+  diskValidator,
+  createDiskValidator,
+  type DiskValidatorConfig,
+  type DiskCommandRunner,
+} from './validation/disk-validator.js';

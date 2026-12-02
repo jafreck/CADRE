@@ -16,6 +16,14 @@ export interface SpawnOpts {
   env?: Record<string, string | undefined>;
   timeout?: number;
   shell?: string | boolean;
+  /** Optional streaming callback invoked with each decoded stdout/stderr chunk. */
+  onData?: (chunk: string, stream: 'stdout' | 'stderr') => void;
+  /** Optional AbortSignal to cancel the spawned process tree. */
+  signal?: AbortSignal;
+  /** Maximum bytes to buffer in memory per stream (stdout/stderr). Defaults to unbounded. */
+  maxBuffer?: number;
+  /** Optional grace period (ms) after 'exit' before forcing completion if child descriptors remain open. */
+  exitCloseGraceMs?: number;
 }
 
 /**
@@ -65,56 +73,164 @@ export function spawnProcess(
   const promise = new Promise<ProcessResult>((resolve) => {
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
     let timedOut = false;
+    let exited = false;
+    let settled = false;
+    let exitCode: number | null = null;
+    let exitSignal: NodeJS.Signals | null = null;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    let closeFallbackTimer: ReturnType<typeof setTimeout> | undefined;
     const startTime = Date.now();
+    const maxBuffer = opts.maxBuffer;
 
-    if (opts.timeout && opts.timeout > 0) {
-      timer = setTimeout(() => {
-        timedOut = true;
+    const terminateProcessTree = (): void => {
+      if (exited) return;
+      if (child.pid != null) {
         try {
-          process.kill(-child.pid!, 'SIGTERM');
+          process.kill(-child.pid, 'SIGTERM');
         } catch {
-          child.kill('SIGTERM');
+          try {
+            child.kill('SIGTERM');
+          } catch {
+            // Process may already be dead
+          }
         }
-        // Force kill after 5 seconds if still alive
-        setTimeout(() => {
-          if (!child.killed) {
+      } else {
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // Process may already be dead
+        }
+      }
+      // Force kill after 5 seconds if still alive
+      if (!killTimer) {
+        killTimer = setTimeout(() => {
+          if (exited) return;
+          if (child.pid != null) {
             try {
-              process.kill(-child.pid!, 'SIGKILL');
+              process.kill(-child.pid, 'SIGKILL');
             } catch {
+              try {
+                child.kill('SIGKILL');
+              } catch {
+                // Process may already be dead
+              }
+            }
+          } else {
+            try {
               child.kill('SIGKILL');
+            } catch {
+              // Process may already be dead
             }
           }
         }, 5000);
-      }, opts.timeout);
+      }
+    };
+
+    const onAbort = (): void => {
+      terminateProcessTree();
+    };
+
+    if (opts.signal) {
+      if (opts.signal.aborted) {
+        onAbort();
+      } else {
+        opts.signal.addEventListener('abort', onAbort, { once: true });
+      }
     }
 
-    child.stdout?.on('data', (chunk: Buffer) => stdoutChunks.push(chunk));
-    child.stderr?.on('data', (chunk: Buffer) => stderrChunks.push(chunk));
+    const cleanup = (): void => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = undefined;
+      }
+      if (closeFallbackTimer) {
+        clearTimeout(closeFallbackTimer);
+        closeFallbackTimer = undefined;
+      }
+      opts.signal?.removeEventListener('abort', onAbort);
+    };
 
-    child.on('close', (code, signal) => {
-      if (timer) clearTimeout(timer);
+    const finalize = (code: number | null, signal: NodeJS.Signals | null, errorMessage?: string): void => {
+      if (settled) return;
+      settled = true;
+      exited = true;
+      cleanup();
+      if (opts.exitCloseGraceMs != null && opts.exitCloseGraceMs > 0) {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      }
       resolve({
         exitCode: code,
         stdout: Buffer.concat(stdoutChunks).toString('utf-8'),
-        stderr: Buffer.concat(stderrChunks).toString('utf-8'),
+        stderr: errorMessage !== undefined ? errorMessage : Buffer.concat(stderrChunks).toString('utf-8'),
         signal,
         timedOut,
         duration: Date.now() - startTime,
       });
+    };
+
+    if (opts.timeout && opts.timeout > 0) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        terminateProcessTree();
+      }, opts.timeout);
+    }
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (maxBuffer === undefined || stdoutBytes < maxBuffer) {
+        if (maxBuffer !== undefined && stdoutBytes + chunk.length > maxBuffer) {
+          stdoutChunks.push(chunk.subarray(0, maxBuffer - stdoutBytes));
+          stdoutBytes = maxBuffer;
+        } else {
+          stdoutChunks.push(chunk);
+          stdoutBytes += chunk.length;
+        }
+      }
+      opts.onData?.(chunk.toString('utf-8'), 'stdout');
+    });
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (maxBuffer === undefined || stderrBytes < maxBuffer) {
+        if (maxBuffer !== undefined && stderrBytes + chunk.length > maxBuffer) {
+          stderrChunks.push(chunk.subarray(0, maxBuffer - stderrBytes));
+          stderrBytes = maxBuffer;
+        } else {
+          stderrChunks.push(chunk);
+          stderrBytes += chunk.length;
+        }
+      }
+      opts.onData?.(chunk.toString('utf-8'), 'stderr');
+    });
+
+    child.on('exit', (code, signal) => {
+      exited = true;
+      exitCode = code;
+      exitSignal = signal;
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = undefined;
+      }
+      if (opts.exitCloseGraceMs != null && opts.exitCloseGraceMs > 0 && !closeFallbackTimer) {
+        closeFallbackTimer = setTimeout(() => {
+          finalize(exitCode, exitSignal);
+        }, opts.exitCloseGraceMs);
+      }
+    });
+
+    child.on('close', (code, signal) => {
+      finalize(code ?? exitCode, signal ?? exitSignal);
     });
 
     child.on('error', (err) => {
-      if (timer) clearTimeout(timer);
-      resolve({
-        exitCode: 1,
-        stdout: Buffer.concat(stdoutChunks).toString('utf-8'),
-        stderr: err.message,
-        signal: null,
-        timedOut,
-        duration: Date.now() - startTime,
-      });
+      finalize(1, null, err.message);
     });
   });
 
@@ -155,14 +271,18 @@ export function trackProcess(child: ChildProcess): void {
 
 export function killAllTrackedProcesses(): void {
   for (const child of activeProcesses) {
-    try {
-      process.kill(-child.pid!, 'SIGTERM');
-    } catch {
+    if (child.pid != null) {
       try {
-        child.kill('SIGTERM');
+        process.kill(-child.pid, 'SIGTERM');
+        continue;
       } catch {
-        // Process may already be dead
+        // Fall through to direct child.kill
       }
+    }
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      // Process may already be dead
     }
   }
   activeProcesses.clear();
@@ -195,7 +315,9 @@ export async function resolveLoginShellEnv(): Promise<Record<string, string>> {
     }
   }
 
-  _loginShellEnvCache = env;
+  if (result.exitCode === 0 && !result.timedOut) {
+    _loginShellEnvCache = env;
+  }
   return env;
 }
 

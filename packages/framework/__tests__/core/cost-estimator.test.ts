@@ -129,17 +129,69 @@ describe('CostEstimator', () => {
   });
 
   describe('estimateWithCache', () => {
-    it('should discount cached input tokens', () => {
+    it('should discount cached input tokens and report fresh/cached breakdown', () => {
       const result = estimator.estimateWithCache(10000, 2000, 5000, 'gpt-4o');
       expect(result.cachedInputTokens).toBe(5000);
       expect(result.cacheSavings).toBeGreaterThan(0);
       // Fresh: 5000 * 0.005/1K = 0.025
       // Cached: 5000 * 0.005/1K * 0.1 = 0.0025
       // Total input: 0.0275
+      expect(result.freshInputCost).toBeCloseTo(0.025, 6);
+      expect(result.cachedInputCost).toBeCloseTo(0.0025, 6);
       expect(result.inputCost).toBeCloseTo(0.0275, 4);
       expect(result.totalCost).toBeLessThan(
         estimator.estimateDetailed(10000, 2000, 'gpt-4o').totalCost,
       );
+    });
+
+    it('should clamp cachedInputTokens to inputTokens to prevent negative fresh input costs', () => {
+      const result = estimator.estimateWithCache(1000, 500, 2000, 'gpt-4o');
+      expect(result.cachedInputTokens).toBe(1000);
+      expect(result.freshInputCost).toBe(0);
+      expect(result.cachedInputCost).toBeGreaterThan(0);
+      expect(result.inputCost).toBeGreaterThan(0);
+    });
+  });
+
+  describe('pricingUnit, fallback safety, and helpers', () => {
+    it('should accept per-1m pricing without caller-side division', () => {
+      const perM = new CostEstimator({
+        pricingUnit: 'per-1m',
+        defaultInputRatio: 0.8,
+        cacheDiscount: 0.5,
+        models: {
+          'claude-sonnet-5.5': { input: 3.0, output: 15.0 },
+        },
+      });
+
+      const cached = perM.estimateWithCache(1_000_000, 100_000, 400_000, 'claude-sonnet-5.5');
+      // Fresh: 600K * $3/1M = $1.80, Cached: 400K * $1.50/1M = $0.60, Output: 100K * $15/1M = $1.50
+      expect(cached.freshInputCost).toBeCloseTo(1.8, 6);
+      expect(cached.cachedInputCost).toBeCloseTo(0.6, 6);
+      expect(cached.outputCost).toBeCloseTo(1.5, 6);
+      expect(cached.totalCost).toBeCloseTo(3.9, 6);
+    });
+
+    it('should safely fall back to built-in default when custom models omits "default"', () => {
+      const onUnknownModel = vi.fn();
+      const custom = new CostEstimator({
+        models: { 'only-model': { input: 0.001, output: 0.002 } },
+        onUnknownModel,
+      });
+
+      const r1 = custom.estimate(1000, 'missing-model');
+      const r2 = custom.estimate(1000, 'missing-model');
+      expect(r1.totalCost).toBeGreaterThan(0);
+      expect(r2.totalCost).toBe(r1.totalCost);
+      expect(onUnknownModel).toHaveBeenCalledTimes(1);
+      expect(onUnknownModel).toHaveBeenCalledWith('missing-model');
+    });
+
+    it('should expose projectCost, getSupportedModels, and static formatCost', () => {
+      expect(estimator.projectCost(10_000, 'gpt-4o').totalCost).toBeCloseTo(0.075, 4);
+      expect(estimator.getSupportedModels()).toContain('gpt-4o');
+      expect(estimator.getSupportedModels()).not.toContain('default');
+      expect(CostEstimator.formatCost(1.23456)).toBe('$1.2346');
     });
   });
 });

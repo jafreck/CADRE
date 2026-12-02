@@ -1,3 +1,9 @@
+function assertFiniteNonNegative(name: string, value: number): void {
+  if (!Number.isFinite(value) || value < 0) {
+    throw new RangeError(`${name} must be a finite non-negative number (received ${value})`);
+  }
+}
+
 /**
  * Tracks token usage across all issues, agents, and phases.
  */
@@ -5,12 +11,31 @@ export class TokenTracker {
   private records: TokenRecord[] = [];
 
   /** Baseline accumulators loaded via loadFromAggregates(). */
-  private baseline = { total: 0, byPhase: {} as Record<number, number>, byAgent: {} as Record<string, number> };
+  private baseline = {
+    total: 0,
+    cachedInput: 0,
+    byPhase: {} as Record<number, number>,
+    byAgent: {} as Record<string, number>,
+    byWorkItem: {} as Record<string, number>,
+  };
 
   /**
    * Record usage for an agent + phase, optionally scoped to a work item.
    */
-  record(workItemId: string | undefined, agent: string, phase: number, tokens: number, input?: number, output?: number): void {
+  record(
+    workItemId: string | undefined,
+    agent: string,
+    phase: number,
+    tokens: number,
+    input?: number,
+    output?: number,
+    cachedInput?: number,
+  ): void {
+    assertFiniteNonNegative('tokens', tokens);
+    if (input !== undefined) assertFiniteNonNegative('input', input);
+    if (output !== undefined) assertFiniteNonNegative('output', output);
+    if (cachedInput !== undefined) assertFiniteNonNegative('cachedInput', cachedInput);
+
     this.records.push({
       workItemId,
       agent,
@@ -19,6 +44,7 @@ export class TokenTracker {
       timestamp: new Date().toISOString(),
       input,
       output,
+      cachedInput,
     });
   }
 
@@ -30,10 +56,18 @@ export class TokenTracker {
   }
 
   /**
+   * Get total cached input tokens across all recorded invocations and loaded aggregates.
+   */
+  getCachedInput(): number {
+    return this.baseline.cachedInput + this.records.reduce((sum, r) => sum + (r.cachedInput ?? 0), 0);
+  }
+
+  /**
    * Get usage for a specific work item.
    */
   getWorkItemTotal(workItemId: string): number {
-    return this.records
+    const baselineTotal = this.baseline.byWorkItem[workItemId] ?? 0;
+    return baselineTotal + this.records
       .filter((r) => r.workItemId === workItemId)
       .reduce((sum, r) => sum + r.tokens, 0);
   }
@@ -53,7 +87,7 @@ export class TokenTracker {
    * Get usage broken down by work item.
    */
   getByWorkItem(): Record<string, number> {
-    const byWorkItem: Record<string, number> = {};
+    const byWorkItem: Record<string, number> = { ...this.baseline.byWorkItem };
     for (const r of this.records) {
       if (r.workItemId != null) {
         byWorkItem[r.workItemId] = (byWorkItem[r.workItemId] ?? 0) + r.tokens;
@@ -74,10 +108,22 @@ export class TokenTracker {
   }
 
   /**
+   * Check whether total fleet usage is strictly within budget (returns true when budget is unset or 0).
+   */
+  isWithinBudget(budget?: number): boolean {
+    if (budget === undefined) return true;
+    assertFiniteNonNegative('budget', budget);
+    if (budget === 0) return true;
+    return this.getTotal() <= budget;
+  }
+
+  /**
    * Check fleet-wide budget threshold.
    */
   checkFleetBudget(budget?: number): 'ok' | 'warning' | 'exceeded' {
-    if (!budget) return 'ok';
+    if (budget === undefined) return 'ok';
+    assertFiniteNonNegative('budget', budget);
+    if (budget === 0) return 'ok';
     const total = this.getTotal();
     if (total >= budget) return 'exceeded';
     if (total >= budget * 0.8) return 'warning';
@@ -88,7 +134,9 @@ export class TokenTracker {
    * Check per-work-item budget threshold.
    */
   checkWorkItemBudget(workItemId: string, budget?: number): 'ok' | 'warning' | 'exceeded' {
-    if (!budget) return 'ok';
+    if (budget === undefined) return 'ok';
+    assertFiniteNonNegative('budget', budget);
+    if (budget === 0) return 'ok';
     const total = this.getWorkItemTotal(workItemId);
     if (total >= budget) return 'exceeded';
     if (total >= budget * 0.8) return 'warning';
@@ -101,10 +149,24 @@ export class TokenTracker {
   getSummary(): TokenSummary {
     return {
       total: this.getTotal(),
+      cachedInput: this.getCachedInput(),
       byWorkItem: this.getByWorkItem(),
       byAgent: this.getByAgent(),
       byPhase: this.getByPhase(),
       recordCount: this.records.length,
+    };
+  }
+
+  /**
+   * Export aggregated counters for compact checkpoint persistence.
+   */
+  toCheckpointData(): TokenAggregateData {
+    return {
+      total: this.getTotal(),
+      cachedInput: this.getCachedInput(),
+      byPhase: this.getByPhase(),
+      byAgent: this.getByAgent(),
+      byWorkItem: this.getByWorkItem(),
     };
   }
 
@@ -126,16 +188,17 @@ export class TokenTracker {
    * Restore state from pre-aggregated totals (e.g. from a checkpoint that
    * only persisted summaries, not individual records).
    *
-   * Adds to the internal baseline so that getTotal(), getByPhase(), and
-   * getByAgent() reflect the provided aggregates. Can be called multiple
-   * times; values accumulate.
+   * Adds to the internal baseline so that getTotal(), getCachedInput(),
+   * getByPhase(), getByAgent(), and getByWorkItem() reflect the provided
+   * aggregates. Can be called multiple times; values accumulate.
    */
-  loadFromAggregates(data: {
-    total: number;
-    byPhase?: Record<number, number>;
-    byAgent?: Record<string, number>;
-  }): void {
+  loadFromAggregates(data: TokenAggregateData): void {
+    assertFiniteNonNegative('total', data.total);
     this.baseline.total += data.total;
+    if (data.cachedInput !== undefined) {
+      assertFiniteNonNegative('cachedInput', data.cachedInput);
+      this.baseline.cachedInput += data.cachedInput;
+    }
     if (data.byPhase) {
       for (const [phase, tokens] of Object.entries(data.byPhase)) {
         const key = Number(phase);
@@ -147,7 +210,20 @@ export class TokenTracker {
         this.baseline.byAgent[agent] = (this.baseline.byAgent[agent] ?? 0) + tokens;
       }
     }
+    if (data.byWorkItem) {
+      for (const [workItemId, tokens] of Object.entries(data.byWorkItem)) {
+        this.baseline.byWorkItem[workItemId] = (this.baseline.byWorkItem[workItemId] ?? 0) + tokens;
+      }
+    }
   }
+}
+
+export interface TokenAggregateData {
+  total: number;
+  cachedInput?: number;
+  byPhase?: Record<number, number>;
+  byAgent?: Record<string, number>;
+  byWorkItem?: Record<string, number>;
 }
 
 export interface TokenRecord {
@@ -158,10 +234,12 @@ export interface TokenRecord {
   timestamp: string;
   input?: number;
   output?: number;
+  cachedInput?: number;
 }
 
 export interface TokenSummary {
   total: number;
+  cachedInput?: number;
   byWorkItem: Record<string, number>;
   byAgent: Record<string, number>;
   byPhase: Record<number, number>;

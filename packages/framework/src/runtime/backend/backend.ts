@@ -2,17 +2,18 @@ import { join } from 'node:path';
 import { writeFile } from 'node:fs/promises';
 import { mkdir, access } from 'node:fs/promises';
 import { constants } from 'node:fs';
-import type { AgentInvocation, AgentResult } from '../context/types.js';
+import type { AgentInvocation, AgentResult, TokenUsageDetail } from '../context/types.js';
 import { spawnProcess, stripVSCodeEnv, trackProcess, type ProcessResult } from '../commands/exec.js';
 import {
   getAgentBackendOptions,
+  type AgentInvocationOptions,
   type BackendLoggerLike,
   type BackendRuntimeConfig,
   type AgentBackend,
   type CopilotEffortLevel,
 } from './contract.js';
 
-export type { AgentBackend, BackendLoggerLike, BackendRuntimeConfig } from './contract.js';
+export type { AgentBackend, AgentInvocationOptions, BackendLoggerLike, BackendRuntimeConfig } from './contract.js';
 
 interface CopilotBackendOptions {
   cliCommand?: string;
@@ -70,12 +71,141 @@ function buildEnv(
   return env;
 }
 
+interface ParsedCopilotJsonl {
+  isJsonl: boolean;
+  reconstructedStdout: string;
+  tokenUsage: TokenUsageDetail | null;
+  premiumRequests?: number;
+}
+
+function readNumericField(record: Record<string, unknown>, keys: string[]): number | undefined {
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
 /**
- * Shared helper: parse total token usage from agent output.
- * Tries multiple formats including JSON (Claude CLI) and plain text patterns.
+ * Parse Copilot CLI JSONL output (`--output-format json`).
+ *
+ * Extracts:
+ * - `assistant.message` events: accumulates `data.outputTokens` and concatenates `data.content`
+ * - `result` events: extracts `usage.premiumRequests` and any structured token fields
+ * - Non-JSON lines: preserved in reconstructed stdout for backward compatibility
  */
-function parseTokenUsage(result: ProcessResult): number {
-  // Try JSON output (Claude CLI --output-format json)
+function parseCopilotJsonl(stdout: string, model?: string): ParsedCopilotJsonl {
+  const lines = stdout.split(/\r?\n/);
+  let jsonEventCount = 0;
+  let accumulatedOutputTokens = 0;
+  let resultInput: number | undefined;
+  let resultOutput: number | undefined;
+  let resultCachedInput: number | undefined;
+  let premiumRequests: number | undefined;
+  const contentParts: string[] = [];
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      contentParts.push(line);
+      continue;
+    }
+
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      contentParts.push(line);
+      continue;
+    }
+
+    const event = parsed as Record<string, unknown>;
+    if (typeof event['type'] !== 'string') {
+      continue;
+    }
+
+    jsonEventCount++;
+    const eventType = event['type'];
+
+    if (eventType === 'assistant.message') {
+      const data = event['data'];
+      if (data && typeof data === 'object' && !Array.isArray(data)) {
+        const dataRec = data as Record<string, unknown>;
+        if (typeof dataRec['content'] === 'string' && dataRec['content'].length > 0) {
+          contentParts.push(dataRec['content']);
+        }
+        const outTokens = readNumericField(dataRec, ['outputTokens', 'output_tokens']);
+        if (outTokens !== undefined && outTokens > 0) {
+          accumulatedOutputTokens += outTokens;
+        }
+      }
+    } else if (eventType === 'result') {
+      const usageSource =
+        (event['usage'] && typeof event['usage'] === 'object' && !Array.isArray(event['usage'])
+          ? (event['usage'] as Record<string, unknown>)
+          : undefined) ??
+        (event['data'] &&
+        typeof event['data'] === 'object' &&
+        !Array.isArray(event['data']) &&
+        (event['data'] as Record<string, unknown>)['usage'] &&
+        typeof (event['data'] as Record<string, unknown>)['usage'] === 'object'
+          ? ((event['data'] as Record<string, unknown>)['usage'] as Record<string, unknown>)
+          : undefined);
+
+      if (usageSource) {
+        const prem = readNumericField(usageSource, ['premiumRequests', 'premium_requests']);
+        if (prem !== undefined) {
+          premiumRequests = prem;
+        }
+        const inp = readNumericField(usageSource, ['input', 'inputTokens', 'input_tokens']);
+        const out = readNumericField(usageSource, ['output', 'outputTokens', 'output_tokens']);
+        const cached = readNumericField(usageSource, ['cachedInput', 'cachedInputTokens', 'cached_input_tokens', 'cache_read_input_tokens']);
+        if (inp !== undefined) resultInput = inp;
+        if (out !== undefined) resultOutput = out;
+        if (cached !== undefined) resultCachedInput = cached;
+      }
+    }
+  }
+
+  if (jsonEventCount === 0) {
+    return { isJsonl: false, reconstructedStdout: stdout, tokenUsage: null };
+  }
+
+  let tokenUsage: TokenUsageDetail | null = null;
+  if (resultInput !== undefined || resultOutput !== undefined) {
+    tokenUsage = {
+      input: resultInput ?? 0,
+      output: resultOutput ?? accumulatedOutputTokens,
+      model: model ?? 'unknown',
+      ...(resultCachedInput !== undefined ? { cachedInput: resultCachedInput } : {}),
+    };
+  } else if (accumulatedOutputTokens > 0) {
+    tokenUsage = {
+      input: 0,
+      output: accumulatedOutputTokens,
+      model: model ?? 'unknown',
+    };
+  }
+
+  return {
+    isJsonl: true,
+    reconstructedStdout: contentParts.join('\n'),
+    tokenUsage,
+    ...(premiumRequests !== undefined ? { premiumRequests } : {}),
+  };
+}
+
+/**
+ * Shared helper: parse token usage from agent output.
+ * Supports single-JSON output (Claude CLI), JSONL streams (Copilot CLI),
+ * and plain text regex patterns as a fallback.
+ */
+function parseTokenUsage(result: ProcessResult, model?: string): TokenUsageDetail | number {
+  // Try single JSON object output (Claude CLI --output-format json)
   try {
     const parsed = JSON.parse(result.stdout) as Record<string, unknown>;
     if (parsed['usage'] && typeof parsed['usage'] === 'object') {
@@ -87,7 +217,12 @@ function parseTokenUsage(result: ProcessResult): number {
       return input + output + cacheRead + cacheCreate;
     }
   } catch {
-    // Not JSON — fall through to text patterns
+    // Not a single JSON object — try JSONL before text patterns
+  }
+
+  const jsonl = parseCopilotJsonl(result.stdout, model);
+  if (jsonl.tokenUsage) {
+    return jsonl.tokenUsage;
   }
 
   const combined = result.stdout + result.stderr;
@@ -164,6 +299,9 @@ async function runInvokePipeline(
   backendName: string,
   timeout: number,
   detectSuccess: (r: ProcessResult) => { success: boolean; error?: string; failureMessage?: string },
+  options?: AgentInvocationOptions,
+  effectiveModel?: string,
+  parseJsonlStdout = false,
 ): Promise<AgentResult> {
   const startTime = Date.now();
 
@@ -178,12 +316,32 @@ async function runInvokePipeline(
     cwd: worktreePath,
     env,
     timeout,
+    onData: options?.onData,
+    signal: options?.signal,
   });
 
   trackProcess(child);
   const processResult = await promise;
 
-  const tokenUsage = parseTokenUsage(processResult);
+  let stdout = processResult.stdout;
+  let rawStdout: string | undefined;
+  let tokenUsage: TokenUsageDetail | number;
+  let premiumRequests: number | undefined;
+
+  if (parseJsonlStdout) {
+    const jsonl = parseCopilotJsonl(processResult.stdout, effectiveModel);
+    if (jsonl.isJsonl) {
+      rawStdout = processResult.stdout;
+      stdout = jsonl.reconstructedStdout;
+      premiumRequests = jsonl.premiumRequests;
+      tokenUsage = jsonl.tokenUsage ?? parseTokenUsage({ ...processResult, stdout }, effectiveModel);
+    } else {
+      tokenUsage = parseTokenUsage(processResult, effectiveModel);
+    }
+  } else {
+    tokenUsage = parseTokenUsage(processResult, effectiveModel);
+  }
+
   const outputExists = await fsExists(invocation.outputPath);
   const duration = Date.now() - startTime;
   const { success, error, failureMessage } = detectSuccess(processResult);
@@ -193,7 +351,7 @@ async function runInvokePipeline(
       workItemId: invocation.workItemId,
       phase: invocation.phase,
       sessionId: invocation.sessionId,
-      data: { tokenUsage, outputExists },
+      data: { tokenUsage, outputExists, ...(premiumRequests !== undefined ? { premiumRequests } : {}) },
     });
   } else {
     logger.error(
@@ -213,9 +371,11 @@ async function runInvokePipeline(
     exitCode: processResult.exitCode,
     timedOut: processResult.timedOut,
     duration,
-    stdout: processResult.stdout,
+    stdout,
+    ...(rawStdout !== undefined ? { rawStdout } : {}),
     stderr: processResult.stderr,
     tokenUsage,
+    ...(premiumRequests !== undefined ? { premiumRequests } : {}),
     outputPath: invocation.outputPath,
     outputExists,
     error,
@@ -264,21 +424,26 @@ export class CopilotBackend implements AgentBackend {
     this.logger.debug(`CopilotBackend initialized (cli: ${this.cliCommand})`);
   }
 
-  async invoke(invocation: AgentInvocation, worktreePath: string): Promise<AgentResult> {
+  async invoke(
+    invocation: AgentInvocation,
+    worktreePath: string,
+    options?: AgentInvocationOptions,
+  ): Promise<AgentResult> {
     const prompt = `Read your context file at: ${invocation.contextPath}`;
     const args = [
       '--agent', invocation.agent,
       '-p', prompt,
       '--no-ask-user',
-      '-s',
+      '--output-format', 'json',
     ];
     if (this.allowAllTools) args.push('--allow-all-tools');
     if (this.allowAllPaths) args.push('--allow-all-paths');
     if (this.effort) {
       args.push('--effort', this.effort);
     }
-    if (this.defaultModel) {
-      args.push('--model', this.defaultModel);
+    const model = invocation.modelOverride ?? this.defaultModel;
+    if (model) {
+      args.push('--model', model);
     }
     // Forward MCP server configs to agent subprocess
     if (invocation.mcpServers) {
@@ -307,6 +472,9 @@ export class CopilotBackend implements AgentBackend {
             : undefined,
         };
       },
+      options,
+      model,
+      true,
     );
   }
 }
@@ -337,7 +505,11 @@ export class ClaudeBackend implements AgentBackend {
     this.logger.debug(`ClaudeBackend initialized (cli: ${this.cliCommand})`);
   }
 
-  async invoke(invocation: AgentInvocation, worktreePath: string): Promise<AgentResult> {
+  async invoke(
+    invocation: AgentInvocation,
+    worktreePath: string,
+    options?: AgentInvocationOptions,
+  ): Promise<AgentResult> {
     const prompt = `Read your context file at: ${invocation.contextPath}`;
     const args = [
       '-p', prompt,
@@ -346,8 +518,9 @@ export class ClaudeBackend implements AgentBackend {
       args.push('--allowedTools', this.allowedTools);
     }
     args.push('--output-format', 'json');
-    if (this.defaultModel) {
-      args.push('--model', this.defaultModel);
+    const model = invocation.modelOverride ?? this.defaultModel;
+    if (model) {
+      args.push('--model', model);
     }
     // Forward MCP server configs to agent subprocess
     if (invocation.mcpServers) {
@@ -372,6 +545,9 @@ export class ClaudeBackend implements AgentBackend {
           error: success ? undefined : r.stderr || `Exit code: ${r.exitCode}`,
         };
       },
+      options,
+      model,
+      false,
     );
   }
 }

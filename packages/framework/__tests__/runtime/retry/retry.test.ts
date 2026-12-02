@@ -335,4 +335,47 @@ describe('RetryExecutor', () => {
       expect(result.recoveryUsed).toBe(true);
     });
   });
+
+  describe('validation, shouldRetry, and AbortSignal', () => {
+    it('should reject invalid maxAttempts, baseDelayMs, or maxDelayMs', async () => {
+      await expect(executor.execute({ fn: async () => 'x', maxAttempts: 0 })).rejects.toThrow(RangeError);
+      await expect(executor.execute({ fn: async () => 'x', maxAttempts: 1.5 })).rejects.toThrow(RangeError);
+      await expect(executor.execute({ fn: async () => 'x', maxAttempts: 1, baseDelayMs: -1 })).rejects.toThrow(RangeError);
+      await expect(executor.execute({ fn: async () => 'x', maxAttempts: 1, maxDelayMs: Number.NaN })).rejects.toThrow(RangeError);
+    });
+
+    it('should stop retrying immediately when shouldRetry returns false', async () => {
+      let calls = 0;
+      const result = await executor.execute({
+        fn: async () => {
+          calls++;
+          throw new Error('fatal');
+        },
+        maxAttempts: 5,
+        baseDelayMs: 1,
+        shouldRetry: () => false,
+      });
+
+      expect(result.success).toBe(false);
+      expect(calls).toBe(1);
+      expect(result.attempts).toBe(1);
+    });
+
+    it('should abort backoff sleep promptly when signal aborts', async () => {
+      const controller = new AbortController();
+      const start = Date.now();
+      setTimeout(() => controller.abort(new Error('cancelled')), 15);
+
+      const result = await executor.execute({
+        fn: async () => { throw new Error('transient'); },
+        maxAttempts: 5,
+        baseDelayMs: 10_000,
+        signal: controller.signal,
+      });
+
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('cancelled');
+      expect(Date.now() - start).toBeLessThan(500);
+    });
+  });
 });

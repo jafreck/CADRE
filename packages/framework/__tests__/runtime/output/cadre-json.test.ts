@@ -149,4 +149,19 @@ describe('custom marker support', () => {
     expect(result.parsed).toEqual({ x: 42 });
     expect(result.parseError).toBeNull();
   });
+
+  it('should extract the last matching block when select is "last" (with quote recovery and CRLF)', () => {
+    const content = [
+      'Example block:',
+      '```aamf-json\r\n{"status": "example"}\r\n```',
+      'Final result:',
+      '```aamf-json\r\n{"status": "completed", "notes": "Fixed "foo" bug"}\r\n```',
+    ].join('\r\n');
+
+    expect(extractCadreJson(content, undefined, 'aamf-json', { select: 'first' })).toEqual({ status: 'example' });
+    expect(extractCadreJson(content, undefined, 'aamf-json', { select: 'last' })).toEqual({
+      status: 'completed',
+      notes: 'Fixed "foo" bug',
+    });
+  });
 });

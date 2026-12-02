@@ -43,10 +43,18 @@ export interface BackendRuntimeConfig {
   };
 }
 
+/** Optional per-invocation runtime controls (streaming, cancellation). */
+export interface AgentInvocationOptions {
+  /** Called with each stdout/stderr chunk as it streams from the subprocess. */
+  onData?: (chunk: string, stream: 'stdout' | 'stderr') => void;
+  /** Optional AbortSignal to cancel the running agent subprocess. */
+  signal?: AbortSignal;
+}
+
 export interface AgentBackend {
   name: string;
   init(): Promise<void>;
-  invoke(invocation: AgentInvocation, worktreePath: string): Promise<AgentResult>;
+  invoke(invocation: AgentInvocation, worktreePath: string, options?: AgentInvocationOptions): Promise<AgentResult>;
 }
 
 export type BackendFactory = (config: BackendRuntimeConfig, logger: BackendLoggerLike) => AgentBackend;
