@@ -5,6 +5,10 @@ on:
   release:
     types: [published]
 
+concurrency:
+  group: npm-publish-cadre
+  cancel-in-progress: false
+
 jobs:
   publish:
     runs-on: ubuntu-latest
@@ -52,15 +56,7 @@ jobs:
 
       - name: Check if version is already published
         id: check_published
-        run: |
-          PKG_NAME=$(node -p "require('./package.json').name")
-          PKG_VERSION=$(node -p "require('./package.json').version")
-          if npm view "${PKG_NAME}@${PKG_VERSION}" version >/dev/null 2>&1; then
-            echo "published=true" >> "$GITHUB_OUTPUT"
-            echo "${PKG_NAME}@${PKG_VERSION} is already published — skipping."
-          else
-            echo "published=false" >> "$GITHUB_OUTPUT"
-          fi
+        run: node scripts/check-published.mjs .
 
       - name: Dry-run publish
         if: steps.check_published.outputs.published == 'false'

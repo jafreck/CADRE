@@ -20,6 +20,17 @@ gh workflow run release.yml -f target=all -f version=minor
 ```
 This bumps the selected package versions, updates `package-lock.json`, runs typecheck/build/tests, and opens a release PR. After merging the PR, publish a GitHub Release against `main` — all three publish workflows (`publish.yml`, `publish-framework.yml`, `publish-providers.yml`) automatically verify versions, skip already-published versions, dry-run, and publish with OIDC `--provenance --access public`.
 
+The repository must allow GitHub Actions to create pull requests. The preparation
+workflow explicitly dispatches CI for its generated branch because pushes using
+`GITHUB_TOKEN` do not trigger `push` or `pull_request` workflows. Release branches
+are unique per workflow run and are never force-pushed.
+
+Before a package's first automated release, publish its initial version once
+with npm's browser authentication; npm requires an existing package before
+trusted publishing can be configured. Configure each package's publisher for
+`jafreck/CADRE`, the workflow filename in the table above, and environment `npm`.
+All subsequent releases publish through GitHub Actions without an npm token.
+
 ## Release `@cadre-dev/cadre`
 
 1. Bump version, create PR, merge:
