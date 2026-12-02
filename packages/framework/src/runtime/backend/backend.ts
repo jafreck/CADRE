@@ -1,6 +1,7 @@
 import { join } from 'node:path';
-import { writeFile } from 'node:fs/promises';
-import { mkdir, access } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { randomUUID } from 'node:crypto';
+import { writeFile, readFile, unlink, mkdir, access } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import type { AgentInvocation, AgentResult, TokenUsageDetail } from '../context/types.js';
 import { spawnProcess, stripVSCodeEnv, trackProcess, type ProcessResult } from '../commands/exec.js';
@@ -12,8 +13,20 @@ import {
   type AgentBackend,
   type CopilotEffortLevel,
 } from './contract.js';
+import { parseCopilotJsonl, parseCopilotUsageFile } from './copilot-jsonl.js';
 
 export type { AgentBackend, AgentInvocationOptions, BackendLoggerLike, BackendRuntimeConfig } from './contract.js';
+export {
+  parseCopilotJsonl,
+  parseCopilotUsageFile,
+  type CopilotJsonlEvent,
+  type CopilotToolCall,
+  type CopilotSessionError,
+  type CopilotCodeChanges,
+  type CopilotResultSummary,
+  type ParsedCopilotJsonl,
+  type ParsedCopilotUsageFile,
+} from './copilot-jsonl.js';
 
 interface CopilotBackendOptions {
   cliCommand?: string;
@@ -69,134 +82,6 @@ function buildEnv(
   }
 
   return env;
-}
-
-interface ParsedCopilotJsonl {
-  isJsonl: boolean;
-  reconstructedStdout: string;
-  tokenUsage: TokenUsageDetail | null;
-  premiumRequests?: number;
-}
-
-function readNumericField(record: Record<string, unknown>, keys: string[]): number | undefined {
-  for (const key of keys) {
-    const value = record[key];
-    if (typeof value === 'number' && Number.isFinite(value)) {
-      return value;
-    }
-  }
-  return undefined;
-}
-
-/**
- * Parse Copilot CLI JSONL output (`--output-format json`).
- *
- * Extracts:
- * - `assistant.message` events: accumulates `data.outputTokens` and concatenates `data.content`
- * - `result` events: extracts `usage.premiumRequests` and any structured token fields
- * - Non-JSON lines: preserved in reconstructed stdout for backward compatibility
- */
-function parseCopilotJsonl(stdout: string, model?: string): ParsedCopilotJsonl {
-  const lines = stdout.split(/\r?\n/);
-  let jsonEventCount = 0;
-  let accumulatedOutputTokens = 0;
-  let resultInput: number | undefined;
-  let resultOutput: number | undefined;
-  let resultCachedInput: number | undefined;
-  let premiumRequests: number | undefined;
-  const contentParts: string[] = [];
-
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(trimmed);
-    } catch {
-      contentParts.push(line);
-      continue;
-    }
-
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      contentParts.push(line);
-      continue;
-    }
-
-    const event = parsed as Record<string, unknown>;
-    if (typeof event['type'] !== 'string') {
-      continue;
-    }
-
-    jsonEventCount++;
-    const eventType = event['type'];
-
-    if (eventType === 'assistant.message') {
-      const data = event['data'];
-      if (data && typeof data === 'object' && !Array.isArray(data)) {
-        const dataRec = data as Record<string, unknown>;
-        if (typeof dataRec['content'] === 'string' && dataRec['content'].length > 0) {
-          contentParts.push(dataRec['content']);
-        }
-        const outTokens = readNumericField(dataRec, ['outputTokens', 'output_tokens']);
-        if (outTokens !== undefined && outTokens > 0) {
-          accumulatedOutputTokens += outTokens;
-        }
-      }
-    } else if (eventType === 'result') {
-      const usageSource =
-        (event['usage'] && typeof event['usage'] === 'object' && !Array.isArray(event['usage'])
-          ? (event['usage'] as Record<string, unknown>)
-          : undefined) ??
-        (event['data'] &&
-        typeof event['data'] === 'object' &&
-        !Array.isArray(event['data']) &&
-        (event['data'] as Record<string, unknown>)['usage'] &&
-        typeof (event['data'] as Record<string, unknown>)['usage'] === 'object'
-          ? ((event['data'] as Record<string, unknown>)['usage'] as Record<string, unknown>)
-          : undefined);
-
-      if (usageSource) {
-        const prem = readNumericField(usageSource, ['premiumRequests', 'premium_requests']);
-        if (prem !== undefined) {
-          premiumRequests = prem;
-        }
-        const inp = readNumericField(usageSource, ['input', 'inputTokens', 'input_tokens']);
-        const out = readNumericField(usageSource, ['output', 'outputTokens', 'output_tokens']);
-        const cached = readNumericField(usageSource, ['cachedInput', 'cachedInputTokens', 'cached_input_tokens', 'cache_read_input_tokens']);
-        if (inp !== undefined) resultInput = inp;
-        if (out !== undefined) resultOutput = out;
-        if (cached !== undefined) resultCachedInput = cached;
-      }
-    }
-  }
-
-  if (jsonEventCount === 0) {
-    return { isJsonl: false, reconstructedStdout: stdout, tokenUsage: null };
-  }
-
-  let tokenUsage: TokenUsageDetail | null = null;
-  if (resultInput !== undefined || resultOutput !== undefined) {
-    tokenUsage = {
-      input: resultInput ?? 0,
-      output: resultOutput ?? accumulatedOutputTokens,
-      model: model ?? 'unknown',
-      ...(resultCachedInput !== undefined ? { cachedInput: resultCachedInput } : {}),
-    };
-  } else if (accumulatedOutputTokens > 0) {
-    tokenUsage = {
-      input: 0,
-      output: accumulatedOutputTokens,
-      model: model ?? 'unknown',
-    };
-  }
-
-  return {
-    isJsonl: true,
-    reconstructedStdout: contentParts.join('\n'),
-    tokenUsage,
-    ...(premiumRequests !== undefined ? { premiumRequests } : {}),
-  };
 }
 
 /**
@@ -302,6 +187,7 @@ async function runInvokePipeline(
   options?: AgentInvocationOptions,
   effectiveModel?: string,
   parseJsonlStdout = false,
+  usageFilePath?: string,
 ): Promise<AgentResult> {
   const startTime = Date.now();
 
@@ -328,15 +214,34 @@ async function runInvokePipeline(
   let tokenUsage: TokenUsageDetail | number;
   let premiumRequests: number | undefined;
 
+  let usageFileResult: ReturnType<typeof parseCopilotUsageFile> = null;
+  if (usageFilePath) {
+    try {
+      const usageJson = await readFile(usageFilePath, 'utf-8');
+      usageFileResult = parseCopilotUsageFile(usageJson, effectiveModel);
+    } catch {
+      // Usage file may not exist on older CLIs, mocked spawns, or hard kills
+    } finally {
+      try {
+        await unlink(usageFilePath);
+      } catch {
+        // Best-effort cleanup
+      }
+    }
+  }
+
   if (parseJsonlStdout) {
     const jsonl = parseCopilotJsonl(processResult.stdout, effectiveModel);
     if (jsonl.isJsonl) {
       rawStdout = processResult.stdout;
-      stdout = jsonl.reconstructedStdout;
-      premiumRequests = jsonl.premiumRequests;
-      tokenUsage = jsonl.tokenUsage ?? parseTokenUsage({ ...processResult, stdout }, effectiveModel);
+      stdout = jsonl.textContent;
+      premiumRequests = usageFileResult?.premiumRequests ?? jsonl.premiumRequests;
+      tokenUsage = usageFileResult?.tokenUsage
+        ?? jsonl.tokenUsage
+        ?? parseTokenUsage({ ...processResult, stdout }, effectiveModel);
     } else {
-      tokenUsage = parseTokenUsage(processResult, effectiveModel);
+      premiumRequests = usageFileResult?.premiumRequests;
+      tokenUsage = usageFileResult?.tokenUsage ?? parseTokenUsage(processResult, effectiveModel);
     }
   } else {
     tokenUsage = parseTokenUsage(processResult, effectiveModel);
@@ -405,6 +310,7 @@ export class CopilotBackend implements AgentBackend {
   private readonly effort: CopilotEffortLevel | undefined;
   private readonly allowAllTools: boolean;
   private readonly allowAllPaths: boolean;
+  private supportsUsageOutputFile = true;
 
   constructor(
     private readonly config: BackendRuntimeConfig,
@@ -424,11 +330,7 @@ export class CopilotBackend implements AgentBackend {
     this.logger.debug(`CopilotBackend initialized (cli: ${this.cliCommand})`);
   }
 
-  async invoke(
-    invocation: AgentInvocation,
-    worktreePath: string,
-    options?: AgentInvocationOptions,
-  ): Promise<AgentResult> {
+  private buildCopilotArgs(invocation: AgentInvocation, model: string | undefined, usageFilePath?: string): string[] {
     const prompt = `Read your context file at: ${invocation.contextPath}`;
     const args = [
       '--agent', invocation.agent,
@@ -436,12 +338,14 @@ export class CopilotBackend implements AgentBackend {
       '--no-ask-user',
       '--output-format', 'json',
     ];
+    if (usageFilePath) {
+      args.push('--usage-output-file', usageFilePath);
+    }
     if (this.allowAllTools) args.push('--allow-all-tools');
     if (this.allowAllPaths) args.push('--allow-all-paths');
     if (this.effort) {
       args.push('--effort', this.effort);
     }
-    const model = invocation.modelOverride ?? this.defaultModel;
     if (model) {
       args.push('--model', model);
     }
@@ -451,31 +355,59 @@ export class CopilotBackend implements AgentBackend {
         args.push('--additional-mcp-config', JSON.stringify({ mcpServers: { [name]: cfg } }));
       }
     }
+    return args;
+  }
+
+  async invoke(
+    invocation: AgentInvocation,
+    worktreePath: string,
+    options?: AgentInvocationOptions,
+  ): Promise<AgentResult> {
+    const model = invocation.modelOverride ?? this.defaultModel;
     const timeout = invocation.timeout ?? this.defaultTimeout;
-    return runInvokePipeline(
-      this.cliCommand,
-      args,
-      invocation,
-      worktreePath,
-      this.config,
-      this.logger,
-      'copilot',
-      timeout,
-      (r) => {
-        const invocationError = isCopilotCliInvocationError(r.stderr);
-        const success = r.exitCode === 0 && !r.timedOut && !invocationError;
-        return {
-          success,
-          error: success ? undefined : r.stderr.trim() || `Exit code: ${r.exitCode}`,
-          failureMessage: r.stderr.includes('No such agent:')
-            ? `Agent ${invocation.agent} not found in Copilot agent directory — run 'cadre agents scaffold' or check agentDir config`
-            : undefined,
-        };
-      },
-      options,
-      model,
-      true,
-    );
+    const usageFilePath = this.supportsUsageOutputFile
+      ? join(tmpdir(), `cadre-copilot-usage-${randomUUID()}.json`)
+      : undefined;
+
+    const runWith = (uPath?: string): Promise<AgentResult> =>
+      runInvokePipeline(
+        this.cliCommand,
+        this.buildCopilotArgs(invocation, model, uPath),
+        invocation,
+        worktreePath,
+        this.config,
+        this.logger,
+        'copilot',
+        timeout,
+        (r) => {
+          const invocationError = isCopilotCliInvocationError(r.stderr);
+          const success = r.exitCode === 0 && !r.timedOut && !invocationError;
+          return {
+            success,
+            error: success ? undefined : r.stderr.trim() || `Exit code: ${r.exitCode}`,
+            failureMessage: r.stderr.includes('No such agent:')
+              ? `Agent ${invocation.agent} not found in Copilot agent directory — run 'cadre agents scaffold' or check agentDir config`
+              : undefined,
+          };
+        },
+        options,
+        model,
+        true,
+        uPath,
+      );
+
+    const result = await runWith(usageFilePath);
+    if (
+      usageFilePath &&
+      !result.success &&
+      result.stderr.toLowerCase().includes('--usage-output-file') &&
+      isCopilotCliInvocationError(result.stderr)
+    ) {
+      this.supportsUsageOutputFile = false;
+      this.logger.warn('Copilot CLI does not support --usage-output-file; retrying without it');
+      return runWith(undefined);
+    }
+    return result;
   }
 }
 

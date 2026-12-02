@@ -19,6 +19,7 @@ export type { GatedStepConfig } from './dsl.js';
 export { fromStep, fromSteps, fromContext } from './refs.js';
 export { FlowRunner } from './runner.js';
 export { validateFlowContracts } from './contracts.js';
+export { invalidateFlowSnapshot } from './checkpoint.js';
 
 export type {
   MaybePromise,

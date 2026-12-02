@@ -9,6 +9,10 @@ export interface ProcessResult {
   timedOut: boolean;
   /** Elapsed wall-clock time in milliseconds. */
   duration: number;
+  /** True when stdout exceeded `maxBuffer` and trailing bytes were dropped from the in-memory buffer. */
+  stdoutTruncated?: boolean;
+  /** True when stderr exceeded `maxBuffer` and trailing bytes were dropped from the in-memory buffer. */
+  stderrTruncated?: boolean;
 }
 
 export interface SpawnOpts {
@@ -24,6 +28,60 @@ export interface SpawnOpts {
   maxBuffer?: number;
   /** Optional grace period (ms) after 'exit' before forcing completion if child descriptors remain open. */
   exitCloseGraceMs?: number;
+  /** Grace period (ms) between SIGTERM and SIGKILL when terminating a process group. Defaults to 5000ms (or 500ms on explicit abort). */
+  killGraceMs?: number;
+}
+
+/** Check whether a POSIX process group still has any living members. */
+export function isProcessGroupAlive(pgid: number): boolean {
+  if (platform() === 'win32') return false;
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Send a signal to a detached process group, falling back to the single PID. */
+function signalProcessGroup(pid: number, sig: NodeJS.Signals): void {
+  if (platform() !== 'win32') {
+    try {
+      process.kill(-pid, sig);
+      return;
+    } catch {
+      // Fall back to direct PID
+    }
+  }
+  try {
+    process.kill(pid, sig);
+  } catch {
+    // Process already exited
+  }
+}
+
+/**
+ * Terminate a detached process group with SIGTERM, escalating to SIGKILL
+ * after `graceMs` if any descendant in the group survives.
+ */
+export async function terminateProcessGroup(pid: number, graceMs = 1_000): Promise<void> {
+  signalProcessGroup(pid, 'SIGTERM');
+  if (platform() === 'win32') {
+    return;
+  }
+
+  const deadline = Date.now() + Math.max(0, graceMs);
+  while (isProcessGroupAlive(pid) && Date.now() < deadline) {
+    await new Promise<void>((r) => setTimeout(r, 25));
+  }
+
+  if (isProcessGroupAlive(pid)) {
+    signalProcessGroup(pid, 'SIGKILL');
+    const killDeadline = Date.now() + 1_000;
+    while (isProcessGroupAlive(pid) && Date.now() < killDeadline) {
+      await new Promise<void>((r) => setTimeout(r, 25));
+    }
+  }
 }
 
 /**
@@ -75,7 +133,10 @@ export function spawnProcess(
     const stderrChunks: Buffer[] = [];
     let stdoutBytes = 0;
     let stderrBytes = 0;
+    let stdoutTruncated = false;
+    let stderrTruncated = false;
     let timedOut = false;
+    let terminationRequested = false;
     let exited = false;
     let settled = false;
     let exitCode: number | null = null;
@@ -85,53 +146,42 @@ export function spawnProcess(
     let closeFallbackTimer: ReturnType<typeof setTimeout> | undefined;
     const startTime = Date.now();
     const maxBuffer = opts.maxBuffer;
+    const childPid = child.pid;
 
-    const terminateProcessTree = (): void => {
-      if (exited) return;
-      if (child.pid != null) {
+    const sendTreeSignal = (sig: NodeJS.Signals): void => {
+      if (childPid != null && platform() !== 'win32') {
         try {
-          process.kill(-child.pid, 'SIGTERM');
+          process.kill(-childPid, sig);
+          return;
         } catch {
-          try {
-            child.kill('SIGTERM');
-          } catch {
-            // Process may already be dead
-          }
-        }
-      } else {
-        try {
-          child.kill('SIGTERM');
-        } catch {
-          // Process may already be dead
+          // Fall back to direct child.kill
         }
       }
-      // Force kill after 5 seconds if still alive
+      try {
+        child.kill(sig);
+      } catch {
+        // Process may already be dead
+      }
+    };
+
+    const terminateProcessTree = (graceMs: number): void => {
+      terminationRequested = true;
+      sendTreeSignal('SIGTERM');
+      // Force kill the entire process group if parent OR any descendant survives
       if (!killTimer) {
         killTimer = setTimeout(() => {
-          if (exited) return;
-          if (child.pid != null) {
-            try {
-              process.kill(-child.pid, 'SIGKILL');
-            } catch {
-              try {
-                child.kill('SIGKILL');
-              } catch {
-                // Process may already be dead
-              }
-            }
-          } else {
-            try {
-              child.kill('SIGKILL');
-            } catch {
-              // Process may already be dead
-            }
+          killTimer = undefined;
+          const groupAlive = childPid != null && isProcessGroupAlive(childPid);
+          if (!exited || groupAlive) {
+            sendTreeSignal('SIGKILL');
           }
-        }, 5000);
+        }, graceMs);
+        killTimer.unref?.();
       }
     };
 
     const onAbort = (): void => {
-      terminateProcessTree();
+      terminateProcessTree(opts.killGraceMs ?? 500);
     };
 
     if (opts.signal) {
@@ -162,6 +212,11 @@ export function spawnProcess(
       if (settled) return;
       settled = true;
       exited = true;
+      // If termination was requested and descendants are still alive in the process group,
+      // sweep them with SIGKILL so cancellation/timeout never leaks orphaned grandchildren.
+      if (terminationRequested && childPid != null && isProcessGroupAlive(childPid)) {
+        sendTreeSignal('SIGKILL');
+      }
       cleanup();
       if (opts.exitCloseGraceMs != null && opts.exitCloseGraceMs > 0) {
         child.stdout?.destroy();
@@ -174,13 +229,15 @@ export function spawnProcess(
         signal,
         timedOut,
         duration: Date.now() - startTime,
+        ...(stdoutTruncated ? { stdoutTruncated: true } : {}),
+        ...(stderrTruncated ? { stderrTruncated: true } : {}),
       });
     };
 
     if (opts.timeout && opts.timeout > 0) {
       timer = setTimeout(() => {
         timedOut = true;
-        terminateProcessTree();
+        terminateProcessTree(opts.killGraceMs ?? 5_000);
       }, opts.timeout);
     }
 
@@ -189,10 +246,13 @@ export function spawnProcess(
         if (maxBuffer !== undefined && stdoutBytes + chunk.length > maxBuffer) {
           stdoutChunks.push(chunk.subarray(0, maxBuffer - stdoutBytes));
           stdoutBytes = maxBuffer;
+          stdoutTruncated = true;
         } else {
           stdoutChunks.push(chunk);
           stdoutBytes += chunk.length;
         }
+      } else {
+        stdoutTruncated = true;
       }
       opts.onData?.(chunk.toString('utf-8'), 'stdout');
     });
@@ -202,10 +262,13 @@ export function spawnProcess(
         if (maxBuffer !== undefined && stderrBytes + chunk.length > maxBuffer) {
           stderrChunks.push(chunk.subarray(0, maxBuffer - stderrBytes));
           stderrBytes = maxBuffer;
+          stderrTruncated = true;
         } else {
           stderrChunks.push(chunk);
           stderrBytes += chunk.length;
         }
+      } else {
+        stderrTruncated = true;
       }
       opts.onData?.(chunk.toString('utf-8'), 'stderr');
     });
@@ -214,7 +277,8 @@ export function spawnProcess(
       exited = true;
       exitCode = code;
       exitSignal = signal;
-      if (killTimer) {
+      // Only clear killTimer if no descendants remain alive in the process group
+      if (killTimer && !(terminationRequested && childPid != null && isProcessGroupAlive(childPid))) {
         clearTimeout(killTimer);
         killTimer = undefined;
       }
@@ -260,36 +324,155 @@ export async function execShell(
 }
 
 /**
- * Active child processes that need cleanup on shutdown.
+ * Scoped process tracker that tracks child processes and their POSIX process
+ * groups so a run or component can cleanly terminate only its own subprocesses.
  */
-const activeProcesses = new Set<ChildProcess>();
+export class ProcessTracker {
+  private readonly children = new Set<ChildProcess>();
+  private readonly processGroups = new Set<number>();
+
+  track(child: ChildProcess): void {
+    this.pruneProcessGroups();
+    this.children.add(child);
+    if (child.pid !== undefined && platform() !== 'win32') {
+      this.processGroups.add(child.pid);
+    }
+    const remove = (): void => {
+      this.children.delete(child);
+    };
+    if (typeof child.once === 'function') {
+      child.once('close', remove);
+      child.once('error', remove);
+    } else if (typeof child.on === 'function') {
+      child.on('close', remove);
+      child.on('error', remove);
+    }
+  }
+
+  getCount(): number {
+    return this.children.size;
+  }
+
+  /** Synchronously send SIGTERM to all tracked child processes/groups and clear the set. */
+  killAllSync(): void {
+    for (const child of this.children) {
+      if (child.pid != null && platform() !== 'win32') {
+        try {
+          process.kill(-child.pid, 'SIGTERM');
+          continue;
+        } catch {
+          // Fall back to direct child.kill
+        }
+      }
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // Process may already be dead
+      }
+    }
+    this.children.clear();
+  }
+
+  /**
+   * Terminate all tracked child processes and process groups with SIGTERM,
+   * escalating to SIGKILL after half of `timeoutMs`, and await full exit.
+   */
+  async killAll(timeoutMs = 5_000): Promise<void> {
+    const snapshotChildren = [...this.children];
+    const snapshotGroups = [...this.processGroups];
+
+    const waits = snapshotChildren.map((child) => waitForChildExit(child, timeoutMs));
+    this.killAllSync();
+
+    const escalation = setTimeout(() => {
+      for (const child of snapshotChildren) {
+        if (child.pid != null && child.exitCode === null && child.signalCode === null) {
+          signalProcessGroup(child.pid, 'SIGKILL');
+        }
+      }
+      for (const pgid of snapshotGroups) {
+        if (isProcessGroupAlive(pgid)) {
+          signalProcessGroup(pgid, 'SIGKILL');
+        }
+      }
+    }, Math.min(1_000, Math.max(1, Math.floor(timeoutMs / 2))));
+    escalation.unref?.();
+
+    const results = await Promise.allSettled(waits);
+    clearTimeout(escalation);
+
+    if (platform() !== 'win32') {
+      for (const pgid of snapshotGroups) {
+        if (isProcessGroupAlive(pgid)) {
+          signalProcessGroup(pgid, 'SIGKILL');
+        }
+      }
+      const groupDeadline = Date.now() + timeoutMs;
+      while (snapshotGroups.some(isProcessGroupAlive) && Date.now() < groupDeadline) {
+        await new Promise<void>((r) => setTimeout(r, 25));
+      }
+    }
+
+    const timedOut = results.filter((r) => r.status === 'rejected').length;
+    const survivingGroups = platform() === 'win32'
+      ? 0
+      : snapshotGroups.filter(isProcessGroupAlive).length;
+    for (const pgid of snapshotGroups) {
+      if (!isProcessGroupAlive(pgid)) this.processGroups.delete(pgid);
+    }
+
+    if (timedOut > 0 || survivingGroups > 0) {
+      throw new Error(
+        `Timed out waiting for ${timedOut} child process(es) and ${survivingGroups} process group(s) to exit`,
+      );
+    }
+  }
+
+  private pruneProcessGroups(): void {
+    if (platform() === 'win32') return;
+    for (const pgid of this.processGroups) {
+      if (!isProcessGroupAlive(pgid)) {
+        this.processGroups.delete(pgid);
+      }
+    }
+  }
+}
+
+function waitForChildExit(child: ChildProcess, timeoutMs: number): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  return new Promise<void>((resolveExit, rejectExit) => {
+    const timer = setTimeout(() => {
+      child.removeListener('exit', onExit);
+      rejectExit(new Error('Child process exit timeout'));
+    }, timeoutMs);
+    timer.unref?.();
+    const onExit = (): void => {
+      clearTimeout(timer);
+      resolveExit();
+    };
+    child.once('exit', onExit);
+  });
+}
+
+/**
+ * Default process-wide tracker for backward compatibility.
+ */
+const defaultProcessTracker = new ProcessTracker();
 
 export function trackProcess(child: ChildProcess): void {
-  activeProcesses.add(child);
-  child.on('close', () => activeProcesses.delete(child));
+  defaultProcessTracker.track(child);
 }
 
 export function killAllTrackedProcesses(): void {
-  for (const child of activeProcesses) {
-    if (child.pid != null) {
-      try {
-        process.kill(-child.pid, 'SIGTERM');
-        continue;
-      } catch {
-        // Fall through to direct child.kill
-      }
-    }
-    try {
-      child.kill('SIGTERM');
-    } catch {
-      // Process may already be dead
-    }
-  }
-  activeProcesses.clear();
+  defaultProcessTracker.killAllSync();
+}
+
+export function killAllTrackedProcessesAsync(timeoutMs = 5_000): Promise<void> {
+  return defaultProcessTracker.killAll(timeoutMs);
 }
 
 export function getTrackedProcessCount(): number {
-  return activeProcesses.size;
+  return defaultProcessTracker.getCount();
 }
 
 /**

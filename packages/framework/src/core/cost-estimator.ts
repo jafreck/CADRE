@@ -30,6 +30,8 @@ export interface CostEstimatorConfig {
   defaultInputRatio?: number;
   /** Discount multiplier for cached input tokens (0-1). Defaults to 0.9 (90% off). */
   cacheDiscount?: number;
+  /** Multiplier for cache-write input tokens relative to base input price. Defaults to 1.0 (base input rate). */
+  cacheWriteMultiplier?: number;
   /** Optional callback invoked once per unknown model identifier that falls back to default pricing. */
   onUnknownModel?: (model: string) => void;
 }
@@ -39,10 +41,14 @@ export interface CostEstimate {
   inputTokens: number;
   outputTokens: number;
   cachedInputTokens?: number;
+  /** Input tokens written to prompt cache (subset of `inputTokens`). */
+  cacheWriteInputTokens?: number;
   /** Cost of non-cached (fresh) input tokens when cached tokens are evaluated. */
   freshInputCost?: number;
   /** Cost of cached input tokens after discount when cached tokens are evaluated. */
   cachedInputCost?: number;
+  /** Cost of cache-write input tokens when cache-write tokens are evaluated. */
+  cacheWriteCost?: number;
   inputCost: number;
   outputCost: number;
   cacheSavings?: number;
@@ -54,6 +60,7 @@ export class CostEstimator {
   private readonly costs: Record<string, { input: number; output: number }>;
   private readonly inputRatio: number;
   private readonly cacheDiscount: number;
+  private readonly cacheWriteMultiplier: number;
   private readonly onUnknownModel?: (model: string) => void;
   private readonly warnedModels = new Set<string>();
 
@@ -75,6 +82,7 @@ export class CostEstimator {
 
     this.inputRatio = config.defaultInputRatio ?? 0.75;
     this.cacheDiscount = config.cacheDiscount ?? DEFAULT_CACHE_DISCOUNT;
+    this.cacheWriteMultiplier = config.cacheWriteMultiplier ?? 1.0;
     this.onUnknownModel = config.onUnknownModel;
 
     if (config.costOverrides) {
@@ -139,21 +147,28 @@ export class CostEstimator {
   }
 
   /**
-   * Estimate cost with cached input token awareness.
-   * Cached tokens are discounted (default 90% off) to avoid overestimating costs.
+   * Estimate cost with cached input (and optional cache-write) token awareness.
+   * `inputTokens` represents total input tokens (`fresh + cacheRead + cacheWrite`).
+   * Cached read tokens are discounted by `cacheDiscount` (default 90% off);
+   * cache-write tokens are billed at `cacheWriteMultiplier` (default 1.0x).
    */
   estimateWithCache(
     inputTokens: number,
     outputTokens: number,
     cachedInputTokens: number,
     model?: string,
+    cacheWriteTokens = 0,
   ): CostEstimate {
     const cost = this.resolvePricing(model);
     const clampedCached = Math.max(0, Math.min(cachedInputTokens, inputTokens));
-    const freshInputTokens = Math.max(0, inputTokens - clampedCached);
+    const remainingAfterRead = Math.max(0, inputTokens - clampedCached);
+    const clampedCacheWrite = Math.max(0, Math.min(cacheWriteTokens, remainingAfterRead));
+    const freshInputTokens = Math.max(0, remainingAfterRead - clampedCacheWrite);
+
     const freshInputCost = (freshInputTokens / 1000) * cost.input;
     const cachedInputCost = (clampedCached / 1000) * cost.input * (1 - this.cacheDiscount);
-    const inputCost = freshInputCost + cachedInputCost;
+    const cacheWriteCost = (clampedCacheWrite / 1000) * cost.input * this.cacheWriteMultiplier;
+    const inputCost = freshInputCost + cachedInputCost + cacheWriteCost;
     const outputCost = (outputTokens / 1000) * cost.output;
     const fullPriceInputCost = (inputTokens / 1000) * cost.input;
     const cacheSavings = fullPriceInputCost - inputCost;
@@ -163,6 +178,7 @@ export class CostEstimator {
       inputTokens,
       outputTokens,
       cachedInputTokens: clampedCached,
+      ...(clampedCacheWrite > 0 ? { cacheWriteInputTokens: clampedCacheWrite, cacheWriteCost } : {}),
       freshInputCost,
       cachedInputCost,
       inputCost,

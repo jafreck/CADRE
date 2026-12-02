@@ -112,6 +112,43 @@ describe('AgentLauncher', () => {
     expect(result.success).toBe(false);
     expect(result.error).toBe('process failed');
   });
+
+  it('should accept an injected backend instance without calling global createAgentBackend', async () => {
+    const injectedBackend: AgentBackend = {
+      name: 'custom-injected',
+      init: vi.fn().mockResolvedValue(undefined),
+      invoke: vi.fn().mockResolvedValue({
+        agent: 'code-writer',
+        success: true,
+        exitCode: 0,
+        timedOut: false,
+        duration: 10,
+        stdout: 'ok',
+        stderr: '',
+        tokenUsage: 0,
+        outputPath: '/tmp/output.md',
+        outputExists: true,
+      }),
+    };
+
+    const launcher = new AgentLauncher(makeConfig(), makeLogger(), { backend: injectedBackend });
+    expect(mockCreateAgentBackend).not.toHaveBeenCalled();
+
+    await launcher.init();
+    await launcher.launchAgent(makeInvocation(), '/tmp/worktree');
+    expect(injectedBackend.init).toHaveBeenCalledOnce();
+    expect(injectedBackend.invoke).toHaveBeenCalledOnce();
+  });
+
+  it('should accept an injected backendFactory without touching global createAgentBackend', () => {
+    const customFactory = vi.fn(() => mockBackend as unknown as AgentBackend);
+    const config = makeConfig();
+    const logger = makeLogger();
+    new AgentLauncher(config, logger, { backendFactory: customFactory });
+
+    expect(customFactory).toHaveBeenCalledWith(config, logger);
+    expect(mockCreateAgentBackend).not.toHaveBeenCalled();
+  });
 });
 
 describe('AgentLauncher.validateAgentFiles', () => {

@@ -1,12 +1,26 @@
 import { resolve, join } from 'node:path';
 import { stat } from 'node:fs/promises';
 import type { AgentInvocation, AgentResult } from '../context/types.js';
-import type { BackendRuntimeConfig, BackendLoggerLike, AgentBackend, AgentInvocationOptions } from '../backend/contract.js';
+import type {
+  BackendRuntimeConfig,
+  BackendLoggerLike,
+  AgentBackend,
+  AgentInvocationOptions,
+  BackendFactory,
+} from '../backend/contract.js';
 import { createAgentBackend } from '../backend/factory.js';
 
 /** Metadata describing a single agent (for validateAgentFiles). */
 export interface AgentDefinitionLike {
   name: string;
+}
+
+/** Optional dependency-injection overrides for AgentLauncher (avoids mutating global backend registry). */
+export interface AgentLauncherOptions {
+  /** Pre-constructed AgentBackend instance to use for this launcher. */
+  backend?: AgentBackend;
+  /** Scoped BackendFactory invoked for this launcher without touching global factories. */
+  backendFactory?: BackendFactory;
 }
 
 async function statOrNull(filePath: string): Promise<{ size: number } | null> {
@@ -26,8 +40,15 @@ export class AgentLauncher {
   constructor(
     private readonly config: BackendRuntimeConfig,
     private readonly logger: BackendLoggerLike,
+    options?: AgentLauncherOptions,
   ) {
-    this.backend = createAgentBackend(config, logger);
+    if (options?.backend) {
+      this.backend = options.backend;
+    } else if (options?.backendFactory) {
+      this.backend = options.backendFactory(config, logger);
+    } else {
+      this.backend = createAgentBackend(config, logger);
+    }
   }
 
   /**

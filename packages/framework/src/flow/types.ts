@@ -207,6 +207,8 @@ export interface FlowCheckpointSnapshot<TContext = Record<string, unknown>> {
   completedExecutionIds: string[];
   outputs: Record<string, unknown>;
   executionOutputs: Record<string, unknown>;
+  /** Optional consumer-owned metadata preserved across FlowRunner load/save cycles. */
+  metadata?: Record<string, unknown>;
   context?: TContext;
   error?: string;
 }
