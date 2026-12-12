@@ -1,5 +1,5 @@
 # --- Build stage ---
-FROM node:22 AS build
+FROM node:26.15.0 AS build
 
 WORKDIR /app
 
@@ -11,7 +11,7 @@ RUN npm ci
 RUN npm run build
 
 # --- Runtime stage ---
-FROM node:22-slim
+FROM node:26.15.0-slim
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
