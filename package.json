@@ -44,7 +44,7 @@
     "@cadre-dev/framework": "*",
     "@cadre-dev/runtime-provider-docker": "*",
     "@inquirer/prompts": "^9.0.0",
-    "@jafreck/lore": "^0.8.0",
+    "@jafreck/lore": "^0.8.1",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@octokit/rest": "^22.0.1",
     "chalk": "^6.0.1",
