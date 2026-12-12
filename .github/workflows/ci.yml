@@ -16,10 +16,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
         with:
-          node-version: "22"
+          node-version: "26"
           cache: "npm"
       - run: npm ci --strict-peer-deps --legacy-peer-deps=false
       - run: npm run typecheck
@@ -28,7 +28,7 @@ jobs:
         run: node dist/index.js --version && node dist/index.js --help > /dev/null
       - run: npx vitest run --coverage --exclude 'tests/e2e-*.test.ts'
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v7
+        uses: codecov/codecov-action@v7.1.1
         with:
           use_oidc: true
           files: ./coverage/lcov.info

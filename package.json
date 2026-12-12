@@ -24,7 +24,7 @@
     "@cadre-dev/runtime-provider-docker"
   ],
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=26.0.0"
   },
   "bin": {
     "cadre": "dist/index.js"
@@ -43,8 +43,8 @@
   "dependencies": {
     "@cadre-dev/framework": "*",
     "@cadre-dev/runtime-provider-docker": "*",
-    "@inquirer/prompts": "^8.8.1",
-    "@jafreck/lore": "^0.4.3",
+    "@inquirer/prompts": "^9.0.0",
+    "@jafreck/lore": "^0.8.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@octokit/rest": "^22.0.1",
     "chalk": "^6.0.1",
@@ -53,14 +53,19 @@
     "ora": "^10.0.0",
     "p-limit": "^7.3.3",
     "p-queue": "^10.0.0",
-    "simple-git": "^4.1.0",
+    "simple-git": "^4.3.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "@vitest/coverage-v8": "^5.1.2",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
+  },
+  "overrides": {
+    "@huggingface/transformers": {
+      "onnxruntime-web": "1.31.1"
+    }
   }
 }
