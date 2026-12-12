@@ -77,7 +77,7 @@ The exact files present depend on how far a run has progressed, but this is the 
 
 ### Shared prerequisites
 
-- Node.js 22+
+- Node.js 26+
 - Git
 - A local clone of the repository you want CADRE to work on
 - A GitHub token in `GITHUB_TOKEN` when `platform` is `github`, or an Azure DevOps PAT when `platform` is `azure-devops`
@@ -103,12 +103,12 @@ claude login
 
 ### Ubuntu
 
-For a native Ubuntu install, install Node.js 22 and Git, then install CADRE:
+For a native Ubuntu install, install Node.js 26 and Git, then install CADRE:
 
 ```bash
 sudo apt-get update
 sudo apt-get install -y curl git
-curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+curl -fsSL https://deb.nodesource.com/setup_26.x | sudo -E bash -
 sudo apt-get install -y nodejs
 npm install -g @cadre-dev/cadre
 export GITHUB_TOKEN=ghp_your_token

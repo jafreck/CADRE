@@ -11,10 +11,10 @@ jobs:
     env:
       CADRE_E2E: "1"
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
         with:
-          node-version: "22"
+          node-version: "26"
           cache: "npm"
       - run: npm ci --strict-peer-deps --legacy-peer-deps=false
       - run: npm run build

@@ -24,7 +24,7 @@ docker compose build
 This runs a multi-stage build defined in the repository's `Dockerfile`:
 
 1. **Build stage** — installs all dependencies and compiles TypeScript (`npm ci && npm run build`)
-2. **Runtime stage** — starts from `node:20-slim` and installs only the runtime system packages (`git`, `openssh-client`, `ca-certificates`, `curl`) and production npm dependencies
+2. **Runtime stage** — starts from `node:26.15.0-slim` and installs only the runtime system packages (`git`, `openssh-client`, `ca-certificates`, `curl`) and production npm dependencies
 
 ---
 
