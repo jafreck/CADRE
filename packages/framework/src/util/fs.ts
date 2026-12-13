@@ -59,3 +59,18 @@ export async function ensureDir(dirPath: string): Promise<void> {
 }
 
 export { copyFile };
+
+export {
+  cloneDirCow,
+  sanitizeClonedSeedTree,
+  hasDisallowedSeedEntries,
+  makeTreeRemovable,
+  assertCanonicalRealDir,
+  computeCacheSeedKey,
+  hashLockfiles,
+  CowSeedCache,
+  type CloneDirCowOptions,
+  type CacheKeyInput,
+  type CowSeedPromoteOptions,
+  type CowSeedApplyOptions,
+} from './cow.js';

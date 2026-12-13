@@ -1,6 +1,6 @@
 {
   "name": "@cadre-dev/framework",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Consolidated framework for CADRE agent orchestration",
   "license": "MIT",
   "author": "Jacob Freck",
@@ -35,6 +35,10 @@
     "./util/fs": {
       "types": "./dist/util/fs.d.ts",
       "default": "./dist/util/fs.js"
+    },
+    "./workspace": {
+      "types": "./dist/workspace/index.d.ts",
+      "default": "./dist/workspace/index.js"
     }
   },
   "typesVersions": {
@@ -50,6 +54,9 @@
       ],
       "util/fs": [
         "dist/util/fs.d.ts"
+      ],
+      "workspace": [
+        "dist/workspace/index.d.ts"
       ]
     }
   },
