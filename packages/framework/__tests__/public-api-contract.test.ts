@@ -34,6 +34,10 @@ const expectedExports: Record<string, { types: string; default: string }> = {
     types: './dist/util/fs.d.ts',
     default: './dist/util/fs.js',
   },
+  './workspace': {
+    types: './dist/workspace/index.d.ts',
+    default: './dist/workspace/index.js',
+  },
 };
 
 const expectedTypesVersions = {
@@ -42,6 +46,7 @@ const expectedTypesVersions = {
     runtime: ['dist/runtime/index.d.ts'],
     flow: ['dist/flow/index.d.ts'],
     'util/fs': ['dist/util/fs.d.ts'],
+    workspace: ['dist/workspace/index.d.ts'],
   },
 };
 
@@ -96,6 +101,7 @@ describe('framework package contract', () => {
     const runtimeApi = await import('../src/runtime/index.ts');
     const flowApi = await import('../src/flow/index.ts');
     const fsApi = await import('../src/util/fs.ts');
+    const workspaceApi = await import('../src/workspace/index.ts');
 
     expect(Object.keys(rootApi).sort()).toEqual([
       'AgentLauncher',
@@ -103,6 +109,7 @@ describe('framework package contract', () => {
       'ClaudeBackend',
       'CopilotBackend',
       'CostEstimator',
+      'CowSeedCache',
       'DEFAULT_AGENT_LOG_TAIL_CHARS',
       'DEFAULT_INFRA_ERROR_RULES',
       'DEFAULT_MODEL_PRICING',
@@ -112,6 +119,8 @@ describe('framework package contract', () => {
       'FlowRunner',
       'FlowTimeoutError',
       'GENERAL_INFRA_ERROR_RULES',
+      'GitWorktreeError',
+      'GitWorktreeProvisioner',
       'HostProvider',
       'HostSession',
       'Logger',
@@ -128,8 +137,10 @@ describe('framework package contract', () => {
       'ThreeAxisTimeoutController',
       'TokenTracker',
       'UNAMBIGUOUS_INFRA_ERROR_RULES',
+      'WorktreePool',
       '_resetGhTokenCache',
       '_resetLoginShellEnvCache',
+      'assertCanonicalRealDir',
       'assertProcessSuccess',
       'atomicWriteFile',
       'atomicWriteJSON',
@@ -140,6 +151,8 @@ describe('framework package contract', () => {
       'catchError',
       'classifyCommandError',
       'classifyTransientFailure',
+      'cloneDirCow',
+      'computeCacheSeedKey',
       'computeRegressions',
       'conditional',
       'copyFile',
@@ -160,6 +173,8 @@ describe('framework package contract', () => {
       'getAgentBackendOptions',
       'getTrackedProcessCount',
       'hasAgentBackendFactory',
+      'hasDisallowedSeedEntries',
+      'hashLockfiles',
       'invalidateFlowSnapshot',
       'isCopilotCliInvocationError',
       'isProcessGroupAlive',
@@ -167,6 +182,7 @@ describe('framework package contract', () => {
       'killAllTrackedProcessesAsync',
       'listAgentBackendFactories',
       'loop',
+      'makeTreeRemovable',
       'map',
       'normalizeAgentBackendName',
       'parallel',
@@ -183,6 +199,7 @@ describe('framework package contract', () => {
       'resolveDirectShellCommand',
       'resolveLoginShellEnv',
       'runCliInvocation',
+      'sanitizeClonedSeedTree',
       'sequence',
       'spawnProcess',
       'step',
@@ -294,12 +311,32 @@ describe('framework package contract', () => {
     ]);
 
     expect(Object.keys(fsApi).sort()).toEqual([
+      'CowSeedCache',
+      'assertCanonicalRealDir',
       'atomicWriteFile',
       'atomicWriteJSON',
+      'cloneDirCow',
+      'computeCacheSeedKey',
       'copyFile',
       'ensureDir',
       'exists',
+      'hasDisallowedSeedEntries',
+      'hashLockfiles',
+      'makeTreeRemovable',
       'readJSON',
+      'sanitizeClonedSeedTree',
+    ]);
+
+    expect(Object.keys(workspaceApi).sort()).toEqual([
+      'CowSeedCache',
+      'GitWorktreeError',
+      'GitWorktreeProvisioner',
+      'WorktreePool',
+      'cloneDirCow',
+      'computeCacheSeedKey',
+      'hashLockfiles',
+      'makeTreeRemovable',
+      'sanitizeClonedSeedTree',
     ]);
   });
 });
