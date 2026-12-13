@@ -11,6 +11,7 @@ import {
   SandboxUnavailableError,
   buildLinuxBwrapArgs,
   buildMacSeatbeltProfile,
+  resolveDirectShellCommand,
 } from '../packages/framework/src/runtime/sandbox/index.js';
 
 const SCRATCH_ROOT = join(process.cwd(), '.cadre', 'sandbox-tests');
@@ -853,5 +854,109 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
     });
     expect(res.exitCode).toBe(0);
     expect(res.stdout).toBe('ok');
+  });
+
+  it('respects explicit request.env unsets and empty overrides for online-agent auth credentials', async () => {
+    const root = await makeTempDir('auth-unset');
+    const work = join(root, 'work');
+    const fakeBin = join(root, 'fake-bin');
+    const fakeCopilot = join(fakeBin, 'copilot');
+    await Promise.all([
+      mkdir(work, { recursive: true }),
+      mkdir(fakeBin, { recursive: true }),
+    ]);
+    await writeFile(
+      fakeCopilot,
+      `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} -e 'process.stdout.write(JSON.stringify({ a: process.env.ANTHROPIC_API_KEY ?? null, c: process.env.COPILOT_GITHUB_TOKEN ?? null }))'\n`,
+      'utf-8',
+    );
+    await chmod(fakeCopilot, 0o755);
+
+    const prevAnthropic = process.env['ANTHROPIC_API_KEY'];
+    const prevCopilot = process.env['COPILOT_GITHUB_TOKEN'];
+    process.env['ANTHROPIC_API_KEY'] = 'host-anthropic-secret';
+    process.env['COPILOT_GITHUB_TOKEN'] = 'host-copilot-secret';
+
+    try {
+      const sandbox = new SandboxService({
+        confinementEnabled: true,
+        scratchBaseDir: join(root, 'scratch'),
+        extraReadRoots: [fakeBin],
+      });
+
+      // Explicit `undefined` unsets must not be re-injected from host process.env or `gh auth token`
+      const unsetRes = await sandbox.exec({
+        command: fakeCopilot,
+        args: [],
+        cwd: work,
+        profile: 'online-agent',
+        writableRoots: [work],
+        env: {
+          ANTHROPIC_API_KEY: undefined,
+          COPILOT_GITHUB_TOKEN: undefined,
+        },
+      });
+      expect(unsetRes.exitCode).toBe(0);
+      expect(JSON.parse(unsetRes.stdout)).toEqual({ a: null, c: null });
+
+      // Explicit empty string overrides must stay empty rather than falling back to host secrets
+      const emptyRes = await sandbox.exec({
+        command: fakeCopilot,
+        args: [],
+        cwd: work,
+        profile: 'online-agent',
+        writableRoots: [work],
+        env: {
+          ANTHROPIC_API_KEY: '',
+          COPILOT_GITHUB_TOKEN: '',
+        },
+      });
+      expect(emptyRes.exitCode).toBe(0);
+      expect(JSON.parse(emptyRes.stdout)).toEqual({ a: '', c: '' });
+
+      // Even when host COPILOT_GITHUB_TOKEN is unset, explicit undefined prevents `gh auth token` fallback
+      delete process.env['COPILOT_GITHUB_TOKEN'];
+      const noFallbackRes = await sandbox.exec({
+        command: fakeCopilot,
+        args: [],
+        cwd: work,
+        profile: 'online-agent',
+        writableRoots: [work],
+        env: {
+          ANTHROPIC_API_KEY: undefined,
+          COPILOT_GITHUB_TOKEN: undefined,
+        },
+      });
+      expect(noFallbackRes.exitCode).toBe(0);
+      expect(JSON.parse(noFallbackRes.stdout)).toEqual({ a: null, c: null });
+    } finally {
+      if (prevAnthropic === undefined) delete process.env['ANTHROPIC_API_KEY'];
+      else process.env['ANTHROPIC_API_KEY'] = prevAnthropic;
+      if (prevCopilot === undefined) delete process.env['COPILOT_GITHUB_TOKEN'];
+      else process.env['COPILOT_GITHUB_TOKEN'] = prevCopilot;
+    }
+  });
+
+  it('resolves platform-appropriate shell executable and args for direct shell execution', () => {
+    expect(resolveDirectShellCommand('echo hi', 'darwin')).toEqual({
+      command: '/bin/sh',
+      args: ['-c', 'echo hi'],
+    });
+    expect(resolveDirectShellCommand('echo hi', 'linux')).toEqual({
+      command: '/bin/sh',
+      args: ['-c', 'echo hi'],
+    });
+    expect(resolveDirectShellCommand('echo hi', 'win32', 'C:\\Windows\\System32\\cmd.exe')).toEqual({
+      command: 'C:\\Windows\\System32\\cmd.exe',
+      args: ['/d', '/s', '/c', 'echo hi'],
+    });
+    expect(resolveDirectShellCommand('echo hi', 'win32', '')).toEqual({
+      command: 'cmd.exe',
+      args: ['/d', '/s', '/c', 'echo hi'],
+    });
+    expect(resolveDirectShellCommand('echo hi', 'win32', undefined)).toEqual({
+      command: 'cmd.exe',
+      args: ['/d', '/s', '/c', 'echo hi'],
+    });
   });
 });

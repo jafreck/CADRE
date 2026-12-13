@@ -357,6 +357,27 @@ export function buildLinuxBwrapArgs(input: LinuxBwrapArgsInput): string[] {
   return args;
 }
 
+/**
+ * Resolve the platform shell executable and arguments for direct (`confinementEnabled: false`)
+ * shell execution.
+ */
+export function resolveDirectShellCommand(
+  command: string,
+  platform: NodeJS.Platform = process.platform,
+  comSpec: string | undefined = process.env['ComSpec'] ?? process.env['COMSPEC'],
+): { readonly command: string; readonly args: readonly string[] } {
+  if (platform === 'win32') {
+    return {
+      command: comSpec || 'cmd.exe',
+      args: ['/d', '/s', '/c', command],
+    };
+  }
+  return {
+    command: '/bin/sh',
+    args: ['-c', command],
+  };
+}
+
 interface StrictRootEntry {
   readonly path: string;
   readonly label?: string;
@@ -612,14 +633,23 @@ export class SandboxService implements SandboxExecutor {
       const toolchainReadRoots: string[] = [];
       await configureConfinedToolchain(env, cargoHomeDir, toolchainReadRoots);
 
-      // Forward explicit provider credentials ONLY for online-agent (never offline-verify).
+      // Forward explicit provider credentials ONLY for online-agent (never offline-verify),
+      // while respecting explicit caller overrides/unsets in `request.env`.
       if (request.profile === 'online-agent') {
+        const hasExplicitEnv = (key: string): boolean =>
+          request.env !== undefined && Object.prototype.hasOwnProperty.call(request.env, key);
+
         for (const key of this.authEnvKeys) {
-          if (!env[key] && process.env[key]) {
+          if (!hasExplicitEnv(key) && !env[key] && process.env[key]) {
             env[key] = process.env[key];
           }
         }
-        if (!env['COPILOT_GITHUB_TOKEN'] && !request.shell && /(?:^|\/)copilot$/.test(request.command)) {
+        if (
+          !hasExplicitEnv('COPILOT_GITHUB_TOKEN') &&
+          !env['COPILOT_GITHUB_TOKEN'] &&
+          !request.shell &&
+          /(?:^|\/)copilot$/.test(request.command)
+        ) {
           const token = await resolveCopilotAuthToken();
           if (token) env['COPILOT_GITHUB_TOKEN'] = token;
         }
@@ -844,8 +874,9 @@ export class SandboxService implements SandboxExecutor {
       }
     }
     delete env['NODE_V8_COVERAGE'];
-    const cmd = request.shell ? '/bin/sh' : request.command;
-    const args = request.shell ? ['-c', request.command] : [...(request.args ?? [])];
+    const resolvedShell = request.shell ? resolveDirectShellCommand(request.command) : undefined;
+    const cmd = resolvedShell ? resolvedShell.command : request.command;
+    const args = resolvedShell ? resolvedShell.args : [...(request.args ?? [])];
     return this.spawnProcess(cmd, args, cwd, env, request);
   }
 
