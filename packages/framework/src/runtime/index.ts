@@ -12,6 +12,8 @@ export * from './backend/factory.js';
 export * from './launcher/agent-launcher.js';
 export * from './launcher/rate-limit-gate.js';
 export * from './process/index.js';
+export * from './sandbox/index.js';
+export * from './logs/index.js';
 
 export type {
   MountSpec,

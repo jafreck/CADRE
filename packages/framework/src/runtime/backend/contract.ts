@@ -1,5 +1,7 @@
 import type { AgentInvocation, AgentResult } from '../context/types.js';
 import type { LoggerLike } from '../../core/logger.js';
+import type { SandboxExecutor } from '../sandbox/types.js';
+import type { AgentLogMetadata } from '../logs/agent-log-stream.js';
 
 export type { LoggerLike };
 
@@ -79,12 +81,28 @@ export interface BackendRuntimeConfig {
   };
 }
 
-/** Optional per-invocation runtime controls (streaming, cancellation). */
+/** Optional per-invocation runtime controls (streaming, cancellation, sandboxing, timeouts, log metadata). */
 export interface AgentInvocationOptions {
   /** Called with each stdout/stderr chunk as it streams from the subprocess. */
   onData?: (chunk: string, stream: 'stdout' | 'stderr') => void;
   /** Optional AbortSignal to cancel the running agent subprocess. */
   signal?: AbortSignal;
+  /** Optional OS-confinement executor; when provided, CLI backends run via `sandbox.exec()` with `profile: 'online-agent'`. */
+  sandbox?: SandboxExecutor;
+  /** Explicit writable directory roots passed to `sandbox.exec()` (pass `[]` for read-only roles). */
+  writableRoots?: readonly string[];
+  /** Explicit read-only directory roots passed to `sandbox.exec()`. */
+  readableRoots?: readonly string[];
+  /** Monotonic inactivity timeout (ms) forwarded to `sandbox.exec()`. */
+  inactivityTimeoutMs?: number;
+  /** Monotonic progress timeout (ms) forwarded to `sandbox.exec()`. */
+  progressTimeoutMs?: number;
+  /** Optional predicate identifying stdout/stderr chunks that count as meaningful progress for `sandbox.exec()`. */
+  isProgressChunk?: (chunk: string, stream: 'stdout' | 'stderr') => boolean;
+  /** Optional explicit invocation ID used for `AgentLogStreamWriter` filenames when `agentLogDir` is configured. */
+  logInvocationId?: string;
+  /** Optional metadata overrides merged into `AgentLogMetadata` when `agentLogDir` is configured. */
+  logMeta?: Partial<Omit<AgentLogMetadata, 'id' | 'status' | 'logFile'>>;
 }
 
 export interface AgentBackend {

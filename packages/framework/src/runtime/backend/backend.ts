@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { writeFile, readFile, unlink, mkdir, access } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import type { AgentInvocation, AgentResult, TokenUsageDetail } from '../context/types.js';
+import type { TimeoutAxis } from '../sandbox/types.js';
 import { spawnProcess, stripVSCodeEnv, trackProcess, type ProcessResult } from '../commands/exec.js';
 import {
   getAgentBackendOptions,
@@ -149,6 +150,25 @@ function buildEnv(
     ].join(separator);
   }
 
+  return env;
+}
+
+/**
+ * Shared helper: build minimal CADRE environment overrides merged onto a
+ * `SandboxExecutor`'s confined baseline without clobbering sandbox `HOME`/`TMPDIR`/`PATH`.
+ */
+function buildSandboxEnvOverrides(
+  invocation: AgentInvocation,
+  worktreePath: string,
+): Record<string, string> {
+  const env: Record<string, string> = {
+    CADRE_WORK_ITEM_ID: invocation.workItemId,
+    CADRE_WORKTREE_PATH: worktreePath,
+    CADRE_PHASE: String(invocation.phase),
+  };
+  if (invocation.sessionId) {
+    env['CADRE_SESSION_ID'] = invocation.sessionId;
+  }
   return env;
 }
 
@@ -459,18 +479,49 @@ export async function runCliInvocation(params: CliInvocationParams): Promise<Age
     sessionId: invocation.sessionId,
   });
 
-  const env = buildEnv(invocation, worktreePath, config);
-  const { promise, process: child } = spawnProcess(cliCommand, args, {
-    cwd: worktreePath,
-    env,
-    timeout,
-    exitCloseGraceMs: 1200,
-    onData: options?.onData,
-    signal: options?.signal,
-  });
+  let processResult: ProcessResult;
+  let timeoutAxis: TimeoutAxis | undefined;
 
-  trackProcess(child);
-  const processResult = await promise;
+  if (options?.sandbox) {
+    const sandboxResult = await options.sandbox.exec({
+      command: cliCommand,
+      args,
+      cwd: worktreePath,
+      profile: 'online-agent',
+      env: buildSandboxEnvOverrides(invocation, worktreePath),
+      ...(options.writableRoots !== undefined ? { writableRoots: options.writableRoots } : {}),
+      ...(options.readableRoots !== undefined ? { readableRoots: options.readableRoots } : {}),
+      timeoutMs: timeout,
+      ...(options.inactivityTimeoutMs !== undefined ? { inactivityTimeoutMs: options.inactivityTimeoutMs } : {}),
+      ...(options.progressTimeoutMs !== undefined ? { progressTimeoutMs: options.progressTimeoutMs } : {}),
+      ...(options.isProgressChunk !== undefined ? { isProgressChunk: options.isProgressChunk } : {}),
+      ...(options.onData !== undefined ? { onOutputChunk: options.onData } : {}),
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+    });
+    timeoutAxis = sandboxResult.timeoutAxis;
+    processResult = {
+      exitCode: sandboxResult.exitCode,
+      stdout: sandboxResult.stdout,
+      stderr: sandboxResult.stderr,
+      signal: (sandboxResult.signal ?? null) as NodeJS.Signals | null,
+      timedOut: sandboxResult.timedOut,
+      ...(sandboxResult.cancelled !== undefined ? { cancelled: sandboxResult.cancelled } : {}),
+      duration: sandboxResult.durationMs,
+    };
+  } else {
+    const env = buildEnv(invocation, worktreePath, config);
+    const { promise, process: child } = spawnProcess(cliCommand, args, {
+      cwd: worktreePath,
+      env,
+      timeout,
+      exitCloseGraceMs: 1200,
+      onData: options?.onData,
+      signal: options?.signal,
+    });
+
+    trackProcess(child);
+    processResult = await promise;
+  }
   const cancelled = processResult.cancelled === true || options?.signal?.aborted === true;
 
   let usageFileResult: ParsedCopilotUsageFile | null = null;
@@ -557,6 +608,7 @@ export async function runCliInvocation(params: CliInvocationParams): Promise<Age
     success,
     exitCode: processResult.exitCode,
     timedOut: processResult.timedOut,
+    ...(timeoutAxis !== undefined ? { timeoutAxis } : {}),
     ...(cancelled ? { cancelled: true } : {}),
     duration,
     stdout,
@@ -690,7 +742,7 @@ export class CopilotBackend implements AgentBackend {
   ): Promise<AgentResult> {
     const model = invocation.modelOverride ?? this.defaultModel;
     const timeout = invocation.timeout ?? this.defaultTimeout;
-    const usageFilePath = this.supportsUsageOutputFile
+    const usageFilePath = this.supportsUsageOutputFile && !options?.sandbox?.confined
       ? join(tmpdir(), `cadre-copilot-usage-${randomUUID()}.json`)
       : undefined;
 
