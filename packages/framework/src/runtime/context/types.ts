@@ -1,3 +1,5 @@
+import type { MonotonicTimeoutAxis } from '../process/three-axis-timeout.js';
+
 /**
  * Generic agent runtime types.
  *
@@ -72,6 +74,8 @@ export interface AgentResult {
   exitCode: number | null;
   /** Whether the agent was killed due to timeout. */
   timedOut: boolean;
+  /** Which monotonic timeout axis fired when `timedOut` is true (e.g. via sandbox 3-axis timeout). */
+  timeoutAxis?: MonotonicTimeoutAxis;
   /** Whether the agent invocation was cancelled via AbortSignal. */
   cancelled?: boolean;
   /** Duration in ms. */

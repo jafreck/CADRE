@@ -1,5 +1,6 @@
 import { resolve, join } from 'node:path';
 import { stat } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import type { AgentInvocation, AgentResult } from '../context/types.js';
 import type {
   BackendRuntimeConfig,
@@ -10,6 +11,8 @@ import type {
 } from '../backend/contract.js';
 import { createAgentBackend } from '../backend/factory.js';
 import type { RateLimitGate } from './rate-limit-gate.js';
+import type { SandboxExecutor } from '../sandbox/types.js';
+import { AgentLogStreamWriter, type AgentLogStatus } from '../logs/agent-log-stream.js';
 
 /** Metadata describing a single agent (for validateAgentFiles). */
 export interface AgentDefinitionLike {
@@ -32,6 +35,10 @@ export interface AgentLauncherOptions {
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   /** Optional hook invoked after every launch completes (e.g. to persist agent logs). */
   onLog?: (invocation: AgentInvocation, result: AgentResult) => Promise<void> | void;
+  /** Optional default OS-confinement executor forwarded to backend invocations when not overridden per-call. */
+  sandbox?: SandboxExecutor;
+  /** Optional directory for automatic live agent log streaming (`<id>.log` + `<id>.meta.json`). */
+  agentLogDir?: string;
 }
 
 function defaultPacingSleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -70,6 +77,8 @@ export class AgentLauncher {
   private readonly now: () => number;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly onLog?: (invocation: AgentInvocation, result: AgentResult) => Promise<void> | void;
+  private readonly sandbox?: SandboxExecutor;
+  private readonly agentLogDir?: string;
   private nextLaunchAllowedAt = 0;
   private pacingQueue: Promise<void> = Promise.resolve();
 
@@ -90,6 +99,8 @@ export class AgentLauncher {
     this.now = options?.now ?? (() => Date.now());
     this.sleep = options?.sleep ?? defaultPacingSleep;
     this.onLog = options?.onLog;
+    this.sandbox = options?.sandbox;
+    this.agentLogDir = options?.agentLogDir;
   }
 
   /** Return the shared RateLimitGate bound to this launcher, if configured. */
@@ -164,9 +175,97 @@ export class AgentLauncher {
   ): Promise<AgentResult> {
     const queueDelayMs = await this.awaitLaunchGate(options?.signal);
 
-    const rawResult = options !== undefined
-      ? await this.backend.invoke(invocation, worktreePath, options)
-      : await this.backend.invoke(invocation, worktreePath);
+    const invokeStartMs = this.now();
+    let logWriter: AgentLogStreamWriter | undefined;
+    if (this.agentLogDir) {
+      const invocationId =
+        options?.logInvocationId ??
+        `${invocation.agent}-${invocation.workItemId}${invocation.sessionId ? `-${invocation.sessionId}` : ''}-${randomUUID().slice(0, 8)}`;
+      const metaOverrides = options?.logMeta;
+      const effectiveModel = invocation.modelOverride ?? this.config.agent.model ?? 'unknown';
+      logWriter = new AgentLogStreamWriter({
+        logDir: this.agentLogDir,
+        invocationId,
+        meta: {
+          stage: metaOverrides?.stage ?? `phase-${invocation.phase}`,
+          role: metaOverrides?.role ?? invocation.agent,
+          model: metaOverrides?.model ?? effectiveModel,
+          attempt: metaOverrides?.attempt ?? 1,
+          startedAt: metaOverrides?.startedAt ?? new Date(invokeStartMs).toISOString(),
+          ...(metaOverrides?.generation !== undefined ? { generation: metaOverrides.generation } : {}),
+          ...(metaOverrides?.taskId !== undefined
+            ? { taskId: metaOverrides.taskId }
+            : invocation.workItemId
+              ? { taskId: invocation.workItemId }
+              : {}),
+          ...(metaOverrides?.unitId !== undefined ? { unitId: metaOverrides.unitId } : {}),
+        },
+      });
+      await logWriter.start();
+    }
+
+    const effectiveSandbox = options?.sandbox ?? this.sandbox;
+    const callerOnData = options?.onData;
+    const wrappedOnData = logWriter
+      ? (chunk: string, stream: 'stdout' | 'stderr'): void => {
+          logWriter.append(chunk, stream);
+          callerOnData?.(chunk, stream);
+        }
+      : callerOnData;
+
+    const effectiveOptions: AgentInvocationOptions | undefined =
+      options !== undefined || effectiveSandbox !== undefined || wrappedOnData !== undefined
+        ? {
+            ...options,
+            ...(effectiveSandbox !== undefined ? { sandbox: effectiveSandbox } : {}),
+            ...(wrappedOnData !== undefined ? { onData: wrappedOnData } : {}),
+          }
+        : undefined;
+
+    let rawResult: AgentResult;
+    try {
+      rawResult = effectiveOptions !== undefined
+        ? await this.backend.invoke(invocation, worktreePath, effectiveOptions)
+        : await this.backend.invoke(invocation, worktreePath);
+    } catch (err) {
+      if (logWriter) {
+        const aborted = options?.signal?.aborted === true;
+        await logWriter.complete({
+          status: aborted ? 'cancelled' : 'failed',
+          completedAt: new Date(this.now()).toISOString(),
+          durationMs: Math.max(0, this.now() - invokeStartMs),
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      throw err;
+    }
+
+    if (logWriter) {
+      const status: Exclude<AgentLogStatus, 'running'> = rawResult.success
+        ? 'ok'
+        : rawResult.cancelled
+          ? 'cancelled'
+          : 'failed';
+      const usageDetail =
+        rawResult.tokenUsage !== null && typeof rawResult.tokenUsage === 'object'
+          ? rawResult.tokenUsage
+          : undefined;
+      await logWriter.complete({
+        status,
+        completedAt: new Date(this.now()).toISOString(),
+        durationMs: rawResult.duration,
+        ...(usageDetail
+          ? {
+              inputTokens: usageDetail.input,
+              outputTokens: usageDetail.output,
+              ...(usageDetail.cachedInput !== undefined ? { cachedTokens: usageDetail.cachedInput } : {}),
+            }
+          : {}),
+        ...(rawResult.error !== undefined ? { error: rawResult.error } : {}),
+        fallbackStdout: rawResult.rawStdout ?? rawResult.stdout,
+        fallbackStderr: rawResult.stderr,
+      });
+    }
 
     const result: AgentResult = queueDelayMs > 0
       ? { ...rawResult, queueDelayMs }

@@ -18,3 +18,10 @@ export {
   resolveLoginShellEnv,
   _resetLoginShellEnvCache,
 } from '../commands/exec.js';
+
+export {
+  type MonotonicTimeoutAxis,
+  type MonotonicTimeoutConfig,
+  type ThreeAxisTimeoutConfig,
+  ThreeAxisTimeoutController,
+} from './three-axis-timeout.js';
