@@ -75,8 +75,10 @@ describe('TokenTracker (agent-runtime)', () => {
       expect(setupTracker().checkFleetBudget(750)).toBe('warning');
     });
 
-    it('should return exceeded when usage equals the budget', () => {
-      expect(setupTracker().checkFleetBudget(600)).toBe('exceeded');
+    it('warns at the inclusive limit and agrees with isWithinBudget', () => {
+      const tracker = setupTracker();
+      expect(tracker.checkFleetBudget(600)).toBe('warning');
+      expect(tracker.isWithinBudget(600)).toBe(true);
     });
 
     it('should return exceeded when usage exceeds the budget', () => {
@@ -102,8 +104,9 @@ describe('TokenTracker (agent-runtime)', () => {
       expect(setupTracker().checkWorkItemBudget('1', 375)).toBe('warning');
     });
 
-    it('should return exceeded when at budget', () => {
-      expect(setupTracker().checkWorkItemBudget('1', 300)).toBe('exceeded');
+    it('warns at budget and reports exceeded only above it', () => {
+      expect(setupTracker().checkWorkItemBudget('1', 300)).toBe('warning');
+      expect(setupTracker().checkWorkItemBudget('1', 299)).toBe('exceeded');
     });
   });
 
@@ -252,7 +255,7 @@ describe('TokenTracker (agent-runtime)', () => {
       expect(tracker.getByTask()).toEqual({ 't-a': 1200, 't-b': 800 });
       expect(tracker.checkThreshold(3000)).toBe('ok');
       expect(tracker.checkThreshold(2400)).toBe('warning');
-      expect(tracker.checkThreshold(2000)).toBe('exceeded');
+      expect(tracker.checkThreshold(2000)).toBe('warning');
 
       const restored = new TokenTracker();
       restored.loadFromAggregates(snapshot);

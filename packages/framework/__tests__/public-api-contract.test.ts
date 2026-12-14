@@ -193,6 +193,7 @@ describe('framework package contract', () => {
       'readAgentLogMetaFiles',
       'readAgentLogTail',
       'readJSON',
+      'reconcileTokenUsage',
       'registerAgentBackendFactory',
       'registerAgentBackends',
       'resetAgentBackendFactories',
@@ -209,6 +210,7 @@ describe('framework package contract', () => {
       'trackProcess',
       'unregisterAgentBackendFactory',
       'verifyCommand',
+      'withCopilotUsageReceipt',
       'writeAgentLog',
     ]);
 
@@ -275,6 +277,7 @@ describe('framework package contract', () => {
       'parseRetryAfterMs',
       'readAgentLogMetaFiles',
       'readAgentLogTail',
+      'reconcileTokenUsage',
       'registerAgentBackendFactory',
       'registerAgentBackends',
       'resetAgentBackendFactories',
@@ -287,6 +290,7 @@ describe('framework package contract', () => {
       'trackProcess',
       'unregisterAgentBackendFactory',
       'verifyCommand',
+      'withCopilotUsageReceipt',
       'writeAgentLog',
     ]);
 

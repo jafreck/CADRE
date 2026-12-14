@@ -82,9 +82,9 @@ describe('TokenTracker', () => {
       expect(tracker.checkFleetBudget(20000)).toBe('warning');
     });
 
-    it('should return exceeded when at or over budget', () => {
+    it('should return exceeded only over budget', () => {
       const tracker = setupTracker();
-      expect(tracker.checkFleetBudget(17000)).toBe('exceeded');
+      expect(tracker.checkFleetBudget(17000)).toBe('warning');
       expect(tracker.checkFleetBudget(15000)).toBe('exceeded');
     });
   });
@@ -99,7 +99,7 @@ describe('TokenTracker', () => {
       const tracker = setupTracker();
       expect(tracker.checkWorkItemBudget('42', 50000)).toBe('ok');
       expect(tracker.checkWorkItemBudget('42', 14000)).toBe('warning');
-      expect(tracker.checkWorkItemBudget('42', 12000)).toBe('exceeded');
+      expect(tracker.checkWorkItemBudget('42', 12000)).toBe('warning');
     });
   });
 

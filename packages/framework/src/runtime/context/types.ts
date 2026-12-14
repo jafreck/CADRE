@@ -51,6 +51,8 @@ export interface AgentInvocation {
 export interface TokenUsageDetail {
   /** Total input tokens (fresh + cached read + cached write). */
   input: number;
+  /** Explicitly measured uncached input (subset of `input`); absent when only inclusive input was reported. */
+  freshInput?: number;
   /** Output / completion tokens. */
   output: number;
   model: string;
@@ -60,6 +62,8 @@ export interface TokenUsageDetail {
   cacheWriteInput?: number;
   /** Reasoning / thinking tokens when reported separately. */
   reasoning?: number;
+  /** Model splits sum to aggregate input, output and cache subsets; `unknown` is unattributed usage. */
+  byModel?: Record<string, { input: number; output: number; cachedInput?: number; cacheWriteInput?: number }>;
   /** Accuracy status of the reported token usage. */
   status?: 'complete' | 'partial' | 'estimated';
 }

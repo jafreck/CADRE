@@ -131,13 +131,10 @@ export class TokenTracker {
   }
 
   /**
-   * Check whether total fleet usage is strictly within budget (returns true when budget is unset or 0).
+   * Check whether total fleet usage is at or below budget (returns true when budget is unset or 0).
    */
   isWithinBudget(budget?: number): boolean {
-    if (budget === undefined) return true;
-    assertFiniteNonNegative('budget', budget);
-    if (budget === 0) return true;
-    return this.getTotal() <= budget;
+    return this.checkFleetBudget(budget) !== 'exceeded';
   }
 
   /**
@@ -148,7 +145,7 @@ export class TokenTracker {
     assertFiniteNonNegative('budget', budget);
     if (budget === 0) return 'ok';
     const total = this.getTotal();
-    if (total >= budget) return 'exceeded';
+    if (total > budget) return 'exceeded';
     if (total >= budget * 0.8) return 'warning';
     return 'ok';
   }
@@ -161,7 +158,7 @@ export class TokenTracker {
     assertFiniteNonNegative('budget', budget);
     if (budget === 0) return 'ok';
     const total = this.getWorkItemTotal(workItemId);
-    if (total >= budget) return 'exceeded';
+    if (total > budget) return 'exceeded';
     if (total >= budget * 0.8) return 'warning';
     return 'ok';
   }

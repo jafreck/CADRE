@@ -5,6 +5,9 @@ import { writeFile, readFile, unlink, mkdir, access } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import type { AgentInvocation, AgentResult, TokenUsageDetail } from '../context/types.js';
 import type { TimeoutAxis } from '../sandbox/types.js';
+import { hasCounters, readCounters, readFreshAggregate, usageDetail, type Evidence } from './usage-counters.js';
+import { reconcileTokenUsage } from './reconcile-usage.js';
+import { withCopilotUsageReceipt, type CopilotUsageReceipt } from './usage-receipt.js';
 import { spawnProcess, stripVSCodeEnv, trackProcess, type ProcessResult } from '../commands/exec.js';
 import {
   getAgentBackendOptions,
@@ -74,7 +77,9 @@ export interface CliInvocationParams {
   timeout: number;
   options?: AgentInvocationOptions;
   effectiveModel?: string;
+  /** Existing direct CLI receipt path. Confined processes require a secured reader. */
   usageFilePath?: string;
+  readUsageReceipt?: () => Promise<string | undefined>;
   /** Backend-specific parser/classifier turning raw process output into AgentResult fields. */
   parseResult?: (
     processResult: ProcessResult,
@@ -198,6 +203,7 @@ export function parseClaudeJsonEnvelope(
   const hasEnvelopeField =
     'result' in parsed
     || 'usage' in parsed
+    || 'modelUsage' in parsed
     || 'is_error' in parsed
     || 'subtype' in parsed
     || parsed['type'] === 'result';
@@ -213,33 +219,17 @@ export function parseClaudeJsonEnvelope(
     ? (resultText?.trim() || (typeof parsed['error'] === 'string' ? parsed['error'].trim() : undefined))
     : undefined;
 
-  let observedModel: string | undefined;
-  if (typeof parsed['model'] === 'string' && parsed['model'].trim().length > 0) {
-    observedModel = parsed['model'].trim();
-  } else if (isRecord(parsed['modelUsage'])) {
-    const modelKeys = Object.keys(parsed['modelUsage']);
-    if (modelKeys.length > 0) observedModel = modelKeys[0];
+  const models = new Map<string, Evidence>();
+  if (isRecord(parsed['modelUsage'])) {
+    for (const [name, usage] of Object.entries(parsed['modelUsage'])) {
+      models.set(name || 'unknown', readCounters(usage, true));
+    }
   }
-  const resolvedModel = observedModel ?? fallbackModel ?? 'unknown';
-
-  let tokenUsage: TokenUsageDetail | null = null;
-  if (isRecord(parsed['usage'])) {
-    const usage = parsed['usage'];
-    const freshInput = readFiniteNumber(usage, ['input_tokens', 'inputTokens']) ?? 0;
-    const output = readFiniteNumber(usage, ['output_tokens', 'outputTokens']) ?? 0;
-    const cacheRead = readFiniteNumber(usage, ['cache_read_input_tokens', 'cacheReadInputTokens']) ?? 0;
-    const cacheWrite = readFiniteNumber(usage, ['cache_creation_input_tokens', 'cacheCreationInputTokens']) ?? 0;
-    const totalInput = freshInput + cacheRead + cacheWrite;
-
-    tokenUsage = {
-      input: totalInput,
-      output,
-      model: resolvedModel,
-      ...(cacheRead > 0 ? { cachedInput: cacheRead } : {}),
-      ...(cacheWrite > 0 ? { cacheWriteInput: cacheWrite } : {}),
-      status: 'complete',
-    };
-  }
+  const reportedModel = typeof parsed['model'] === 'string' && parsed['model'].trim() || undefined;
+  const measuredModels = [...models].filter(([, row]) => hasCounters(row));
+  const resolvedModel = reportedModel ?? (measuredModels.length > 1 ? 'mixed' : measuredModels[0]?.[0])
+    ?? fallbackModel ?? 'unknown';
+  const tokenUsage = usageDetail(readFreshAggregate(parsed['usage'], models, true), models, resolvedModel, true);
 
   return {
     ...(resultText !== undefined ? { result: resultText } : {}),
@@ -398,7 +388,8 @@ function parseTokenUsageWithSource(
   for (const pattern of patterns) {
     const match = combined.match(pattern);
     if (match) {
-      return { tokenUsage: parseInt(match[1].replace(/,/g, ''), 10), source: 'text' };
+      const count = Number(match[1].replace(/,/g, ''));
+      if (Number.isSafeInteger(count)) return { tokenUsage: count, source: 'text' };
     }
   }
 
@@ -468,9 +459,13 @@ export async function runCliInvocation(params: CliInvocationParams): Promise<Age
     options,
     effectiveModel,
     usageFilePath,
+    readUsageReceipt,
     parseResult,
   } = params;
 
+  if (options?.sandbox?.confined && usageFilePath && !readUsageReceipt) {
+    throw new Error('Confined usage receipts require a secured readUsageReceipt callback');
+  }
   const startTime = Date.now();
 
   logger.info(`Launching agent (${backendName}): ${invocation.agent}`, {
@@ -525,7 +520,10 @@ export async function runCliInvocation(params: CliInvocationParams): Promise<Age
   const cancelled = processResult.cancelled === true || options?.signal?.aborted === true;
 
   let usageFileResult: ParsedCopilotUsageFile | null = null;
-  if (usageFilePath) {
+  if (readUsageReceipt) {
+    const usageJson = await readUsageReceipt();
+    if (usageJson !== undefined) usageFileResult = parseCopilotUsageFile(usageJson, effectiveModel);
+  } else if (usageFilePath) {
     try {
       const usageJson = await readFile(usageFilePath, 'utf-8');
       usageFileResult = parseCopilotUsageFile(usageJson, effectiveModel);
@@ -549,9 +547,14 @@ export async function runCliInvocation(params: CliInvocationParams): Promise<Age
   const parsed: ParsedCliResult = parseResult
     ? parseResult(processResult, usageFileResult)
     : (() => {
-        const fallback = usageFileResult?.tokenUsage
-          ? { tokenUsage: usageFileResult.tokenUsage as TokenUsageDetail | number | null, source: 'usage-file' as const }
-          : parseTokenUsageWithSource(processResult, effectiveModel, false);
+        const output = parseTokenUsageWithSource(processResult, effectiveModel, false);
+        const observed = typeof output.tokenUsage === 'object' ? output.tokenUsage : null;
+        const fallback = usageFileResult
+          ? {
+              tokenUsage: reconcileTokenUsage(usageFileResult.tokenUsage, observed),
+              source: usageFileResult.tokenUsage.status !== 'complete' && observed?.status === 'complete' ? output.source : 'usage-file' as const,
+            }
+          : output;
         const ok = processResult.exitCode === 0 && !processResult.timedOut && !cancelled;
         return {
           success: ok,
@@ -742,23 +745,23 @@ export class CopilotBackend implements AgentBackend {
   ): Promise<AgentResult> {
     const model = invocation.modelOverride ?? this.defaultModel;
     const timeout = invocation.timeout ?? this.defaultTimeout;
-    const usageFilePath = this.supportsUsageOutputFile && !options?.sandbox?.confined
-      ? join(tmpdir(), `cadre-copilot-usage-${randomUUID()}.json`)
-      : undefined;
-
-    const runWith = (uPath?: string): Promise<AgentResult> =>
+    const runWith = (usageFilePath?: string, receipt?: CopilotUsageReceipt): Promise<AgentResult> =>
       runCliInvocation({
         cliCommand: this.cliCommand,
-        args: this.buildCopilotArgs(invocation, model, uPath),
+        args: this.buildCopilotArgs(invocation, model, receipt?.path ?? usageFilePath),
         invocation,
         worktreePath,
         config: this.config,
         logger: this.logger,
         backendName: 'copilot',
         timeout,
-        options,
+        options: receipt ? {
+          ...options,
+          writableRoots: [...(options?.writableRoots ?? [worktreePath]), receipt.writableRoot],
+        } : options,
         effectiveModel: model,
-        usageFilePath: uPath,
+        usageFilePath,
+        readUsageReceipt: receipt?.read,
         parseResult: (r, usageFileResult) => {
           const jsonl = parseCopilotJsonl(r.stdout, model);
           let stdout = r.stdout;
@@ -775,12 +778,11 @@ export class CopilotBackend implements AgentBackend {
             premiumRequests = usageFileResult?.premiumRequests ?? jsonl.premiumRequests;
             toolCalls = jsonl.toolCalls.map((tc) => ({ name: tc.name, status: tc.status }));
             events = jsonl.events;
-            if (usageFileResult?.tokenUsage) {
-              tokenUsage = usageFileResult.tokenUsage;
-              tokenUsageSource = 'usage-file';
-            } else if (jsonl.tokenUsage) {
-              tokenUsage = jsonl.tokenUsage;
-              tokenUsageSource = 'jsonl';
+            const reconciled = reconcileTokenUsage(usageFileResult?.tokenUsage, jsonl.tokenUsage);
+            if (reconciled) {
+              tokenUsage = reconciled;
+              tokenUsageSource = !usageFileResult || (usageFileResult.tokenUsage.status !== 'complete' && jsonl.tokenUsage?.status === 'complete')
+                ? 'jsonl' : 'usage-file';
             } else {
               const parsed = parseTokenUsageWithSource({ ...r, stdout }, model, this.structuredUsageOnly);
               tokenUsage = parsed.tokenUsage;
@@ -826,16 +828,21 @@ export class CopilotBackend implements AgentBackend {
         },
       });
 
-    const result = await runWith(usageFilePath);
+    if (!this.supportsUsageOutputFile) return runWith();
+    let result: AgentResult;
+    if (options?.sandbox?.confined) {
+      if (process.platform !== 'darwin' && process.platform !== 'linux') return runWith();
+      result = await withCopilotUsageReceipt((receipt) => runWith(undefined, receipt));
+    } else {
+      result = await runWith(join(tmpdir(), `cadre-copilot-usage-${randomUUID()}.json`));
+    }
     if (
-      usageFilePath &&
-      !result.success &&
-      result.stderr.toLowerCase().includes('--usage-output-file') &&
-      isCopilotCliInvocationError(result.stderr)
+      !result.success && !result.timedOut && !result.cancelled && !result.events?.length && result.tokenUsageSource === 'none'
+      && /^(?:error:\s*)?(?:unknown|unrecognized|unsupported)\s+(?:option|flag|argument)[:\s]+['"`]?--usage-output-file(?=['"`.\s]|$)/im.test(result.stderr.trim())
     ) {
       this.supportsUsageOutputFile = false;
       this.logger.warn('Copilot CLI does not support --usage-output-file; retrying without it');
-      return runWith(undefined);
+      return runWith();
     }
     return result;
   }

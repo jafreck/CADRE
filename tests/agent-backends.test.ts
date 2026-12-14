@@ -485,6 +485,7 @@ describe('ClaudeBackend', () => {
     const result = await backend.invoke(makeInvocation(), '/tmp/worktree');
     expect(result.tokenUsage).toEqual({
       input: 1300,
+      freshInput: 1000,
       output: 500,
       cachedInput: 200,
       cacheWriteInput: 100,
@@ -621,9 +622,10 @@ describe('parseTokenUsage (via invoke)', () => {
     const result = await backend.invoke(makeInvocation(), '/tmp/worktree');
     expect(result.tokenUsage).toEqual({
       input: 500,
+      freshInput: 500,
       output: 0,
       model: 'unknown',
-      status: 'complete',
+      status: 'partial',
     });
   });
 
