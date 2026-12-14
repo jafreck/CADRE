@@ -1,6 +1,7 @@
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdir, readFile, rm } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { lstat, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import {
   AgentLauncher,
@@ -103,22 +104,34 @@ describe('Framework barrel exports for sandbox, logs, and three-axis timeout', (
 });
 
 describe('AgentLauncher + SandboxExecutor integration', () => {
-  it('executes CopilotBackend through injected SandboxExecutor with online-agent profile, roots, timeouts, and live streaming', async () => {
+  const posixConfinement = process.platform === 'darwin' || process.platform === 'linux';
+
+  function usagePath(request: SandboxExecRequest): string {
+    const args = request.args ?? [];
+    const index = args.indexOf('--usage-output-file');
+    if (index < 0 || !args[index + 1]) throw new Error('Missing receipt path');
+    return args[index + 1]!;
+  }
+
+  it.runIf(posixConfinement)('collects a cumulative Copilot receipt without granting a read-only role any workspace writes', async () => {
     const worktreePath = await makeWorkDir();
     const readonlySource = await makeWorkDir();
     const capturedRequests: SandboxExecRequest[] = [];
     const streamedChunks: Array<{ chunk: string; stream: 'stdout' | 'stderr' }> = [];
 
-    const jsonlChunk1 = `${JSON.stringify({ type: 'assistant.message', data: { content: 'Working on task...' } })}\n`;
+    const jsonlChunk1 = `${JSON.stringify({ type: 'assistant.message', data: { content: 'Working on task...', outputTokens: 2 } })}\n`;
     const jsonlChunk2 = `${JSON.stringify({
       type: 'result',
-      usage: { inputTokens: 120, outputTokens: 45, cacheReadTokens: 20 },
+      exitCode: 0,
     })}\n`;
 
     const sandbox: SandboxExecutor = {
       confined: true,
       exec: vi.fn(async (req: SandboxExecRequest): Promise<SandboxExecResult> => {
         capturedRequests.push(req);
+        await writeFile(usagePath(req), JSON.stringify({
+          modelMetrics: { 'gpt-5': { usage: { inputTokens: 120, outputTokens: 45, cacheReadTokens: 20 } } },
+        }));
         req.onOutputChunk?.(jsonlChunk1, 'stdout');
         req.onOutputChunk?.('warning: minor notice\n', 'stderr');
         req.onOutputChunk?.(jsonlChunk2, 'stdout');
@@ -151,29 +164,71 @@ describe('AgentLauncher + SandboxExecutor integration', () => {
 
     expect(result.success).toBe(true);
     expect(result.stdout).toBe('Working on task...');
+    expect(result.tokenUsageSource).toBe('usage-file');
+    expect(result.tokenUsage).toMatchObject({ input: 120, output: 45, cachedInput: 20, status: 'complete' });
     expect(capturedRequests).toHaveLength(1);
 
     const req = capturedRequests[0]!;
     expect(req.command).toBe('copilot');
     expect(req.profile).toBe('online-agent');
     expect(req.cwd).toBe(worktreePath);
-    expect(req.writableRoots).toEqual([]);
+    expect(req.args).toContain('--usage-output-file');
+    const receiptRoot = dirname(usagePath(req));
+    expect(req.writableRoots).toEqual([receiptRoot]);
+    expect(receiptRoot).not.toBe(worktreePath);
+    expect(receiptRoot).not.toBe(tmpdir());
+    await expect(lstat(receiptRoot)).rejects.toMatchObject({ code: 'ENOENT' });
     expect(req.readableRoots).toEqual([readonlySource]);
     expect(req.timeoutMs).toBe(30_000);
     expect(req.inactivityTimeoutMs).toBe(5_000);
     expect(req.progressTimeoutMs).toBe(15_000);
-    expect(req.args).not.toContain('--usage-output-file');
     expect(req.env).toEqual({
       CADRE_WORK_ITEM_ID: 'item-42',
       CADRE_WORKTREE_PATH: worktreePath,
       CADRE_PHASE: '3',
       CADRE_SESSION_ID: 'sess-1',
     });
+
     expect(streamedChunks).toEqual([
       { chunk: jsonlChunk1, stream: 'stdout' },
       { chunk: 'warning: minor notice\n', stream: 'stderr' },
       { chunk: jsonlChunk2, stream: 'stdout' },
     ]);
+  });
+
+  it.runIf(posixConfinement).each(['default', 'explicit'])('preserves %s workspace grants across an unsupported receipt option retry', async (kind) => {
+    const worktreePath = await makeWorkDir();
+    const roots = kind === 'explicit' ? [await makeWorkDir()] : undefined;
+    const requests: SandboxExecRequest[] = [];
+    const sandbox: SandboxExecutor = {
+      confined: true,
+      async exec(request) {
+        requests.push(request);
+        const unsupported = request.args?.includes('--usage-output-file');
+        return { exitCode: unsupported ? 1 : 0, stdout: '', stderr: unsupported ? "error: unknown option '--usage-output-file'" : '', durationMs: 1, timedOut: false };
+      },
+    };
+    const backend = new CopilotBackend(makeRuntimeConfig('copilot'), makeLogger());
+    const result = await backend.invoke(makeInvocation(worktreePath), worktreePath, { sandbox, writableRoots: roots });
+    expect(result.success).toBe(true);
+    expect(requests).toHaveLength(2);
+    const [first, retry] = requests;
+    const receiptRoot = dirname(usagePath(first!));
+    expect(first!.writableRoots).toEqual([...(roots ?? [worktreePath]), receiptRoot]);
+    expect(retry!.writableRoots).toEqual(roots);
+    expect(retry!.args).not.toContain('--usage-output-file');
+    await expect(lstat(receiptRoot)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it.runIf(posixConfinement)('does not re-dispatch when another option was rejected', async () => {
+    const worktree = await makeWorkDir();
+    const exec = vi.fn(async () => ({
+      exitCode: 1, stdout: '', stderr: "error: unknown option '--other'\nAvailable: --usage-output-file", durationMs: 1, timedOut: false,
+    }));
+    const backend = new CopilotBackend(makeRuntimeConfig('copilot'), makeLogger());
+    const result = await backend.invoke(makeInvocation(worktree), worktree, { sandbox: { confined: true, exec } });
+    expect(result.success).toBe(false);
+    expect(exec).toHaveBeenCalledOnce();
   });
 
   it('executes ClaudeBackend through injected SandboxExecutor and forwards timeoutAxis on timeout', async () => {
@@ -226,6 +281,7 @@ describe('AgentLauncher + SandboxExecutor integration', () => {
     expect(okResult.stdout).toBe('Done from Claude');
     expect(okResult.tokenUsage).toEqual({
       input: 130,
+      freshInput: 100,
       output: 50,
       cachedInput: 30,
       model: 'claude-sonnet-4-5',

@@ -1,4 +1,7 @@
 import type { TokenUsageDetail } from '../context/types.js';
+import { accumulate, complete, hasCounters, isRecord, readCounters, readFreshAggregate, usageDetail, type Evidence } from './usage-counters.js';
+import { callAliases, CopilotCallUsage } from './copilot-call-usage.js';
+import { reconcileTokenUsage } from './reconcile-usage.js';
 
 /** A single JSONL event emitted by `copilot --output-format json`. */
 export interface CopilotJsonlEvent {
@@ -70,15 +73,11 @@ export interface ParsedCopilotUsageFile {
 function readFiniteNumber(record: Record<string, unknown>, keys: readonly string[]): number | undefined {
   for (const key of keys) {
     const value = record[key];
-    if (typeof value === 'number' && Number.isFinite(value)) {
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
       return value;
     }
   }
   return undefined;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
 function parseCodeChanges(value: unknown): CopilotCodeChanges | undefined {
@@ -96,7 +95,7 @@ function parseCodeChanges(value: unknown): CopilotCodeChanges | undefined {
  *
  * Aggregates `inputTokens`, `outputTokens`, `cacheReadTokens`, `cacheWriteTokens`,
  * and `reasoningTokens` across all models in `modelMetrics` (falling back to
- * `tokenDetails`), producing a complete normalized `TokenUsageDetail`.
+ * `tokenDetails`). Missing primary counters are partial, not measured zeros.
  */
 export function parseCopilotUsageFile(
   jsonContent: string,
@@ -109,81 +108,52 @@ export function parseCopilotUsageFile(
     return null;
   }
 
-  if (!isRecord(parsed)) return null;
+  return isRecord(parsed) ? parseCumulativeUsage(parsed, fallbackModel) : null;
+}
 
+function parseCumulativeUsage(parsed: Record<string, unknown>, fallbackModel?: string): ParsedCopilotUsageFile | null {
   const currentModel = typeof parsed['currentModel'] === 'string' && parsed['currentModel'].trim().length > 0
     ? parsed['currentModel'].trim()
     : undefined;
 
-  let totalInput = 0;
-  let totalOutput = 0;
-  let totalCacheRead = 0;
-  let totalCacheWrite = 0;
-  let totalReasoning = 0;
-  let hasMetrics = false;
+  const models = new Map<string, Evidence>();
   let firstMetricModel: string | undefined;
 
   const modelMetrics = parsed['modelMetrics'];
   if (isRecord(modelMetrics)) {
     for (const [modelName, entry] of Object.entries(modelMetrics)) {
-      if (!isRecord(entry) || !isRecord(entry['usage'])) continue;
-      const usage = entry['usage'];
-      const inp = readFiniteNumber(usage, ['inputTokens', 'input_tokens', 'input']) ?? 0;
-      const out = readFiniteNumber(usage, ['outputTokens', 'output_tokens', 'output']) ?? 0;
-      const cacheRead = readFiniteNumber(usage, ['cacheReadTokens', 'cache_read_tokens', 'cachedInputTokens', 'cache_read_input_tokens']) ?? 0;
-      const cacheWrite = readFiniteNumber(usage, ['cacheWriteTokens', 'cache_write_tokens', 'cache_creation_input_tokens']) ?? 0;
-      const reasoning = readFiniteNumber(usage, ['reasoningTokens', 'reasoning_tokens']) ?? 0;
-      totalInput += inp;
-      totalOutput += out;
-      totalCacheRead += cacheRead;
-      totalCacheWrite += cacheWrite;
-      totalReasoning += reasoning;
-      if (!firstMetricModel) firstMetricModel = modelName;
-      hasMetrics = true;
+      const row = readCounters(isRecord(entry) ? entry['usage'] : undefined);
+      models.set(modelName || 'unknown', row);
+      if (hasCounters(row)) firstMetricModel ??= modelName;
+    }
+  }
+  // Provider/model and model metrics are overlapping cumulative views, not additive.
+  const providerModels = new Map<string, Evidence>();
+  if (Array.isArray(parsed.providerModelMetrics)) {
+    for (const entry of parsed.providerModelMetrics) {
+      if (!isRecord(entry)) continue;
+      const name = typeof entry.modelId === 'string' && entry.modelId || 'unknown';
+      const row = readCounters(isRecord(entry.metrics) ? entry.metrics.usage : undefined);
+      const total = providerModels.get(name) ?? {};
+      if (providerModels.has(name) && (!complete(total) || !complete(row))) total.suspect = true;
+      accumulate(total, row);
+      providerModels.set(name, total);
+      if (hasCounters(row)) firstMetricModel ??= name;
     }
   }
 
-  // Fallback to top-level `tokenDetails` if `modelMetrics` was empty/absent
-  if (!hasMetrics && isRecord(parsed['tokenDetails'])) {
-    const details = parsed['tokenDetails'];
-    const readBucket = (key: string): number => {
-      const bucket = details[key];
-      return isRecord(bucket) && typeof bucket['tokenCount'] === 'number' && Number.isFinite(bucket['tokenCount'])
-        ? bucket['tokenCount']
-        : 0;
-    };
-    const freshInput = readBucket('input');
-    const cacheRead = readBucket('cache_read');
-    const cacheWrite = readBucket('cache_write');
-    const output = readBucket('output');
-    const reasoning = readBucket('reasoning');
-    if (freshInput > 0 || cacheRead > 0 || cacheWrite > 0 || output > 0) {
-      totalInput = freshInput + cacheRead + cacheWrite;
-      totalOutput = output;
-      totalCacheRead = cacheRead;
-      totalCacheWrite = cacheWrite;
-      totalReasoning = reasoning;
-      hasMetrics = true;
-    }
-  }
-
-  if (!hasMetrics) return null;
-
+  const details = isRecord(parsed['tokenDetails'])
+    ? Object.fromEntries(Object.entries(parsed['tokenDetails']).map(([key, bucket]) => [key, isRecord(bucket) ? bucket['tokenCount'] : undefined]))
+    : undefined;
   const resolvedModel = currentModel ?? firstMetricModel ?? fallbackModel ?? 'unknown';
+  const metricUsage = usageDetail(readFreshAggregate(details, models), models, resolvedModel, true);
+  const providerUsage = usageDetail({}, providerModels, resolvedModel, true);
+  const tokenUsage = providerUsage ? reconcileTokenUsage(metricUsage, providerUsage) : metricUsage;
+  if (!tokenUsage) return null;
   const premiumRequests = readFiniteNumber(parsed, ['totalPremiumRequestCost', 'totalPremiumRequests', 'premiumRequests']);
   const totalApiDurationMs = readFiniteNumber(parsed, ['totalApiDurationMs']);
   const totalNanoAiu = readFiniteNumber(parsed, ['totalNanoAiu']);
   const codeChanges = parseCodeChanges(parsed['codeChanges']);
-
-  const tokenUsage: TokenUsageDetail = {
-    input: totalInput,
-    output: totalOutput,
-    model: resolvedModel,
-    ...(totalCacheRead > 0 ? { cachedInput: totalCacheRead } : {}),
-    ...(totalCacheWrite > 0 ? { cacheWriteInput: totalCacheWrite } : {}),
-    ...(totalReasoning > 0 ? { reasoning: totalReasoning } : {}),
-    status: 'complete',
-  };
 
   return {
     tokenUsage,
@@ -225,16 +195,30 @@ export function parseCopilotJsonl(stdout: string, fallbackModel?: string): Parse
   const segments: TextSegment[] = [];
   const messageSegmentsById = new Map<string, Extract<TextSegment, { kind: 'message' }>>();
 
-  let accumulatedOutputTokens = 0;
+  const calls = new CopilotCallUsage();
+  let terminal: TokenUsageDetail | null = null;
+  let checkpoint: TokenUsageDetail | null = null;
+  let checkpointBoundary = 0;
+  let watermarks: Record<string, unknown> | undefined;
+  const firstSeen = new Map<string, number>();
+  let afterCheckpoint = new CopilotCallUsage();
+  let previousCheckpoint: TokenUsageDetail | null = null;
+  const checkpointUsage = (): TokenUsageDetail | null => {
+    if (!checkpoint) return null;
+    const { models, aggregate } = afterCheckpoint.totals();
+    const total = readCounters(checkpoint);
+    accumulate(total, aggregate);
+    for (const [model, row] of Object.entries(checkpoint.byModel ?? {})) {
+      if (model === 'unknown') continue;
+      const merged = models.get(model) ?? {};
+      accumulate(merged, row);
+      models.set(model, merged);
+    }
+    return usageDetail(total, models, checkpoint.model, false, true);
+  };
+  let shutdownUsage: TokenUsageDetail | undefined;
   let observedModel: string | undefined;
-  let checkpointInput: number | undefined;
-  let checkpointCacheRead: number | undefined;
-  let checkpointCacheWrite: number | undefined;
   let checkpointPremiumRequests: number | undefined;
-  let resultInput: number | undefined;
-  let resultOutput: number | undefined;
-  let resultCachedInput: number | undefined;
-  let resultCacheWriteInput: number | undefined;
   let premiumRequests: number | undefined;
   let resultSummary: CopilotResultSummary | undefined;
 
@@ -258,6 +242,23 @@ export function parseCopilotJsonl(stdout: string, fallbackModel?: string): Parse
     const event = parsed as CopilotJsonlEvent;
     events.push(event);
     const data = isRecord(event.data) ? event.data : undefined;
+    const observe = (row: Record<string, unknown>, model?: string, kind?: 'message' | 'usage', conversation?: string): void => {
+      const ids = callAliases(row);
+      if (kind === 'usage' && event.id) ids.push(`event:${event.id}`);
+      const covered = ids.some(id => (firstSeen.get(id) ?? Infinity) <= checkpointBoundary);
+      const accounting = isRecord(row.accounting) ? row.accounting : undefined;
+      const watermark = accounting && typeof accounting.sourceSessionId === 'string' ? watermarks?.[accounting.sourceSessionId] : undefined;
+      const newer = typeof watermark === 'number' && typeof accounting?.sequence === 'number'
+        ? accounting.sequence > watermark : !covered && ids.length > 0;
+      if (checkpoint && ids.length) {
+        // A message can prove two receipts are one call, or link one back into the checkpoint.
+        const deltaKind = !newer ? 'covered' : kind === 'usage' ? 'usage' : 'identity';
+        afterCheckpoint.observe(row, model, deltaKind, event.id);
+      }
+      const earliest = ids.reduce((n, id) => Math.min(n, firstSeen.get(id) ?? n), events.length);
+      for (const id of ids) firstSeen.set(id, earliest);
+      calls.observe(row, model, kind, event.id, conversation);
+    };
 
     switch (event.type) {
       case 'session.model_change': {
@@ -295,10 +296,7 @@ export function parseCopilotJsonl(stdout: string, fallbackModel?: string): Parse
         if (typeof data['model'] === 'string' && data['model'].trim()) {
           observedModel = data['model'].trim();
         }
-        const outTokens = readFiniteNumber(data, ['outputTokens', 'output_tokens']);
-        if (outTokens !== undefined && outTokens > 0) {
-          accumulatedOutputTokens += outTokens;
-        }
+        observe(data, undefined, 'message');
         const content = typeof data['content'] === 'string' ? data['content'] : '';
         const messageId = typeof data['messageId'] === 'string' ? data['messageId'] : undefined;
         if (content.length > 0) {
@@ -372,44 +370,49 @@ export function parseCopilotJsonl(stdout: string, fallbackModel?: string): Parse
         }
         break;
       }
+      case 'assistant.usage': {
+        if (data) observe(data, undefined, 'usage');
+        break;
+      }
+      case 'prompt_cache_break': {
+        if (isRecord(data?.beforeRequest)) observe(data.beforeRequest);
+        if (isRecord(data?.afterRequest)) observe(data.afterRequest);
+        break;
+      }
+      case 'session.shutdown':
       case 'session.usage_checkpoint': {
         if (!data) break;
+        const cumulative = parseCumulativeUsage(data, observedModel);
+        if (cumulative) {
+          if (event.type === 'session.shutdown') {
+            shutdownUsage = reconcileTokenUsage(shutdownUsage, cumulative.tokenUsage) ?? undefined;
+          } else if (!checkpoint || cumulative.tokenUsage.input > checkpoint.input || cumulative.tokenUsage.output > checkpoint.output) {
+            previousCheckpoint = reconcileTokenUsage(previousCheckpoint, checkpointUsage());
+            checkpoint = cumulative.tokenUsage;
+            checkpointBoundary = events.length;
+            watermarks = isRecord(data.usageAccountingWatermarks) ? data.usageAccountingWatermarks : undefined;
+            afterCheckpoint = new CopilotCallUsage();
+          } else {
+            checkpoint = reconcileTokenUsage(checkpoint, cumulative.tokenUsage);
+          }
+        }
         const cpPrem = readFiniteNumber(data, ['totalPremiumRequests', 'totalPremiumRequestCost']);
         if (cpPrem !== undefined) checkpointPremiumRequests = cpPrem;
         const breakStates = data['promptCacheBreakState'];
         if (Array.isArray(breakStates)) {
-          let sumPrompt = 0;
-          let sumCacheRead = 0;
-          let sumCacheWrite = 0;
-          let foundAny = false;
           for (const state of breakStates) {
             if (!isRecord(state) || !isRecord(state['models'])) continue;
             for (const [mName, mVal] of Object.entries(state['models'])) {
               if (!isRecord(mVal)) continue;
-              const pTokens = readFiniteNumber(mVal, ['prompt_tokens', 'promptTokens', 'input_tokens', 'inputTokens']);
-              const cRead = readFiniteNumber(mVal, ['cache_read', 'cacheReadTokens']);
-              const cWrite = readFiniteNumber(mVal, ['cache_write', 'cacheWriteTokens']);
-              if (pTokens !== undefined) {
-                sumPrompt += pTokens;
-                foundAny = true;
-              }
-              if (cRead !== undefined) sumCacheRead += cRead;
-              if (cWrite !== undefined) sumCacheWrite += cWrite;
+              observe(mVal, mName, undefined, typeof state.conversation === 'string' ? state.conversation : undefined);
               if (!observedModel && mName) observedModel = mName;
             }
-          }
-          if (foundAny) {
-            checkpointInput = sumPrompt;
-            checkpointCacheRead = sumCacheRead;
-            checkpointCacheWrite = sumCacheWrite;
           }
         }
         break;
       }
       case 'result': {
-        const usageSource =
-          (isRecord(data?.['usage']) ? (data['usage'] as Record<string, unknown>) : undefined) ??
-          (isRecord(event['usage']) ? (event['usage'] as Record<string, unknown>) : undefined);
+        const usageSources = [event.usage, data?.usage].filter(isRecord);
 
         const exitCode = typeof data?.['exitCode'] === 'number'
           ? data['exitCode']
@@ -419,21 +422,16 @@ export function parseCopilotJsonl(stdout: string, fallbackModel?: string): Parse
         let sessionDurationMs: number | undefined;
         let codeChanges: CopilotCodeChanges | undefined;
 
-        if (usageSource) {
+        for (const usageSource of usageSources) {
           const prem = readFiniteNumber(usageSource, ['premiumRequests', 'premium_requests']);
           if (prem !== undefined) premiumRequests = prem;
-          totalApiDurationMs = readFiniteNumber(usageSource, ['totalApiDurationMs']);
-          sessionDurationMs = readFiniteNumber(usageSource, ['sessionDurationMs']);
-          codeChanges = parseCodeChanges(usageSource['codeChanges']);
-
-          const inp = readFiniteNumber(usageSource, ['input', 'inputTokens', 'input_tokens', 'promptTokens', 'prompt_tokens', 'tokensIn', 'tokens_in']);
-          const out = readFiniteNumber(usageSource, ['output', 'outputTokens', 'output_tokens', 'completionTokens', 'completion_tokens', 'tokensOut', 'tokens_out']);
-          const cached = readFiniteNumber(usageSource, ['cachedInput', 'cachedInputTokens', 'cached_input_tokens', 'cacheReadTokens', 'cache_read_input_tokens', 'tokensCached', 'tokens_cached']);
-          const cacheWrite = readFiniteNumber(usageSource, ['cacheWriteInput', 'cacheWriteTokens', 'cache_write_tokens', 'cache_creation_input_tokens']);
-          if (inp !== undefined) resultInput = inp;
-          if (out !== undefined) resultOutput = out;
-          if (cached !== undefined) resultCachedInput = cached;
-          if (cacheWrite !== undefined) resultCacheWriteInput = cacheWrite;
+          totalApiDurationMs = readFiniteNumber(usageSource, ['totalApiDurationMs']) ?? totalApiDurationMs;
+          sessionDurationMs = readFiniteNumber(usageSource, ['sessionDurationMs']) ?? sessionDurationMs;
+          codeChanges = parseCodeChanges(usageSource['codeChanges']) ?? codeChanges;
+          const direct = usageDetail(readCounters(usageSource), new Map(), 'unknown', false);
+          if (direct) terminal = reconcileTokenUsage(terminal, direct);
+          const cumulative = parseCumulativeUsage(usageSource, observedModel);
+          if (cumulative) shutdownUsage = reconcileTokenUsage(shutdownUsage, cumulative.tokenUsage) ?? undefined;
         }
 
         resultSummary = {
@@ -488,31 +486,14 @@ export function parseCopilotJsonl(stdout: string, fallbackModel?: string): Parse
     };
   }
 
-  const resolvedModel = observedModel ?? fallbackModel ?? 'unknown';
+  const { models, aggregate } = calls.totals();
+  const resolvedModel = observedModel ?? models.keys().next().value ?? fallbackModel ?? 'unknown';
   const resolvedPremiumRequests = premiumRequests ?? checkpointPremiumRequests;
 
-  let tokenUsage: TokenUsageDetail | null = null;
-  if (resultInput !== undefined || resultOutput !== undefined) {
-    tokenUsage = {
-      input: resultInput ?? 0,
-      output: resultOutput ?? accumulatedOutputTokens,
-      model: resolvedModel,
-      ...(resultCachedInput !== undefined ? { cachedInput: resultCachedInput } : {}),
-      ...(resultCacheWriteInput !== undefined ? { cacheWriteInput: resultCacheWriteInput } : {}),
-      status: 'complete',
-    };
-  } else if (checkpointInput !== undefined || accumulatedOutputTokens > 0) {
-    // Note: session.usage_checkpoint only reports the final model call's prompt_tokens;
-    // multi-turn runs need --usage-output-file for complete cumulative input totals.
-    tokenUsage = {
-      input: checkpointInput ?? 0,
-      output: accumulatedOutputTokens,
-      model: resolvedModel,
-      ...(checkpointCacheRead !== undefined && checkpointCacheRead > 0 ? { cachedInput: checkpointCacheRead } : {}),
-      ...(checkpointCacheWrite !== undefined && checkpointCacheWrite > 0 ? { cacheWriteInput: checkpointCacheWrite } : {}),
-      status: 'partial',
-    };
-  }
+  const fallback = usageDetail(aggregate, models, resolvedModel, false, true);
+  const stream = reconcileTokenUsage(fallback, reconcileTokenUsage(previousCheckpoint, checkpointUsage()));
+  const reported = reconcileTokenUsage(shutdownUsage, terminal && { ...terminal, model: resolvedModel });
+  const tokenUsage = reconcileTokenUsage(reported, stream);
 
   if (resultSummary) {
     if (tokenUsage) resultSummary.tokenUsage = tokenUsage;
@@ -541,6 +522,6 @@ export function parseCopilotJsonl(stdout: string, fallbackModel?: string): Parse
     sessionErrors,
     tokenUsage,
     ...(resolvedPremiumRequests !== undefined ? { premiumRequests: resolvedPremiumRequests } : {}),
-    model: resolvedModel,
+    model: tokenUsage?.model ?? resolvedModel,
   };
 }

@@ -113,7 +113,9 @@ describe('parseCopilotUsageFile', () => {
     });
     expect(parsed!.tokenUsage).toEqual({
       input: 20398,
+      freshInput: 6,
       output: 44,
+      byModel: { 'gpt-6.1-sol': { input: 20398, output: 44, cachedInput: 17336, cacheWriteInput: 3056 } },
       cachedInput: 17336,
       cacheWriteInput: 3056,
       model: 'gpt-6.1-sol',
@@ -134,6 +136,10 @@ describe('parseCopilotUsageFile', () => {
     expect(parsed!.tokenUsage).toEqual({
       input: 3000,
       output: 400,
+      byModel: {
+        'gpt-6.1-sol': { input: 1000, output: 100, cachedInput: 500, cacheWriteInput: 200 },
+        'claude-opus-5.5': { input: 2000, output: 300, cachedInput: 1000, cacheWriteInput: 400 },
+      },
       cachedInput: 1500,
       cacheWriteInput: 600,
       reasoning: 75,
@@ -155,6 +161,7 @@ describe('parseCopilotUsageFile', () => {
     const parsed = parseCopilotUsageFile(json, 'fallback-model');
     expect(parsed!.tokenUsage).toEqual({
       input: 1100,
+      freshInput: 100,
       output: 50,
       cachedInput: 800,
       cacheWriteInput: 200,
@@ -163,9 +170,53 @@ describe('parseCopilotUsageFile', () => {
     });
   });
 
+  it('reconciles inclusive model counts with incomplete fresh buckets or a complementary provider view', () => {
+    const parse = (data: object) => parseCopilotUsageFile(JSON.stringify(data))?.tokenUsage;
+    expect(parse({
+      tokenDetails: { input: { tokenCount: 10 }, output: { tokenCount: 5 } },
+      modelMetrics: { a: { usage: { inputTokens: 100, outputTokens: 5 } } },
+    })).toMatchObject({ input: 100, output: 5, byModel: { a: { input: 100, output: 5 } } });
+    expect(parse({
+      modelMetrics: { a: { usage: { inputTokens: 100 } } },
+      providerModelMetrics: [{ modelId: 'a', metrics: { usage: { inputTokens: 100, outputTokens: 10 } } }],
+    })).toMatchObject({ input: 100, output: 10, byModel: { a: { input: 100, output: 10 } } });
+  });
+
   it('returns null for malformed or empty JSON', () => {
     expect(parseCopilotUsageFile('{broken')).toBeNull();
     expect(parseCopilotUsageFile('{}')).toBeNull();
+    expect(parseCopilotUsageFile('{"modelMetrics":{"m":{"usage":{}}}}')).toBeNull();
+    expect(parseCopilotUsageFile('{"tokenDetails":{"input":{"tokenCount":1e400}}}')).toBeNull();
+  });
+
+  it('keeps valid aggregate totals without assigning them to an empty model metric', () => {
+    const parsed = parseCopilotUsageFile(JSON.stringify({
+      modelMetrics: { m: { usage: {} } }, currentModel: 'selected',
+      tokenDetails: { input: { tokenCount: 1234 }, output: { tokenCount: 45 } },
+    }));
+    expect(parsed?.tokenUsage).toEqual({ input: 1234, freshInput: 1234, output: 45, model: 'selected', status: 'complete' });
+  });
+
+  it('retains aggregate-only residuals as unknown rather than charging them to the reported model', () => {
+    const parsed = parseCopilotUsageFile(JSON.stringify({
+      modelMetrics: { a: { usage: { inputTokens: 10, outputTokens: 2, cacheReadTokens: 3 } } },
+      tokenDetails: { input: { tokenCount: 100 }, cache_read: { tokenCount: 7 }, output: { tokenCount: 9 } },
+    }));
+    expect(parsed?.tokenUsage.byModel).toEqual({
+      a: { input: 10, cachedInput: 3, output: 2 },
+      unknown: { input: 97, cachedInput: 4, output: 7 },
+    });
+  });
+
+  it('distinguishes explicit zero from missing/unsafe counters and clamps impossible cache subsets', () => {
+    const parse = (usage: object) => parseCopilotUsageFile(JSON.stringify({ modelMetrics: { m: { usage } } }))?.tokenUsage;
+    expect(parse({ inputTokens: 0, outputTokens: 0 })).toMatchObject({ input: 0, output: 0, status: 'complete' });
+    expect(parse({ inputTokens: -1, outputTokens: 0 })).toMatchObject({ input: 0, output: 0, status: 'partial' });
+    expect(parse({ inputTokens: 2 ** 54 })).toBeUndefined();
+    expect(parse({ inputTokens: 5, cacheReadTokens: 4, cacheWriteTokens: 3, outputTokens: 2 })).toMatchObject({
+      input: 5, cachedInput: 4, cacheWriteInput: 1, output: 2, status: 'partial',
+      byModel: { m: { input: 5, cachedInput: 4, cacheWriteInput: 1, output: 2 } },
+    });
   });
 });
 
@@ -184,11 +235,103 @@ describe('parseCopilotJsonl', () => {
     expect(parsed.tokenUsage).toEqual({
       input: 10254,
       output: 44,
+      byModel: { 'gpt-6.1-sol': { input: 10254, output: 44, cachedInput: 10166, cacheWriteInput: 85 } },
       cachedInput: 10166,
       cacheWriteInput: 85,
       model: 'gpt-6.1-sol',
       status: 'partial',
     });
+  });
+
+  it('counts unique provider calls even when the stream replays overlapping breaks, checkpoints and messages', () => {
+    const a = { model_call_id: 'a', model: 'small', prompt_tokens: 51677, cache_read: 44872 };
+    const b = { model_call_id: 'b', request_id: 'r2', model: 'large', prompt_tokens: 52869, cache_read: 50672 };
+    const events = [
+      { type: 'prompt_cache_break', data: { beforeRequest: a, afterRequest: b } },
+      { type: 'session.usage_checkpoint', data: { promptCacheBreakState: [{ models: { large: b } }] } },
+      { type: 'assistant.message', data: { apiCallId: 'b', messageId: 'b1', model: 'large', outputTokens: 8 } },
+      { type: 'assistant.usage', data: { requestId: 'r2', model: 'large', inputTokens: 52869, outputTokens: 8 } },
+    ];
+    const parse = (more: object[]) => parseCopilotJsonl([...events, ...events, ...more].map(e => JSON.stringify(e)).join('\n')).tokenUsage;
+    expect(parse([])).toMatchObject({
+      input: 104546, cachedInput: 95544, output: 8, status: 'partial',
+      byModel: { small: { input: 51677, cachedInput: 44872, output: 0 }, large: { input: 52869, cachedInput: 50672, output: 8 } },
+    });
+    expect(parse([{ type: 'result', usage: { outputTokens: 18 }, data: { usage: {} } }])).toMatchObject({
+      input: 104546, cachedInput: 95544, output: 18, status: 'partial', byModel: { unknown: { input: 0, output: 10 } },
+    });
+    expect(parse([{ type: 'result', usage: { inputTokens: 110000 } }])).toMatchObject({
+      input: 110000, cachedInput: 95544, output: 8, status: 'partial',
+    });
+  });
+
+  it('does not add anonymous snapshots or unattributed output on top of identified usage', () => {
+    const events = [
+      { type: 'assistant.usage', data: { apiCallId: 'abc', model: 'm', inputTokens: 23, outputTokens: 7 } },
+      { type: 'assistant.message', data: { messageId: 'msg', outputTokens: 7 } },
+      { type: 'session.usage_checkpoint', data: { promptCacheBreakState: [{ models: { m: { prompt_tokens: 23 } } }] } },
+    ];
+    expect(parseCopilotJsonl([...events, ...events].map(e => JSON.stringify(e)).join('\n')).tokenUsage).toEqual({
+      input: 23, output: 7, model: 'm', status: 'partial', byModel: { m: { input: 23, output: 7 } },
+    });
+  });
+
+  it('keeps contradictory terminal envelopes independent rather than overwriting the larger count', () => {
+    const parsed = parseCopilotJsonl('{"type":"result","usage":{"input":80,"output":5},"data":{"usage":{"input":20,"output":5}}}');
+    expect(parsed.tokenUsage).toMatchObject({ input: 80, output: 5, status: 'partial' });
+    expect(parsed.resultSummary?.tokenUsage).toEqual(parsed.tokenUsage);
+  });
+
+  it('adds distinct metered calls without API IDs but does not add replayed events', () => {
+    const usage = (inputTokens: number, outputTokens: number) => ({ type: 'assistant.usage', data: { model: 'a', inputTokens, outputTokens } });
+    const events = [usage(100, 10), { ...usage(20, 2), id: 'event-2' }, { ...usage(20, 2), id: 'event-2' }];
+    expect(parseCopilotJsonl(events.map(e => JSON.stringify(e)).join('\n')).tokenUsage)
+      .toMatchObject({ input: 120, output: 12, status: 'partial' });
+  });
+
+  it('sums disjoint conversations but not repeated last-call snapshots from one conversation', () => {
+    const checkpoint = { type: 'session.usage_checkpoint', data: { promptCacheBreakState: [
+      { conversation: 'main', models: { m: { prompt_tokens: 60 } } },
+      { conversation: 'worker', models: { m: { cache_read: 40 } } },
+    ] } };
+    expect(parseCopilotJsonl([checkpoint, checkpoint].map(e => JSON.stringify(e)).join('\n')).tokenUsage)
+      .toMatchObject({ input: 100, cachedInput: 40, output: 0, status: 'partial' });
+  });
+
+  it('adds confirmed new calls after a cumulative checkpoint without replaying covered calls or repeated checkpoints', () => {
+    const checkpoint = { type: 'session.usage_checkpoint', data: {
+      usageAccountingWatermarks: { s: 7 }, modelMetrics: { a: { usage: { inputTokens: 100, outputTokens: 10 } } },
+    } };
+    const event = (id: string, sequence: number) => ({ type: 'assistant.usage', data: {
+      model: 'a', apiCallId: id, accounting: { sourceSessionId: 's', usageId: id, sequence }, inputTokens: 20, outputTokens: 2,
+    } });
+    const events = [checkpoint, event('old', 6), event('new', 8), checkpoint, event('new', 8), event('other', 9)];
+    expect(parseCopilotJsonl(events.map(e => JSON.stringify(e)).join('\n')).tokenUsage)
+      .toMatchObject({ input: 140, output: 14, status: 'partial', byModel: { a: { input: 140, output: 14 } } });
+  });
+
+  it('joins alias-only final events and enriches a matching complete shutdown with the observed split', () => {
+    const events = [
+      { type: 'assistant.usage', data: { model: 'a', apiCallId: 'api', inputTokens: 100, outputTokens: 10 } },
+      { type: 'assistant.usage', data: { model: 'a', requestId: 'req', inputTokens: 100, outputTokens: 10 } },
+      { type: 'assistant.message', data: { apiCallId: 'api', requestId: 'req', content: 'ok' } },
+      { type: 'session.shutdown', data: { tokenDetails: { input: { tokenCount: 100 }, output: { tokenCount: 10 } } } },
+    ];
+    expect(parseCopilotJsonl(events.map(e => JSON.stringify(e)).join('\n')).tokenUsage)
+      .toMatchObject({ input: 100, output: 10, status: 'complete', byModel: { a: { input: 100, output: 10 } } });
+  });
+
+  it('deduplicates late-linked aliases in the post-checkpoint delta, including links back across its boundary', () => {
+    const checkpoint = { type: 'session.usage_checkpoint', data: { modelMetrics: { a: { usage: { inputTokens: 100, outputTokens: 10 } } } } };
+    const usage = (id: Record<string, string>) => ({ type: 'assistant.usage', data: { model: 'a', ...id, inputTokens: 20, outputTokens: 2 } });
+    const link = { type: 'assistant.message', data: { apiCallId: 'api', requestId: 'req' } };
+    for (const { events, input, output } of [
+      { events: [checkpoint, usage({ apiCallId: 'api' }), usage({ requestId: 'req' }), link], input: 120, output: 12 },
+      { events: [usage({ apiCallId: 'api' }), checkpoint, usage({ requestId: 'req' }), link], input: 100, output: 10 },
+    ]) {
+      expect(parseCopilotJsonl(events.map(e => JSON.stringify(e)).join('\n')).tokenUsage)
+        .toMatchObject({ input, output, status: 'partial', byModel: { a: { input, output } } });
+    }
   });
 
   it('preserves streamed delta text when no final assistant.message is emitted (e.g. interrupted run)', () => {

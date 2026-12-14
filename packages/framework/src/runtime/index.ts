@@ -8,6 +8,8 @@ export * from './context/types.js';
 export * from './retry/retry.js';
 export * from './backend/contract.js';
 export * from './backend/backend.js';
+export { reconcileTokenUsage } from './backend/reconcile-usage.js';
+export { withCopilotUsageReceipt, type CopilotUsageReceipt } from './backend/usage-receipt.js';
 export * from './backend/factory.js';
 export * from './launcher/agent-launcher.js';
 export * from './launcher/rate-limit-gate.js';

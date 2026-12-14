@@ -292,11 +292,19 @@ describe('CopilotBackend', () => {
     expect(result.tokenUsage).toEqual({
       input: 20398,
       output: 44,
+      byModel: { 'gpt-6.1-sol': { input: 20398, output: 44, cachedInput: 17336, cacheWriteInput: 3056 } },
       cachedInput: 17336,
       cacheWriteInput: 3056,
       model: 'gpt-6.1-sol',
       status: 'complete',
     });
+  });
+
+  it('retains the lower bound of a one-sided receipt and output-only stream together', async () => {
+    mockReadFile.mockResolvedValueOnce('{"modelMetrics":{"m":{"usage":{"inputTokens":100}}}}' as never);
+    mockProcessResult({ stdout: '{"type":"result","exitCode":0,"usage":{"outputTokens":20}}', exitCode: 0 });
+    const result = await backend.invoke(makeInvocation(), '/tmp/worktree');
+    expect(result.tokenUsage).toMatchObject({ input: 100, output: 20, status: 'partial' });
   });
 
   it('should retry without --usage-output-file when an older Copilot CLI rejects the option', async () => {
@@ -456,6 +464,7 @@ describe('ClaudeBackend', () => {
     expect(result.rawStdout).toBe(jsonOutput);
     expect(result.tokenUsage).toEqual({
       input: 150,
+      freshInput: 100,
       output: 50,
       cachedInput: 40,
       cacheWriteInput: 10,
@@ -621,6 +630,29 @@ describe('CopilotBackend extensions', () => {
 });
 
 describe('parseClaudeJsonEnvelope', () => {
+  it('preserves disjoint per-model fresh and cache buckets even when aggregate usage is empty', () => {
+    const parsed = parseClaudeJsonEnvelope(JSON.stringify({
+      usage: {}, modelUsage: {
+        small: { inputTokens: 10, cacheReadInputTokens: 5, cacheCreationInputTokens: 3, outputTokens: 1 },
+        large: { inputTokens: 12, outputTokens: 4 },
+      },
+    }));
+    expect(parsed?.tokenUsage).toEqual({
+      input: 30, freshInput: 22, cachedInput: 5, cacheWriteInput: 3, output: 5, model: 'mixed', status: 'complete',
+      byModel: { small: { input: 18, cachedInput: 5, cacheWriteInput: 3, output: 1 }, large: { input: 12, output: 4 } },
+    });
+  });
+
+  it('reports absent versus one-sided usage and preserves trustworthy aggregate-only counts', () => {
+    expect(parseClaudeJsonEnvelope('{"usage":{}}')?.tokenUsage).toBeNull();
+    expect(parseClaudeJsonEnvelope('{"usage":{"input_tokens":-1,"output_tokens":5}}')?.tokenUsage)
+      .toMatchObject({ input: 0, output: 5, status: 'partial' });
+    expect(parseClaudeJsonEnvelope('{"usage":{"input_tokens":8,"output_tokens":3},"modelUsage":{"m":{"inputTokens":2}}}')?.tokenUsage)
+      .toMatchObject({ input: 8, output: 3, status: 'complete', byModel: { m: { input: 2, output: 0 }, unknown: { input: 6, output: 3 } } });
+    expect(parseClaudeJsonEnvelope('{"usage":{"cache_read_input_tokens":100},"modelUsage":{"m":{"inputTokens":10,"outputTokens":4}}}')?.tokenUsage)
+      .toMatchObject({ input: 110, output: 4, cachedInput: 100, status: 'partial' });
+  });
+
   it('returns null for non-JSON or unrelated JSON objects', () => {
     expect(parseClaudeJsonEnvelope('')).toBeNull();
     expect(parseClaudeJsonEnvelope('plain text')).toBeNull();
@@ -650,6 +682,7 @@ describe('parseClaudeJsonEnvelope', () => {
       model: 'claude-sonnet-4.6',
       tokenUsage: {
         input: 800,
+        freshInput: 200,
         output: 80,
         cachedInput: 500,
         cacheWriteInput: 100,
