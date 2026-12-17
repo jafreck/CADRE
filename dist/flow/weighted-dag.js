@@ -95,6 +95,7 @@ export function planDag(options) {
         }
         levels.set(id, level);
         levelCounts.set(level, (levelCounts.get(level) ?? 0) + 1);
+        // A task cost can be viewed as the weight of each edge entering that task.
         const value = best + weight(id);
         dIn.set(id, value);
         const length = bestLength + 1;

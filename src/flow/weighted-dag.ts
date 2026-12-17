@@ -3,7 +3,7 @@ import { FlowCycleError } from './types.js';
 export interface DagNode {
   readonly id: string;
   readonly dependsOn?: readonly string[];
-  /** Work cost, including the node itself. Defaults to 1. */
+  /** Work cost, including the node itself; equivalent to weighting each incoming edge. Defaults to 1. */
   readonly weight?: number;
 }
 
@@ -145,6 +145,7 @@ export function planDag(options: DagPlanOptions): DagPlan {
     }
     levels.set(id, level);
     levelCounts.set(level, (levelCounts.get(level) ?? 0) + 1);
+    // A task cost can be viewed as the weight of each edge entering that task.
     const value = best + weight(id);
     dIn.set(id, value);
     const length = bestLength + 1;
