@@ -13,6 +13,8 @@ describe('weighted DAG planning', () => {
     expect(plan.readyOrder).toEqual(['hub', 'mid', 'leaf', 'end']);
     expect(plan.criticalPathWeight).toBe(14);
     expect(plan.totalWeight).toBe(24);
+    expect(plan).not.toHaveProperty('criticalPaths');
+    expect(plan.getCriticalPaths).toEqual(expect.any(Function));
     expect(plan.nodes.get('hub')).toMatchObject({
       criticalPathTail: 14, remainingSerialSteps: 3, downstreamIds: ['end', 'mid'], downstreamCount: 2,
     });
@@ -41,7 +43,7 @@ describe('weighted DAG planning', () => {
       { id: 'long-end', dependsOn: ['long-mid'], weight: 1 },
     ] });
     expect(plan).toMatchObject({ criticalPathWeight: 101, criticalPathLength: 2, maxDependencyDepth: 3 });
-    expect(plan.criticalPaths).toEqual([['heavy', 'heavy-end']]);
+    expect(plan.getCriticalPaths()).toEqual([['heavy', 'heavy-end']]);
 
     const tied = planDag({ nodes: [
       { id: 'short', weight: 10 },
@@ -49,7 +51,7 @@ describe('weighted DAG planning', () => {
       { id: 'end', dependsOn: ['middle'], weight: 5 },
     ] });
     expect(tied).toMatchObject({ criticalPathWeight: 10, criticalPathLength: 3, maxDependencyDepth: 3 });
-    expect(tied.criticalPaths).toEqual([['root', 'middle', 'end'], ['short']]);
+    expect(tied.getCriticalPaths()).toEqual([['root', 'middle', 'end'], ['short']]);
   });
 
   it('counts tied paths exactly and reports only nodes on every longest path', () => {
@@ -59,15 +61,17 @@ describe('weighted DAG planning', () => {
       { id: 'right', dependsOn: ['root'], weight: 3 },
       { id: 'sink', dependsOn: ['left', 'right'], weight: 1 },
     ] });
-    expect(plan.criticalPaths).toEqual([['root', 'left', 'sink'], ['root', 'right', 'sink']]);
+    expect(plan.getCriticalPaths()).toEqual([['root', 'left', 'sink'], ['root', 'right', 'sink']]);
     expect(plan.nodesOnAllCriticalPaths).toEqual(['root', 'sink']);
     expect(plan.nodes.get('left')?.onAllCriticalPaths).toBe(false);
     const capped = planDag({ nodes: [
       { id: 'root' }, { id: 'left', dependsOn: ['root'] }, { id: 'right', dependsOn: ['root'] },
       { id: 'sink', dependsOn: ['left', 'right'] },
-    ], maxCriticalPaths: 1 });
-    expect(capped.criticalPaths).toHaveLength(1);
+    ] });
+    expect(capped.getCriticalPaths(1)).toHaveLength(1);
     expect(capped.nodesOnAllCriticalPaths).toEqual(['root', 'sink']);
+    expect(capped.getCriticalPaths(0)).toEqual([]);
+    expect(capped.getCriticalPaths()).toHaveLength(2);
   });
 
   it('reports unweighted levels, width and serialization separately from costs', () => {
@@ -102,7 +106,8 @@ describe('weighted DAG planning', () => {
       .toThrow(FlowCycleError);
     expect(() => planDag({ nodes: [{ id: 'a', weight: -1 }] })).toThrow(/weight/);
     expect(() => planDag({ nodes: [{ id: 'a', weight: Number.NaN }] })).toThrow(/weight/);
-    expect(() => planDag({ nodes: [], maxCriticalPaths: -1 })).toThrow(/maxCriticalPaths/);
+    expect(() => planDag({ nodes: [] }).getCriticalPaths(-1)).toThrow(/limit/);
+    expect(() => planDag({ nodes: [] }).getCriticalPaths(1.5)).toThrow(/limit/);
   });
 
   it('keeps zero-weight nodes in tied paths and preserves lexical path sampling', () => {
@@ -110,8 +115,8 @@ describe('weighted DAG planning', () => {
       { id: 'root', weight: 0 }, { id: 'b', dependsOn: ['root'], weight: 0 },
       { id: 'a', dependsOn: ['root'], weight: 0 },
     ] });
-    expect(plan.criticalPaths).toEqual([['root', 'a'], ['root', 'b']]);
+    expect(plan.getCriticalPaths()).toEqual([['root', 'a'], ['root', 'b']]);
     expect(plan.nodesOnAllCriticalPaths).toEqual(['root']);
-    expect(planDag({ nodes: [{ id: 'root', weight: 0 }], maxCriticalPaths: 0 }).nodesOnAllCriticalPaths).toEqual(['root']);
+    expect(planDag({ nodes: [{ id: 'root', weight: 0 }] }).nodesOnAllCriticalPaths).toEqual(['root']);
   });
 });
