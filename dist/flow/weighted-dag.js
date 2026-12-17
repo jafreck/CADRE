@@ -62,8 +62,7 @@ export function compareDagPriority(a, b) {
 }
 /**
  * Analyze a dependency DAG without executing it. Node weights drive critical
- * paths; structural depth is derived from edges. Exact intersection is
- * available without enumerating paths; diagnostics are opt-in.
+ * paths; structural depth is derived from edges. Path diagnostics are opt-in.
  */
 export function planDag(options) {
     const { nodes, label = 'DAG', completed = new Set(), compare = compareDagPriority } = options;
@@ -180,60 +179,23 @@ export function planDag(options) {
         serialSteps.set(id, 1 + serial);
         descendants.set(id, reach);
     }
-    const tight = new Set();
-    for (const id of topo) {
-        if (dIn.get(id) + tails.get(id) - exactWeight(id) === criticalPathWeight)
-            tight.add(id);
-    }
-    const tightChildren = new Map(ids.map((id) => [id, []]));
-    const tightParents = new Map(ids.map((id) => [id, []]));
-    for (const id of topo) {
-        if (!tight.has(id))
-            continue;
-        for (const dep of dependencies.get(id) ?? []) {
-            if (tight.has(dep) && dIn.get(dep) + tails.get(id) === criticalPathWeight) {
-                tightChildren.get(dep).push(id);
-                tightParents.get(id).push(dep);
-            }
+    const tightChildren = new Map();
+    const getTightChildren = (id) => {
+        let nexts = tightChildren.get(id);
+        if (!nexts) {
+            const remaining = tails.get(id) - exactWeight(id);
+            nexts = (children.get(id) ?? []).filter((child) => tails.get(child) === remaining);
+            tightChildren.set(id, nexts);
         }
-    }
-    for (const childIds of tightChildren.values())
-        childIds.sort(compareIds);
-    const waysFromRoot = new Map();
-    for (const id of topo) {
-        if (!tight.has(id)) {
-            waysFromRoot.set(id, 0n);
-            continue;
-        }
-        if ((dependencies.get(id)?.length ?? 0) === 0) {
-            waysFromRoot.set(id, 1n);
-            continue;
-        }
-        waysFromRoot.set(id, (tightParents.get(id) ?? []).reduce((sum, dep) => sum + waysFromRoot.get(dep), 0n));
-    }
-    const waysToLeaf = new Map();
-    for (let i = topo.length - 1; i >= 0; i--) {
-        const id = topo[i];
-        if (!tight.has(id)) {
-            waysToLeaf.set(id, 0n);
-            continue;
-        }
-        if ((children.get(id)?.length ?? 0) === 0) {
-            waysToLeaf.set(id, 1n);
-            continue;
-        }
-        waysToLeaf.set(id, (tightChildren.get(id) ?? []).reduce((sum, child) => sum + waysToLeaf.get(child), 0n));
-    }
-    const roots = topo.filter((id) => (dependencies.get(id)?.length ?? 0) === 0 && tight.has(id));
-    const totalPaths = roots.reduce((sum, id) => sum + waysToLeaf.get(id), 0n);
-    const onAll = topo.filter((id) => tight.has(id) && totalPaths > 0n && waysFromRoot.get(id) * waysToLeaf.get(id) === totalPaths).sort(compareIds);
-    const onAllSet = new Set(onAll);
+        return nexts;
+    };
     const getCriticalPaths = (limit = 16) => {
         if (!Number.isInteger(limit) || limit < 0) {
             throw new RangeError('DAG critical path limit must be a non-negative integer');
         }
-        if (limit === 0 || totalPaths === 0n)
+        if (limit === 0 || ids.length === 0)
             return [];
+        const roots = topo.filter((id) => (dependencies.get(id)?.length ?? 0) === 0 && tails.get(id) === criticalPathWeight).sort(compareIds);
         const paths = [];
         const path = [];
         const stack = [];
@@ -244,7 +206,7 @@ export function planDag(options) {
             path.push(root);
             while (stack.length > 0 && paths.length < limit) {
                 const frame = stack[stack.length - 1];
-                const nexts = tightChildren.get(frame.id) ?? [];
+                const nexts = getTightChildren(frame.id);
                 if ((children.get(frame.id)?.length ?? 0) === 0) {
                     paths.push([...path]);
                     stack.pop();
@@ -285,7 +247,7 @@ export function planDag(options) {
                 }
                 return downstreamIds;
             },
-            downstreamCount: bitCount(descendants.get(id)), onAllCriticalPaths: onAllSet.has(id),
+            downstreamCount: bitCount(descendants.get(id)),
         };
         exactTails.set(node, { value: tails.get(id), places: decimalPlaces });
         metrics.set(id, node);
@@ -321,7 +283,7 @@ export function planDag(options) {
         criticalPathWeight: decimalNumber(criticalPathWeight, decimalPlaces), criticalPathLength, maxDependencyDepth, maxConcurrentNodes,
         effectiveParallelWidth: Math.round(rawWidth * 1000) / 1000,
         serializationRatio: Math.min(1, Math.max(0, Math.round(rawSerialization * 1000) / 1000)),
-        nodesOnAllCriticalPaths: onAll, getCriticalPaths,
+        getCriticalPaths,
     };
 }
 //# sourceMappingURL=weighted-dag.js.map

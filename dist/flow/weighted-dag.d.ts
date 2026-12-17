@@ -13,7 +13,6 @@ export interface DagNodeMetrics {
     readonly remainingSerialSteps: number;
     readonly downstreamIds: readonly string[];
     readonly downstreamCount: number;
-    readonly onAllCriticalPaths: boolean;
 }
 export interface DagPlanOptions {
     readonly nodes: readonly DagNode[];
@@ -36,7 +35,6 @@ export interface DagPlan {
     readonly maxConcurrentNodes: number;
     readonly effectiveParallelWidth: number;
     readonly serializationRatio: number;
-    readonly nodesOnAllCriticalPaths: readonly string[];
     /** Opt-in diagnostic sampling; defaults to 16 paths, with lexical ordering. */
     getCriticalPaths(limit?: number): readonly (readonly string[])[];
 }
@@ -44,8 +42,7 @@ export interface DagPlan {
 export declare function compareDagPriority(a: DagNodeMetrics, b: DagNodeMetrics): number;
 /**
  * Analyze a dependency DAG without executing it. Node weights drive critical
- * paths; structural depth is derived from edges. Exact intersection is
- * available without enumerating paths; diagnostics are opt-in.
+ * paths; structural depth is derived from edges. Path diagnostics are opt-in.
  */
 export declare function planDag(options: DagPlanOptions): DagPlan;
 //# sourceMappingURL=weighted-dag.d.ts.map
