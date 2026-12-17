@@ -1,4 +1,16 @@
+import type { PriorityWorkerPool } from './priority-worker-pool.js';
+
 export type MaybePromise<T> = T | Promise<T>;
+
+/** Shared pool view; explicitly select the same key type configured on the runner. */
+export type FlowWorkerPool<TPriority = number> = Pick<PriorityWorkerPool<TPriority>, 'acquire' | 'run'>;
+
+/** Negative means `a` is higher priority; ties retain declaration order. */
+export type FlowReadyNodeComparator<TContext = Record<string, unknown>> = (
+  a: FlowNode<TContext>,
+  b: FlowNode<TContext>,
+  context: TContext,
+) => number;
 
 export interface FlowExecutionContext<TContext = Record<string, unknown>> {
   readonly flowId: string;
@@ -14,6 +26,10 @@ export interface FlowExecutionContext<TContext = Record<string, unknown>> {
   getExecutionOutput<T = unknown>(executionId: string): T | undefined;
   getCheckpointMetadata<T = unknown>(key: string): T | undefined;
   setCheckpointMetadata(key: string, value: unknown): void;
+  /** Await the checkpoint adapter's save without completing the node; unavailable in catch try scopes. */
+  flushCheckpoint(): Promise<void>;
+  /** Get the shared pool with its configured key type; defaults to numeric priorities. */
+  getWorkerPool<TPriority = number>(): FlowWorkerPool<TPriority> | undefined;
 }
 
 export interface FlowNodeBase<TContext = Record<string, unknown>> {
@@ -23,6 +39,8 @@ export interface FlowNodeBase<TContext = Record<string, unknown>> {
   /** Longer description of what this node does. */
   description?: string;
   dependsOn?: string[];
+  /** Lower finite numbers run first among ready nodes; omitted priorities retain declaration order. */
+  priority?: number;
   checkpoint?: boolean;
   metadata?: Record<string, unknown>;
   /** Per-node timeout in milliseconds. When exceeded, the node is aborted and treated as failed. */
@@ -219,6 +237,10 @@ export interface FlowRunnerOptions<TContext = Record<string, unknown>> {
    * `dependsOn` edges.
    */
   concurrentNodes?: boolean;
+  /** Order ready siblings; overrides node priorities and preserves declaration order on ties. */
+  readyNodeComparator?: FlowReadyNodeComparator<TContext>;
+  /** Optional shared pool available to node work and inherited by nested flows. */
+  workerPool?: FlowWorkerPool<unknown>;
   checkpoint?: FlowCheckpointAdapter<TContext>;
   /**
    * Whether to persist `context` into checkpoint snapshots and restore it on resume.

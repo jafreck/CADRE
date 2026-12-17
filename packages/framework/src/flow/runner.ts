@@ -13,6 +13,7 @@ import {
   type FlowRunResult,
   type FlowRunnerOptions,
   type FlowRunStatus,
+  type FlowWorkerPool,
 } from './types.js';
 
 interface RunnerState<TContext> {
@@ -36,8 +37,9 @@ interface RunnerState<TContext> {
   terminalError?: FlowExecutionError;
   controller: AbortController;
   checkpointWriteTail: Promise<void>;
+  checkpointUnavailableReason?: string;
   options: Required<Pick<FlowRunnerOptions<TContext>, 'concurrency' | 'continueOnError'>>
-    & Pick<FlowRunnerOptions<TContext>, 'checkpoint' | 'hooks' | 'timeoutMs' | 'signal' | 'executionPathPrefix'>
+    & Pick<FlowRunnerOptions<TContext>, 'checkpoint' | 'hooks' | 'timeoutMs' | 'signal' | 'executionPathPrefix' | 'readyNodeComparator' | 'workerPool'>
     & { concurrentNodes: boolean; serializeContext: boolean };
 }
 
@@ -75,6 +77,8 @@ export class FlowRunner<TContext = Record<string, unknown>> {
       timeoutMs: options.timeoutMs ?? this.defaults.timeoutMs,
       signal: options.signal ?? this.defaults.signal,
       executionPathPrefix: options.executionPathPrefix ?? this.defaults.executionPathPrefix,
+      readyNodeComparator: options.readyNodeComparator ?? this.defaults.readyNodeComparator,
+      workerPool: options.workerPool ?? this.defaults.workerPool,
     };
     const externalSignal = merged.signal;
     const controller = new AbortController();
@@ -273,7 +277,25 @@ export class FlowRunner<TContext = Record<string, unknown>> {
       setCheckpointMetadata: (key: string, value: unknown): void => {
         state.checkpointMetadata = { ...(state.checkpointMetadata ?? {}), [key]: value };
       },
+      flushCheckpoint: () => state.checkpointUnavailableReason
+        ? Promise.reject(new Error(state.checkpointUnavailableReason))
+        : this.persistCheckpoint(state, 'running'),
+      getWorkerPool: <TPriority = number>(): FlowWorkerPool<TPriority> | undefined => state.options.workerPool,
     };
+  }
+
+  private orderReadyNodes(
+    state: RunnerState<TContext>,
+    nodes: FlowNode<TContext>[],
+  ): FlowNode<TContext>[] {
+    const custom = state.options.readyNodeComparator;
+    if (!custom && !nodes.some((node) => node.priority !== undefined)) return nodes;
+    return nodes.sort((a, b) => {
+      if (custom) return custom(a, b, state.context);
+      const aPriority = a.priority ?? Number.POSITIVE_INFINITY;
+      const bPriority = b.priority ?? Number.POSITIVE_INFINITY;
+      return aPriority === bPriority ? 0 : aPriority < bPriority ? -1 : 1;
+    });
   }
 
   private async executeNodeList(
@@ -315,14 +337,19 @@ export class FlowRunner<TContext = Record<string, unknown>> {
       // Check for abort
       if (signal.aborted) break;
 
-      const ready = pending.filter((node) => (node.dependsOn ?? []).every((dependency) => localResolved.has(dependency)));
+      const ready = this.orderReadyNodes(state, pending.filter(
+        (node) => (node.dependsOn ?? []).every((dependency) => localResolved.has(dependency)),
+      ));
 
       if (ready.length === 0) {
         const unresolved = pending.map((node) => node.id).join(', ');
         throw new FlowCycleError(`No executable nodes remain in scope ${executionPath.join('/')} (pending: ${unresolved})`);
       }
 
-      for (const node of ready) {
+      const ordered = state.options.readyNodeComparator || ready.some((node) => node.priority !== undefined)
+        ? ready.slice(0, 1)
+        : ready;
+      for (const node of ordered) {
         if (signal.aborted) break;
 
         const executionId = `${executionPath.join('/')}/${node.id}`;
@@ -578,11 +605,11 @@ export class FlowRunner<TContext = Record<string, unknown>> {
 
     try {
       while (localResolved.size < nodeMap.size && !scope.controller.signal.aborted) {
-        const ready = [...nodeMap.values()].filter(node =>
+        const ready = this.orderReadyNodes(state, [...nodeMap.values()].filter(node =>
           !localResolved.has(node.id) &&
           !scheduled.has(node.id) &&
           (node.dependsOn ?? []).every(dependency => localResolved.has(dependency)),
-        );
+        ));
 
         while (active.size < concurrency && ready.length > 0 && !scope.controller.signal.aborted) {
           const node = ready.shift()!;
@@ -1011,6 +1038,9 @@ export class FlowRunner<TContext = Record<string, unknown>> {
           terminalError: undefined,
           failedExecutionIds: new Set(),
           checkpointWriteTail: Promise.resolve(),
+          checkpointUnavailableReason: state.checkpointUnavailableReason ?? (state.options.checkpoint
+            ? 'Checkpoint flushing is unavailable inside a catchError try scope; flush from the catch handler or outer flow instead'
+            : undefined),
           options: {
             ...state.options,
             continueOnError: false,
@@ -1053,6 +1083,9 @@ export class FlowRunner<TContext = Record<string, unknown>> {
           ? await node.runnerOptions(context)
           : (node.runnerOptions ?? {});
         const childOptions: FlowRunnerOptions = { ...configuredChildOptions };
+        if (childOptions.workerPool === undefined && state.options.workerPool) {
+          childOptions.workerPool = state.options.workerPool;
+        }
         const combinedSignal = this.combineSignals([signal, childOptions.signal]);
         childOptions.signal = combinedSignal.signal;
         childOptions.executionPathPrefix = executionPath;
@@ -1308,6 +1341,9 @@ export class FlowRunner<TContext = Record<string, unknown>> {
     for (const node of nodes) {
       if (seen.has(node.id)) {
         throw new Error(`Duplicate node id '${node.id}' in scope ${scope}`);
+      }
+      if (node.priority !== undefined && !Number.isFinite(node.priority)) {
+        throw new Error(`Node '${node.id}' priority must be finite in scope ${scope}`);
       }
       seen.add(node.id);
     }

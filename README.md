@@ -312,6 +312,28 @@ The framework exposes reusable extension points without patching CADRE core:
 
 The application uses those primitives to build the software-development workflow. The framework lets you use the same primitives for a completely different workflow.
 
+### Ready-node priorities and shared worker slots
+
+With `concurrentNodes: true`, `FlowRunner` admits dependency-ready nodes as soon as their prerequisites finish. Ready nodes keep declaration order by default. Set `priority` on a node for numeric ordering (lower finite values run first; unprioritized nodes follow), or pass `readyNodeComparator(a, b, context)` for domain-specific keys. A negative comparison admits `a` first; ties retain declaration order. The comparator may also be used in sequential flows; explicit priorities recheck readiness after each node.
+
+Use `PriorityWorkerPool` when a flow needs separate admission and execution capacity—for example, to let all ready units enqueue work while bounding expensive nested work globally:
+
+```ts
+const workers = new PriorityWorkerPool({ capacity: 3 });
+const runner = new FlowRunner();
+await runner.run(flow, {}, {
+  concurrentNodes: true,
+  workerPool: workers,
+});
+
+// Inside a node (including a child flow):
+// await ctx.getWorkerPool()?.run(0, () => doExpensiveWork(), ctx.signal);
+```
+
+The pool also supports custom priority keys via `compare`, stable FIFO ties, cancellation, and `lease.yieldTo(nextPriority, signal, onBeforeWait)`. Use `ctx.getWorkerPool<MyPriority>()` for a custom key; the type must match the pool supplied to the runner. The accessor defaults to numeric priorities and returns `undefined` when no pool is configured. Yielding retains the slot unless a strictly higher-priority waiter is queued; the optional hook can release a worktree or another expensive resource before waiting again. A child flow inherits its parent's pool unless it supplies its own.
+
+Call `await ctx.flushCheckpoint()` inside a node to persist current checkpoint metadata before that node completes. It waits for the adapter write, propagates failures, and is a no-op when no checkpoint adapter is configured. It does not mark the current node complete; automatic checkpointing still records completion separately. `catchError` deliberately disables checkpointing in its `try` scope: when an outer adapter is configured, an explicit flush there rejects with a descriptive error (which the catch handler can intercept). Flush from the catch handler, `finally`, or the outer flow when persistence is required.
+
 ## A More Realistic Framework Example
 
 The example below is intentionally not about code generation. It shows a support escalation workflow that filters for urgent incidents, gathers customer context in parallel, builds a briefing packet, and routes enterprise customers directly to an on-call response.

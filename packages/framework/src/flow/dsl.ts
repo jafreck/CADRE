@@ -61,7 +61,7 @@ export function parallel<TContext = Record<string, unknown>>(
  * into the inner nodes with correct wiring.
  */
 export function sequence<TContext = Record<string, unknown>>(
-  config: { id: string; name?: string; description?: string; dependsOn?: string[] },
+  config: { id: string; name?: string; description?: string; dependsOn?: string[]; priority?: number },
   nodes: FlowNode<TContext>[],
 ): FlowSequenceNode<TContext> {
   return { kind: 'sequence', ...config, nodes };
@@ -124,6 +124,7 @@ export interface GatedStepConfig<TContext = Record<string, unknown>> {
   name?: string;
   description?: string;
   dependsOn?: string[];
+  priority?: number;
   /** Maximum number of gate-retry attempts (not counting the initial run). */
   maxRetries: number;
   /** Called before each iteration; return false to skip (e.g. checkpoint resume). */
@@ -163,7 +164,7 @@ export function gatedStep<TContext = Record<string, unknown>>(
   const runId = `${config.id}-run`;
   const gateId = `${config.id}-gate`;
   return sequence<TContext>(
-    { id: config.id, name: config.name, description: config.description, dependsOn: config.dependsOn },
+    { id: config.id, name: config.name, description: config.description, dependsOn: config.dependsOn, priority: config.priority },
     [
       {
         kind: 'loop',

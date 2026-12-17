@@ -18,6 +18,8 @@ export type { GatedStepConfig } from './dsl.js';
 
 export { FlowRunner } from './runner.js';
 export { invalidateFlowSnapshot } from './checkpoint.js';
+export { PriorityWorkerPool } from './priority-worker-pool.js';
+export type { PriorityComparator, PriorityWorkerLease, PriorityWorkerPoolOptions } from './priority-worker-pool.js';
 
 export type {
   MaybePromise,
@@ -36,6 +38,8 @@ export type {
   FlowRunResult,
   FlowRunStatus,
   FlowRunnerOptions,
+  FlowReadyNodeComparator,
+  FlowWorkerPool,
   FlowCheckpointAdapter,
   FlowCheckpointSnapshot,
   FlowLifecycleHooks,
