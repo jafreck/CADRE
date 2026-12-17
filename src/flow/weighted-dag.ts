@@ -26,8 +26,6 @@ export interface DagPlanOptions {
   readonly completed?: ReadonlySet<string>;
   /** Optional override for ready ordering; ties retain lexical ID order. */
   readonly compare?: (a: DagNodeMetrics, b: DagNodeMetrics) => number;
-  /** Maximum sampled tied longest paths; exact intersection is always computed. Defaults to 16. */
-  readonly maxCriticalPaths?: number;
 }
 
 export interface DagPlan {
@@ -44,7 +42,8 @@ export interface DagPlan {
   readonly effectiveParallelWidth: number;
   readonly serializationRatio: number;
   readonly nodesOnAllCriticalPaths: readonly string[];
-  readonly criticalPaths: readonly (readonly string[])[];
+  /** Opt-in diagnostic sampling; defaults to 16 paths, with lexical ordering. */
+  getCriticalPaths(limit?: number): readonly (readonly string[])[];
 }
 
 const compareIds = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0;
@@ -66,15 +65,11 @@ export function compareDagPriority(a: DagNodeMetrics, b: DagNodeMetrics): number
 
 /**
  * Analyze a dependency DAG without executing it. Node weights drive critical
- * paths; structural depth is derived from edges. Tied critical paths are
- * counted exactly, with bounded deterministic sampling.
+ * paths; structural depth is derived from edges. Exact intersection is
+ * available without enumerating paths; diagnostics are opt-in.
  */
 export function planDag(options: DagPlanOptions): DagPlan {
   const { nodes, label = 'DAG', completed = new Set<string>(), compare = compareDagPriority } = options;
-  const maxPaths = options.maxCriticalPaths ?? 16;
-  if (!Number.isInteger(maxPaths) || maxPaths < 0) {
-    throw new RangeError('DAG maxCriticalPaths must be a non-negative integer');
-  }
 
   const byId = new Map<string, DagNode>();
   for (const node of nodes) {
@@ -212,20 +207,27 @@ export function planDag(options: DagPlanOptions): DagPlan {
   ).sort(compareIds);
   const onAllSet = new Set(onAll);
 
-  const criticalPaths: string[][] = [];
-  const path: string[] = [];
-  const visit = (id: string): void => {
-    if (criticalPaths.length >= maxPaths) return;
-    path.push(id);
-    const nexts = tightChildren.get(id) ?? [];
-    if ((children.get(id)?.length ?? 0) === 0) criticalPaths.push([...path]);
-    else for (const next of nexts) { visit(next); if (criticalPaths.length >= maxPaths) break; }
-    path.pop();
+  const getCriticalPaths = (limit = 16): readonly (readonly string[])[] => {
+    if (!Number.isInteger(limit) || limit < 0) {
+      throw new RangeError('DAG critical path limit must be a non-negative integer');
+    }
+    if (limit === 0 || totalPaths === 0n) return [];
+    const paths: string[][] = [];
+    const path: string[] = [];
+    const visit = (id: string): void => {
+      if (paths.length >= limit) return;
+      path.push(id);
+      const nexts = tightChildren.get(id) ?? [];
+      if ((children.get(id)?.length ?? 0) === 0) paths.push([...path]);
+      else for (const next of nexts) { visit(next); if (paths.length >= limit) break; }
+      path.pop();
+    };
+    for (const root of roots) {
+      if (paths.length >= limit) break;
+      visit(root);
+    }
+    return paths;
   };
-  for (const root of roots) {
-    if (criticalPaths.length >= maxPaths) break;
-    visit(root);
-  }
 
   const metrics = new Map<string, DagNodeMetrics>();
   for (const id of topo) {
@@ -267,6 +269,6 @@ export function planDag(options: DagPlanOptions): DagPlan {
     criticalPathWeight, criticalPathLength, maxDependencyDepth, maxConcurrentNodes,
     effectiveParallelWidth: Math.round(rawWidth * 1000) / 1000,
     serializationRatio: Math.min(1, Math.max(0, Math.round(rawSerialization * 1000) / 1000)),
-    nodesOnAllCriticalPaths: onAll, criticalPaths,
+    nodesOnAllCriticalPaths: onAll, getCriticalPaths,
   };
 }

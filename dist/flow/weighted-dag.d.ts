@@ -22,8 +22,6 @@ export interface DagPlanOptions {
     readonly completed?: ReadonlySet<string>;
     /** Optional override for ready ordering; ties retain lexical ID order. */
     readonly compare?: (a: DagNodeMetrics, b: DagNodeMetrics) => number;
-    /** Maximum sampled tied longest paths; exact intersection is always computed. Defaults to 16. */
-    readonly maxCriticalPaths?: number;
 }
 export interface DagPlan {
     readonly topologicalOrder: readonly string[];
@@ -39,14 +37,15 @@ export interface DagPlan {
     readonly effectiveParallelWidth: number;
     readonly serializationRatio: number;
     readonly nodesOnAllCriticalPaths: readonly string[];
-    readonly criticalPaths: readonly (readonly string[])[];
+    /** Opt-in diagnostic sampling; defaults to 16 paths, with lexical ordering. */
+    getCriticalPaths(limit?: number): readonly (readonly string[])[];
 }
 /** Default ready priority: weighted critical tail, structural depth, reach, own weight, then ID. */
 export declare function compareDagPriority(a: DagNodeMetrics, b: DagNodeMetrics): number;
 /**
  * Analyze a dependency DAG without executing it. Node weights drive critical
- * paths; structural depth is derived from edges. Tied critical paths are
- * counted exactly, with bounded deterministic sampling.
+ * paths; structural depth is derived from edges. Exact intersection is
+ * available without enumerating paths; diagnostics are opt-in.
  */
 export declare function planDag(options: DagPlanOptions): DagPlan;
 //# sourceMappingURL=weighted-dag.d.ts.map
