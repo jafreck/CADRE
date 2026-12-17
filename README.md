@@ -334,6 +334,10 @@ The pool also supports custom priority keys via `compare`, stable FIFO ties, can
 
 Call `await ctx.flushCheckpoint()` inside a node to persist current checkpoint metadata before that node completes. It waits for the adapter write, propagates failures, and is a no-op when no checkpoint adapter is configured. It does not mark the current node complete; automatic checkpointing still records completion separately. `catchError` deliberately disables checkpointing in its `try` scope: when an outer adapter is configured, an explicit flush there rejects with a descriptive error (which the catch handler can intercept). Flush from the catch handler, `finally`, or the outer flow when persistence is required.
 
+### Weighted DAG planning
+
+`planDag({ nodes, label?, completed?, compare?, maxCriticalPaths? })` is a pure graph helper in `@cadre-dev/framework/flow`. Each node has `id`, optional `dependsOn`, `weight` (default `1`), and `steps` (default `1`). It returns lexical topological order, priority-ready order, per-node weighted critical tails, independent serial-step tails, downstream reachability, width/serialization metrics, and tied longest paths. `nodesOnAllCriticalPaths` is exact even when path sampling is capped (default `16`); set `maxCriticalPaths: 0` to disable sampling. `completed` nodes satisfy dependencies but are omitted from `readyOrder`. The helper does not execute nodes: use its ranks with `FlowRunner.readyNodeComparator` when you need execution.
+
 ## A More Realistic Framework Example
 
 The example below is intentionally not about code generation. It shows a support escalation workflow that filters for urgent incidents, gathers customer context in parallel, builds a briefing packet, and routes enterprise customers directly to an on-call response.
