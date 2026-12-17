@@ -19,19 +19,37 @@ describe('weighted DAG planning', () => {
     expect(compareDagPriority(plan.nodes.get('hub')!, plan.nodes.get('leaf')!)).toBeLessThan(0);
   });
 
-  it('tracks independent weight and serial-step paths without double-counting diamonds', () => {
+  it('derives structural serial steps separately from weighted path cost without double-counting diamonds', () => {
     const plan = planDag({ nodes: [
-      { id: 'root', weight: 2, steps: 2 },
-      { id: 'left', dependsOn: ['root'], weight: 8, steps: 1 },
-      { id: 'right', dependsOn: ['root'], weight: 3, steps: 5 },
-      { id: 'sink', dependsOn: ['left', 'right'], weight: 1, steps: 1 },
+      { id: 'root', weight: 2 },
+      { id: 'left', dependsOn: ['root'], weight: 8 },
+      { id: 'right', dependsOn: ['root'], weight: 3 },
+      { id: 'sink', dependsOn: ['left', 'right'], weight: 1 },
     ] });
     expect(plan.nodes.get('root')).toMatchObject({
-      criticalPathTail: 11, remainingSerialSteps: 8, downstreamIds: ['left', 'right', 'sink'], downstreamCount: 3,
+      criticalPathTail: 11, remainingSerialSteps: 3, downstreamIds: ['left', 'right', 'sink'], downstreamCount: 3,
     });
     expect(plan.nodes.get('left')).toMatchObject({ criticalPathTail: 9, remainingSerialSteps: 2 });
-    expect(plan.nodes.get('right')).toMatchObject({ criticalPathTail: 4, remainingSerialSteps: 6 });
+    expect(plan.nodes.get('right')).toMatchObject({ criticalPathTail: 4, remainingSerialSteps: 2 });
     expect(plan.criticalPathWeight).toBe(11);
+  });
+
+  it('derives weighted path length and structural depth from one weight per node', () => {
+    const plan = planDag({ nodes: [
+      { id: 'heavy', weight: 100 }, { id: 'heavy-end', dependsOn: ['heavy'], weight: 1 },
+      { id: 'long', weight: 40 }, { id: 'long-mid', dependsOn: ['long'], weight: 40 },
+      { id: 'long-end', dependsOn: ['long-mid'], weight: 1 },
+    ] });
+    expect(plan).toMatchObject({ criticalPathWeight: 101, criticalPathLength: 2, maxDependencyDepth: 3 });
+    expect(plan.criticalPaths).toEqual([['heavy', 'heavy-end']]);
+
+    const tied = planDag({ nodes: [
+      { id: 'short', weight: 10 },
+      { id: 'root', weight: 5 }, { id: 'middle', dependsOn: ['root'], weight: 0 },
+      { id: 'end', dependsOn: ['middle'], weight: 5 },
+    ] });
+    expect(tied).toMatchObject({ criticalPathWeight: 10, criticalPathLength: 3, maxDependencyDepth: 3 });
+    expect(tied.criticalPaths).toEqual([['root', 'middle', 'end'], ['short']]);
   });
 
   it('counts tied paths exactly and reports only nodes on every longest path', () => {
@@ -57,10 +75,10 @@ describe('weighted DAG planning', () => {
       { id: 'a', weight: 100 }, { id: 'b', weight: 1 },
       { id: 'c', dependsOn: ['a'], weight: 1 }, { id: 'd', dependsOn: ['b'], weight: 1 },
     ] });
-    expect(plan).toMatchObject({ criticalPathLength: 2, maxConcurrentNodes: 2, effectiveParallelWidth: 2, serializationRatio: 0.333 });
+    expect(plan).toMatchObject({ criticalPathLength: 2, maxDependencyDepth: 2, maxConcurrentNodes: 2, effectiveParallelWidth: 2, serializationRatio: 0.333 });
     expect(plan.nodes.get('d')?.level).toBe(1);
     expect(planDag({ nodes: [] })).toMatchObject({
-      topologicalOrder: [], readyOrder: [], criticalPathWeight: 0, criticalPathLength: 0,
+      topologicalOrder: [], readyOrder: [], criticalPathWeight: 0, criticalPathLength: 0, maxDependencyDepth: 0,
       maxConcurrentNodes: 0, effectiveParallelWidth: 0, serializationRatio: 0,
     });
   });
@@ -83,7 +101,7 @@ describe('weighted DAG planning', () => {
     expect(() => planDag({ nodes: [{ id: 'a', dependsOn: ['b'] }, { id: 'b', dependsOn: ['a'] }], label: 'Tasks' }))
       .toThrow(FlowCycleError);
     expect(() => planDag({ nodes: [{ id: 'a', weight: -1 }] })).toThrow(/weight/);
-    expect(() => planDag({ nodes: [{ id: 'a', steps: Number.NaN }] })).toThrow(/steps/);
+    expect(() => planDag({ nodes: [{ id: 'a', weight: Number.NaN }] })).toThrow(/weight/);
     expect(() => planDag({ nodes: [], maxCriticalPaths: -1 })).toThrow(/maxCriticalPaths/);
   });
 
