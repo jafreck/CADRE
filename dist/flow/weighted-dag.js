@@ -5,7 +5,7 @@ function validateNumber(value, field, id) {
         throw new RangeError(`DAG node "${id}" ${field} must be a finite non-negative number`);
     }
 }
-/** Default ready priority: weighted critical tail, serial steps, reach, own weight, then ID. */
+/** Default ready priority: weighted critical tail, structural depth, reach, own weight, then ID. */
 export function compareDagPriority(a, b) {
     return b.criticalPathTail - a.criticalPathTail
         || b.remainingSerialSteps - a.remainingSerialSteps
@@ -14,9 +14,9 @@ export function compareDagPriority(a, b) {
         || compareIds(a.id, b.id);
 }
 /**
- * Analyze a weighted dependency DAG without executing it. Costs and serial
- * steps are independent: each longest path is computed for its own dimension.
- * Tied critical paths are counted exactly, with bounded deterministic sampling.
+ * Analyze a dependency DAG without executing it. Node weights drive critical
+ * paths; structural depth is derived from edges. Tied critical paths are
+ * counted exactly, with bounded deterministic sampling.
  */
 export function planDag(options) {
     const { nodes, label = 'DAG', completed = new Set(), compare = compareDagPriority } = options;
@@ -29,7 +29,6 @@ export function planDag(options) {
         if (byId.has(node.id))
             throw new Error(`${label}: duplicate node "${node.id}"`);
         validateNumber(node.weight ?? 1, 'weight', node.id);
-        validateNumber(node.steps ?? 1, 'steps', node.id);
         byId.set(node.id, node);
     }
     const ids = [...byId.keys()];
@@ -75,23 +74,38 @@ export function planDag(options) {
     const topo = topologicalOrder(new Set());
     const readyTopo = topologicalOrder(completed);
     const weight = (id) => byId.get(id).weight ?? 1;
-    const steps = (id) => byId.get(id).steps ?? 1;
     const levels = new Map();
     const levelCounts = new Map();
     const dIn = new Map();
+    const dInLength = new Map();
     let criticalPathWeight = 0;
+    let criticalPathLength = 0;
     for (const id of topo) {
         let level = 0;
         let best = 0;
+        let bestLength = 0;
         for (const dep of dependencies.get(id) ?? []) {
             level = Math.max(level, (levels.get(dep) ?? 0) + 1);
-            best = Math.max(best, dIn.get(dep) ?? 0);
+            const depWeight = dIn.get(dep);
+            const depLength = dInLength.get(dep);
+            if (depWeight > best || (depWeight === best && depLength > bestLength)) {
+                best = depWeight;
+                bestLength = depLength;
+            }
         }
         levels.set(id, level);
         levelCounts.set(level, (levelCounts.get(level) ?? 0) + 1);
         const value = best + weight(id);
         dIn.set(id, value);
-        criticalPathWeight = Math.max(criticalPathWeight, value);
+        const length = bestLength + 1;
+        dInLength.set(id, length);
+        if (value > criticalPathWeight) {
+            criticalPathWeight = value;
+            criticalPathLength = length;
+        }
+        else if (value === criticalPathWeight) {
+            criticalPathLength = Math.max(criticalPathLength, length);
+        }
     }
     const tails = new Map();
     const serialSteps = new Map();
@@ -109,7 +123,7 @@ export function planDag(options) {
                 reach.add(desc);
         }
         tails.set(id, weight(id) + tail);
-        serialSteps.set(id, steps(id) + serial);
+        serialSteps.set(id, 1 + serial);
         descendants.set(id, reach);
     }
     const tight = new Set();
@@ -184,7 +198,7 @@ export function planDag(options) {
     for (const id of topo) {
         const downstreamIds = [...descendants.get(id)].sort(compareIds);
         metrics.set(id, {
-            id, weight: weight(id), steps: steps(id), level: levels.get(id),
+            id, weight: weight(id), level: levels.get(id),
             criticalPathTail: tails.get(id), remainingSerialSteps: serialSteps.get(id),
             downstreamIds, downstreamCount: downstreamIds.length, onAllCriticalPaths: onAllSet.has(id),
         });
@@ -210,14 +224,14 @@ export function planDag(options) {
             }
         }
     }
-    const criticalPathLength = ids.length > 0 ? Math.max(...levels.values()) + 1 : 0;
+    const maxDependencyDepth = ids.length > 0 ? Math.max(...levels.values()) + 1 : 0;
     const maxConcurrentNodes = ids.length > 0 ? Math.max(...levelCounts.values()) : 0;
-    const rawWidth = criticalPathLength > 0 ? ids.length / criticalPathLength : 0;
-    const rawSerialization = ids.length > 1 ? (criticalPathLength - 1) / (ids.length - 1) : 0;
+    const rawWidth = maxDependencyDepth > 0 ? ids.length / maxDependencyDepth : 0;
+    const rawSerialization = ids.length > 1 ? (maxDependencyDepth - 1) / (ids.length - 1) : 0;
     return {
         topologicalOrder: topo, readyOrder, nodes: metrics,
         totalWeight: ids.reduce((sum, id) => sum + weight(id), 0),
-        criticalPathWeight, criticalPathLength, maxConcurrentNodes,
+        criticalPathWeight, criticalPathLength, maxDependencyDepth, maxConcurrentNodes,
         effectiveParallelWidth: Math.round(rawWidth * 1000) / 1000,
         serializationRatio: Math.min(1, Math.max(0, Math.round(rawSerialization * 1000) / 1000)),
         nodesOnAllCriticalPaths: onAll, criticalPaths,
