@@ -54,6 +54,53 @@ describe('weighted DAG planning', () => {
     expect(tied.getCriticalPaths()).toEqual([['root', 'middle', 'end'], ['short']]);
   });
 
+  it('compares fractional weights exactly across forward and backward paths', () => {
+    const chain = planDag({ nodes: [
+      { id: 'a', weight: 0.1 }, { id: 'b', dependsOn: ['a'], weight: 0.1 },
+      { id: 'c', dependsOn: ['b'], weight: 0.2 },
+    ] });
+    expect(chain.criticalPathWeight).toBe(0.4);
+    expect(chain.totalWeight).toBe(0.4);
+    expect(chain.nodesOnAllCriticalPaths).toEqual(['a', 'b', 'c']);
+    expect(chain.getCriticalPaths()).toEqual([['a', 'b', 'c']]);
+
+    const tied = planDag({ nodes: [
+      { id: 'root', weight: 0.1 },
+      { id: 'left', dependsOn: ['root'], weight: 0.2 },
+      { id: 'right', dependsOn: ['root'], weight: 0.1 },
+      { id: 'right-end', dependsOn: ['right'], weight: 0.1 },
+      { id: 'sink', dependsOn: ['left', 'right-end'], weight: 0.1 },
+    ] });
+    expect(tied.criticalPathWeight).toBe(0.4);
+    expect(tied.nodesOnAllCriticalPaths).toEqual(['root', 'sink']);
+    expect(tied.getCriticalPaths()).toEqual([['root', 'left', 'sink'], ['root', 'right', 'right-end', 'sink']]);
+
+    const distinct = planDag({ nodes: [
+      { id: 'lower', weight: 0.3 }, { id: 'higher', weight: 0.30000000000000004 },
+    ] });
+    expect(distinct.nodesOnAllCriticalPaths).toEqual(['higher']);
+    expect(distinct.getCriticalPaths()).toEqual([['higher']]);
+    expect(planDag({ nodes: [{ id: 'small', weight: 5e-324 }] }).criticalPathWeight).toBe(5e-324);
+
+    const fine = planDag({ nodes: [{ id: 'fine', weight: 0.1 }, { id: 'tiny', weight: 0.00000000000000000001 }] });
+    const coarse = planDag({ nodes: [{ id: 'coarse', weight: 0.2 }] });
+    expect(compareDagPriority(fine.nodes.get('fine')!, coarse.nodes.get('coarse')!)).toBeGreaterThan(0);
+  });
+
+  it('enumerates deep paths iteratively and keeps downstream IDs lazy', () => {
+    const nodes = Array.from({ length: 10_000 }, (_, index) => ({
+      id: `n${index}`, ...(index > 0 ? { dependsOn: [`n${index - 1}`] } : {}),
+    }));
+    const plan = planDag({ nodes });
+    expect(plan.criticalPathWeight).toBe(10_000);
+    expect(plan.nodes.get('n0')?.downstreamCount).toBe(9_999);
+    const paths = plan.getCriticalPaths(1);
+    expect(paths).toHaveLength(1);
+    expect(paths[0]).toHaveLength(10_000);
+    expect(paths[0]?.[0]).toBe('n0');
+    expect(paths[0]?.at(-1)).toBe('n9999');
+  });
+
   it('counts tied paths exactly and reports only nodes on every longest path', () => {
     const plan = planDag({ nodes: [
       { id: 'root', weight: 1 },
@@ -108,6 +155,8 @@ describe('weighted DAG planning', () => {
     expect(() => planDag({ nodes: [{ id: 'a', weight: Number.NaN }] })).toThrow(/weight/);
     expect(() => planDag({ nodes: [] }).getCriticalPaths(-1)).toThrow(/limit/);
     expect(() => planDag({ nodes: [] }).getCriticalPaths(1.5)).toThrow(/limit/);
+    expect(() => planDag({ nodes: [{ id: 'a', weight: Number.MAX_VALUE }, { id: 'b', weight: Number.MAX_VALUE }] }))
+      .toThrow(/aggregate weight/);
   });
 
   it('keeps zero-weight nodes in tied paths and preserves lexical path sampling', () => {
