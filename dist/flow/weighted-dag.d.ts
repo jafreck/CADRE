@@ -1,7 +1,7 @@
 export interface DagNode {
     readonly id: string;
     readonly dependsOn?: readonly string[];
-    /** Work cost, including the node itself; equivalent to weighting each incoming edge. Defaults to 1. */
+    /** Work cost, including the node itself; equivalent to weighting each incoming edge. Defaults to 1. Decimal values are compared exactly. */
     readonly weight?: number;
 }
 export interface DagNodeMetrics {

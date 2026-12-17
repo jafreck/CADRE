@@ -3,7 +3,7 @@ import { FlowCycleError } from './types.js';
 export interface DagNode {
   readonly id: string;
   readonly dependsOn?: readonly string[];
-  /** Work cost, including the node itself; equivalent to weighting each incoming edge. Defaults to 1. */
+  /** Work cost, including the node itself; equivalent to weighting each incoming edge. Defaults to 1. Decimal values are compared exactly. */
   readonly weight?: number;
 }
 
@@ -54,9 +54,58 @@ function validateNumber(value: number, field: string, id: string): void {
   }
 }
 
+function decimalParts(value: number): { coefficient: bigint; places: number } {
+  const [mantissa, exponent = '0'] = value.toString().split('e');
+  const [whole, fraction = ''] = mantissa.split('.');
+  const coefficient = BigInt(`${whole}${fraction}`);
+  const places = fraction.length - Number(exponent);
+  return places < 0
+    ? { coefficient: coefficient * 10n ** BigInt(-places), places: 0 }
+    : { coefficient, places };
+}
+
+function decimalNumber(value: bigint, places: number): number {
+  if (places === 0) {
+    const result = Number(value);
+    if (!Number.isFinite(result)) throw new RangeError('DAG aggregate weight exceeds the finite Number range');
+    return result;
+  }
+  const digits = value.toString();
+  const result = Number(digits.length <= places
+    ? `0.${'0'.repeat(places - digits.length)}${digits}`
+    : `${digits.slice(0, -places)}.${digits.slice(-places)}`);
+  if (!Number.isFinite(result)) throw new RangeError('DAG aggregate weight exceeds the finite Number range');
+  return result;
+}
+
+function bitCount(value: bigint): number {
+  let count = 0;
+  while (value > 0n) {
+    let chunk = Number(BigInt.asUintN(32, value));
+    while (chunk > 0) {
+      chunk = (chunk & (chunk - 1)) >>> 0;
+      count++;
+    }
+    value >>= 32n;
+  }
+  return count;
+}
+
+// Preserve exact ordering even when metrics come from plans with different decimal scales.
+const exactTails = new WeakMap<DagNodeMetrics, { value: bigint; places: number }>();
+
 /** Default ready priority: weighted critical tail, structural depth, reach, own weight, then ID. */
 export function compareDagPriority(a: DagNodeMetrics, b: DagNodeMetrics): number {
-  return b.criticalPathTail - a.criticalPathTail
+  const aExact = exactTails.get(a);
+  const bExact = exactTails.get(b);
+  let weightOrder = b.criticalPathTail - a.criticalPathTail;
+  if (aExact && bExact) {
+    const places = Math.max(aExact.places, bExact.places);
+    const aValue = aExact.value * 10n ** BigInt(places - aExact.places);
+    const bValue = bExact.value * 10n ** BigInt(places - bExact.places);
+    weightOrder = aValue === bValue ? 0 : aValue < bValue ? 1 : -1;
+  }
+  return weightOrder
     || b.remainingSerialSteps - a.remainingSerialSteps
     || b.downstreamCount - a.downstreamCount
     || b.weight - a.weight
@@ -72,12 +121,21 @@ export function planDag(options: DagPlanOptions): DagPlan {
   const { nodes, label = 'DAG', completed = new Set<string>(), compare = compareDagPriority } = options;
 
   const byId = new Map<string, DagNode>();
+  const parts = new Map<string, ReturnType<typeof decimalParts>>();
+  let decimalPlaces = 0;
   for (const node of nodes) {
     if (byId.has(node.id)) throw new Error(`${label}: duplicate node "${node.id}"`);
     validateNumber(node.weight ?? 1, 'weight', node.id);
+    const part = decimalParts(node.weight ?? 1);
+    parts.set(node.id, part);
+    decimalPlaces = Math.max(decimalPlaces, part.places);
     byId.set(node.id, node);
   }
   const ids = [...byId.keys()];
+  const exactWeights = new Map<string, bigint>();
+  for (const [id, part] of parts) {
+    exactWeights.set(id, part.coefficient * 10n ** BigInt(decimalPlaces - part.places));
+  }
   const dependencies = new Map<string, string[]>();
   const children = new Map<string, string[]>(ids.map((id) => [id, []]));
   for (const node of nodes) {
@@ -119,15 +177,17 @@ export function planDag(options: DagPlanOptions): DagPlan {
   const readyTopo = topologicalOrder(completed);
 
   const weight = (id: string): number => byId.get(id)!.weight ?? 1;
+  const exactWeight = (id: string): bigint => exactWeights.get(id)!;
+  const indexById = new Map(topo.map((id, index) => [id, index]));
   const levels = new Map<string, number>();
   const levelCounts = new Map<number, number>();
-  const dIn = new Map<string, number>();
+  const dIn = new Map<string, bigint>();
   const dInLength = new Map<string, number>();
-  let criticalPathWeight = 0;
+  let criticalPathWeight = 0n;
   let criticalPathLength = 0;
   for (const id of topo) {
     let level = 0;
-    let best = 0;
+    let best = 0n;
     let bestLength = 0;
     for (const dep of dependencies.get(id) ?? []) {
       level = Math.max(level, (levels.get(dep) ?? 0) + 1);
@@ -141,7 +201,7 @@ export function planDag(options: DagPlanOptions): DagPlan {
     levels.set(id, level);
     levelCounts.set(level, (levelCounts.get(level) ?? 0) + 1);
     // A task cost can be viewed as the weight of each edge entering that task.
-    const value = best + weight(id);
+    const value = best + exactWeight(id);
     dIn.set(id, value);
     const length = bestLength + 1;
     dInLength.set(id, length);
@@ -153,28 +213,27 @@ export function planDag(options: DagPlanOptions): DagPlan {
     }
   }
 
-  const tails = new Map<string, number>();
+  const tails = new Map<string, bigint>();
   const serialSteps = new Map<string, number>();
-  const descendants = new Map<string, Set<string>>();
+  const descendants = new Map<string, bigint>();
   for (let i = topo.length - 1; i >= 0; i--) {
     const id = topo[i]!;
-    let tail = 0;
+    let tail = 0n;
     let serial = 0;
-    const reach = new Set<string>();
+    let reach = 0n;
     for (const child of children.get(id) ?? []) {
-      tail = Math.max(tail, tails.get(child)!);
+      if (tails.get(child)! > tail) tail = tails.get(child)!;
       serial = Math.max(serial, serialSteps.get(child)!);
-      reach.add(child);
-      for (const desc of descendants.get(child)!) reach.add(desc);
+      reach |= (1n << BigInt(indexById.get(child)!)) | descendants.get(child)!;
     }
-    tails.set(id, weight(id) + tail);
+    tails.set(id, exactWeight(id) + tail);
     serialSteps.set(id, 1 + serial);
     descendants.set(id, reach);
   }
 
   const tight = new Set<string>();
   for (const id of topo) {
-    if (dIn.get(id)! + tails.get(id)! - weight(id) === criticalPathWeight) tight.add(id);
+    if (dIn.get(id)! + tails.get(id)! - exactWeight(id) === criticalPathWeight) tight.add(id);
   }
   const tightChildren = new Map<string, string[]>(ids.map((id) => [id, []]));
   const tightParents = new Map<string, string[]>(ids.map((id) => [id, []]));
@@ -187,6 +246,7 @@ export function planDag(options: DagPlanOptions): DagPlan {
       }
     }
   }
+  for (const childIds of tightChildren.values()) childIds.sort(compareIds);
   const waysFromRoot = new Map<string, bigint>();
   for (const id of topo) {
     if (!tight.has(id)) { waysFromRoot.set(id, 0n); continue; }
@@ -214,29 +274,55 @@ export function planDag(options: DagPlanOptions): DagPlan {
     if (limit === 0 || totalPaths === 0n) return [];
     const paths: string[][] = [];
     const path: string[] = [];
-    const visit = (id: string): void => {
-      if (paths.length >= limit) return;
-      path.push(id);
-      const nexts = tightChildren.get(id) ?? [];
-      if ((children.get(id)?.length ?? 0) === 0) paths.push([...path]);
-      else for (const next of nexts) { visit(next); if (paths.length >= limit) break; }
-      path.pop();
-    };
+    const stack: Array<{ id: string; next: number }> = [];
     for (const root of roots) {
       if (paths.length >= limit) break;
-      visit(root);
+      stack.push({ id: root, next: 0 });
+      path.push(root);
+      while (stack.length > 0 && paths.length < limit) {
+        const frame = stack[stack.length - 1]!;
+        const nexts = tightChildren.get(frame.id) ?? [];
+        if ((children.get(frame.id)?.length ?? 0) === 0) {
+          paths.push([...path]);
+          stack.pop();
+          path.pop();
+        } else if (frame.next >= nexts.length) {
+          stack.pop();
+          path.pop();
+        } else {
+          const next = nexts[frame.next++]!;
+          stack.push({ id: next, next: 0 });
+          path.push(next);
+        }
+      }
     }
     return paths;
   };
 
   const metrics = new Map<string, DagNodeMetrics>();
   for (const id of topo) {
-    const downstreamIds = [...descendants.get(id)!].sort(compareIds);
-    metrics.set(id, {
+    let downstreamIds: readonly string[] | undefined;
+    const node: DagNodeMetrics = {
       id, weight: weight(id), level: levels.get(id)!,
-      criticalPathTail: tails.get(id)!, remainingSerialSteps: serialSteps.get(id)!,
-      downstreamIds, downstreamCount: downstreamIds.length, onAllCriticalPaths: onAllSet.has(id),
-    });
+      criticalPathTail: decimalNumber(tails.get(id)!, decimalPlaces), remainingSerialSteps: serialSteps.get(id)!,
+      get downstreamIds() {
+        if (!downstreamIds) {
+          const found = new Set<string>();
+          const pending = [...(children.get(id) ?? [])];
+          while (pending.length > 0) {
+            const child = pending.pop()!;
+            if (found.has(child)) continue;
+            found.add(child);
+            for (const next of children.get(child) ?? []) pending.push(next);
+          }
+          downstreamIds = [...found].sort(compareIds);
+        }
+        return downstreamIds;
+      },
+      downstreamCount: bitCount(descendants.get(id)!), onAllCriticalPaths: onAllSet.has(id),
+    };
+    exactTails.set(node, { value: tails.get(id)!, places: decimalPlaces });
+    metrics.set(id, node);
   }
   const readyDegrees = new Map(readyTopo.map((id) => [
     id, (dependencies.get(id) ?? []).filter((dep) => !completed.has(dep)).length,
@@ -265,8 +351,8 @@ export function planDag(options: DagPlanOptions): DagPlan {
   const rawSerialization = ids.length > 1 ? (maxDependencyDepth - 1) / (ids.length - 1) : 0;
   return {
     topologicalOrder: topo, readyOrder, nodes: metrics,
-    totalWeight: ids.reduce((sum, id) => sum + weight(id), 0),
-    criticalPathWeight, criticalPathLength, maxDependencyDepth, maxConcurrentNodes,
+    totalWeight: decimalNumber(ids.reduce((sum, id) => sum + exactWeight(id), 0n), decimalPlaces),
+    criticalPathWeight: decimalNumber(criticalPathWeight, decimalPlaces), criticalPathLength, maxDependencyDepth, maxConcurrentNodes,
     effectiveParallelWidth: Math.round(rawWidth * 1000) / 1000,
     serializationRatio: Math.min(1, Math.max(0, Math.round(rawSerialization * 1000) / 1000)),
     nodesOnAllCriticalPaths: onAll, getCriticalPaths,
