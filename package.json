@@ -1,74 +1,74 @@
 {
-  "name": "@cadre-dev/cadre",
-  "version": "0.5.1",
-  "description": "Coordinated Agent Development Runtime Engine",
+  "name": "@cadre-dev/framework",
+  "version": "0.10.0",
+  "description": "Consolidated framework for CADRE agent orchestration",
   "license": "MIT",
   "author": "Jacob Freck",
   "repository": {
     "type": "git",
-    "url": "https://github.com/jafreck/CADRE.git"
+    "url": "https://github.com/jafreck/CADRE.git",
+    "directory": "packages/framework"
   },
-  "type": "module",
-  "workspaces": [
-    "packages/*"
-  ],
   "publishConfig": {
     "access": "public"
   },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./core": {
+      "types": "./dist/core/index.d.ts",
+      "default": "./dist/core/index.js"
+    },
+    "./runtime": {
+      "types": "./dist/runtime/index.d.ts",
+      "default": "./dist/runtime/index.js"
+    },
+    "./flow": {
+      "types": "./dist/flow/index.d.ts",
+      "default": "./dist/flow/index.js"
+    },
+    "./util/fs": {
+      "types": "./dist/util/fs.d.ts",
+      "default": "./dist/util/fs.js"
+    },
+    "./workspace": {
+      "types": "./dist/workspace/index.d.ts",
+      "default": "./dist/workspace/index.js"
+    }
+  },
+  "typesVersions": {
+    "*": {
+      "core": [
+        "dist/core/index.d.ts"
+      ],
+      "runtime": [
+        "dist/runtime/index.d.ts"
+      ],
+      "flow": [
+        "dist/flow/index.d.ts"
+      ],
+      "util/fs": [
+        "dist/util/fs.d.ts"
+      ],
+      "workspace": [
+        "dist/workspace/index.d.ts"
+      ]
+    }
+  },
   "files": [
-    "dist/",
-    "src/agents/templates/"
+    "dist/"
   ],
-  "bundledDependencies": [
-    "@cadre-dev/framework",
-    "@cadre-dev/runtime-provider-docker"
-  ],
-  "engines": {
-    "node": ">=26.0.0"
-  },
-  "bin": {
-    "cadre": "dist/index.js"
-  },
   "scripts": {
-    "clean": "rm -rf dist packages/*/dist packages/*/tsconfig.tsbuildinfo",
-    "build": "npm run build --workspaces --if-present && rm -rf dist && tsc",
-    "postbuild": "mkdir -p dist/agents && rm -rf dist/agents/templates && cp -r src/agents/templates dist/agents/templates",
-    "typecheck": "npm run build --workspaces --if-present && npm run typecheck --workspaces --if-present && tsc --noEmit",
-    "dev": "tsx src/index.ts",
-    "test": "vitest run",
-    "test:watch": "vitest",
-    "test:run": "vitest run",
-    "test:e2e": "CADRE_E2E=1 vitest run tests/e2e-*.test.ts"
+    "build": "rm -rf dist tsconfig.tsbuildinfo && tsc",
+    "typecheck": "tsc -p tsconfig.typecheck.json --noEmit"
   },
   "dependencies": {
-    "@cadre-dev/framework": "*",
-    "@cadre-dev/runtime-provider-docker": "*",
-    "@inquirer/prompts": "^9.0.0",
-    "@jafreck/lore": "^0.8.1",
-    "@modelcontextprotocol/sdk": "^1.32.2",
-    "@octokit/rest": "^22.0.1",
-    "chalk": "^6.0.1",
-    "commander": "^15.1.0",
-    "date-fns": "^4.4.0",
-    "ora": "^10.0.0",
     "p-limit": "^7.3.3",
-    "p-queue": "^10.0.0",
-    "simple-git": "^4.3.0",
     "zod": "^4.6.7"
-  },
-  "devDependencies": {
-    "@types/node": "^26.6.12",
-    "@vitest/coverage-v8": "^5.1.2",
-    "tsx": "^4.23.15",
-    "typescript": "^7.0.2",
-    "vitest": "^5.1.2"
-  },
-  "overrides": {
-    "@huggingface/transformers": {
-      "onnxruntime-web": "1.31.1"
-    },
-    "@sourcegraph/scip-python": {
-      "glob": "^14.0.6"
-    }
   }
 }

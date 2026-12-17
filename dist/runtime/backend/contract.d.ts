@@ -1,0 +1,106 @@
+import type { AgentInvocation, AgentResult } from '../context/types.js';
+import type { LoggerLike } from '../../core/logger.js';
+import type { SandboxExecutor } from '../sandbox/types.js';
+import type { AgentLogMetadata } from '../logs/agent-log-stream.js';
+export type { LoggerLike };
+export type BackendOptions = Record<string, unknown>;
+export type CopilotEffortLevel = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export type CopilotContextTier = 'default' | 'long_context' | (string & {});
+export type BackendLoggerLike = LoggerLike;
+export interface CopilotBackendOptions extends BackendOptions {
+    cliCommand?: string;
+    agentDir?: string;
+    costOverrides?: Record<string, unknown>;
+    /** Pass --effort to the Copilot CLI. When omitted, the CLI default is used. */
+    effort?: CopilotEffortLevel;
+    /** Pass --allow-all-tools to the Copilot CLI. Must be explicitly enabled. */
+    allowAllTools?: boolean;
+    /** Pass --allow-all-paths to the Copilot CLI. Must be explicitly enabled. */
+    allowAllPaths?: boolean;
+    /** Pass --no-custom-instructions to the Copilot CLI. */
+    noCustomInstructions?: boolean;
+    /** Pass --disable-builtin-mcps to the Copilot CLI. */
+    disableBuiltinMcps?: boolean;
+    /** Pass --context <tier> to the Copilot CLI. */
+    context?: CopilotContextTier;
+    /**
+     * How `invocation.excludedTools` is formatted into CLI flags.
+     * `'repeated'` (default) emits `--excluded-tools=<tool>` per entry;
+     * `'csv'` emits a single `--excluded-tools=a,b,c` flag.
+     */
+    excludedToolsFormat?: 'repeated' | 'csv';
+    /**
+     * When true, disable plain-text regex token-usage fallbacks and return
+     * `tokenUsage: null` with `tokenUsageSource: 'none'` when structured usage is absent.
+     */
+    structuredUsageOnly?: boolean;
+}
+export interface ClaudeBackendOptions extends BackendOptions {
+    cliCommand?: string;
+    agentDir?: string;
+    /** Comma-separated tool names for --allowedTools. When omitted, --allowedTools is not passed. */
+    allowedTools?: string;
+    /** Pass --strict-mcp-config to the Claude CLI. */
+    strictMcpConfig?: boolean;
+    /**
+     * How `invocation.mcpServers` is serialized for `--mcp-config`.
+     * `'bare'` (default) passes one `--mcp-config '{"<name>":...}'` flag per server;
+     * `'wrapped'` passes a single `--mcp-config '{"mcpServers":{...}}'` flag.
+     */
+    mcpConfigFormat?: 'bare' | 'wrapped';
+    /**
+     * When true, disable plain-text regex token-usage fallbacks and return
+     * `tokenUsage: null` with `tokenUsageSource: 'none'` when structured usage is absent.
+     */
+    structuredUsageOnly?: boolean;
+}
+export interface BackendAgentConfig {
+    backend: string;
+    model?: string;
+    timeout?: number;
+    backends?: Record<string, BackendOptions | undefined>;
+    copilot?: CopilotBackendOptions;
+    claude?: ClaudeBackendOptions;
+}
+export interface BackendRuntimeConfig {
+    agent: BackendAgentConfig;
+    copilot?: {
+        timeout: number;
+    };
+    environment: {
+        extraPath: string[];
+    };
+}
+/** Optional per-invocation runtime controls (streaming, cancellation, sandboxing, timeouts, log metadata). */
+export interface AgentInvocationOptions {
+    /** Called with each stdout/stderr chunk as it streams from the subprocess. */
+    onData?: (chunk: string, stream: 'stdout' | 'stderr') => void;
+    /** Optional AbortSignal to cancel the running agent subprocess. */
+    signal?: AbortSignal;
+    /** Optional OS-confinement executor; when provided, CLI backends run via `sandbox.exec()` with `profile: 'online-agent'`. */
+    sandbox?: SandboxExecutor;
+    /** Explicit writable directory roots passed to `sandbox.exec()` (pass `[]` for read-only roles). */
+    writableRoots?: readonly string[];
+    /** Explicit read-only directory roots passed to `sandbox.exec()`. */
+    readableRoots?: readonly string[];
+    /** Monotonic inactivity timeout (ms) forwarded to `sandbox.exec()`. */
+    inactivityTimeoutMs?: number;
+    /** Monotonic progress timeout (ms) forwarded to `sandbox.exec()`. */
+    progressTimeoutMs?: number;
+    /** Optional predicate identifying stdout/stderr chunks that count as meaningful progress for `sandbox.exec()`. */
+    isProgressChunk?: (chunk: string, stream: 'stdout' | 'stderr') => boolean;
+    /** Optional explicit invocation ID used for `AgentLogStreamWriter` filenames when `agentLogDir` is configured. */
+    logInvocationId?: string;
+    /** Optional metadata overrides merged into `AgentLogMetadata` when `agentLogDir` is configured. */
+    logMeta?: Partial<Omit<AgentLogMetadata, 'id' | 'status' | 'logFile'>>;
+}
+export interface AgentBackend {
+    name: string;
+    init(): Promise<void>;
+    invoke(invocation: AgentInvocation, worktreePath: string, options?: AgentInvocationOptions): Promise<AgentResult>;
+}
+export type BackendFactory = (config: BackendRuntimeConfig, logger: LoggerLike) => AgentBackend;
+export declare function normalizeAgentBackendName(name: string): string;
+export declare function ensureValidAgentBackendName(name: string, context: string): string;
+export declare function getAgentBackendOptions<TOptions extends object = BackendOptions>(config: BackendRuntimeConfig, backendName: string): TOptions | undefined;
+//# sourceMappingURL=contract.d.ts.map

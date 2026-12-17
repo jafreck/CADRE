@@ -1,0 +1,67 @@
+/**
+ * Shared workspace, Git worktree, and CoW checkout types.
+ *
+ * @module workspace/types
+ */
+export type WorktreeCheckoutStrategy = 'auto' | 'cow-seed' | 'git-worktree';
+export interface WorkspaceCacheSeedSpec {
+    readonly envVar: string;
+    readonly seedSubdir: string;
+    readonly lockfiles: readonly string[];
+    readonly stripPaths?: readonly string[];
+}
+export interface WorktreePoolOptions {
+    readonly gitDir: string;
+    readonly stateDir: string;
+    readonly runId: string;
+    readonly checkoutStrategy?: WorktreeCheckoutStrategy;
+}
+export interface AcquireWorktreeOptions {
+    readonly leaseId?: string;
+    readonly cacheSeed?: WorkspaceCacheSeedSpec;
+    readonly cacheKey?: string;
+}
+export interface WorktreeLease {
+    readonly leaseId: string;
+    /** Path to the detached Git checkout directory. */
+    readonly path: string;
+    /** Parent directory holding the checkout directory and optional `cache/`. */
+    readonly leaseRoot: string;
+    readonly baseCommit: string;
+    readonly cacheDir?: string;
+    readonly env: Record<string, string>;
+    readonly usedCowCheckout: boolean;
+    release(): Promise<void>;
+}
+export interface GitWorktreeSession {
+    readonly runId: string;
+    readonly repoRoot: string;
+    readonly worktreePath: string;
+    readonly branchName: string;
+    readonly baseCommitSha: string;
+    readonly usedCowCheckout: boolean;
+}
+export interface PrepareGitWorktreeOptions {
+    readonly repoRoot: string;
+    readonly runId: string;
+    readonly baseDir: string;
+    readonly branchPrefix: string;
+    readonly resume?: boolean;
+    readonly strategy?: WorktreeCheckoutStrategy;
+    readonly seedBaseDir?: string;
+    readonly commitAuthorName?: string;
+    readonly commitAuthorEmail?: string;
+}
+export interface GitWorktreeDiffEntry {
+    readonly path: string;
+    readonly addedLines: number;
+    readonly deletedLines: number;
+    readonly addedContent: string;
+}
+export declare class GitWorktreeError extends Error {
+    readonly command: string;
+    readonly exitCode: number | null;
+    readonly stderr: string;
+    constructor(message: string, command: string, exitCode: number | null, stderr: string);
+}
+//# sourceMappingURL=types.d.ts.map
