@@ -327,12 +327,12 @@ await runner.run(flow, {}, {
 });
 
 // Inside a node (including a child flow):
-// await ctx.workerPool?.run(0, () => doExpensiveWork(), ctx.signal);
+// await ctx.getWorkerPool()?.run(0, () => doExpensiveWork(), ctx.signal);
 ```
 
-The pool also supports custom priority keys via `compare`, stable FIFO ties, cancellation, and `lease.yieldTo(nextPriority, signal, onBeforeWait)`. Yielding retains the slot unless a strictly higher-priority waiter is queued; the optional hook can release a worktree or another expensive resource before waiting again. A child flow inherits its parent's pool unless it supplies its own.
+The pool also supports custom priority keys via `compare`, stable FIFO ties, cancellation, and `lease.yieldTo(nextPriority, signal, onBeforeWait)`. Use `ctx.getWorkerPool<MyPriority>()` for a custom key; the type must match the pool supplied to the runner. The accessor defaults to numeric priorities and returns `undefined` when no pool is configured. Yielding retains the slot unless a strictly higher-priority waiter is queued; the optional hook can release a worktree or another expensive resource before waiting again. A child flow inherits its parent's pool unless it supplies its own.
 
-Call `await ctx.flushCheckpoint()` inside a node to persist current checkpoint metadata before that node completes. It waits for the adapter write, propagates failures, and is a no-op when no checkpoint adapter is configured. It does not mark the current node complete; automatic checkpointing still records completion separately.
+Call `await ctx.flushCheckpoint()` inside a node to persist current checkpoint metadata before that node completes. It waits for the adapter write, propagates failures, and is a no-op when no checkpoint adapter is configured. It does not mark the current node complete; automatic checkpointing still records completion separately. `catchError` deliberately disables checkpointing in its `try` scope: when an outer adapter is configured, an explicit flush there rejects with a descriptive error (which the catch handler can intercept). Flush from the catch handler, `finally`, or the outer flow when persistence is required.
 
 ## A More Realistic Framework Example
 

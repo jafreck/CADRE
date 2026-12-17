@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   FlowRunner,
+  catchError,
   defineFlow,
   invalidateFlowSnapshot,
   step,
@@ -272,5 +273,69 @@ describe('FlowCheckpointSnapshot metadata & invalidateFlowSnapshot', () => {
     fail = false;
     const resumed = await new FlowRunner().run(flow, {}, { checkpoint: adapter });
     expect(resumed.outputs['last']).toBe(2);
+  });
+
+  it('rejects explicit flushing in catch try scopes without checkpointing tentative state', async () => {
+    const snapshots: FlowCheckpointSnapshot[] = [];
+    let caught: Error | undefined;
+    const flow = defineFlow('catch-flush', [catchError({
+      id: 'recovery',
+      try: [step({ id: 'tentative', run: async (ctx) => {
+        ctx.setCheckpointMetadata('tentative', true);
+        await ctx.flushCheckpoint();
+        return 'unexpected';
+      } })],
+      catch: async (ctx, error) => {
+        caught = error;
+        expect(ctx.getCheckpointMetadata('tentative')).toBeUndefined();
+        ctx.setCheckpointMetadata('recovered', true);
+        await ctx.flushCheckpoint();
+        return 'handled';
+      },
+    })]);
+
+    const result = await new FlowRunner().run(flow, {}, {
+      checkpoint: {
+        load: () => null,
+        save: (snapshot) => { snapshots.push(snapshot); },
+      },
+    });
+
+    expect(caught?.message).toMatch(/unavailable inside a catchError try scope/);
+    expect(result.status).toBe('completed');
+    expect(snapshots.map((s) => s.status)).toEqual(['running', 'completed', 'completed']);
+    expect(snapshots[0]?.metadata).toEqual({ recovered: true });
+    expect(snapshots.every((s) => s.metadata?.['tentative'] === undefined)).toBe(true);
+  });
+
+  it('supports explicit flushing in catch finally and keeps the no-adapter no-op in catch try', async () => {
+    const snapshots: FlowCheckpointSnapshot[] = [];
+    const flow = defineFlow('finally-flush', [catchError({
+      id: 'scope',
+      try: [step({ id: 'work', run: () => 'ok' })],
+      catch: () => 'caught',
+      finally: [step({ id: 'cleanup', run: async (ctx) => {
+        ctx.setCheckpointMetadata('cleanup', true);
+        await ctx.flushCheckpoint();
+      } })],
+    })]);
+    await new FlowRunner().run(flow, {}, {
+      checkpoint: { load: () => null, save: (snapshot) => { snapshots.push(snapshot); } },
+    });
+    expect(snapshots[0]).toMatchObject({ status: 'running', metadata: { cleanup: true } });
+    expect(snapshots.slice(1).every((s) => s.status === 'completed')).toBe(true);
+    expect(snapshots.at(-1)?.completedExecutionIds).toContain('finally-flush/scope');
+
+    let continued = false;
+    const withoutAdapter = defineFlow('catch-no-adapter', [catchError({
+      id: 'scope',
+      try: [step({ id: 'work', run: async (ctx) => {
+        await ctx.flushCheckpoint();
+        continued = true;
+      } })],
+      catch: () => { throw new Error('unexpected recovery'); },
+    })]);
+    await expect(new FlowRunner().run(withoutAdapter, {})).resolves.toMatchObject({ status: 'completed' });
+    expect(continued).toBe(true);
   });
 });

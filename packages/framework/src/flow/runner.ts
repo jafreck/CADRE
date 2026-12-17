@@ -13,6 +13,7 @@ import {
   type FlowRunResult,
   type FlowRunnerOptions,
   type FlowRunStatus,
+  type FlowWorkerPool,
 } from './types.js';
 
 interface RunnerState<TContext> {
@@ -36,6 +37,7 @@ interface RunnerState<TContext> {
   terminalError?: FlowExecutionError;
   controller: AbortController;
   checkpointWriteTail: Promise<void>;
+  checkpointUnavailableReason?: string;
   options: Required<Pick<FlowRunnerOptions<TContext>, 'concurrency' | 'continueOnError'>>
     & Pick<FlowRunnerOptions<TContext>, 'checkpoint' | 'hooks' | 'timeoutMs' | 'signal' | 'executionPathPrefix' | 'readyNodeComparator' | 'workerPool'>
     & { concurrentNodes: boolean; serializeContext: boolean };
@@ -275,8 +277,10 @@ export class FlowRunner<TContext = Record<string, unknown>> {
       setCheckpointMetadata: (key: string, value: unknown): void => {
         state.checkpointMetadata = { ...(state.checkpointMetadata ?? {}), [key]: value };
       },
-      flushCheckpoint: () => this.persistCheckpoint(state, 'running'),
-      ...(state.options.workerPool ? { workerPool: state.options.workerPool } : {}),
+      flushCheckpoint: () => state.checkpointUnavailableReason
+        ? Promise.reject(new Error(state.checkpointUnavailableReason))
+        : this.persistCheckpoint(state, 'running'),
+      getWorkerPool: <TPriority = number>(): FlowWorkerPool<TPriority> | undefined => state.options.workerPool,
     };
   }
 
@@ -1034,6 +1038,9 @@ export class FlowRunner<TContext = Record<string, unknown>> {
           terminalError: undefined,
           failedExecutionIds: new Set(),
           checkpointWriteTail: Promise.resolve(),
+          checkpointUnavailableReason: state.checkpointUnavailableReason ?? (state.options.checkpoint
+            ? 'Checkpoint flushing is unavailable inside a catchError try scope; flush from the catch handler or outer flow instead'
+            : undefined),
           options: {
             ...state.options,
             continueOnError: false,

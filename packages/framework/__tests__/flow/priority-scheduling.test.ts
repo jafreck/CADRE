@@ -54,14 +54,14 @@ describe('FlowRunner ready-node priorities', () => {
     const child = defineFlow('child', [step({
       id: 'child-work',
       run: async (ctx) => {
-        seen.push(ctx.workerPool);
-        return ctx.workerPool?.run(1, () => 'child');
+        seen.push(ctx.getWorkerPool());
+        return ctx.getWorkerPool()?.run(1, () => 'child');
       },
     })]);
     const flow = defineFlow('pool', [
       step({ id: 'parent', run: async (ctx) => {
-        seen.push(ctx.workerPool);
-        return ctx.workerPool?.run(1, () => 'parent');
+        seen.push(ctx.getWorkerPool());
+        return ctx.getWorkerPool()?.run(1, () => 'parent');
       } }),
       subflow({ id: 'inherited', flow: child, contextMap: () => ({}) }),
       subflow({ id: 'overridden', flow: child, contextMap: () => ({}), runnerOptions: { workerPool: childPool } }),
@@ -69,5 +69,26 @@ describe('FlowRunner ready-node priorities', () => {
     const result = await new FlowRunner().run(flow, {}, { workerPool: parentPool });
     expect(seen).toEqual([parentPool, parentPool, childPool]);
     expect(result.outputs['parent']).toBe('parent');
+  });
+
+  it('exposes typed custom priority keys without erasing them at the node boundary', async () => {
+    type Priority = { rank: number; id: string };
+    const pool = new PriorityWorkerPool<Priority>({
+      capacity: 1,
+      compare: (a, b) => a.rank - b.rank || a.id.localeCompare(b.id),
+    });
+    const flow = defineFlow('custom-pool', [step({
+      id: 'work',
+      run: async (ctx) => {
+        const shared = ctx.getWorkerPool<Priority>();
+        const lease = await shared?.acquire({ rank: 1, id: 'first' });
+        await lease?.yieldTo({ rank: 2, id: 'second' });
+        lease?.release();
+        return shared?.run({ rank: 3, id: 'third' }, () => 'ok');
+      },
+    })]);
+    const result = await new FlowRunner().run(flow, {}, { workerPool: pool });
+    expect(result.outputs['work']).toBe('ok');
+    expect(pool.activeCount).toBe(0);
   });
 });
