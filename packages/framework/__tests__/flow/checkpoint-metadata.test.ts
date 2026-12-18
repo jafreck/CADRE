@@ -1,12 +1,15 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   FlowRunner,
   catchError,
   defineFlow,
+  fanOut,
   invalidateFlowSnapshot,
+  loop,
   step,
   type FlowCheckpointAdapter,
   type FlowCheckpointSnapshot,
+  type FlowFanOutJob,
 } from '@cadre-dev/framework/flow';
 
 describe('FlowCheckpointSnapshot metadata & invalidateFlowSnapshot', () => {
@@ -337,5 +340,160 @@ describe('FlowCheckpointSnapshot metadata & invalidateFlowSnapshot', () => {
     })]);
     await expect(new FlowRunner().run(withoutAdapter, {})).resolves.toMatchObject({ status: 'completed' });
     expect(continued).toBe(true);
+  });
+});
+
+describe('fan-out checkpoints', () => {
+  it('commits the manifest before admission and resumes the frozen group after a completed leaf', async () => {
+    const root = 'migration/unit';
+    const group = `${root}/fanout-resume/repair/iteration-1/jobs`;
+    const controller = new AbortController();
+    const saving = Promise.withResolvers<void>();
+    const allowSave = Promise.withResolvers<void>();
+    let stored: FlowCheckpointSnapshot | null = null;
+    const checkpoint: FlowCheckpointAdapter = {
+      load: () => stored,
+      save: async snapshot => {
+        if (snapshot.fanOuts?.[group] && !stored?.fanOuts?.[group]) {
+          saving.resolve();
+          await allowSave.promise;
+        }
+        stored = JSON.parse(JSON.stringify(snapshot)) as FlowCheckpointSnapshot;
+        if (stored.completedExecutionIds.includes(`${group}/head`)) controller.abort();
+      },
+    };
+    const plan: FlowFanOutJob<{ label: string }>[] = [
+      { key: 'head', payload: { label: 'original' }, priority: 1 },
+      { key: 'tail', payload: { label: 'finish' }, dependsOn: ['head'], priority: 2 },
+    ];
+    const expand = vi.fn(() => plan);
+    const called: string[] = [];
+    const flow = defineFlow('fanout-resume', [
+      loop({
+        id: 'repair', maxIterations: 1, do: [fanOut({
+          id: 'jobs',
+          expand: () => expand(),
+          run: (ctx, job) => {
+            called.push(ctx.executionId);
+            expect(stored?.fanOuts?.[group]).toHaveLength(2);
+            if (job.key === 'head') {
+              const { label } = job.payload;
+              job.payload.label = 'callback mutation';
+              return label;
+            }
+            expect(ctx.getExecutionOutput(`${group}/head`)).toBe('original');
+            expect(job.payload.label).toBe('finish');
+          },
+        })],
+      }),
+    ]);
+
+    const options = { concurrentNodes: true, concurrency: 1, executionPathPrefix: root.split('/'), checkpoint };
+    const running = new FlowRunner().run(flow, {}, { ...options, signal: controller.signal });
+    await saving.promise;
+    try {
+      expect(called).toEqual([]);
+      plan[0].payload.label = 'planner mutation';
+    } finally {
+      allowSave.resolve();
+    }
+    await expect(running).resolves.toMatchObject({ status: 'cancelled', completedExecutionIds: [`${group}/head`] });
+    expect(stored?.fanOuts?.[group]?.[0].payload).toEqual({ label: 'original' });
+
+    expand.mockReturnValue([{ key: 'replacement', payload: { label: 'changed plan' } }]);
+    const resumed = await new FlowRunner().run(flow, {}, options);
+    expect(expand).toHaveBeenCalledTimes(1);
+    expect(called).toEqual([`${group}/head`, `${group}/tail`]);
+    expect(resumed.outputs.jobs).toStrictEqual({ head: 'original', tail: undefined });
+    expect(Object.hasOwn(resumed.executionOutputs, `${group}/tail`)).toBe(true);
+    expect(resumed.outputs).not.toHaveProperty('head');
+
+    const completed = await new FlowRunner().run(flow, {}, options);
+    expect(completed.outputs.jobs).toStrictEqual({ head: 'original', tail: undefined });
+    expect(expand).toHaveBeenCalledTimes(1);
+    expect(called).toEqual([`${group}/head`, `${group}/tail`]);
+  });
+
+  it('does not admit a child if saving the manifest fails', async () => {
+    const run = vi.fn();
+    const flow = defineFlow('commit-failure', [fanOut({
+      id: 'jobs', expand: () => [{ key: 'child', payload: null }], run,
+    })]);
+    await expect(new FlowRunner().run(flow, {}, {
+      concurrentNodes: true,
+      checkpoint: {
+        load: () => null,
+        save: snapshot => {
+          if (snapshot.status === 'running') throw new Error('manifest could not be saved');
+        },
+      },
+    })).rejects.toThrow('manifest could not be saved');
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [[{ key: 'dup', payload: null }, { key: 'dup', payload: null }], /duplicate job key/],
+    [[{ key: 'invalid/key', payload: null }], /invalid job descriptor/],
+    [[{ key: 'dangling', payload: null, dependsOn: ['outer'] }], /unknown job 'outer'/],
+    [[{ key: 'cycle', payload: null, dependsOn: ['cycle'] }], /dependency cycle/],
+    [[{ key: 'callback', payload: () => null }], /payload must be JSON data/],
+  ] as const)('rejects invalid planned jobs (%j) before saving or running them', async (jobs, error) => {
+    const child = vi.fn();
+    const flow = defineFlow('invalid-plan', [
+      step({ id: 'outer', run: () => true }),
+      fanOut({ id: 'jobs', expand: () => jobs as readonly FlowFanOutJob[], run: child }),
+    ]);
+    const save = vi.fn();
+    await expect(new FlowRunner().run(flow, {}, { concurrentNodes: true, checkpoint: { load: () => null, save } }))
+      .rejects.toThrow(error);
+    expect(child).not.toHaveBeenCalled();
+    expect(save.mock.calls.every(([snapshot]) => snapshot.fanOuts === undefined)).toBe(true);
+  });
+
+  it.each([
+    ['missing manifest', undefined, ['bad-snapshot/jobs/one']],
+    ['unknown group', { 'bad-snapshot/renamed': [] }, []],
+    ['unknown child', { 'bad-snapshot/jobs': [{ key: 'one', payload: null }] }, ['bad-snapshot/jobs/extra']],
+    ['unfinished child', { 'bad-snapshot/jobs': [{ key: 'one', payload: null }] }, ['bad-snapshot/jobs']],
+  ] as const)('rejects a checkpoint with %s without replanning', async (error, fanOuts, completed) => {
+    const expand = vi.fn(() => []);
+    const flow = defineFlow('bad-snapshot', [fanOut({ id: 'jobs', expand, run: () => null })]);
+    const snapshot: FlowCheckpointSnapshot = {
+      flowId: flow.id, status: 'running', startedAt: '', updatedAt: '',
+      fanOuts, completedExecutionIds: [...completed], outputs: {}, executionOutputs: {},
+    };
+    await expect(new FlowRunner().run(flow, {}, {
+      concurrentNodes: true,
+      checkpoint: { load: () => snapshot, save: vi.fn() },
+    })).rejects.toThrow(error);
+    expect(expand).not.toHaveBeenCalled();
+  });
+
+  it('invalidates a committed group atomically even if only one child key matches', () => {
+    const snapshot: FlowCheckpointSnapshot = {
+      flowId: 'fanout-invalidate', status: 'completed', startedAt: '', updatedAt: '',
+      fanOuts: {
+        'fanout-invalidate/jobs': [{ key: 'keep', payload: null }, { key: 'stale', payload: null }],
+        'fanout-invalidate/other': [],
+      },
+      completedExecutionIds: ['fanout-invalidate/jobs/keep', 'fanout-invalidate/jobs/stale', 'fanout-invalidate/jobs', 'fanout-invalidate/other'],
+      outputs: { jobs: { keep: 1, stale: 2 }, other: {} },
+      executionOutputs: {
+        'fanout-invalidate/jobs/keep': 1,
+        'fanout-invalidate/jobs/stale': 2,
+        'fanout-invalidate/jobs': { keep: 1, stale: 2 },
+        'fanout-invalidate/other': {},
+      },
+    };
+    const invalidated = invalidateFlowSnapshot(snapshot, segment => segment === 'stale');
+    expect(invalidated).toMatchObject({
+      status: 'running',
+      completedExecutionIds: ['fanout-invalidate/other'],
+      fanOuts: { 'fanout-invalidate/other': [] },
+      outputs: { other: {} },
+    });
+    expect(Object.keys(invalidated.fanOuts ?? {})).toEqual(['fanout-invalidate/other']);
+    expect(Object.keys(invalidated.executionOutputs)).toEqual(['fanout-invalidate/other']);
+    expect(invalidated.outputs).not.toHaveProperty('jobs');
   });
 });

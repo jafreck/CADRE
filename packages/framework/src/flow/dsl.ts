@@ -3,6 +3,7 @@ import type {
   FlowConditionalNode,
   FlowDefinition,
   FlowExecutionContext,
+  FlowFanOutNode,
   FlowGateNode,
   FlowLoopNode,
   FlowMapNode,
@@ -78,6 +79,12 @@ export function map<TContext = Record<string, unknown>, TItem = unknown, TItemOu
   config: Omit<FlowMapNode<TContext, TItem, TItemOutput>, 'kind'>,
 ): FlowMapNode<TContext, TItem, TItemOutput> {
   return { kind: 'map', ...config };
+}
+
+export function fanOut<TContext = Record<string, unknown>, TPayload = unknown, TOutput = unknown>(
+  config: Omit<FlowFanOutNode<TContext, TPayload, TOutput>, 'kind'>,
+): FlowFanOutNode<TContext, TPayload, TOutput> {
+  return { kind: 'fan-out', ...config };
 }
 
 /**

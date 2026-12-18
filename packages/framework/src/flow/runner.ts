@@ -1,4 +1,7 @@
+import { setMaxListeners } from 'node:events';
 import pLimit from 'p-limit';
+import { isExecutionSegment, loadFanOuts, validateFanOutJobs } from './fan-out.js';
+import { batchAdmission, PriorityWorkerPool, type PriorityWorkerLease } from './priority-worker-pool.js';
 import {
   FlowCycleError,
   FlowExecutionError,
@@ -7,6 +10,7 @@ import {
   type FlowCheckpointSnapshot,
   type FlowDefinition,
   type FlowExecutionContext,
+  type FlowFanOutJob,
   type FlowNode,
   type FlowLifecycleEvent,
   type FlowLoopResult,
@@ -28,6 +32,7 @@ interface RunnerState<TContext> {
   nextOutputOrder: number;
   completedExecutionIds: Set<string>;
   failedExecutionIds: Set<string>;
+  fanOuts: Map<string, readonly FlowFanOutJob[]>;
   checkpointMetadata?: Record<string, unknown>;
   hadError: boolean;
   lastError?: FlowExecutionError;
@@ -39,7 +44,7 @@ interface RunnerState<TContext> {
   checkpointWriteTail: Promise<void>;
   checkpointUnavailableReason?: string;
   options: Required<Pick<FlowRunnerOptions<TContext>, 'concurrency' | 'continueOnError'>>
-    & Pick<FlowRunnerOptions<TContext>, 'checkpoint' | 'hooks' | 'timeoutMs' | 'signal' | 'executionPathPrefix' | 'readyNodeComparator' | 'workerPool'>
+    & Pick<FlowRunnerOptions<TContext>, 'checkpoint' | 'hooks' | 'timeoutMs' | 'signal' | 'executionPathPrefix' | 'readyNodeComparator' | 'workerPool' | 'admissionPriority'>
     & { concurrentNodes: boolean; serializeContext: boolean };
 }
 
@@ -47,6 +52,18 @@ interface NodeExecutionOutcome {
   output: unknown;
   attempt: number;
   startedAt: string;
+}
+
+interface ScheduledNode<TContext> {
+  node: FlowNode<TContext>;
+  path: string[];
+  executionId: string;
+  dependencies: string[];
+  status: 'pending' | 'scheduled' | 'completed' | 'failed';
+  declarationIndex: number;
+  isChild?: boolean;
+  error?: FlowExecutionError;
+  group?: { outcome: NodeExecutionOutcome; children: ScheduledNode<TContext>[] };
 }
 
 type FatalHandler = (error: FlowExecutionError) => void;
@@ -79,19 +96,24 @@ export class FlowRunner<TContext = Record<string, unknown>> {
       executionPathPrefix: options.executionPathPrefix ?? this.defaults.executionPathPrefix,
       readyNodeComparator: options.readyNodeComparator ?? this.defaults.readyNodeComparator,
       workerPool: options.workerPool ?? this.defaults.workerPool,
+      admissionPriority: options.admissionPriority ?? this.defaults.admissionPriority,
     };
     const externalSignal = merged.signal;
     const controller = new AbortController();
     merged.signal = controller.signal;
 
-    // Validate all dependsOn references point to real node IDs
-    this.validateDependsOnRefs(flow);
+    const executionRoot = [...(merged.executionPathPrefix ?? []), flow.id];
+    const hasFanOut = this.validateDefinition(flow, executionRoot, merged.concurrentNodes);
+    if (merged.admissionPriority && (!merged.concurrentNodes || !(merged.workerPool instanceof PriorityWorkerPool) ||
+        flow.nodes.some(node => !['step', 'gate', 'fan-out'].includes(node.kind)))) {
+      throw new Error('admissionPriority requires concurrentNodes, a PriorityWorkerPool, and a flow of steps, gates, or fan-outs');
+    }
 
     const startedAt = new Date().toISOString();
     const state: RunnerState<TContext> = {
       flow,
-      checkpointId: [...(merged.executionPathPrefix ?? []), flow.id].join('/'),
-      executionRoot: [...(merged.executionPathPrefix ?? []), flow.id],
+      checkpointId: executionRoot.join('/'),
+      executionRoot,
       context,
       outputs: {},
       outputOwners: new Map(),
@@ -100,6 +122,7 @@ export class FlowRunner<TContext = Record<string, unknown>> {
       nextOutputOrder: 0,
       completedExecutionIds: new Set(),
       failedExecutionIds: new Set(),
+      fanOuts: new Map(),
       hadError: false,
       startedAt,
       aborted: false,
@@ -108,7 +131,7 @@ export class FlowRunner<TContext = Record<string, unknown>> {
       options: merged,
     };
 
-    await this.loadCheckpoint(state);
+    await this.loadCheckpoint(state, hasFanOut);
 
     // Wire up external abort signal
     let removeExternalAbortListener: (() => void) | undefined;
@@ -205,19 +228,28 @@ export class FlowRunner<TContext = Record<string, unknown>> {
     }
   }
 
-  private async loadCheckpoint(state: RunnerState<TContext>): Promise<void> {
+  private async loadCheckpoint(state: RunnerState<TContext>, hasFanOut: boolean): Promise<void> {
     if (!state.options.checkpoint) return;
     const snapshot = await state.options.checkpoint.load(state.checkpointId);
     if (!snapshot) return;
+    if (hasFanOut || snapshot.fanOuts !== undefined) {
+      state.fanOuts = loadFanOuts(snapshot, state.flow.nodes, state.checkpointId);
+    }
     state.outputs = { ...snapshot.outputs };
     state.executionOutputs = { ...snapshot.executionOutputs };
     for (const executionId of snapshot.completedExecutionIds) {
       state.completedExecutionIds.add(executionId);
       state.executionOutputOrder.set(executionId, ++state.nextOutputOrder);
       const nodeId = executionId.split('/').at(-1);
-      if (nodeId && Object.prototype.hasOwnProperty.call(snapshot.outputs, nodeId)) {
+      if (this.isFanOutChild(state, executionId)) {
+        if (!Object.hasOwn(state.executionOutputs, executionId)) state.executionOutputs[executionId] = undefined;
+      } else if (nodeId && Object.hasOwn(snapshot.outputs, nodeId)) {
         state.outputOwners.set(nodeId, executionId);
       }
+      if (state.fanOuts.has(executionId)) state.executionOutputs[executionId] = this.joinFanOut(state, executionId);
+    }
+    for (const [nodeId, executionId] of state.outputOwners) {
+      if (state.fanOuts.has(executionId)) state.outputs[nodeId] = state.executionOutputs[executionId];
     }
     // Restore consumer-owned metadata from checkpoint if present
     if (snapshot.metadata !== undefined) {
@@ -243,6 +275,7 @@ export class FlowRunner<TContext = Record<string, unknown>> {
       completedExecutionIds: [...state.completedExecutionIds],
       outputs: { ...state.outputs },
       executionOutputs: { ...state.executionOutputs },
+      ...(state.fanOuts.size > 0 ? { fanOuts: Object.fromEntries(state.fanOuts) } : {}),
       ...(state.checkpointMetadata !== undefined ? { metadata: { ...state.checkpointMetadata } } : {}),
       ...(state.options.serializeContext ? { context: state.context } : {}),
       error,
@@ -280,7 +313,8 @@ export class FlowRunner<TContext = Record<string, unknown>> {
       flushCheckpoint: () => state.checkpointUnavailableReason
         ? Promise.reject(new Error(state.checkpointUnavailableReason))
         : this.persistCheckpoint(state, 'running'),
-      getWorkerPool: <TPriority = number>(): FlowWorkerPool<TPriority> | undefined => state.options.workerPool,
+      getWorkerPool: <TPriority = number>(): FlowWorkerPool<TPriority> | undefined =>
+        state.options.admissionPriority ? undefined : state.options.workerPool,
     };
   }
 
@@ -288,14 +322,15 @@ export class FlowRunner<TContext = Record<string, unknown>> {
     state: RunnerState<TContext>,
     nodes: FlowNode<TContext>[],
   ): FlowNode<TContext>[] {
+    return nodes.sort((a, b) => this.compareReadyNodes(state, a, b));
+  }
+
+  private compareReadyNodes(state: RunnerState<TContext>, a: FlowNode<TContext>, b: FlowNode<TContext>): number {
     const custom = state.options.readyNodeComparator;
-    if (!custom && !nodes.some((node) => node.priority !== undefined)) return nodes;
-    return nodes.sort((a, b) => {
-      if (custom) return custom(a, b, state.context);
-      const aPriority = a.priority ?? Number.POSITIVE_INFINITY;
-      const bPriority = b.priority ?? Number.POSITIVE_INFINITY;
-      return aPriority === bPriority ? 0 : aPriority < bPriority ? -1 : 1;
-    });
+    if (custom) return custom(a, b, state.context);
+    const aPriority = a.priority ?? Number.POSITIVE_INFINITY;
+    const bPriority = b.priority ?? Number.POSITIVE_INFINITY;
+    return aPriority === bPriority ? 0 : aPriority < bPriority ? -1 : 1;
   }
 
   private async executeNodeList(
@@ -475,42 +510,75 @@ export class FlowRunner<TContext = Record<string, unknown>> {
   ): Promise<Record<string, unknown>> {
     this.validateNodeIds(nodes, executionPath.join('/'));
 
-    const nodeMap = new Map(nodes.map((n) => [n.id, n]));
-    const localResolved = new Set<string>();
-    const localFailed = new Set<string>();
+    const scopeId = executionPath.join('/');
+    const entries = new Map<string, ScheduledNode<TContext>>(nodes.map((node, declarationIndex) => {
+      const executionId = `${scopeId}/${node.id}`;
+      return [executionId, {
+        node,
+        path: [...executionPath, node.id],
+        executionId,
+        dependencies: (node.dependsOn ?? []).map(id => `${scopeId}/${id}`),
+        status: 'pending',
+        declarationIndex,
+      }];
+    }));
     const localOutputs: Record<string, unknown> = {};
-    const scheduled = new Set<string>();
     const active = new Set<Promise<void>>();
     const scope = this.createLinkedController(signal);
+    const scopeSignal = scope.controller.signal;
+    const sharedPool = state.options.admissionPriority
+      ? state.options.workerPool as PriorityWorkerPool<unknown>
+      : undefined;
+    if (sharedPool) setMaxListeners(0, scopeSignal);
+    const hasControls = sharedPool !== undefined || nodes.some(node => node.kind === 'fan-out');
     const concurrency = Number.isFinite(state.options.concurrency)
       ? Math.max(1, Math.floor(state.options.concurrency))
-      : Math.max(1, nodes.length);
+      : Number.POSITIVE_INFINITY;
+    const finishedLeases: PriorityWorkerLease<unknown>[] = [];
+    const releaseFinished = (): void => {
+      for (const lease of finishedLeases.splice(0)) lease.release();
+    };
+    let closing = false;
+    let notify: (() => void) | undefined;
+    let resolved = 0;
     let firstFatalError: FlowExecutionError | undefined;
 
     const selectFatal = (error: FlowExecutionError): void => {
       if (firstFatalError) return;
       firstFatalError = error;
+      state.hadError = true;
+      state.lastError = error;
       onFatal?.(error);
       scope.controller.abort(error);
     };
 
-    const processNode = async (node: FlowNode<TContext>): Promise<void> => {
-      if (scope.controller.signal.aborted) return;
-      const executionId = `${executionPath.join('/')}/${node.id}`;
-      const nodePath = [...executionPath, node.id];
+    const markResolved = (entry: ScheduledNode<TContext>, status: 'completed' | 'failed'): void => {
+      entry.status = status;
+      resolved += 1;
+    };
+    const isResolved = (entry?: ScheduledNode<TContext>): boolean =>
+      entry?.status === 'completed' || entry?.status === 'failed';
+    const failedDepsFor = (entry: ScheduledNode<TContext>): string[] =>
+      (entry.node.dependsOn ?? []).filter((_, i) => entries.get(entry.dependencies[i])?.status === 'failed');
+
+    const saveLocalOutput = (entry: ScheduledNode<TContext>, output: unknown): void => {
+      if (entry.isChild) return;
+      localOutputs[entry.node.id] = output;
+      state.outputs[entry.node.id] = output;
+      state.outputOwners.set(entry.node.id, entry.executionId);
+    };
+
+    const processNode = async (entry: ScheduledNode<TContext>): Promise<void> => {
+      if (scopeSignal.aborted) return;
+      const { node, executionId, path: nodePath } = entry;
       try {
-        const failedDeps = (node.dependsOn ?? []).filter(dependency => localFailed.has(dependency));
+        const failedDeps = failedDepsFor(entry);
         if (failedDeps.length > 0) {
           const now = new Date().toISOString();
           const output = await state.options.hooks?.onUpstreamFailure?.(node.id, node, failedDeps);
-          if (output !== undefined) {
-            localOutputs[node.id] = output;
-            state.outputs[node.id] = output;
-            state.outputOwners.set(node.id, executionId);
-          }
+          if (scopeSignal.aborted) return;
+          if (output !== undefined) saveLocalOutput(entry, output);
           state.hadError = true;
-          localResolved.add(node.id);
-          localFailed.add(node.id);
           state.failedExecutionIds.add(executionId);
           await this.emitLifecycle(state, {
             type: 'node-upstream-failed', flowId: state.flow.id, nodeId: node.id, node,
@@ -519,6 +587,7 @@ export class FlowRunner<TContext = Record<string, unknown>> {
             reason: 'upstream-failure', failedDependencies: failedDeps,
           });
           await this.persistCheckpoint(state, 'failed');
+          markResolved(entry, 'failed');
           return;
         }
 
@@ -530,45 +599,84 @@ export class FlowRunner<TContext = Record<string, unknown>> {
             executionId, executionPath: nodePath, attempt: 0,
             startedAt: now, finishedAt: now, durationMs: 0, reason: 'checkpoint',
           });
-          localResolved.add(node.id);
-          localOutputs[node.id] = state.executionOutputs[executionId];
+          if (!entry.isChild) localOutputs[node.id] = state.executionOutputs[executionId];
+          markResolved(entry, 'completed');
           return;
         }
 
         let completedOutcome: NodeExecutionOutcome | undefined;
         try {
-          const outcome = await this.executeNodeWithRetry(
-            state,
-            node,
-            nodePath,
-            executionId,
-            scope.controller.signal,
-            continueOnError ? undefined : selectFatal,
-          );
-          completedOutcome = outcome;
-          if (scope.controller.signal.aborted) return;
-          const output = outcome.output;
+          if (entry.group) {
+            const { children, outcome } = entry.group;
+            completedOutcome = outcome;
+            const failed = children.filter(child => child.status === 'failed');
+            if (failed.length > 0) {
+              throw new FlowExecutionError(
+                `Fan-out '${executionId}' has failed jobs: ${failed.map(child => child.node.id).join(', ')}`,
+                state.flow.id, node.id, executionId, failed.find(child => child.error)?.error,
+              );
+            }
+            completedOutcome = { ...outcome, output: this.joinFanOut(state, executionId) };
+          } else {
+            completedOutcome = await this.executeNodeWithRetry(
+              state, node, nodePath, executionId, scopeSignal, continueOnError ? undefined : selectFatal,
+            );
+            if (scopeSignal.aborted) return;
+            if (node.kind === 'fan-out') {
+              const jobs = completedOutcome.output as readonly FlowFanOutJob[];
+              const children = jobs.map((job): ScheduledNode<TContext> => ({
+                node: {
+                  kind: 'step',
+                  id: job.key,
+                  priority: job.priority,
+                  dependsOn: job.dependsOn ? [...job.dependsOn] : undefined,
+                  run: ctx => node.run(ctx, structuredClone(job)),
+                },
+                path: [...nodePath, job.key],
+                executionId: `${executionId}/${job.key}`,
+                dependencies: (job.dependsOn ?? []).map(key => `${executionId}/${key}`),
+                status: 'pending',
+                declarationIndex: entry.declarationIndex,
+                isChild: true,
+              }));
+              for (const child of children) {
+                if (entries.has(child.executionId)) throw new Error(`Duplicate execution ID '${child.executionId}'`);
+              }
+              entry.group = { outcome: completedOutcome, children };
+              if (!state.fanOuts.has(executionId)) {
+                state.fanOuts.set(executionId, jobs);
+                await this.persistCheckpoint(state, 'running');
+              }
+              if (scopeSignal.aborted) return;
+              for (const child of children) entries.set(child.executionId, child);
+              entry.status = 'pending';
+              return;
+            }
+          }
+          const { output, attempt, startedAt } = completedOutcome;
           await state.options.hooks?.onNodeComplete?.(node.id, node, output);
+          if (scopeSignal.aborted) return;
           const finishedAt = new Date().toISOString();
           await this.emitLifecycle(state, {
             type: 'node-complete', flowId: state.flow.id, nodeId: node.id, node,
-            executionId, executionPath: nodePath, attempt: outcome.attempt,
-            startedAt: outcome.startedAt, finishedAt,
-            durationMs: Date.parse(finishedAt) - Date.parse(outcome.startedAt), output,
+            executionId, executionPath: nodePath, attempt, startedAt, finishedAt,
+            durationMs: Date.parse(finishedAt) - Date.parse(startedAt), output,
           });
-          state.outputs[node.id] = output;
-          state.outputOwners.set(node.id, executionId);
+          if (scopeSignal.aborted) return;
+          saveLocalOutput(entry, output);
           state.executionOutputs[executionId] = output;
           state.executionOutputOrder.set(executionId, ++state.nextOutputOrder);
           state.completedExecutionIds.add(executionId);
-          localOutputs[node.id] = output;
-          localResolved.add(node.id);
           await this.persistCheckpoint(state, 'completed');
+          markResolved(entry, 'completed');
         } catch (error) {
           const wrapped = this.wrapError(state.flow.id, node.id, executionId, error);
-          if (signal.aborted || (scope.controller.signal.aborted && firstFatalError)) return;
+          if (scopeSignal.aborted) return;
           state.hadError = true;
           state.lastError = wrapped;
+          entry.error = wrapped;
+          state.failedExecutionIds.add(executionId);
+          if (!continueOnError) selectFatal(wrapped);
           if (completedOutcome) {
             const finishedAt = new Date().toISOString();
             try {
@@ -580,65 +688,116 @@ export class FlowRunner<TContext = Record<string, unknown>> {
                 durationMs: Date.parse(finishedAt) - Date.parse(completedOutcome.startedAt),
                 error: wrapped, willRetry: false,
               });
-            } catch { /* preserve the original completion-hook failure */ }
+            } catch { /* preserve the original failure */ }
           }
-          localResolved.add(node.id);
-          localFailed.add(node.id);
-          state.failedExecutionIds.add(executionId);
-          if (!continueOnError) {
-            selectFatal(wrapped);
-            return;
-          }
-          await this.persistCheckpoint(state, 'failed', wrapped.message);
+          if (continueOnError) await this.persistCheckpoint(state, 'failed', wrapped.message);
+          markResolved(entry, 'failed');
         }
       } catch (error) {
-        if (signal.aborted || (scope.controller.signal.aborted && firstFatalError)) return;
-        const wrapped = this.wrapError(state.flow.id, node.id, executionId, error);
-        state.hadError = true;
-        state.lastError = wrapped;
-        localResolved.add(node.id);
-        localFailed.add(node.id);
-        state.failedExecutionIds.add(executionId);
-        selectFatal(wrapped);
+        if (!scopeSignal.aborted) selectFatal(this.wrapError(state.flow.id, node.id, executionId, error));
       }
     };
 
-    try {
-      while (localResolved.size < nodeMap.size && !scope.controller.signal.aborted) {
-        const ready = this.orderReadyNodes(state, [...nodeMap.values()].filter(node =>
-          !localResolved.has(node.id) &&
-          !scheduled.has(node.id) &&
-          (node.dependsOn ?? []).every(dependency => localResolved.has(dependency)),
-        ));
+    const scheduleWorker = (entry: ScheduledNode<TContext>): void => {
+      const priority = state.options.admissionPriority?.(entry.node, state.context, entry.executionId);
+      entry.status = 'scheduled';
+      const work = async (): Promise<void> => {
+        let lease: PriorityWorkerLease<unknown> | undefined;
+        try {
+          if (sharedPool) lease = await sharedPool.acquire(priority, scopeSignal);
+          await processNode(entry);
+        } catch (error) {
+          if (!scopeSignal.aborted) selectFatal(this.wrapError(state.flow.id, entry.node.id, entry.executionId, error));
+        } finally {
+          if (lease) {
+            if (closing) lease.release();
+            else finishedLeases.push(lease);
+          }
+        }
+      };
+      const job = work().finally(() => {
+        active.delete(job);
+        notify?.();
+      });
+      active.add(job);
+    };
 
-        while (active.size < concurrency && ready.length > 0 && !scope.controller.signal.aborted) {
-          const node = ready.shift()!;
-          scheduled.add(node.id);
-          let job!: Promise<void>;
-          job = processNode(node).finally(() => active.delete(job));
-          active.add(job);
+    try {
+      while (resolved < entries.size && !scopeSignal.aborted) {
+        const ready = [...entries.values()].filter(entry => entry.status === 'pending' &&
+          entry.dependencies.every(id => isResolved(entries.get(id))) &&
+          (!entry.group || entry.group.children.every(isResolved)));
+        if (!sharedPool) {
+          ready.sort((a, b) => this.compareReadyNodes(state, a.node, b.node) || a.declarationIndex - b.declarationIndex);
         }
 
+        const control = hasControls && ready.find(entry => entry.node.kind === 'fan-out' ||
+          state.completedExecutionIds.has(entry.executionId) || failedDepsFor(entry).length > 0);
+        if (control) {
+          control.status = 'scheduled';
+          await processNode(control);
+          continue;
+        }
+
+        if (sharedPool) {
+          // A completion can make higher-priority work ready. Submit the whole
+          // frontier before handing its slot back to the pool's existing waiters.
+          sharedPool[batchAdmission](() => {
+            for (const entry of ready) {
+              if (scopeSignal.aborted) break;
+              scheduleWorker(entry);
+            }
+            releaseFinished();
+          });
+        } else {
+          for (const entry of ready) {
+            if (active.size >= concurrency || scopeSignal.aborted) break;
+            scheduleWorker(entry);
+          }
+        }
         if (active.size === 0) {
-          if (scope.controller.signal.aborted) break;
-          const unresolved = [...nodeMap.keys()].filter(id => !localResolved.has(id)).join(', ');
+          if (scopeSignal.aborted) break;
+          const unresolved = [...entries.values()].filter(entry => !isResolved(entry)).map(entry => entry.node.id).join(', ');
           throw new FlowCycleError(
-            `No executable nodes remain in scope ${executionPath.join('/')} (pending: ${unresolved})`,
+            `No executable nodes remain in scope ${scopeId} (pending: ${unresolved})`,
           );
         }
 
-        await Promise.race(active);
+        await new Promise<void>(resolve => { notify = resolve; });
+        notify = undefined;
       }
-
-      await Promise.allSettled(active);
-      if (firstFatalError) {
-        await this.persistCheckpoint(state, 'failed', firstFatalError.message);
-        throw firstFatalError;
-      }
-      return localOutputs;
+    } catch (error) {
+      scope.controller.abort(error);
+      throw error;
     } finally {
-      scope.unlink();
+      closing = true;
+      try {
+        if (sharedPool && finishedLeases.length > 0) sharedPool[batchAdmission](releaseFinished);
+      } finally {
+        await Promise.allSettled(active);
+        scope.unlink();
+      }
     }
+    if (scopeSignal.aborted) {
+      for (const { group, node, executionId, path, status } of entries.values()) {
+        if (!group || status === 'completed' || status === 'failed') continue;
+        const { attempt, startedAt } = group.outcome;
+        const finishedAt = new Date().toISOString();
+        try {
+          await this.emitLifecycle(state, {
+            type: 'node-cancelled', flowId: state.flow.id, nodeId: node.id, node,
+            executionId, executionPath: path, attempt, startedAt, finishedAt,
+            durationMs: Date.parse(finishedAt) - Date.parse(startedAt),
+            reason: state.abortReason === 'timed-out' ? 'timed-out' : 'cancelled',
+          });
+        } catch { /* preserve the selected terminal outcome */ }
+      }
+    }
+    if (firstFatalError) {
+      await this.persistCheckpoint(state, 'failed', firstFatalError.message);
+      throw firstFatalError;
+    }
+    return localOutputs;
   }
 
   // ── Per-node retry + timeout wrapper ───────────────────────────────────────
@@ -1028,6 +1187,8 @@ export class FlowRunner<TContext = Record<string, unknown>> {
         if (hasFirstError) throw firstError;
         return results;
       }
+      case 'fan-out':
+        return state.fanOuts.get(executionId) ?? validateFanOutJobs(await node.expand(context), executionId);
       case 'catch': {
         let tryOutput: unknown;
         let caughtError: Error | undefined;
@@ -1167,6 +1328,16 @@ export class FlowRunner<TContext = Record<string, unknown>> {
     };
   }
 
+  private isFanOutChild(state: RunnerState<TContext>, executionId: string): boolean {
+    return state.fanOuts.has(executionId.slice(0, executionId.lastIndexOf('/')));
+  }
+
+  private joinFanOut(state: RunnerState<TContext>, executionId: string): Record<string, unknown> {
+    return Object.fromEntries(state.fanOuts.get(executionId)!.map(({ key }) =>
+      [key, state.executionOutputs[`${executionId}/${key}`]],
+    ));
+  }
+
   private restoreRetryState(
     state: RunnerState<TContext>,
     snapshot: RetryStateSnapshot,
@@ -1184,7 +1355,7 @@ export class FlowRunner<TContext = Record<string, unknown>> {
       ...snapshot.failedExecutionIds,
       ...Object.keys(snapshot.executionOutputs),
     ]) {
-      if (isAttemptLocal(id)) {
+      if (isAttemptLocal(id) && !this.isFanOutChild(state, id)) {
         const stepId = id.split('/').at(-1);
         if (stepId) affectedStepIds.add(stepId);
       }
@@ -1225,7 +1396,7 @@ export class FlowRunner<TContext = Record<string, unknown>> {
         state.outputOwners.set(stepId, snapshotOwner);
       } else {
         const survivingOwner = [...state.completedExecutionIds]
-          .filter(id => id.split('/').at(-1) === stepId && Object.prototype.hasOwnProperty.call(state.executionOutputs, id))
+          .filter(id => id.split('/').at(-1) === stepId && !this.isFanOutChild(state, id) && Object.hasOwn(state.executionOutputs, id))
           .sort((left, right) =>
             (state.executionOutputOrder.get(right) ?? 0) - (state.executionOutputOrder.get(left) ?? 0),
           )[0];
@@ -1292,48 +1463,71 @@ export class FlowRunner<TContext = Record<string, unknown>> {
     await state.options.hooks?.onEvent?.(event);
   }
 
-  /**
-   * Validate that all dependsOn references in a flow point to node IDs
-   * that actually exist. Throws FlowCycleError if dangling references found.
-   */
-  private validateDependsOnRefs(flow: FlowDefinition<TContext>): void {
+  private validateDefinition(flow: FlowDefinition<TContext>, root: string[], concurrentNodes: boolean): boolean {
     const allNodeIds = new Set<string>();
     const danglingRefs: Array<{ nodeId: string; missingDep: string }> = [];
+    const scopes: Array<{ items: FlowNode<TContext>[]; path: string[] }> = [];
+    let hasFanOut = false;
 
-    const collectIds = (items: FlowNode<TContext>[]): void => {
+    const collectIds = (items: FlowNode<TContext>[], path: string[], inCatchTry = false): void => {
+      scopes.push({ items, path });
       for (const node of items) {
         allNodeIds.add(node.id);
-        if (node.kind === 'conditional') { collectIds(node.then); collectIds(node.else ?? []); }
-        if (node.kind === 'loop') { collectIds(node.do); }
-        if (node.kind === 'sequence') { collectIds(node.nodes); }
-        if (node.kind === 'parallel') { for (const b of Object.values(node.branches)) collectIds(b); }
-        if (node.kind === 'catch') { collectIds(node.try); if (node.finally) collectIds(node.finally); }
+        const nodePath = [...path, node.id];
+        switch (node.kind) {
+          case 'fan-out':
+            hasFanOut = true;
+            if (!concurrentNodes || inCatchTry) {
+              throw new Error(`Fan-out '${nodePath.join('/')}' requires concurrentNodes and cannot run in a catchError try scope`);
+            }
+            if ((node.dependsOn ?? []).some(id => !items.some(candidate => candidate.id === id))) {
+              throw new FlowCycleError(`Fan-out '${nodePath.join('/')}' dependsOn must name sibling nodes`);
+            }
+            break;
+          case 'conditional':
+            collectIds(node.then, [...nodePath, 'then'], inCatchTry);
+            if (node.else) collectIds(node.else, [...nodePath, 'else'], inCatchTry);
+            break;
+          case 'loop':
+            collectIds(node.do, [...nodePath, 'iteration-1'], inCatchTry);
+            break;
+          case 'sequence':
+            collectIds(node.nodes, nodePath, inCatchTry);
+            break;
+          case 'parallel':
+            for (const [key, branch] of Object.entries(node.branches)) collectIds(branch, [...nodePath, key], inCatchTry);
+            break;
+          case 'catch':
+            collectIds(node.try, [...nodePath, 'try'], true);
+            if (node.finally) collectIds(node.finally, [...nodePath, 'finally'], inCatchTry);
+            break;
+        }
         // subflow nodes are opaque — child node IDs are not in parent scope
       }
     };
-    collectIds(flow.nodes);
+    collectIds(flow.nodes, root);
 
-    const checkDeps = (items: FlowNode<TContext>[]): void => {
+    for (const { items, path } of scopes) {
+      if (hasFanOut) {
+        this.validateNodeIds(items, path.join('/'));
+        for (const segment of [...path, ...items.map(node => node.id)]) {
+          if (!isExecutionSegment(segment)) throw new Error(`Invalid execution path segment '${segment}' in flow '${flow.id}' with fan-out`);
+        }
+      }
       for (const node of items) {
         for (const dep of node.dependsOn ?? []) {
           if (!allNodeIds.has(dep)) {
             danglingRefs.push({ nodeId: node.id, missingDep: dep });
           }
         }
-        if (node.kind === 'conditional') { checkDeps(node.then); checkDeps(node.else ?? []); }
-        if (node.kind === 'loop') { checkDeps(node.do); }
-        if (node.kind === 'sequence') { checkDeps(node.nodes); }
-        if (node.kind === 'parallel') { for (const b of Object.values(node.branches)) checkDeps(b); }
-        if (node.kind === 'catch') { checkDeps(node.try); if (node.finally) checkDeps(node.finally); }
-        // subflow nodes are opaque — no child deps to check in parent scope
       }
-    };
-    checkDeps(flow.nodes);
+    }
 
     if (danglingRefs.length > 0) {
       const details = danglingRefs.map((r) => `node '${r.nodeId}' depends on non-existent '${r.missingDep}'`).join('; ');
       throw new FlowCycleError(`Invalid dependsOn references in flow '${flow.id}': ${details}`);
     }
+    return hasFanOut;
   }
 
   private validateNodeIds(nodes: FlowNode<TContext>[], scope: string): void {

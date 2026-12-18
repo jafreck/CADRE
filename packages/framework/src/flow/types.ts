@@ -28,7 +28,7 @@ export interface FlowExecutionContext<TContext = Record<string, unknown>> {
   setCheckpointMetadata(key: string, value: unknown): void;
   /** Await the checkpoint adapter's save without completing the node; unavailable in catch try scopes. */
   flushCheckpoint(): Promise<void>;
-  /** Get the shared pool with its configured key type; defaults to numeric priorities. */
+  /** Get the shared pool with its configured key type; unavailable in pool-admitted flows. */
   getWorkerPool<TPriority = number>(): FlowWorkerPool<TPriority> | undefined;
 }
 
@@ -120,6 +120,29 @@ export interface FlowMapNode<TContext = Record<string, unknown>, TItem = unknown
   do: (ctx: FlowExecutionContext<TContext>, item: TItem, index: number) => MaybePromise<TItemOutput>;
 }
 
+export interface FlowFanOutJob<TPayload = unknown> {
+  /** Stable, unique path segment within this group. */
+  readonly key: string;
+  /** JSON data passed to the registered callback. */
+  readonly payload: TPayload;
+  /** Keys of jobs in this same group. The group itself declares any outer dependencies. */
+  readonly dependsOn?: readonly string[];
+  /** Lower finite numbers run first, as with ordinary nodes. */
+  readonly priority?: number;
+}
+
+export interface FlowFanOutNode<TContext = Record<string, unknown>, TPayload = unknown, TOutput = unknown>
+  extends FlowNodeBase<TContext> {
+  kind: 'fan-out';
+  /** Resolve the complete manifest before any child can be admitted. Requires concurrentNodes. */
+  expand: (ctx: FlowExecutionContext<TContext>) => MaybePromise<readonly FlowFanOutJob<TPayload>[]>;
+  /** Execute one job. Results are joined in an object keyed by job key. */
+  run: (ctx: FlowExecutionContext<TContext>, job: FlowFanOutJob<TPayload>) => MaybePromise<TOutput>;
+  /** There is no whole-group timeout/retry; use the flow signal in callbacks. */
+  timeoutMs?: never;
+  retry?: never;
+}
+
 export interface FlowCatchNode<TContext = Record<string, unknown>> extends FlowNodeBase<TContext> {
   kind: 'catch';
   /** The nodes to execute inside the try block. */
@@ -150,6 +173,7 @@ export type FlowNode<TContext = Record<string, unknown>, TChildContext = any> =
   | FlowParallelNode<TContext>
   | FlowSequenceNode<TContext>
   | FlowMapNode<TContext>
+  | FlowFanOutNode<TContext, any>
   | FlowCatchNode<TContext>
   | FlowSubflowNode<TContext, TChildContext>;
 
@@ -169,6 +193,8 @@ export interface FlowCheckpointSnapshot<TContext = Record<string, unknown>> {
   completedExecutionIds: string[];
   outputs: Record<string, unknown>;
   executionOutputs: Record<string, unknown>;
+  /** Runner-owned committed child manifests keyed by fan-out execution ID. */
+  fanOuts?: Readonly<Record<string, readonly FlowFanOutJob[]>>;
   /** Optional consumer-owned metadata preserved across FlowRunner load/save cycles. */
   metadata?: Record<string, unknown>;
   context?: TContext;
@@ -237,10 +263,16 @@ export interface FlowRunnerOptions<TContext = Record<string, unknown>> {
    * `dependsOn` edges.
    */
   concurrentNodes?: boolean;
-  /** Order ready siblings; overrides node priorities and preserves declaration order on ties. */
+  /** Order ready siblings in a flow without pool admission; ties preserve declaration order. */
   readyNodeComparator?: FlowReadyNodeComparator<TContext>;
   /** Optional shared pool available to node work and inherited by nested flows. */
   workerPool?: FlowWorkerPool<unknown>;
+  /**
+   * Opt into admission by the supplied PriorityWorkerPool instead of a separate flow limit.
+   * Requires concurrentNodes and a flow of steps, gates and/or fan-outs. Return the pool's
+   * configured priority key. Admitted callbacks must not acquire another slot from that pool.
+   */
+  admissionPriority?: (node: FlowNode<TContext>, context: TContext, executionId: string) => unknown;
   checkpoint?: FlowCheckpointAdapter<TContext>;
   /**
    * Whether to persist `context` into checkpoint snapshots and restore it on resume.

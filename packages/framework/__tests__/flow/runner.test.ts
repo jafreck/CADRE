@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   FlowRunner,
+  PriorityWorkerPool,
   conditional,
   defineFlow,
+  fanOut,
   gate,
   loop,
   parallel,
@@ -1306,6 +1308,105 @@ describe('@cadre/flow FlowRunner', () => {
       expect(result.outputs.child).toBe('blocked');
       expect(result.outputs.ok).toBe('fine');
     });
+  });
+});
+
+describe('fan-out termination', () => {
+  it.each(['cancelled', 'failed'] as const)('drains active jobs and removes queued admissions when %s', async mode => {
+    const pool = new PriorityWorkerPool(2);
+    const controller = new AbortController();
+    const bothStarted = Promise.withResolvers<void>();
+    const fail = Promise.withResolvers<void>();
+    const cleaning = Promise.withResolvers<void>();
+    const finishCleanup = Promise.withResolvers<void>();
+    const seen: string[] = [];
+    const flow = defineFlow('fanout-cleanup', [
+      fanOut({
+        id: 'group',
+        expand: () => [
+          { key: 'active', payload: null, priority: 1 },
+          { key: 'fault', payload: null, priority: 2 },
+          { key: 'queued', payload: null, priority: 3 },
+        ],
+        run: async (ctx, { key }) => {
+          seen.push(key);
+          if (seen.length === 2) bothStarted.resolve();
+          if (key === 'active') {
+            await waitForAbort(ctx.signal);
+            cleaning.resolve();
+            await finishCleanup.promise;
+          } else if (key === 'fault') {
+            if (mode === 'cancelled') await waitForAbort(ctx.signal);
+            else {
+              await fail.promise;
+              throw new Error('fan-out fault');
+            }
+          }
+        },
+      }),
+      step({ id: 'later', dependsOn: ['group'], run: () => { seen.push('later'); } }),
+    ]);
+
+    let settled = false;
+    const running = new FlowRunner().run(flow, {}, {
+      concurrentNodes: true,
+      workerPool: pool,
+      admissionPriority: node => node.priority,
+      signal: controller.signal,
+      timeoutMs: 1_000,
+    });
+    const outcome = (mode === 'failed'
+      ? expect(running).rejects.toMatchObject({ message: 'fan-out fault', executionId: 'fanout-cleanup/group/fault' })
+      : expect(running).resolves.toMatchObject({ status: 'cancelled', completedExecutionIds: [] })
+    ).then(() => { settled = true; });
+    try {
+      await Promise.race([bothStarted.promise, outcome.then(() => { throw new Error('jobs did not overlap'); })]);
+      if (mode === 'cancelled') controller.abort();
+      else fail.resolve();
+      await cleaning.promise;
+      expect(settled).toBe(false);
+      expect(pool.pendingCount).toBe(0);
+    } finally {
+      finishCleanup.resolve();
+      fail.resolve();
+    }
+    await outcome;
+    expect(seen).toEqual(['active', 'fault']);
+    expect([pool.activeCount, pool.pendingCount]).toEqual([0, 0]);
+    await expect(pool.run(0, () => 'available')).resolves.toBe('available');
+  });
+
+  it('continues independent jobs, but fails the join and blocks its dependents', async () => {
+    const seen: string[] = [];
+    const onUpstreamFailure = vi.fn();
+    const flow = defineFlow('fanout-continue', [
+      fanOut({
+        id: 'group',
+        expand: () => [
+          { key: 'failed', payload: null },
+          { key: 'blocked', dependsOn: ['failed'], payload: null },
+          { key: 'independent', payload: 'ok' },
+        ],
+        run: (_ctx, job) => {
+          seen.push(job.key);
+          if (job.key === 'failed') throw new Error('job failure');
+          return job.payload;
+        },
+      }),
+      step({ id: 'after', dependsOn: ['group'], run: () => { seen.push('after'); } }),
+    ]);
+
+    const result = await new FlowRunner().run(flow, {}, {
+      concurrentNodes: true, concurrency: 1, continueOnError: true, hooks: { onUpstreamFailure },
+    });
+
+    expect(result.status).toBe('failed');
+    expect(seen).toEqual(['failed', 'independent']);
+    expect(result.executionOutputs).toEqual({ 'fanout-continue/group/independent': 'ok' });
+    expect(result.error?.cause).toMatchObject({ executionId: 'fanout-continue/group/failed' });
+    expect(onUpstreamFailure.mock.calls.map(([id, , deps]) => [id, deps])).toEqual([
+      ['blocked', ['failed']], ['after', ['group']],
+    ]);
   });
 });
 
