@@ -17,18 +17,31 @@ Trigger the **Prepare Release** workflow via GitHub Actions or CLI:
 ```bash
 gh workflow run release.yml -f target=all -f version=minor
 ```
-This bumps the selected package versions, updates `package-lock.json`, runs typecheck/build/tests, and opens a release PR. After merging the PR, publish a GitHub Release against `main` — all three publish workflows (`publish.yml`, `publish-framework.yml`, `publish-providers.yml`) automatically verify versions, skip already-published versions, dry-run, and publish with OIDC `--provenance --access public`.
+This bumps the selected package versions, updates `package-lock.json`, runs typecheck/build/tests, and opens a release PR. After merging the PR, publish a GitHub Release against `main` — all three publish workflows (`publish.yml`, `publish-framework.yml`, `publish-providers.yml`) automatically verify versions, skip already-published versions, dry-run, and publish with GitHub OIDC. npm generates provenance automatically.
 
 The repository must allow GitHub Actions to create pull requests. The preparation
 workflow explicitly dispatches CI for its generated branch because pushes using
 `GITHUB_TOKEN` do not trigger `push` or `pull_request` workflows. Release branches
 are unique per workflow run and are never force-pushed.
 
-Before a package's first automated release, publish its initial version once
-with npm's browser authentication; npm requires an existing package before
-trusted publishing can be configured. Configure each package's publisher for
-`jafreck/CADRE`, the workflow filename in the table above, and environment `npm`.
-All subsequent releases publish through GitHub Actions without an npm token.
+## npm Trusted Publishing Setup
+
+Before a new package's first automated release, publish its initial version with
+npm's browser authentication; the package must exist to configure a trusted publisher.
+
+In each package's npm settings, configure a [GitHub Actions trusted publisher](https://docs.npmjs.com/trusted-publishers/#for-github-actions):
+
+- Organization or user: `jafreck`
+- Repository: `CADRE`
+- Workflow filename: the matching `.yml` filename in the table above
+- Environment name: `npm`
+- Allowed actions: enable direct `npm publish` (staging alone is not enough)
+
+New publisher connections need a successful publish within two days. After verifying
+a real publish through GitHub Actions (a dry run doesn't verify authentication), select
+**Require two-factor authentication and disallow tokens** under **Publishing access**
+for each package, then revoke any old automation tokens that are no longer used.
+The workflows do not need an npm token secret.
 
 ## Release `@cadre-dev/cadre`
 
