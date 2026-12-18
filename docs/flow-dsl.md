@@ -12,6 +12,7 @@
 - `parallel({ id, branches, concurrency?, dependsOn? })`
 - `sequence({ id }, nodes)` — auto-wires `dependsOn` to the previous sibling
 - `map({ id, do, concurrency?, input?, dependsOn? })` — dynamic fan-out over collections
+- `fanOut({ id, dependsOn?, expand, run })` — keyed runtime job group on the ready-node scheduler
 - `catchError({ id, try, catch, finally? })` — try/catch/finally error handling
 - `subflow({ id, flow, contextMap, runnerOptions?, input?, dependsOn? })` — nested flow as a node
 - `gatedStep({ id, maxRetries, shouldExecute, run, evaluate })` — convenience combinator for step + gate + retry loop
@@ -26,7 +27,7 @@ Path syntax is dot notation (`a.b.c`) and supports array indexes (`items.0.id`).
 
 ## Per-Node Timeout and Retry
 
-Every node supports optional `timeoutMs` and `retry` configuration:
+Ordinary nodes support optional `timeoutMs` and `retry` configuration. A `fanOut` group has no whole-group timeout or retry; its callbacks receive the flow's cancellation signal.
 
 ```ts
 step({
@@ -142,6 +143,68 @@ const runner = new FlowRunner({
   concurrentNodes: true,
 });
 ```
+
+### Keyed Runtime Fan-Out
+
+Use `fanOut()` with `concurrentNodes: true` when a declared stage will discover a set of jobs at runtime. Return the complete set of `FlowFanOutJob` descriptors, not just the ready jobs. A frozen leaf DAG can be returned as-is after adapting its IDs to keys:
+
+```ts
+import { defineFlow, fanOut, FlowRunner, step, type FlowFanOutJob } from '@cadre-dev/framework/flow';
+
+type Payload = { file: string };
+const flow = defineFlow('repair', [
+  step({
+    id: 'audit',
+    run: (): FlowFanOutJob<Payload>[] => [
+      { key: 'prepare', payload: { file: 'one.ts' }, priority: 1 },
+      { key: 'apply', payload: { file: 'two.ts' }, dependsOn: ['prepare'], priority: 0 },
+    ],
+  }),
+  fanOut<Record<string, unknown>, Payload>({
+    id: 'repairs',
+    dependsOn: ['audit'],
+    expand: ctx => ctx.getStepOutput<FlowFanOutJob<Payload>[]>('audit') ?? [],
+    run: (_ctx, { payload }) => payload.file, // Call the registered worker here.
+  }),
+  step({ id: 'report', dependsOn: ['repairs'], run: ctx => ctx.getStepOutput('repairs') }),
+]);
+
+const result = await new FlowRunner().run(flow, {}, { concurrentNodes: true, concurrency: 2 });
+// result.outputs.repairs → { prepare: 'one.ts', apply: 'two.ts' }
+```
+
+The group's `dependsOn` names predecessor siblings. A job's optional `dependsOn` names keys **within the same group**. The group is a join, not a worker: it admits no callback until the complete manifest is registered, waits without taking a worker slot, and resolves to `{}` for an empty group. Children and ordinary ready nodes in the same sibling list share one `concurrency` limit and one priority order. Lower finite priorities run first; ties retain declaration order unless a `readyNodeComparator` overrides priorities. Admission is non-preemptive. Legacy `map`, `parallel`, and `subflow` retain their existing behavior and scope boundaries.
+
+The execution ID of a child is `<group executionId>/<key>` (for example `repair/repairs/prepare`). Job keys are unique within a group; two groups may use the same key. Flows using `fanOut` require unambiguous single path segments for execution prefixes, flow and node IDs, branch names and child keys. Empty segments, `/`, `\`, NUL, `.`, `..`, and `__proto__` are not allowed. Child results are available via `ctx.getExecutionOutput(childExecutionId)`, not flattened into `ctx.outputs`. Lifecycle hooks see children as scoped step executions.
+
+With a checkpoint adapter, the manifest is saved before any child is admitted. `expand` runs only for an uncommitted group; resuming a committed group uses the persisted keys, payloads, edges and priorities, skips completed children, and reuses their results. Payloads must be JSON data; callbacks receive a copy. Return JSON-compatible results (or `undefined`) for a JSON checkpoint adapter. Invalid manifests, ambiguous IDs and malformed checkpoint identities fail rather than replan. An enclosing node retry can roll back its attempt's results but does not rerun a committed expansion. `invalidateFlowSnapshot` drops the entire group and manifest if any group or child segment matches; also invalidate any downstream static consumers whose outputs need recomputing. `fanOut` is not available in a `catchError` try scope, where interim checkpoints are deliberately disabled.
+
+Callbacks should honor `ctx.signal`. On cancellation or fail-fast failure, pending jobs do not start and active work is drained. With `continueOnError`, independent jobs can still complete; a failed child blocks its dependents and causes the join to fail rather than publishing a partial group result. Checkpointing does not make side effects exactly-once: callbacks remain responsible for their write and evidence rules.
+
+### Sharing a PriorityWorkerPool
+
+To share capacity with existing direct pool callers, supply a `PriorityWorkerPool` and opt into pool admission with `admissionPriority`. Use a flow made of `step`, `gate` and `fanOut` nodes. The pool's capacity and comparator replace the flow's `concurrency` and `readyNodeComparator`; the selector maps each runnable node's priority (such as a plan-derived cost rank) and execution ID to the pool's key type:
+
+```ts
+import { PriorityWorkerPool } from '@cadre-dev/framework/flow';
+
+type Priority = { rank: number; executionId: string };
+const pool = new PriorityWorkerPool<Priority>({
+  capacity: 2,
+  compare: (a, b) => a.rank - b.rank || a.executionId.localeCompare(b.executionId),
+});
+
+const result = await new FlowRunner().run(flow, {}, {
+  concurrentNodes: true,
+  workerPool: pool,
+  admissionPriority: (node, _context, executionId): Priority => ({
+    rank: node.priority ?? Number.MAX_VALUE,
+    executionId,
+  }),
+});
+```
+
+Long-lived coordinators await the flow **outside** the pool. Independent stateful work may still call `pool.run` directly; FlowRunner submits a completed worker's newly ready successors, including jobs from a newly enabled expansion, before handing its slot back to the pool. If a newly discovered group must compete immediately after a stage, declare that stage as a predecessor step in this flow. Starting a new flow after awaiting a direct pool job cannot replace an admission the pool has already made. Admitted callbacks already own a slot: do not call `pool.run` or `acquire` again in them. `getWorkerPool()` is unavailable in this mode. Resolvers, joins and their hooks are control work, not places to launch or wait for pool jobs.
 
 ## Example
 

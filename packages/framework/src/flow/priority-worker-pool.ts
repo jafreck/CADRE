@@ -48,6 +48,9 @@ function compareNumbers(a: unknown, b: unknown): number {
   return a === b ? 0 : a < b ? -1 : 1;
 }
 
+// Internal: publish a dependency frontier before granting any of its requests.
+export const batchAdmission = Symbol('batchAdmission');
+
 /**
  * Bounded, abortable worker slots with stable priority admission and cooperative
  * yielding. Lower numeric priorities win by default; supply `compare` for
@@ -58,6 +61,7 @@ export class PriorityWorkerPool<TPriority = number> {
   private readonly compare: PriorityComparator<TPriority>;
   private readonly queue: Waiter<TPriority>[] = [];
   private active = 0;
+  private batchDepth = 0;
 
   constructor(options: PriorityWorkerPoolOptions<TPriority> | number, compare?: PriorityComparator<TPriority>) {
     const capacity = typeof options === 'number' ? options : options.capacity;
@@ -180,9 +184,19 @@ export class PriorityWorkerPool<TPriority = number> {
     }
   }
 
+  [batchAdmission](submit: () => void): void {
+    this.batchDepth += 1;
+    try {
+      submit();
+    } finally {
+      this.batchDepth -= 1;
+      this.drain();
+    }
+  }
+
   private requestSlot(priority: TPriority, signal?: AbortSignal): SlotRequest {
     if (signal?.aborted) return { promise: Promise.reject(abortError(signal)), cancel: () => undefined };
-    if (this.active < this.capacity) {
+    if (this.batchDepth === 0 && this.active < this.capacity) {
       this.active += 1;
       let cancelled = false;
       return {
@@ -244,16 +258,20 @@ export class PriorityWorkerPool<TPriority = number> {
   }
 
   private releaseSlot(): void {
-    while (this.queue.length > 0) {
+    this.active -= 1;
+    this.drain();
+  }
+
+  private drain(): void {
+    while (this.batchDepth === 0 && this.active < this.capacity && this.queue.length > 0) {
       const next = this.bestWaiter()!;
       if (next.signal?.aborted) {
         next.abort(abortError(next.signal));
         continue;
       }
       this.queue.splice(this.queue.indexOf(next), 1);
+      this.active += 1;
       next.grant();
-      return;
     }
-    this.active -= 1;
   }
 }
