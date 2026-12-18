@@ -516,6 +516,70 @@ describe('WorktreePool', () => {
     await lease.release();
   });
 
+  it.each(['auto', 'git-worktree'] as const)('acquires an exact tree with %s without checking out the base', async (checkoutStrategy) => {
+    const { repoRoot, gitDir, headSha } = await createTestRepo('pool-exact-tree', { withSymlink: true });
+    const stateDir = await makeTempDir('pool-exact-state');
+    await git(repoRoot, ['rm', '-r', 'src']);
+    await writeFile(join(repoRoot, 'README.md'), 'Tree-only update\n');
+    await git(repoRoot, ['add', 'README.md']);
+    const initialTreeOid = await git(repoRoot, ['write-tree']);
+    const baseTreeOid = await git(repoRoot, ['rev-parse', 'HEAD^{tree}']);
+    await git(repoRoot, ['read-tree', baseTreeOid]);
+    const hook = join(gitDir, 'hooks', 'post-checkout');
+    await git(repoRoot, ['config', 'core.hooksPath', join(gitDir, 'hooks')]);
+    await writeFile(hook, '#!/bin/sh\nmkdir -p dist\nprintf hook > dist/from-hook\n', { mode: 0o755 });
+
+    const pool = new WorktreePool({ gitDir, stateDir, runId: 'run-exact', checkoutStrategy });
+    const first = await pool.acquire(headSha, { initialTreeOid });
+    try {
+      expect(await git(first.path, ['rev-parse', 'HEAD'])).toBe(headSha);
+      expect(await git(first.path, ['write-tree'])).toBe(initialTreeOid);
+      expect(await git(first.path, ['diff', '--name-only'])).toBe('');
+      expect(await git(first.path, ['diff', '--cached', '--name-only'])).toBe('README.md\nsrc/nested/app.ts');
+      expect(await readFile(join(first.path, 'README.md'), 'utf8')).toBe('Tree-only update\n');
+      expect(await readlink(join(first.path, 'README-link.md'))).toBe('README.md');
+      await expect(lstat(join(first.path, 'src'))).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(lstat(join(first.path, 'dist'))).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(lstat(join(stateDir, 'checkout-seeds', 'commits', headSha))).rejects.toMatchObject({ code: 'ENOENT' });
+
+      await writeFile(join(first.path, 'README.md'), 'Private edit\n');
+      const second = await pool.acquire(headSha, { initialTreeOid });
+      try {
+        expect(await readFile(join(second.path, 'README.md'), 'utf8')).toBe('Tree-only update\n');
+        if (checkoutStrategy === 'auto' && IS_APFS_MACOS) {
+          expect(first.usedCowCheckout).toBe(true);
+          expect(second.usedCowCheckout).toBe(true);
+        }
+      } finally {
+        await second.release();
+      }
+    } finally {
+      await first.release();
+    }
+    expect(await git(repoRoot, ['rev-parse', 'HEAD'])).toBe(headSha);
+    expect(await git(repoRoot, ['write-tree'])).toBe(baseTreeOid);
+    expect(await readFile(join(repoRoot, 'README.md'), 'utf8')).toBe('Tree-only update\n');
+  });
+
+  it('cleans up a rejected exact-tree lease and can then lease an empty tree', async () => {
+    const { gitDir, headSha, repoRoot } = await createTestRepo('pool-empty-tree');
+    const stateDir = await makeTempDir('pool-empty-tree-state');
+    const pool = new WorktreePool({ gitDir, stateDir, runId: 'run-exact-empty' });
+    const leaseId = 'retryable';
+
+    await expect(pool.acquire(headSha, { leaseId, initialTreeOid: headSha })).rejects.toThrow('is not a Git tree');
+    await expect(lstat(join(pool.runWorktreesDir, leaseId))).rejects.toMatchObject({ code: 'ENOENT' });
+    await git(repoRoot, ['rm', '-r', '.']);
+    const initialTreeOid = await git(repoRoot, ['write-tree']);
+    const lease = await pool.acquire(headSha, { leaseId, initialTreeOid });
+    try {
+      expect(await readdir(lease.path)).toEqual(['.git']);
+      expect(await git(lease.path, ['write-tree'])).toBe(initialTreeOid);
+    } finally {
+      await lease.release();
+    }
+  });
+
   it('promotes a build cache seed and CoW-clones it on subsequent acquire with envVar and stripPaths', async () => {
     const { gitDir, headSha } = await createTestRepo('pool-cache');
     const stateDir = await makeTempDir('pool-cache-state');
