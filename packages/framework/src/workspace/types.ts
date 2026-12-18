@@ -22,6 +22,8 @@ export interface WorktreePoolOptions {
 
 export interface AcquireWorktreeOptions {
   readonly leaseId?: string;
+  /** Full tree object ID to populate into the index and checkout, leaving HEAD at the base commit. */
+  readonly initialTreeOid?: string;
   readonly cacheSeed?: WorkspaceCacheSeedSpec;
   readonly cacheKey?: string;
 }

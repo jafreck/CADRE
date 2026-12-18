@@ -11,6 +11,8 @@
 This monorepo is split into three packages with clear boundaries:
 
 - **`@cadre-dev/cadre`** (`src/`): the CADRE CLI and software-delivery application (issue-to-PR pipeline, GitHub/Azure DevOps providers, git worktree management, Lore integration, notifications, validation, and built-in agent templates).
+
+Framework consumers can pass `initialTreeOid` to `WorktreePool.acquire(baseCommit, options)` to populate a private detached lease directly from a Git tree without checking out the base first. `HEAD` remains at the base commit, while the index and working tree start at the requested tree (its differences from the base are staged). The exact-tree path does not run checkout hooks. Where available, fresh leases use a CoW seed keyed by the tree object ID; writable leases are never shared or reused.
 - **`@cadre-dev/framework`** (`packages/framework/`): generic agent orchestration primitives published under four subpaths:
   - `@cadre-dev/framework/core`: logger (with `flush()`), generic `RuntimeEvent`, and `CostEstimator` (configurable input/output split and cache pricing)
   - `@cadre-dev/framework/runtime`: agent backends (`CopilotBackend`, `ClaudeBackend`), backend factory registry, launcher, retry executor, process utilities (`exec`, `execShell`, `spawnProcess`, `killAllTrackedProcesses`), isolation providers (`HostProvider`, `ProviderRegistry`), command diagnostics, contract validation, and token tracking

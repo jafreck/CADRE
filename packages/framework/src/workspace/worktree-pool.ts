@@ -15,7 +15,7 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import pLimit from 'p-limit';
 import { CowSeedCache, makeTreeRemovable } from '../util/cow.js';
-import { checkoutWorktreeWithCowSeed } from './git-worktree-provisioner.js';
+import { checkoutDetachedTree, checkoutWorktreeWithCowSeed } from './git-worktree-provisioner.js';
 import type {
   AcquireWorktreeOptions,
   WorkspaceCacheSeedSpec,
@@ -97,15 +97,17 @@ export class WorktreePool {
       const checkoutSeedCache = await this.getCheckoutSeedCache(
         this.checkoutStrategy !== 'git-worktree',
       );
-      const checkoutResult = await checkoutWorktreeWithCowSeed({
+      const checkoutOptions = {
         gitDir: this.gitDir,
         seedCache: checkoutSeedCache,
         commitRef: baseCommit,
         checkoutPath,
-        mode: { kind: 'detach' },
         strategy: this.checkoutStrategy,
         worktreeLock: this.gitWorktreeLock,
-      });
+      };
+      const checkoutResult = options?.initialTreeOid === undefined
+        ? await checkoutWorktreeWithCowSeed({ ...checkoutOptions, mode: { kind: 'detach' } })
+        : await checkoutDetachedTree(checkoutOptions, options.initialTreeOid);
 
       const env: Record<string, string> = {};
       let cacheDir: string | undefined;

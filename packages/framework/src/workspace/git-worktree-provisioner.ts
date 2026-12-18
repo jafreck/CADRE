@@ -33,22 +33,23 @@ function execFileAsync(
 }
 
 const GIT_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
-const COMMIT_SHA_PATTERN = /^[0-9a-f]{40,64}$/i;
+const OBJECT_ID_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 const COMMIT_SEED_NAMESPACE = 'commits';
+const TREE_SEED_NAMESPACE = 'trees';
 const DEFAULT_COMMIT_AUTHOR_NAME = 'CADRE';
 const DEFAULT_COMMIT_AUTHOR_EMAIL = 'cadre@local';
 
 const ignore = (): undefined => undefined;
 
-const commitSeedLocks = new Map<string, ReturnType<typeof pLimit>>();
+const checkoutSeedLocks = new Map<string, ReturnType<typeof pLimit>>();
 const gitDirWorktreeLocks = new Map<string, ReturnType<typeof pLimit>>();
 
-function getCommitSeedLock(seedPath: string): ReturnType<typeof pLimit> {
+function getCheckoutSeedLock(seedPath: string): ReturnType<typeof pLimit> {
   const key = resolve(seedPath);
-  let lock = commitSeedLocks.get(key);
+  let lock = checkoutSeedLocks.get(key);
   if (!lock) {
     lock = pLimit(1);
-    commitSeedLocks.set(key, lock);
+    checkoutSeedLocks.set(key, lock);
   }
   return lock;
 }
@@ -201,33 +202,37 @@ function buildWorktreeAddArgs(
   return args;
 }
 
-async function ensureCommitSeed(
+async function ensureCheckoutSeed(
   gitDir: string,
   seedCache: CowSeedCache,
-  commitSha: string,
+  namespace: typeof COMMIT_SEED_NAMESPACE | typeof TREE_SEED_NAMESPACE,
+  oid: string,
 ): Promise<string> {
-  const seedPath = seedCache.getSeedPath(COMMIT_SEED_NAMESPACE, commitSha);
-  return getCommitSeedLock(seedPath)(async () => {
-    if (await seedCache.hasSeed(COMMIT_SEED_NAMESPACE, commitSha)) {
+  const seedPath = seedCache.getSeedPath(namespace, oid);
+  return getCheckoutSeedLock(seedPath)(async () => {
+    if (await seedCache.hasSeed(namespace, oid)) {
       return seedPath;
     }
 
-    const commitsDir = dirname(seedPath);
-    await mkdir(commitsDir, { recursive: true, mode: 0o700 });
+    const seedsDir = dirname(seedPath);
+    await mkdir(seedsDir, { recursive: true, mode: 0o700 });
 
     const suffix = randomUUID().slice(0, 8);
-    const tmpDir = join(commitsDir, `${commitSha}.staging-${suffix}`);
-    const tmpIndex = join(commitsDir, `${commitSha}.index-${suffix}`);
+    const tmpDir = join(seedsDir, `${oid}.staging-${suffix}`);
+    const tmpIndex = join(seedsDir, `${oid}.index-${suffix}`);
     await mkdir(tmpDir, { mode: 0o700 });
 
     try {
+      const populateArgs = namespace === TREE_SEED_NAMESPACE
+        ? ['read-tree', '--no-sparse-checkout', '--reset', '-u', oid]
+        : ['checkout', '--force', oid, '--', '.'];
       await runGitWithGitDir(
         gitDir,
-        [`--work-tree=${tmpDir}`, '-c', 'core.bare=false', 'checkout', '--force', commitSha, '--', '.'],
+        [`--work-tree=${tmpDir}`, '-c', 'core.bare=false', ...populateArgs],
         { GIT_INDEX_FILE: tmpIndex },
       );
 
-      if (await seedCache.hasSeed(COMMIT_SEED_NAMESPACE, commitSha)) {
+      if (await seedCache.hasSeed(namespace, oid)) {
         await makeTreeRemovable(tmpDir);
         await rm(tmpDir, { recursive: true, force: true }).catch(ignore);
         return seedPath;
@@ -236,7 +241,7 @@ async function ensureCommitSeed(
       try {
         await rename(tmpDir, seedPath);
       } catch (renameErr: unknown) {
-        if (await seedCache.hasSeed(COMMIT_SEED_NAMESPACE, commitSha)) {
+        if (await seedCache.hasSeed(namespace, oid)) {
           await makeTreeRemovable(tmpDir);
           await rm(tmpDir, { recursive: true, force: true }).catch(ignore);
           return seedPath;
@@ -271,6 +276,26 @@ async function cleanupFailedWorktree(
   await rm(checkoutPath, { recursive: true, force: true }).catch(ignore);
 }
 
+async function resolveCommit(options: Pick<CowWorktreeCheckoutOptions, 'gitDir' | 'commitRef'>): Promise<string> {
+  const args = [
+    'rev-parse',
+    '--verify',
+    '--end-of-options',
+    `${options.commitRef}^{commit}`,
+  ];
+  const { stdout: resolvedOut } = await runGitWithGitDir(options.gitDir, args);
+  const commitSha = resolvedOut.trim();
+  if (!OBJECT_ID_PATTERN.test(commitSha)) {
+    throw new GitWorktreeError(
+      `Resolved invalid commit SHA "${commitSha}" for ref "${options.commitRef}".`,
+      `git --git-dir=${options.gitDir} ${args.join(' ')}`,
+      null,
+      '',
+    );
+  }
+  return commitSha;
+}
+
 /**
  * Shared CoW commit-seed checkout engine used by both {@link WorktreePool} and
  * {@link GitWorktreeProvisioner}.
@@ -280,21 +305,7 @@ export async function checkoutWorktreeWithCowSeed(
 ): Promise<CowWorktreeCheckoutResult> {
   const strategy = options.strategy ?? 'auto';
   const lock = options.worktreeLock ?? getGitDirWorktreeLock(options.gitDir);
-
-  const { stdout: resolvedOut } = await runGitWithGitDir(options.gitDir, [
-    'rev-parse',
-    '--verify',
-    `${options.commitRef}^{commit}`,
-  ]);
-  const commitSha = resolvedOut.trim();
-  if (!COMMIT_SHA_PATTERN.test(commitSha)) {
-    throw new GitWorktreeError(
-      `Resolved invalid commit SHA "${commitSha}" for ref "${options.commitRef}".`,
-      `git --git-dir=${options.gitDir} rev-parse --verify ${options.commitRef}^{commit}`,
-      null,
-      '',
-    );
-  }
+  const commitSha = await resolveCommit(options);
 
   if (strategy === 'git-worktree') {
     await lock(() =>
@@ -316,7 +327,7 @@ export async function checkoutWorktreeWithCowSeed(
   let seedCommitDir: string | null = null;
   if (!isEmptyTree) {
     try {
-      seedCommitDir = await ensureCommitSeed(options.gitDir, options.seedCache, commitSha);
+      seedCommitDir = await ensureCheckoutSeed(options.gitDir, options.seedCache, COMMIT_SEED_NAMESPACE, commitSha);
     } catch (err: unknown) {
       if (strategy === 'cow-seed') {
         throw toGitWorktreeError(`ensureCommitSeed(${commitSha})`, err);
@@ -380,6 +391,54 @@ export async function checkoutWorktreeWithCowSeed(
   // Graceful fallback in 'auto' mode: populate files via standard git checkout.
   await runGitInCwd(options.checkoutPath, ['checkout', '--force', 'HEAD', '--', '.']);
   await runGitInCwd(options.checkoutPath, ['clean', '-fd']);
+  return { commitSha, usedCowCheckout: false };
+}
+
+export async function checkoutDetachedTree(
+  options: Omit<CowWorktreeCheckoutOptions, 'mode'>,
+  initialTreeOid: string,
+): Promise<CowWorktreeCheckoutResult> {
+  if (!OBJECT_ID_PATTERN.test(initialTreeOid)) {
+    throw new GitWorktreeError('initialTreeOid must be a full Git tree object ID.', 'checkoutDetachedTree', null, '');
+  }
+  const treeOid = initialTreeOid.toLowerCase();
+  const { gitDir, checkoutPath, seedCache } = options;
+  const { stdout: treeType } = await runGitWithGitDir(gitDir, ['cat-file', '-t', treeOid]);
+  if (treeType.trim() !== 'tree') {
+    throw new GitWorktreeError(`Object ${treeOid} is not a Git tree.`, 'cat-file', null, '');
+  }
+
+  const strategy = options.strategy ?? 'auto';
+  const lock = options.worktreeLock ?? getGitDirWorktreeLock(gitDir);
+  const commitSha = await resolveCommit(options);
+  const mode = { kind: 'detach' } as const;
+  const add = () => lock(() => runGitWithGitDir(gitDir, buildWorktreeAddArgs(mode, checkoutPath, commitSha, true)));
+  const seed = strategy === 'git-worktree'
+    ? undefined
+    : await ensureCheckoutSeed(gitDir, seedCache, TREE_SEED_NAMESPACE, treeOid);
+  await add();
+
+  if (seed !== undefined) {
+    if (await cloneDirCow(seed, checkoutPath)) {
+      await runGitInCwd(checkoutPath, ['read-tree', '--no-sparse-checkout', treeOid]);
+      await runGitInCwd(checkoutPath, ['update-index', '--refresh']);
+      const { stdout: untracked } = await runGitInCwd(checkoutPath, ['ls-files', '--others', '-z']);
+      if (untracked.length !== 0) {
+        throw new GitWorktreeError(`Checkout seed for tree ${treeOid} contains untracked files.`, 'ls-files', null, '');
+      }
+      return { commitSha, usedCowCheckout: true };
+    }
+
+    if (strategy === 'cow-seed') {
+      throw new GitWorktreeError(`CoW checkout failed for tree ${treeOid}.`, 'cloneDirCow', null, '');
+    }
+    // A failed clone may have written some files. Recreate the disposable lease before the fallback.
+    await makeTreeRemovable(checkoutPath);
+    await lock(() => runGitWithGitDir(gitDir, ['worktree', 'remove', '--force', checkoutPath]));
+    await add();
+  }
+
+  await runGitInCwd(checkoutPath, ['read-tree', '--no-sparse-checkout', '--reset', '-u', treeOid]);
   return { commitSha, usedCowCheckout: false };
 }
 
