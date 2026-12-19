@@ -1,5 +1,48 @@
 import { describe, it, expect } from 'vitest';
-import { parseCopilotJsonl, parseCopilotUsageFile } from '../../../src/runtime/backend/copilot-jsonl.js';
+import { createCopilotProgressTracker, parseCopilotJsonl, parseCopilotUsageFile } from '../../../src/runtime/backend/copilot-jsonl.js';
+
+describe('Copilot structured progress', () => {
+  it('recognizes only complete assistant and tool events across stdout chunks', () => {
+    const progress = createCopilotProgressTracker();
+    expect(progress('{"type":"assistant.mes', 'stdout')).toBe(false);
+    expect(progress('{"type":"assistant.message"}\n', 'stderr')).toBe(false);
+    expect(progress('sage"}\n{"type":"assistant.', 'stdout')).toBe(true);
+    expect(progress('message_delta"}\r\n', 'stdout')).toBe(true);
+    expect(progress('not JSON\nnull\n{"type":"session.start"}\n{"type":"result"}\n', 'stdout')).toBe(false);
+    expect(progress('other\n{"type":"tool.execution_start"}\n', 'stdout')).toBe(true);
+    expect(progress('{"type":"tool.execution_complete"}\n', 'stdout')).toBe(true);
+  });
+});
+
+describe('Copilot terminal content', () => {
+  const message = '{"type":"assistant.message","data":{"content":"final"}}';
+  const result = '{"type":"result","exitCode":0}';
+
+  it.each([
+    ['', 'incomplete'],
+    [result, 'incomplete'],
+    [`${message}\n{"type":"result"}`, 'incomplete'],
+    [`${message}\n{"type":"result","data":{"exitCode":"0"},"exitCode":0}`, 'incomplete'],
+    [`${message}\n${result}\n${result}`, 'incomplete'],
+    [`${message}\n${result}\n{"type":"session.shutdown"}`, 'incomplete'],
+    [`${message}\n${result}\n{"type":`, 'incomplete'],
+    [`null\n${message}\n${result}`, 'incomplete'],
+    [`${message}\n{"type":"assistant.message","data":{"content":1}}\n${result}`, 'incomplete'],
+    [`{"type":"assistant.message_delta","data":{"deltaContent":"only"}}\n${result}`, 'incomplete'],
+    [`${message}\n{"type":"result","data":{"exitCode":1}}`, 'error'],
+    [`${message}\n{"type":"session.error"}\n${result}`, 'error'],
+    [`{"type":"error"}\n${message}\n${result}`, 'error'],
+  ])('does not expose content from %s', (stdout, status) => {
+    expect(parseCopilotJsonl(stdout).terminal).toEqual({ status });
+  });
+
+  it('keeps the final canonical content separate from the transcript', () => {
+    const parsed = parseCopilotJsonl(`{"type":"assistant.message","data":{"content":"working"}}\n${message}\n\n${result}\n`, 'requested');
+    expect(parsed.textContent).toBe('working\nfinal');
+    expect(parsed.terminal).toEqual({ status: 'complete', content: 'final' });
+    expect(parsed.observedModel).toBeUndefined();
+  });
+});
 
 /**
  * Representative JSONL captured from GitHub Copilot CLI 1.0.119-4

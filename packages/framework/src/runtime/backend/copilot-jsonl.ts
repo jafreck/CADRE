@@ -1,4 +1,4 @@
-import type { TokenUsageDetail } from '../context/types.js';
+import type { AgentTerminal, TokenUsageDetail } from '../context/types.js';
 import { accumulate, complete, hasCounters, isRecord, readCounters, readFreshAggregate, usageDetail, type Evidence } from './usage-counters.js';
 import { callAliases, CopilotCallUsage } from './copilot-call-usage.js';
 import { reconcileTokenUsage } from './reconcile-usage.js';
@@ -48,6 +48,8 @@ export interface CopilotResultSummary {
 /** Full normalized parse result of Copilot CLI `--output-format json` stdout. */
 export interface ParsedCopilotJsonl {
   isJsonl: boolean;
+  terminal: AgentTerminal;
+  observedModel?: string;
   events: CopilotJsonlEvent[];
   /** Deduplicated assistant text content (prefers canonical `assistant.message` over `assistant.message_delta` per `messageId`). */
   textContent: string;
@@ -63,6 +65,7 @@ export interface ParsedCopilotJsonl {
 /** Parsed result of Copilot CLI `--usage-output-file <path>` JSON. */
 export interface ParsedCopilotUsageFile {
   tokenUsage: TokenUsageDetail;
+  observedModel?: string;
   premiumRequests?: number;
   totalApiDurationMs?: number;
   totalNanoAiu?: number;
@@ -157,11 +160,35 @@ function parseCumulativeUsage(parsed: Record<string, unknown>, fallbackModel?: s
 
   return {
     tokenUsage,
+    ...(currentModel ? { observedModel: currentModel } : {}),
     ...(premiumRequests !== undefined ? { premiumRequests } : {}),
     ...(totalApiDurationMs !== undefined ? { totalApiDurationMs } : {}),
     ...(totalNanoAiu !== undefined ? { totalNanoAiu } : {}),
     model: resolvedModel,
     ...(codeChanges !== undefined ? { codeChanges } : {}),
+  };
+}
+
+const progressEvents = new Set(['assistant.message', 'assistant.message_delta', 'tool.execution_start', 'tool.execution_complete']);
+
+function parseEvent(line: string): CopilotJsonlEvent | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return undefined;
+  }
+  if (!isRecord(parsed) || typeof parsed.type !== 'string') return undefined;
+  return { ...parsed, type: parsed.type };
+}
+
+export function createCopilotProgressTracker() {
+  let partial = '';
+  return (chunk: string, stream: 'stdout' | 'stderr'): boolean => {
+    if (stream !== 'stdout') return false;
+    const lines = (partial + chunk).split('\n');
+    partial = (lines.pop() ?? '').slice(-128 * 1024);
+    return lines.some(line => progressEvents.has(parseEvent(line)?.type ?? ''));
   };
 }
 
@@ -221,25 +248,20 @@ export function parseCopilotJsonl(stdout: string, fallbackModel?: string): Parse
   let checkpointPremiumRequests: number | undefined;
   let premiumRequests: number | undefined;
   let resultSummary: CopilotResultSummary | undefined;
+  let resultCount = 0;
+  let resultCode: unknown;
+  let finalContent: unknown;
 
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed) continue;
 
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(trimmed);
-    } catch {
+    const event = parseEvent(trimmed);
+    if (!event) {
       segments.push({ kind: 'raw', text: line });
       continue;
     }
 
-    if (!isRecord(parsed) || typeof parsed['type'] !== 'string') {
-      segments.push({ kind: 'raw', text: line });
-      continue;
-    }
-
-    const event = parsed as CopilotJsonlEvent;
     events.push(event);
     const data = isRecord(event.data) ? event.data : undefined;
     const observe = (row: Record<string, unknown>, model?: string, kind?: 'message' | 'usage', conversation?: string): void => {
@@ -292,6 +314,7 @@ export function parseCopilotJsonl(stdout: string, fallbackModel?: string): Parse
         break;
       }
       case 'assistant.message': {
+        finalContent = data?.content;
         if (!data) break;
         if (typeof data['model'] === 'string' && data['model'].trim()) {
           observedModel = data['model'].trim();
@@ -412,6 +435,8 @@ export function parseCopilotJsonl(stdout: string, fallbackModel?: string): Parse
         break;
       }
       case 'result': {
+        resultCount++;
+        resultCode = data && 'exitCode' in data ? data.exitCode : event.exitCode;
         const usageSources = [event.usage, data?.usage].filter(isRecord);
 
         const exitCode = typeof data?.['exitCode'] === 'number'
@@ -477,6 +502,7 @@ export function parseCopilotJsonl(stdout: string, fallbackModel?: string): Parse
   if (events.length === 0) {
     return {
       isJsonl: false,
+      terminal: { status: 'incomplete' },
       events: [],
       textContent: stdout,
       toolCalls: [],
@@ -503,8 +529,10 @@ export function parseCopilotJsonl(stdout: string, fallbackModel?: string): Parse
   }
 
   const contentParts: string[] = [];
+  let malformed = false;
   for (const seg of segments) {
     if (seg.kind === 'raw') {
+      malformed = true;
       contentParts.push(seg.text);
     } else {
       const text = seg.finalText !== undefined ? seg.finalText : seg.deltaText;
@@ -512,8 +540,18 @@ export function parseCopilotJsonl(stdout: string, fallbackModel?: string): Parse
     }
   }
 
+  let completion: AgentTerminal = { status: 'incomplete' };
+  if (errorEvents.length || (typeof resultCode === 'number' && resultCode !== 0)) {
+    completion = { status: 'error' };
+  } else if (!malformed && resultCount === 1 && events.at(-1)?.type === 'result'
+    && resultCode === 0 && typeof finalContent === 'string') {
+    completion = { status: 'complete', content: finalContent };
+  }
+
   return {
     isJsonl: true,
+    terminal: completion,
+    ...(observedModel ? { observedModel } : {}),
     events,
     textContent: contentParts.join('\n'),
     toolCalls,

@@ -49,16 +49,18 @@ describe('RetryExecutor', () => {
   });
 
   it('should fail after exhausting all attempts with no recovery', async () => {
+    const cause = new RangeError('always fail');
     const result = await executor.execute({
-      fn: async () => { throw new Error('always fail'); },
+      fn: async attempt => { throw attempt === 1 ? new Error('first') : cause; },
       maxAttempts: 2,
-      baseDelayMs: 1,
+      baseDelayMs: 0,
     });
 
     expect(result.success).toBe(false);
     expect(result.attempts).toBe(2);
     expect(result.recoveryUsed).toBe(false);
     expect(result.error).toContain('always fail');
+    expect(result.cause).toBe(cause);
     expect(result.result).toBeUndefined();
   });
 
@@ -309,8 +311,9 @@ describe('RetryExecutor', () => {
     });
 
     it('should fail when RETRY_ORIGINAL retry also fails', async () => {
+      const cause = new Error('always fail');
       const result = await executor.execute({
-        fn: async () => { throw new Error('always fail'); },
+        fn: async attempt => { throw attempt === 1 ? new Error('initial') : cause; },
         maxAttempts: 1,
         baseDelayMs: 1,
         onExhausted: async () => RETRY_ORIGINAL,
@@ -320,6 +323,7 @@ describe('RetryExecutor', () => {
       expect(result.attempts).toBe(2);
       expect(result.recoveryUsed).toBe(true);
       expect(result.error).toContain('always fail');
+      expect(result.cause).toBe(cause);
     });
 
     it('should still support direct recovery values alongside RETRY_ORIGINAL', async () => {
@@ -346,10 +350,11 @@ describe('RetryExecutor', () => {
 
     it('should stop retrying immediately when shouldRetry returns false', async () => {
       let calls = 0;
+      const cause = { fatal: true };
       const result = await executor.execute({
         fn: async () => {
           calls++;
-          throw new Error('fatal');
+          throw cause;
         },
         maxAttempts: 5,
         baseDelayMs: 1,
@@ -358,6 +363,7 @@ describe('RetryExecutor', () => {
 
       expect(result.success).toBe(false);
       expect(calls).toBe(1);
+      expect(result.cause).toBe(cause);
       expect(result.attempts).toBe(1);
     });
 

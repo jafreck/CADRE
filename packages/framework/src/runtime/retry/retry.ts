@@ -95,6 +95,7 @@ export interface RetryResult<T> {
   infraAttempts?: number;
   recoveryUsed: boolean;
   error?: string;
+  cause?: unknown;
 }
 
 /**
@@ -149,14 +150,17 @@ export class RetryExecutor {
     const withInfraCount = (res: RetryResult<T>): RetryResult<T> =>
       infraAttempts > 0 ? { ...res, infraAttempts } : res;
 
+    const failed = (cause: unknown, recoveryUsed = false): RetryResult<T> => withInfraCount({
+      success: false,
+      attempts: logicalAttempts + (recoveryUsed ? 1 : 0),
+      recoveryUsed,
+      error: String(cause),
+      cause,
+    });
+
     while (logicalAttempts < maxAttempts) {
       if (signal?.aborted) {
-        return withInfraCount({
-          success: false,
-          attempts: logicalAttempts,
-          recoveryUsed: false,
-          error: String(signal.reason ?? 'Aborted'),
-        });
+        return failed(signal.reason ?? 'Aborted');
       }
 
       const attemptNumber = logicalAttempts + 1;
@@ -198,12 +202,7 @@ export class RetryExecutor {
             }
             await sleep(Math.max(0, infraDelay), signal);
           } catch (abortErr) {
-            return withInfraCount({
-              success: false,
-              attempts: logicalAttempts,
-              recoveryUsed: false,
-              error: String(abortErr),
-            });
+            return failed(abortErr);
           }
           continue;
         }
@@ -234,12 +233,7 @@ export class RetryExecutor {
             }
             await sleep(Math.max(0, delay), signal);
           } catch (abortErr) {
-            return withInfraCount({
-              success: false,
-              attempts: logicalAttempts,
-              recoveryUsed: false,
-              error: String(abortErr),
-            });
+            return failed(abortErr);
           }
         }
       }
@@ -263,12 +257,7 @@ export class RetryExecutor {
             });
           } catch (retryErr) {
             this.logger.error(`${description}: post-recovery retry failed: ${retryErr}`);
-            return withInfraCount({
-              success: false,
-              attempts: logicalAttempts + 1,
-              recoveryUsed: true,
-              error: String(retryErr),
-            });
+            return failed(retryErr, true);
           }
         }
         if (recovered !== null) {
@@ -286,11 +275,6 @@ export class RetryExecutor {
     }
 
     this.logger.error(`${description}: all ${logicalAttempts} attempts exhausted`);
-    return withInfraCount({
-      success: false,
-      attempts: logicalAttempts,
-      recoveryUsed: false,
-      error: String(lastError),
-    });
+    return failed(lastError);
   }
 }

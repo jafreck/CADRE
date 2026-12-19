@@ -1,4 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { ChildProcess } from 'node:child_process';
+import { PassThrough } from 'node:stream';
 
 vi.mock('../../../src/runtime/commands/exec.js', () => ({
   spawnProcess: vi.fn(),
@@ -24,8 +26,10 @@ import {
   isCopilotCliInvocationError,
   parseClaudeJsonEnvelope,
 } from '../../../src/runtime/backend/backend.js';
-import type { BackendRuntimeConfig, BackendLoggerLike, AgentBackend } from '../../../src/runtime/backend/contract.js';
+import type { BackendRuntimeConfig, BackendLoggerLike, AgentBackend, PhysicalInvocationEvent } from '../../../src/runtime/backend/contract.js';
 import type { AgentInvocation } from '../../../src/runtime/context/types.js';
+import { AgentLauncher } from '../../../src/runtime/launcher/agent-launcher.js';
+import type { SandboxExecRequest } from '../../../src/runtime/sandbox/types.js';
 import { spawnProcess } from '../../../src/runtime/commands/exec.js';
 import { readFile, unlink } from 'node:fs/promises';
 
@@ -600,6 +604,32 @@ describe('ClaudeBackend', () => {
 });
 
 describe('CopilotBackend extensions', () => {
+  it('pipes inline input on direct launches and leaves argv and environment defaults intact on the next call', async () => {
+    const child = new ChildProcess();
+    const input = new PassThrough();
+    child.stdin = input;
+    mockSpawnProcess.mockClear().mockReturnValueOnce({
+      promise: Promise.resolve({ stdout: '', stderr: '', exitCode: 0, signal: null, timedOut: false, duration: 1 }),
+      process: child,
+    });
+    const backend = new CopilotBackend(makeConfig(), makeLogger());
+    const prompt = '例\n'.repeat(50_000);
+    await backend.invoke(makeInvocation({
+      prompt, systemPrompt: 'prefix', promptSeparator: '\r\n', copilot: { promptTransport: 'stdin' },
+    }), '/work', { env: { INPUT_FOLDER: '/input' } });
+    expect(input.writableEnded).toBe(true);
+    expect(input.read()).toEqual(Buffer.from(`prefix\r\n${prompt}`));
+    const [, args, opts] = mockSpawnProcess.mock.calls[0];
+    expect(args).not.toContain('-p');
+    expect(args.join(' ')).not.toContain('prefix');
+    expect(opts?.env).toMatchObject({ INPUT_FOLDER: '/input', CADRE_WORK_ITEM_ID: '42' });
+
+    mockProcessResult();
+    await backend.invoke(makeInvocation({ prompt: 'default', systemPrompt: '' }), '/work');
+    expect(mockSpawnProcess.mock.calls[1][1].slice(0, 2)).toEqual(['-p', 'default']);
+    expect(mockSpawnProcess.mock.calls[1][2]?.env?.INPUT_FOLDER).toBe(process.env.INPUT_FOLDER);
+  });
+
   it('supports excludedToolsFormat=csv, promptSeparator, and structuredUsageOnly', async () => {
     mockProcessResult({ stdout: 'plain response without usage', exitCode: 0 });
     const config = makeConfig();
@@ -629,7 +659,163 @@ describe('CopilotBackend extensions', () => {
   });
 });
 
+describe('physical invocation lifecycle', () => {
+  const unsupported = {
+    exitCode: 1, stdout: '', stderr: "error: unknown option '--usage-output-file'\nprivate details", durationMs: 1, timedOut: false,
+  };
+  const success = { exitCode: 0, stdout: '', stderr: '', durationMs: 2, timedOut: false };
+
+  it('awaits each reservation and settlement around the fallback without changing bytes or grants', async () => {
+    const launcher = new AgentLauncher(makeConfig({
+      agent: { backend: 'copilot', copilot: { allowAllTools: true, effort: 'high', context: 'default', structuredUsageOnly: true } },
+    }), makeLogger());
+    const requests: SandboxExecRequest[] = [];
+    const order: string[] = [];
+    const events: PhysicalInvocationEvent[] = [];
+    const stdout = [
+      { type: 'assistant.message', data: { content: 'working' } },
+      { type: 'assistant.message', data: { content: ' done\n', model: 'observed' } },
+      { type: 'result', data: { exitCode: 0, usage: { inputTokens: 7, outputTokens: 2 } } },
+    ].map(event => JSON.stringify(event)).join('\n');
+    const isProgressChunk = vi.fn(() => true);
+    const roots = ['/source', '/input dir'];
+    const result = await launcher.launchAgent(makeInvocation({
+      systemPrompt: '前\n', prompt: '\n後 ', promptSeparator: '', effort: 'medium', modelOverride: 'requested',
+      copilot: { promptTransport: 'stdin', context: 'long_context', availableTools: ['view', 'grep'], allowTools: ['read'] },
+      addDirs: roots, denyTools: ['shell', 'write'], excludedTools: ['task'],
+    }), '/work', {
+      writableRoots: [], readableRoots: roots, env: { SOURCE_FOLDER: roots[0], INPUT_FOLDER: undefined },
+      progressTimeoutMs: 1200, isProgressChunk,
+      async onInvocation(event) {
+        await Promise.resolve();
+        events.push(event);
+        order.push(event.phase);
+      },
+      sandbox: {
+        confined: false,
+        async exec(request) {
+          requests.push(request);
+          order.push('exec');
+          return requests.length === 1 ? unsupported : { ...success, stdout };
+        },
+      },
+    });
+    expect(order).toEqual(['before', 'exec', 'after', 'before', 'exec', 'after']);
+    expect(events).toMatchObject([
+      { phase: 'before', reason: 'initial' },
+      { phase: 'after', result: { success: false, tokenUsage: null },
+        fallback: { reason: 'unsupported-usage-output-file', message: 'Copilot CLI rejected --usage-output-file' } },
+      { phase: 'before', reason: 'unsupported-usage-output-file' },
+      { phase: 'after', result, fallback: undefined },
+    ]);
+    expect(requests[0].args).toContain('--usage-output-file');
+    expect(requests[1].args).not.toContain('--usage-output-file');
+    for (const request of requests) {
+      expect(request).toMatchObject({
+        stdin: '前\n\n後 ', env: { SOURCE_FOLDER: '/source', INPUT_FOLDER: undefined, CADRE_WORK_ITEM_ID: '42' },
+        readableRoots: roots, writableRoots: [], progressTimeoutMs: 1200, isProgressChunk,
+      });
+      expect(request.args).toEqual(expect.arrayContaining([
+        '--available-tools', 'view', 'grep', '--allow-tool=read', '--deny-tool=shell', '--deny-tool=write', '--excluded-tools=task',
+        '--context', 'long_context', '--reasoning-effort', 'medium', '--model', 'requested',
+      ]));
+      expect(request.args?.flatMap((arg, i, args) => arg === '--add-dir' ? [args[i + 1]] : [])).toEqual(roots);
+      for (const flag of ['--allow-all-tools', '-p', '--agent', '--effort', 'default']) expect(request.args).not.toContain(flag);
+    }
+    expect(result).toMatchObject({
+      terminal: { status: 'complete', content: ' done\n' }, observedModel: 'observed',
+      tokenUsage: { input: 7, output: 2 }, stdout: 'working\n done\n',
+    });
+  });
+
+  it.each(['initial', 'unsupported-usage-output-file'])('does not execute or settle a refused %s reservation', async reason => {
+    const refusal = new Error('refused');
+    const exec = vi.fn(async () => unsupported);
+    const events: string[] = [];
+    await expect(new CopilotBackend(makeConfig(), makeLogger()).invoke(makeInvocation(), '/work', {
+      sandbox: { confined: false, exec },
+      async onInvocation(event) {
+        events.push(event.phase);
+        if (event.phase === 'before' && event.reason === reason) throw refusal;
+      },
+    })).rejects.toBe(refusal);
+    expect(exec).toHaveBeenCalledTimes(reason === 'initial' ? 0 : 1);
+    expect(events).toEqual(reason === 'initial' ? ['before'] : ['before', 'after', 'before']);
+  });
+
+  it('reports a thrown execution failure exactly once and preserves the cause', async () => {
+    const cause = new Error('sandbox unavailable');
+    const onInvocation = vi.fn();
+    await expect(new ClaudeBackend(makeConfig(), makeLogger()).invoke(makeInvocation(), '/work', {
+      sandbox: { confined: false, async exec() { throw cause; } }, onInvocation,
+    })).rejects.toBe(cause);
+    expect(onInvocation.mock.calls).toEqual([
+      [{ phase: 'before', reason: 'initial' }],
+      [{ phase: 'error', reason: 'initial', cause }],
+    ]);
+  });
+
+  it('does not start a process if cancellation arrives during an accepted reservation', async () => {
+    const controller = new AbortController();
+    const cause = new Error('cancelled');
+    const events: PhysicalInvocationEvent[] = [];
+    const exec = vi.fn(async () => success);
+    await expect(new ClaudeBackend(makeConfig(), makeLogger()).invoke(makeInvocation(), '/work', {
+      signal: controller.signal, sandbox: { confined: false, exec },
+      async onInvocation(event) {
+        events.push(event);
+        if (event.phase === 'before') controller.abort(cause);
+      },
+    })).rejects.toBe(cause);
+    expect(exec).not.toHaveBeenCalled();
+    expect(events).toEqual([{ phase: 'before', reason: 'initial' }, { phase: 'error', reason: 'initial', cause }]);
+  });
+
+  it('keeps Claude prompts separate, forwards scoped grants and reports actual provider metadata', async () => {
+    const exec = vi.fn(async (_request: SandboxExecRequest) => ({
+      ...success, stdout: JSON.stringify({ result: 'final', model: 'actual', total_cost_usd: 0.015 }),
+    }));
+    const result = await new ClaudeBackend(makeConfig(), makeLogger()).invoke(makeInvocation({
+      systemPrompt: 'prefix', prompt: 'suffix', promptSeparator: '', effort: 'low', modelOverride: 'chosen',
+      builtInTools: ['Read'], allowedTools: ['Read'], addDirs: ['/source'], copilot: { promptTransport: 'stdin' },
+    }), '/work', { sandbox: { confined: false, exec }, env: { SOURCE_FOLDER: '/source' } });
+    const request = exec.mock.calls[0][0];
+    expect(request.env?.SOURCE_FOLDER).toBe('/source');
+    expect(request.stdin).toBeUndefined();
+    expect(request.args).toEqual([
+      '-p', 'suffix', '--append-system-prompt', 'prefix', '--effort', 'low', '--add-dir', '/source',
+      '--tools', 'Read', '--allowedTools', 'Read', '--output-format', 'json', '--model', 'chosen',
+    ]);
+    expect(result).toMatchObject({
+      terminal: { status: 'complete', content: 'final' }, observedModel: 'actual', providerCostUsd: 0.015,
+    });
+  });
+});
+
 describe('parseClaudeJsonEnvelope', () => {
+  it.each([
+    ['plain text', 'incomplete'],
+    ['{"type":"message","result":"wrong type"}', 'incomplete'],
+    ['{"subtype":"pending","result":"pending"}', 'incomplete'],
+    ['{"is_error":0,"result":"bad flag"}', 'incomplete'],
+    ['{"result":42}', 'incomplete'],
+    ['{"result":"bad","error":"failed"}', 'error'],
+    ['{"result":"bad","is_error":true}', 'error'],
+    ['{"result":"bad","subtype":"error_max_turns"}', 'error'],
+  ])('exposes strict status for %s independently of legacy stdout handling', async (stdout, status) => {
+    mockProcessResult({ stdout });
+    const result = await new ClaudeBackend(makeConfig(), makeLogger()).invoke(makeInvocation(), '/work');
+    expect(result.terminal).toEqual({ status });
+    if (stdout === 'plain text') expect(result).toMatchObject({ success: true, stdout });
+  });
+
+  it('retains usage and zero cost on invalid content without reporting the requested model as observed', () => {
+    const parsed = parseClaudeJsonEnvelope('{"result":null,"total_cost_usd":0,"usage":{"input_tokens":5}}', 'requested');
+    expect(parsed).toMatchObject({ terminal: { status: 'incomplete' }, tokenUsage: { input: 5 }, providerCostUsd: 0 });
+    expect(parsed?.observedModel).toBeUndefined();
+    expect(parseClaudeJsonEnvelope('{"result":"ok","total_cost_usd":-1}')?.providerCostUsd).toBeUndefined();
+  });
+
   it('preserves disjoint per-model fresh and cache buckets even when aggregate usage is empty', () => {
     const parsed = parseClaudeJsonEnvelope(JSON.stringify({
       usage: {}, modelUsage: {
@@ -677,6 +863,8 @@ describe('parseClaudeJsonEnvelope', () => {
     );
 
     expect(parsed).toEqual({
+      terminal: { status: 'complete', content: 'hello' },
+      observedModel: 'claude-sonnet-4.6',
       result: 'hello',
       isError: false,
       model: 'claude-sonnet-4.6',
