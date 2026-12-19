@@ -1,6 +1,6 @@
 {
   "name": "@cadre-dev/framework",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "description": "Consolidated framework for CADRE agent orchestration",
   "license": "MIT",
   "author": "Jacob Freck",
