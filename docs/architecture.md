@@ -12,13 +12,27 @@ This monorepo is split into three packages with clear boundaries:
 
 - **`@cadre-dev/cadre`** (`src/`): the CADRE CLI and software-delivery application (issue-to-PR pipeline, GitHub/Azure DevOps providers, git worktree management, Lore integration, notifications, validation, and built-in agent templates).
 
-Framework consumers can pass `initialTreeOid` to `WorktreePool.acquire(baseCommit, options)` to populate a private detached lease directly from a Git tree without checking out the base first. `HEAD` remains at the base commit, while the index and working tree start at the requested tree (its differences from the base are staged). The exact-tree path does not run checkout hooks. Where available, fresh leases use a CoW seed keyed by the tree object ID; writable leases are never shared or reused.
-- **`@cadre-dev/framework`** (`packages/framework/`): generic agent orchestration primitives published under four subpaths:
+- **`@cadre-dev/framework`** (`packages/framework/`): generic agent orchestration primitives published under five subpaths:
   - `@cadre-dev/framework/core`: logger (with `flush()`), generic `RuntimeEvent`, and `CostEstimator` (configurable input/output split and cache pricing)
   - `@cadre-dev/framework/runtime`: agent backends (`CopilotBackend`, `ClaudeBackend`), backend factory registry, launcher, retry executor, process utilities (`exec`, `execShell`, `spawnProcess`, `killAllTrackedProcesses`), isolation providers (`HostProvider`, `ProviderRegistry`), command diagnostics, contract validation, and token tracking
   - `@cadre-dev/framework/flow`: declarative flow/graph DSL and `FlowRunner` with loops, conditionals, parallel fan-out/fan-in, `map` (dynamic fan-out), `catchError` (try/catch/finally), `sequence`, `gatedStep`, per-node timeout/retry, flow-level timeout, abort/cancellation, and checkpoint snapshots
   - `@cadre-dev/framework/util/fs`: atomic JSON/file write and directory filesystem helpers
+  - `@cadre-dev/framework/workspace`: Git worktrees, isolated checkouts and CoW seed management
 - **`@cadre-dev/runtime-provider-docker`** (`packages/runtime-provider-docker/`): Docker container isolation provider (`DockerProvider`) loaded via `src/platform/provider-loader.ts` when `isolation.provider` is `"docker"`.
+
+Framework consumers can pass `initialTreeOid` to `WorktreePool.acquire(baseCommit, options)` to populate a private detached lease directly from a Git tree without checking out the base first. `HEAD` remains at the base commit, while the index and working tree start at the requested tree (its differences from the base are staged). The exact-tree path does not run checkout hooks. Where available, fresh leases use a CoW seed keyed by the tree object ID; writable leases are never shared or reused.
+
+When a checkout must not share the source repository's refs, history or writable Git metadata, use `PrivateWorktreePool` instead. Hold the run's exclusive lock across recovery, checkout and disposal:
+
+```ts
+await PrivateWorktreePool.cleanupOrphans(stateDir); // only before opening pools in this scratch directory
+await using pool = await PrivateWorktreePool.open({ gitDir, stateDir });
+await pool.checkout({ commit, tree }, async ({ path }) => {
+  await work(path);
+});
+```
+
+Each callback gets a fresh shallow repository containing only the requested commit and tree. Grant workers access only to the checkout, not its parent. `auto` shares a CoW seed for the same commit where supported, with Git checkout as fallback. The pool retains the latest requested base and any bases still in use. It removes each private repository on callback exit, including failures. `dispose()` closes admission, drains outstanding checkouts and removes the entire pool including seeds. After a crash, `cleanupOrphans` removes only Cadre pool roots in the supplied run-specific directory.
 
 Cadre-specific subsystems live in `src/`:
 - **CLI & runtime wiring**: `src/index.ts`, `src/cli/` (`agents.ts`, `init.ts`, `prompts.ts`, `status-renderer.ts`, `command-error-handler.ts`), `src/core/runtime.ts` (lazy service wiring for all commands), `src/core/run-coordinator.ts`, `src/core/services/` (`status-service.ts`, `reset-service.ts`, `report-service.ts`, `worktree-lifecycle-service.ts`)

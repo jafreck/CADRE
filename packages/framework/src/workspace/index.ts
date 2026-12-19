@@ -19,6 +19,7 @@ export {
 } from './types.js';
 
 export { WorktreePool } from './worktree-pool.js';
+export { PrivateWorktreePool, type PrivateWorktree, type PrivateWorktreePoolOptions } from './private-worktree-pool.js';
 
 export { GitWorktreeProvisioner } from './git-worktree-provisioner.js';
 

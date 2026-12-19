@@ -209,7 +209,8 @@ async function ensureCheckoutSeed(
   oid: string,
 ): Promise<string> {
   const seedPath = seedCache.getSeedPath(namespace, oid);
-  return getCheckoutSeedLock(seedPath)(async () => {
+  const lock = getCheckoutSeedLock(seedPath);
+  return lock(async () => {
     if (await seedCache.hasSeed(namespace, oid)) {
       return seedPath;
     }
@@ -256,6 +257,10 @@ async function ensureCheckoutSeed(
       throw err;
     } finally {
       await rm(tmpIndex, { force: true }).catch(ignore);
+    }
+  }).finally(() => {
+    if (!lock.activeCount && !lock.pendingCount && checkoutSeedLocks.get(seedPath) === lock) {
+      checkoutSeedLocks.delete(seedPath);
     }
   });
 }
