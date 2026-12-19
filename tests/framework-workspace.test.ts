@@ -471,7 +471,8 @@ describe('PrivateWorktreePool', () => {
     await git(repoRoot, ['commit', '--allow-empty', '-m', 'Second']);
     const second = { commit: await git(repoRoot, ['rev-parse', 'HEAD']), tree: first.tree };
     const pool = await PrivateWorktreePool.open({ gitDir, stateDir });
-    const seeds = async () => (await readdir(pool.directory)).filter(name => name.startsWith('seed-'));
+    const poolRoot = async () => join(stateDir, (await readdir(stateDir)).find(name => name.startsWith('cadre-pool-'))!);
+    const seeds = async () => (await readdir(await poolRoot())).filter(name => name.startsWith('seed-'));
     await pool.checkout(second, async a => {
       if (IS_APFS_MACOS) expect(a.usedCowCheckout).toBe(true);
       await expect(git(a.path, ['cat-file', '-t', headSha])).rejects.toThrow();
@@ -491,13 +492,13 @@ describe('PrivateWorktreePool', () => {
     expect(await git(repoRoot, ['branch', '--list', 'private'])).toBe('');
     const warm = await seeds();
     expect(warm).toHaveLength(1);
-    const seed = join(pool.directory, warm[0], 'commits', first.commit);
+    const seed = join(await poolRoot(), warm[0], 'commits', first.commit);
     const before = await lstat(seed);
     await pool.checkout(first, async () => {
       expect((await lstat(seed)).ino).toBe(before.ino);
     });
     await pool.dispose();
-    expect(await readdir(stateDir)).toEqual([]);
+    await expect(readdir(stateDir)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
   it('cleans up failed transfers and callbacks, rejects tampered metadata and drains on close', async () => {
@@ -505,6 +506,7 @@ describe('PrivateWorktreePool', () => {
     const stateDir = await makeTempDir('private-close-state');
     const rev = { commit: headSha, tree: await git(repoRoot, ['rev-parse', 'HEAD^{tree}']) };
     const pool = await PrivateWorktreePool.open({ gitDir, stateDir });
+    const poolRoot = async () => join(stateDir, (await readdir(stateDir)).find(name => name.startsWith('cadre-pool-'))!);
     vi.stubEnv('GIT_INDEX_FILE', join(gitDir, 'index'));
     try {
       await expect(pool.checkout(rev, async () => {})).rejects.toThrow(/GIT_INDEX_FILE/);
@@ -517,14 +519,14 @@ describe('PrivateWorktreePool', () => {
       await writeFile(join(path, '.git'), 'gitdir: missing\n');
     })).rejects.toThrow(/lease metadata/);
     await expect(pool.checkout(rev, async () => { throw new Error('stopped'); })).rejects.toThrow('stopped');
-    expect((await readdir(pool.directory)).some(name => name.startsWith('lease-'))).toBe(false);
+    expect((await readdir(await poolRoot())).some(name => name.startsWith('lease-'))).toBe(false);
     const pending = pool.checkout(rev, async ({ path }) => readFile(join(path, 'README.md'), 'utf8'));
     const closed = pool.dispose();
     await expect(pool.checkout(rev, async () => {})).rejects.toThrow(/closed/);
     await expect(pending).resolves.toContain('Sample Repo');
     await closed;
     await pool.dispose();
-    expect(await readdir(stateDir)).toEqual([]);
+    await expect(readdir(stateDir)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
   it('scopes crash recovery to pool directories and does not follow a redirected scratch root', async () => {
@@ -532,18 +534,28 @@ describe('PrivateWorktreePool', () => {
     const other = await makeTempDir('private-unrelated');
     const marker = join(other, 'cadre-pool-abc123');
     await mkdir(marker);
-    await mkdir(join(stateDir, 'cadre-pool-abc123', 'lease-leftover'), { recursive: true });
+    const orphan = join(stateDir, 'cadre-pool-abc123', 'lease-leftover');
+    await mkdir(orphan, { recursive: true });
     await mkdir(join(stateDir, 'unrelated'));
     await symlink(other, join(stateDir, 'cadre-pool-xyz123'));
     const { gitDir } = await createTestRepo('private-live');
     const live = await PrivateWorktreePool.open({ gitDir, stateDir });
-    await PrivateWorktreePool.cleanupOrphans(stateDir);
-    expect((await lstat(live.directory)).isDirectory()).toBe(true);
+    const active = (await readdir(stateDir)).filter(name => /^cadre-pool-[a-zA-Z0-9]{6}$/.test(name) && name !== 'cadre-pool-xyz123');
+    expect(active).toHaveLength(1);
+    const liveDirectory = join(stateDir, active[0]);
+    const second = await PrivateWorktreePool.open({ gitDir, stateDir });
+    const remaining = await readdir(stateDir);
+    expect(remaining).toContain('cadre-pool-xyz123');
+    expect(remaining).toContain('unrelated');
+    expect(remaining.filter(name => /^cadre-pool-[a-zA-Z0-9]{6}$/.test(name))).toHaveLength(3);
+    await second.dispose();
+    expect((await lstat(liveDirectory)).isDirectory()).toBe(true);
     await live.dispose();
     expect((await readdir(stateDir)).sort()).toEqual(['cadre-pool-xyz123', 'unrelated']);
     await symlink(other, join(stateDir, 'redirected'));
-    await expect(PrivateWorktreePool.cleanupOrphans(join(stateDir, 'redirected'))).rejects.toThrow(/Invalid workspace/);
+    await expect(PrivateWorktreePool.open({ gitDir, stateDir: join(stateDir, 'redirected') })).rejects.toThrow(/Invalid workspace/);
     expect((await lstat(marker)).isDirectory()).toBe(true);
+    await expect(readdir(orphan)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 });
 

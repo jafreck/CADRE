@@ -22,17 +22,16 @@ This monorepo is split into three packages with clear boundaries:
 
 Framework consumers can pass `initialTreeOid` to `WorktreePool.acquire(baseCommit, options)` to populate a private detached lease directly from a Git tree without checking out the base first. `HEAD` remains at the base commit, while the index and working tree start at the requested tree (its differences from the base are staged). The exact-tree path does not run checkout hooks. Where available, fresh leases use a CoW seed keyed by the tree object ID; writable leases are never shared or reused.
 
-When a checkout must not share the source repository's refs, history or writable Git metadata, use `PrivateWorktreePool` instead. Hold the run's exclusive lock across recovery, checkout and disposal:
+When a checkout must not share the source repository's refs, history or writable Git metadata, use `PrivateWorktreePool` instead. Open one pool per exclusively owned, run-specific state directory:
 
 ```ts
-await PrivateWorktreePool.cleanupOrphans(stateDir); // only before opening pools in this scratch directory
 await using pool = await PrivateWorktreePool.open({ gitDir, stateDir });
 await pool.checkout({ commit, tree }, async ({ path }) => {
   await work(path);
 });
 ```
 
-Each callback gets a fresh shallow repository containing only the requested commit and tree. Grant workers access only to the checkout, not its parent. `auto` shares a CoW seed for the same commit where supported, with Git checkout as fallback. The pool retains the latest requested base and any bases still in use. It removes each private repository on callback exit, including failures. `dispose()` closes admission, drains outstanding checkouts and removes the entire pool including seeds. After a crash, `cleanupOrphans` removes only Cadre pool roots in the supplied run-specific directory.
+Each callback gets a fresh shallow repository containing only the requested commit and tree. Grant workers access only to the checkout, not its parent. `auto` shares a CoW seed for the same commit where supported, with Git checkout as fallback. The pool retains the latest requested base and any bases still in use. It removes each private repository on callback exit, including failures. Opening a pool removes abandoned pools from earlier processes in that run-specific state directory while preserving pools still open in this process; therefore callers must hold their run's exclusive lock before opening it. `dispose()` closes admission, drains outstanding checkouts, removes the pool and its seeds, then removes the empty run state directory.
 
 Cadre-specific subsystems live in `src/`:
 - **CLI & runtime wiring**: `src/index.ts`, `src/cli/` (`agents.ts`, `init.ts`, `prompts.ts`, `status-renderer.ts`, `command-error-handler.ts`), `src/core/runtime.ts` (lazy service wiring for all commands), `src/core/run-coordinator.ts`, `src/core/services/` (`status-service.ts`, `reset-service.ts`, `report-service.ts`, `worktree-lifecycle-service.ts`)

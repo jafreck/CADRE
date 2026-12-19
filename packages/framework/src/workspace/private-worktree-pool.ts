@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, rmdir, writeFile } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
 import pLimit from 'p-limit';
 import { CowSeedCache, makeTreeRemovable } from '../util/cow.js';
 import { checkoutWorktreeWithCowSeed } from './git-worktree-provisioner.js';
@@ -93,13 +93,15 @@ function checkEnvironment(): void {
 /** Run-scoped CoW seeds and callback-scoped, single-commit Git repositories. */
 export class PrivateWorktreePool implements AsyncDisposable {
   private static readonly openDirectories = new Set<string>();
+  private static readonly openingParents = new Set<string>();
   private readonly seeds = new Map<string, Seed>();
   private readonly pending = new Set<Promise<unknown>>();
   private current?: string;
   private closing?: Promise<void>;
 
   private constructor(
-    readonly directory: string,
+    private readonly directory: string,
+    private readonly parent: string,
     private readonly gitDir: string,
     private readonly strategy: WorktreeCheckoutStrategy,
   ) {}
@@ -107,18 +109,20 @@ export class PrivateWorktreePool implements AsyncDisposable {
   static async open(options: PrivateWorktreePoolOptions): Promise<PrivateWorktreePool> {
     const gitDir = resolve(options.gitDir);
     const parent = await scratchDirectory(options.stateDir);
-    const directory = await mkdtemp(join(parent, 'cadre-pool-'));
-    this.openDirectories.add(directory);
-    return new PrivateWorktreePool(directory, gitDir, options.checkoutStrategy ?? 'auto');
-  }
-
-  /** Call only after obtaining exclusive ownership of the run's scratch directory, before opening pools. */
-  static async cleanupOrphans(stateDir: string): Promise<void> {
-    const parent = await scratchDirectory(stateDir);
-    for (const entry of await readdir(parent, { withFileTypes: true })) {
-      if (!entry.isDirectory() || !/^cadre-pool-[a-zA-Z0-9]{6}$/.test(entry.name)) continue;
-      const directory = join(parent, entry.name);
-      if (!this.openDirectories.has(directory)) await remove(directory);
+    if (this.openingParents.has(parent)) throw new Error(`Private worktree pool is already opening for ${parent}`);
+    this.openingParents.add(parent);
+    try {
+      for (const entry of await readdir(parent, { withFileTypes: true })) {
+        if (entry.isDirectory() && /^cadre-pool-[a-zA-Z0-9]{6}$/.test(entry.name)) {
+          const directory = join(parent, entry.name);
+          if (!this.openDirectories.has(directory)) await remove(directory);
+        }
+      }
+      const directory = await mkdtemp(join(parent, 'cadre-pool-'));
+      this.openDirectories.add(directory);
+      return new PrivateWorktreePool(directory, parent, gitDir, options.checkoutStrategy ?? 'auto');
+    } finally {
+      this.openingParents.delete(parent);
     }
   }
 
@@ -141,8 +145,21 @@ export class PrivateWorktreePool implements AsyncDisposable {
 
   dispose(): Promise<void> {
     return this.closing ??= Promise.allSettled(this.pending)
-      .then(() => remove(this.directory))
-      .finally(() => { PrivateWorktreePool.openDirectories.delete(this.directory); });
+      .then(async () => {
+        try {
+          await remove(this.directory);
+        } finally {
+          PrivateWorktreePool.openDirectories.delete(this.directory);
+        }
+        if (![...PrivateWorktreePool.openDirectories].some(directory => dirname(directory) === this.parent)) {
+          try {
+            await rmdir(this.parent);
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException).code;
+            if (code !== 'ENOENT' && code !== 'ENOTEMPTY' && code !== 'EEXIST') throw error;
+          }
+        }
+      })
   }
 
   [Symbol.asyncDispose](): Promise<void> {
