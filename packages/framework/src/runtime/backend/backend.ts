@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { writeFile, readFile, unlink, mkdir, access } from 'node:fs/promises';
 import { constants } from 'node:fs';
-import type { AgentInvocation, AgentResult, TokenUsageDetail } from '../context/types.js';
+import type { AgentInvocation, AgentResult, AgentTerminal, TokenUsageDetail } from '../context/types.js';
 import type { TimeoutAxis } from '../sandbox/types.js';
 import { hasCounters, readCounters, readFreshAggregate, usageDetail, type Evidence } from './usage-counters.js';
 import { reconcileTokenUsage } from './reconcile-usage.js';
@@ -19,6 +19,8 @@ import {
   type ClaudeBackendOptions,
   type CopilotContextTier,
   type CopilotEffortLevel,
+  type InvocationFallback,
+  type PhysicalInvocationEvent,
   type LoggerLike,
 } from './contract.js';
 import {
@@ -40,6 +42,7 @@ export type {
   LoggerLike,
 } from './contract.js';
 export {
+  createCopilotProgressTracker,
   parseCopilotJsonl,
   parseCopilotUsageFile,
   type CopilotJsonlEvent,
@@ -53,6 +56,9 @@ export {
 
 /** Parsed result of a Claude CLI `--output-format json` envelope. */
 export interface ParsedClaudeJsonEnvelope {
+  terminal: AgentTerminal;
+  observedModel?: string;
+  providerCostUsd?: number;
   /** Extracted assistant response text from `result`, when present. */
   result?: string;
   /** True when the envelope signals an error (`is_error === true` or `subtype === 'error'`). */
@@ -69,6 +75,7 @@ export interface ParsedClaudeJsonEnvelope {
 export interface CliInvocationParams {
   cliCommand: string;
   args: string[];
+  stdin?: string;
   invocation: AgentInvocation;
   worktreePath: string;
   config: BackendRuntimeConfig;
@@ -86,6 +93,9 @@ export interface CliInvocationParams {
     usageFileResult: ParsedCopilotUsageFile | null,
   ) => {
     success: boolean;
+    terminal?: AgentTerminal;
+    observedModel?: string;
+    providerCostUsd?: number;
     stdout?: string;
     rawStdout?: string;
     tokenUsage?: TokenUsageDetail | number | null;
@@ -132,20 +142,10 @@ async function ensureDir(dirPath: string): Promise<void> {
  * Shared helper: build environment variables for an agent process.
  */
 function buildEnv(
-  invocation: AgentInvocation,
-  worktreePath: string,
+  overrides: Record<string, string | undefined>,
   config: BackendRuntimeConfig,
 ): Record<string, string | undefined> {
-  let env = { ...process.env };
-
-  env = stripVSCodeEnv(env);
-
-  env['CADRE_WORK_ITEM_ID'] = invocation.workItemId;
-  env['CADRE_WORKTREE_PATH'] = worktreePath;
-  env['CADRE_PHASE'] = String(invocation.phase);
-  if (invocation.sessionId) {
-    env['CADRE_SESSION_ID'] = invocation.sessionId;
-  }
+  const env = stripVSCodeEnv({ ...process.env, ...overrides });
 
   if (config.environment.extraPath.length > 0) {
     const separator = process.platform === 'win32' ? ';' : ':';
@@ -162,7 +162,7 @@ function buildEnv(
  * Shared helper: build minimal CADRE environment overrides merged onto a
  * `SandboxExecutor`'s confined baseline without clobbering sandbox `HOME`/`TMPDIR`/`PATH`.
  */
-function buildSandboxEnvOverrides(
+function buildAgentEnvOverrides(
   invocation: AgentInvocation,
   worktreePath: string,
 ): Record<string, string> {
@@ -215,6 +215,16 @@ export function parseClaudeJsonEnvelope(
     || (typeof parsed['subtype'] === 'string' && parsed['subtype'].startsWith('error_'));
 
   const resultText = typeof parsed['result'] === 'string' ? parsed['result'] : undefined;
+  const cost = readFiniteNumber(parsed, ['total_cost_usd']);
+  let terminal: AgentTerminal = { status: 'incomplete' };
+  if (isError || parsed.error) {
+    terminal = { status: 'error' };
+  } else if ((parsed.type === undefined || parsed.type === 'result')
+    && (parsed.subtype === undefined || parsed.subtype === 'success')
+    && (parsed.is_error === undefined || parsed.is_error === false)
+    && resultText !== undefined) {
+    terminal = { status: 'complete', content: resultText };
+  }
   const errorMessage = isError
     ? (resultText?.trim() || (typeof parsed['error'] === 'string' ? parsed['error'].trim() : undefined))
     : undefined;
@@ -232,6 +242,9 @@ export function parseClaudeJsonEnvelope(
   const tokenUsage = usageDetail(readFreshAggregate(parsed['usage'], models, true), models, resolvedModel, true);
 
   return {
+    terminal,
+    ...(reportedModel ? { observedModel: reportedModel } : {}),
+    ...(cost !== undefined && cost >= 0 ? { providerCostUsd: cost } : {}),
     ...(resultText !== undefined ? { result: resultText } : {}),
     isError,
     ...(errorMessage !== undefined ? { errorMessage } : {}),
@@ -447,9 +460,40 @@ export async function writeAgentLog(
  * & cleanup, output existence check, and structured lifecycle logging.
  */
 export async function runCliInvocation(params: CliInvocationParams): Promise<AgentResult> {
+  return (await runPhysicalInvocation(params)).result;
+}
+
+async function runPhysicalInvocation(
+  params: CliInvocationParams,
+  reason: PhysicalInvocationEvent['reason'] = 'initial',
+  fallbackFor?: (result: AgentResult) => InvocationFallback | undefined,
+) {
+  const { onInvocation, signal } = params.options ?? {};
+  if (params.options?.sandbox?.confined && params.usageFilePath && !params.readUsageReceipt) {
+    throw new Error('Confined usage receipts require a secured readUsageReceipt callback');
+  }
+  if (onInvocation) {
+    signal?.throwIfAborted();
+    await onInvocation({ phase: 'before', reason });
+  }
+  let result: AgentResult;
+  try {
+    if (onInvocation) signal?.throwIfAborted();
+    result = await executeCliInvocation(params);
+  } catch (cause) {
+    await onInvocation?.({ phase: 'error', reason, cause });
+    throw cause;
+  }
+  const fallback = fallbackFor?.(result);
+  await onInvocation?.({ phase: 'after', reason, result, fallback });
+  return { result, fallback };
+}
+
+async function executeCliInvocation(params: CliInvocationParams): Promise<AgentResult> {
   const {
     cliCommand,
     args,
+    stdin,
     invocation,
     worktreePath,
     config,
@@ -463,9 +507,6 @@ export async function runCliInvocation(params: CliInvocationParams): Promise<Age
     parseResult,
   } = params;
 
-  if (options?.sandbox?.confined && usageFilePath && !readUsageReceipt) {
-    throw new Error('Confined usage receipts require a secured readUsageReceipt callback');
-  }
   const startTime = Date.now();
 
   logger.info(`Launching agent (${backendName}): ${invocation.agent}`, {
@@ -476,6 +517,7 @@ export async function runCliInvocation(params: CliInvocationParams): Promise<Age
 
   let processResult: ProcessResult;
   let timeoutAxis: TimeoutAxis | undefined;
+  const overrides = { ...options?.env, ...buildAgentEnvOverrides(invocation, worktreePath) };
 
   if (options?.sandbox) {
     const sandboxResult = await options.sandbox.exec({
@@ -483,7 +525,8 @@ export async function runCliInvocation(params: CliInvocationParams): Promise<Age
       args,
       cwd: worktreePath,
       profile: 'online-agent',
-      env: buildSandboxEnvOverrides(invocation, worktreePath),
+      env: overrides,
+      ...(stdin !== undefined ? { stdin } : {}),
       ...(options.writableRoots !== undefined ? { writableRoots: options.writableRoots } : {}),
       ...(options.readableRoots !== undefined ? { readableRoots: options.readableRoots } : {}),
       timeoutMs: timeout,
@@ -504,7 +547,7 @@ export async function runCliInvocation(params: CliInvocationParams): Promise<Age
       duration: sandboxResult.durationMs,
     };
   } else {
-    const env = buildEnv(invocation, worktreePath, config);
+    const env = buildEnv(overrides, config);
     const { promise, process: child } = spawnProcess(cliCommand, args, {
       cwd: worktreePath,
       env,
@@ -515,6 +558,10 @@ export async function runCliInvocation(params: CliInvocationParams): Promise<Age
     });
 
     trackProcess(child);
+    if (stdin !== undefined) {
+      child.stdin?.on('error', error => logger.debug(`Agent input stream closed: ${error.message}`));
+      child.stdin?.end(stdin, 'utf8');
+    }
     processResult = await promise;
   }
   const cancelled = processResult.cancelled === true || options?.signal?.aborted === true;
@@ -615,6 +662,9 @@ export async function runCliInvocation(params: CliInvocationParams): Promise<Age
     ...(cancelled ? { cancelled: true } : {}),
     duration,
     stdout,
+    ...(parsed.terminal && { terminal: success ? parsed.terminal : { status: 'error' as const } }),
+    ...(parsed.observedModel && { observedModel: parsed.observedModel }),
+    ...(parsed.providerCostUsd !== undefined && { providerCostUsd: parsed.providerCostUsd }),
     ...(rawStdout !== undefined ? { rawStdout } : {}),
     stderr: processResult.stderr,
     tokenUsage,
@@ -638,6 +688,16 @@ export function isCopilotCliInvocationError(stderr: string): boolean {
     || text.includes('is invalid. allowed choices are')
     || text.includes('unknown option')
   );
+}
+
+function copilotFallback(result: AgentResult): InvocationFallback | undefined {
+  if (
+    !result.success && !result.timedOut && !result.cancelled && !result.events?.length && result.tokenUsageSource === 'none'
+    && /^(?:error:\s*)?(?:unknown|unrecognized|unsupported)\s+(?:option|flag|argument)[:\s]+['"`]?--usage-output-file(?=['"`.\s]|$)/im.test(result.stderr.trim())
+  ) {
+    return { reason: 'unsupported-usage-output-file', message: 'Copilot CLI rejected --usage-output-file' };
+  }
+  return undefined;
 }
 
 /**
@@ -683,15 +743,18 @@ export class CopilotBackend implements AgentBackend {
     this.logger.debug(`CopilotBackend initialized (cli: ${this.cliCommand})`);
   }
 
-  private buildCopilotArgs(invocation: AgentInvocation, model: string | undefined, usageFilePath?: string): string[] {
+  private buildCopilotCommand(invocation: AgentInvocation, model: string | undefined, usageFilePath?: string) {
     const args: string[] = [];
+    let stdin: string | undefined;
+    const { copilot } = invocation;
 
     if (invocation.prompt !== undefined) {
-      const sep = invocation.promptSeparator ?? '\n\n';
-      const effectivePrompt = invocation.systemPrompt
-        ? `${invocation.systemPrompt}${sep}${invocation.prompt}`
-        : invocation.prompt;
-      args.push('-p', effectivePrompt);
+      const viaStdin = copilot?.promptTransport === 'stdin';
+      const system = viaStdin ? invocation.systemPrompt : invocation.systemPrompt || undefined;
+      const effectivePrompt = system === undefined ? invocation.prompt
+        : `${system}${invocation.promptSeparator ?? '\n\n'}${invocation.prompt}`;
+      if (viaStdin) stdin = effectivePrompt;
+      else args.push('-p', effectivePrompt);
     } else {
       const prompt = `Read your context file at: ${invocation.contextPath}`;
       args.push('--agent', invocation.agent, '-p', prompt);
@@ -702,16 +765,24 @@ export class CopilotBackend implements AgentBackend {
     if (usageFilePath) {
       args.push('--usage-output-file', usageFilePath);
     }
-    if (this.allowAllTools) args.push('--allow-all-tools');
+    if (copilot?.availableTools) {
+      if (!copilot.availableTools.length) throw new RangeError('availableTools must not be empty');
+      args.push('--available-tools', ...copilot.availableTools);
+    }
+    if (copilot?.allowTools) {
+      for (const tool of copilot.allowTools) args.push(`--allow-tool=${tool}`);
+    } else if (this.allowAllTools) args.push('--allow-all-tools');
     if (this.allowAllPaths) args.push('--allow-all-paths');
     if (this.noCustomInstructions) args.push('--no-custom-instructions');
     if (this.disableBuiltinMcps) args.push('--disable-builtin-mcps');
-    if (this.contextTier) {
-      args.push('--context', this.contextTier);
-    }
-    if (this.effort) {
+    const context = copilot?.context ?? this.contextTier;
+    if (context) args.push('--context', context);
+    if (invocation.effort) {
+      args.push('--reasoning-effort', invocation.effort);
+    } else if (this.effort) {
       args.push('--effort', this.effort);
     }
+    for (const dir of invocation.addDirs ?? []) args.push('--add-dir', dir);
     if (model) {
       args.push('--model', model);
     }
@@ -735,7 +806,7 @@ export class CopilotBackend implements AgentBackend {
         args.push('--additional-mcp-config', JSON.stringify({ mcpServers: { [name]: cfg } }));
       }
     }
-    return args;
+    return { args, stdin };
   }
 
   async invoke(
@@ -745,10 +816,12 @@ export class CopilotBackend implements AgentBackend {
   ): Promise<AgentResult> {
     const model = invocation.modelOverride ?? this.defaultModel;
     const timeout = invocation.timeout ?? this.defaultTimeout;
-    const runWith = (usageFilePath?: string, receipt?: CopilotUsageReceipt): Promise<AgentResult> =>
-      runCliInvocation({
+    const runWith = ({ usageFilePath, receipt, reason }: {
+      usageFilePath?: string; receipt?: CopilotUsageReceipt; reason?: InvocationFallback['reason'];
+    } = {}) =>
+      runPhysicalInvocation({
         cliCommand: this.cliCommand,
-        args: this.buildCopilotArgs(invocation, model, receipt?.path ?? usageFilePath),
+        ...this.buildCopilotCommand(invocation, model, receipt?.path ?? usageFilePath),
         invocation,
         worktreePath,
         config: this.config,
@@ -810,6 +883,8 @@ export class CopilotBackend implements AgentBackend {
 
           return {
             success,
+            terminal: jsonl.terminal,
+            observedModel: jsonl.observedModel ?? usageFileResult?.observedModel,
             stdout,
             ...(rawStdout !== undefined ? { rawStdout } : {}),
             tokenUsage,
@@ -826,25 +901,19 @@ export class CopilotBackend implements AgentBackend {
             ...transient,
           };
         },
-      });
+      }, reason, usageFilePath || receipt ? copilotFallback : undefined);
 
-    if (!this.supportsUsageOutputFile) return runWith();
-    let result: AgentResult;
-    if (options?.sandbox?.confined) {
-      if (process.platform !== 'darwin' && process.platform !== 'linux') return runWith();
-      result = await withCopilotUsageReceipt((receipt) => runWith(undefined, receipt));
-    } else {
-      result = await runWith(join(tmpdir(), `cadre-copilot-usage-${randomUUID()}.json`));
+    const confined = options?.sandbox?.confined;
+    if (!this.supportsUsageOutputFile || (confined && process.platform !== 'darwin' && process.platform !== 'linux')) {
+      return (await runWith()).result;
     }
-    if (
-      !result.success && !result.timedOut && !result.cancelled && !result.events?.length && result.tokenUsageSource === 'none'
-      && /^(?:error:\s*)?(?:unknown|unrecognized|unsupported)\s+(?:option|flag|argument)[:\s]+['"`]?--usage-output-file(?=['"`.\s]|$)/im.test(result.stderr.trim())
-    ) {
-      this.supportsUsageOutputFile = false;
-      this.logger.warn('Copilot CLI does not support --usage-output-file; retrying without it');
-      return runWith();
-    }
-    return result;
+    const { result, fallback } = confined
+      ? await withCopilotUsageReceipt((receipt) => runWith({ receipt }))
+      : await runWith({ usageFilePath: join(tmpdir(), `cadre-copilot-usage-${randomUUID()}.json`) });
+    if (!fallback) return result;
+    this.supportsUsageOutputFile = false;
+    this.logger.warn('Copilot CLI does not support --usage-output-file; retrying without it');
+    return (await runWith({ reason: fallback.reason })).result;
   }
 }
 
@@ -891,6 +960,8 @@ export class ClaudeBackend implements AgentBackend {
     if (invocation.systemPrompt) {
       args.push('--append-system-prompt', invocation.systemPrompt);
     }
+    if (invocation.effort) args.push('--effort', invocation.effort);
+    for (const dir of invocation.addDirs ?? []) args.push('--add-dir', dir);
     if (invocation.builtInTools && invocation.builtInTools.length > 0) {
       args.push('--tools', invocation.builtInTools.join(','));
     }
@@ -949,6 +1020,9 @@ export class ClaudeBackend implements AgentBackend {
             : parseTokenUsageWithSource(r, model, this.structuredUsageOnly);
           return {
             success,
+            terminal: envelope.terminal,
+            observedModel: envelope.observedModel,
+            providerCostUsd: envelope.providerCostUsd,
             stdout: envelope.result ?? r.stdout,
             rawStdout: r.stdout,
             tokenUsage: usageParsed.tokenUsage,
@@ -963,6 +1037,7 @@ export class ClaudeBackend implements AgentBackend {
         const usageParsed = parseTokenUsageWithSource(r, model, this.structuredUsageOnly);
         return {
           success,
+          terminal: { status: 'incomplete' },
           tokenUsage: usageParsed.tokenUsage,
           tokenUsageSource: usageParsed.source,
           error: success ? undefined : (r.stderr || `Exit code: ${r.exitCode}`),

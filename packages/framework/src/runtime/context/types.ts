@@ -1,4 +1,5 @@
 import type { MonotonicTimeoutAxis } from '../process/three-axis-timeout.js';
+import type { CopilotContextTier, CopilotEffortLevel } from '../backend/contract.js';
 
 /**
  * Generic agent runtime types.
@@ -25,6 +26,14 @@ export interface AgentInvocation {
   timeout?: number;
   /** Override the model for this invocation (for per-invocation routing, A/B testing, or fallback). */
   modelOverride?: string;
+  effort?: CopilotEffortLevel;
+  addDirs?: readonly string[];
+  copilot?: {
+    promptTransport?: 'argv' | 'stdin';
+    context?: CopilotContextTier;
+    availableTools?: readonly string[];
+    allowTools?: readonly string[];
+  };
   /** MCP servers to forward to the agent CLI subprocess. Key = server name, value = backend-specific server config. */
   mcpServers?: Record<string, Record<string, unknown>>;
   /** Inline prompt text. When provided, overrides the default context-file prompt (and skips `--agent` on Copilot). */
@@ -68,6 +77,10 @@ export interface TokenUsageDetail {
   status?: 'complete' | 'partial' | 'estimated';
 }
 
+export type AgentTerminal =
+  | { status: 'complete'; content: string }
+  | { status: 'incomplete' | 'error' };
+
 /** Result of an agent invocation. */
 export interface AgentResult {
   /** Which agent was invoked. */
@@ -88,6 +101,9 @@ export interface AgentResult {
   queueDelayMs?: number;
   /** Full stdout from the agent process (reconstructed assistant text for JSONL backends). */
   stdout: string;
+  terminal?: AgentTerminal;
+  observedModel?: string;
+  providerCostUsd?: number;
   /** Raw unparsed stdout when the backend emitted structured JSONL events. */
   rawStdout?: string;
   /** Full stderr from the agent process. */

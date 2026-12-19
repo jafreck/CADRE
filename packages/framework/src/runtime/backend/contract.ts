@@ -81,8 +81,23 @@ export interface BackendRuntimeConfig {
   };
 }
 
+export interface InvocationFallback {
+  readonly reason: 'unsupported-usage-output-file';
+  readonly message: string;
+}
+
+export type PhysicalInvocationEvent = {
+  readonly reason: 'initial' | InvocationFallback['reason'];
+} & (
+  | { phase: 'before' }
+  | { phase: 'after'; result: AgentResult; fallback?: InvocationFallback }
+  | { phase: 'error'; cause: unknown }
+);
+
 /** Optional per-invocation runtime controls (streaming, cancellation, sandboxing, timeouts, log metadata). */
 export interface AgentInvocationOptions {
+  env?: Readonly<Record<string, string | undefined>>;
+  onInvocation?: (event: PhysicalInvocationEvent) => void | Promise<void>;
   /** Called with each stdout/stderr chunk as it streams from the subprocess. */
   onData?: (chunk: string, stream: 'stdout' | 'stderr') => void;
   /** Optional AbortSignal to cancel the running agent subprocess. */

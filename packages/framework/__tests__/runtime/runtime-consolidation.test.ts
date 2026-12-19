@@ -203,6 +203,7 @@ describe('runtime consolidation extensions', () => {
     it('halts without invoking logical onExhausted when infra retry budget is exhausted', async () => {
       const executor = new RetryExecutor(makeLogger());
       const onExhausted = vi.fn();
+      const cause = new Error('INFRA: persistent outage');
 
       const res = await executor.execute({
         maxAttempts: 3,
@@ -211,13 +212,15 @@ describe('runtime consolidation extensions', () => {
         onExhausted,
         sleep: async () => {},
         fn: async () => {
-          throw new Error('INFRA: persistent outage');
+          throw cause;
         },
       });
 
       expect(res.success).toBe(false);
       expect(res.attempts).toBe(0);
       expect(res.infraAttempts).toBe(2);
+      expect(res.cause).toBe(cause);
+      expect(res.error).toBe(String(cause));
       expect(onExhausted).not.toHaveBeenCalled();
     });
   });
