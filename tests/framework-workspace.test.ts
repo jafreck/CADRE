@@ -191,6 +191,30 @@ describe('GitWorktreeProvisioner', () => {
     await provisioner.removeWorktree(session2, true);
   });
 
+  it.runIf(IS_APFS_MACOS)('rejects a seed with extra ignored files and falls back to an exact checkout', async () => {
+    const { repoRoot, headSha } = await createTestRepo('prov-cow-ignored');
+    const baseDir = await makeTempDir('prov-cow-ignored-base');
+    const seedBaseDir = join(baseDir, '.cow-seeds');
+    const provisioner = new GitWorktreeProvisioner();
+    const prepare = (runId: string, strategy: 'auto' | 'cow-seed') => provisioner.prepareWorktree({
+      repoRoot, runId, baseDir, branchPrefix: 'cadre', strategy, seedBaseDir,
+    });
+
+    const seeded = await prepare('seeded', 'auto');
+    expect(seeded.usedCowCheckout).toBe(true);
+    await mkdir(join(seedBaseDir, 'commits', headSha, 'dist'));
+    await writeFile(join(seedBaseDir, 'commits', headSha, 'dist', 'stale.js'), 'stale\n', 'utf8');
+
+    await expect(prepare('strict', 'cow-seed')).rejects.toThrow(/dist\//);
+    const fallback = await prepare('fallback', 'auto');
+    expect(fallback.usedCowCheckout).toBe(false);
+    await expect(lstat(join(fallback.worktreePath, 'dist'))).rejects.toThrow();
+    expect(await git(fallback.worktreePath, ['status', '--porcelain', '--ignored'])).toBe('');
+
+    await provisioner.removeWorktree(seeded, true);
+    await provisioner.removeWorktree(fallback, true);
+  });
+
   it('supports strategy: "git-worktree" without creating commit seeds', async () => {
     const { repoRoot, headSha } = await createTestRepo('prov-git-wt');
     const baseDir = await makeTempDir('prov-git-wt-base');

@@ -365,9 +365,11 @@ export async function checkoutWorktreeWithCowSeed(
     const cloned = await cloneDirCow(seedCommitDir!, options.checkoutPath);
     if (cloned) {
       await runGitInCwd(options.checkoutPath, ['reset', '--mixed', 'HEAD']);
+      // Ignored files count too: a pristine checkout contains exactly the commit's tree.
       const { stdout: statusOut } = await runGitInCwd(options.checkoutPath, [
         'status',
         '--porcelain',
+        '--ignored',
       ]);
       if (statusOut.trim().length === 0) {
         cowSucceeded = true;
@@ -395,7 +397,7 @@ export async function checkoutWorktreeWithCowSeed(
 
   // Graceful fallback in 'auto' mode: populate files via standard git checkout.
   await runGitInCwd(options.checkoutPath, ['checkout', '--force', 'HEAD', '--', '.']);
-  await runGitInCwd(options.checkoutPath, ['clean', '-fd']);
+  await runGitInCwd(options.checkoutPath, ['clean', '-fdx']);
   return { commitSha, usedCowCheckout: false };
 }
 
