@@ -35,6 +35,8 @@ export interface SandboxExecRequest {
   readonly readableRoots?: readonly string[];
   /** macOS directory below a writable root granted for Unix-domain socket bind and connect. */
   readonly unixSocketDir?: string;
+  /** macOS loopback listeners opened by Cadre and inherited by this process. */
+  readonly loopbackListeners?: readonly SandboxLoopbackListener[];
   /** Optional standard input written to the subprocess. */
   readonly stdin?: string;
   /** Total budget timeout in milliseconds before terminating the subprocess. */
@@ -51,6 +53,11 @@ export interface SandboxExecRequest {
   readonly totalTimeoutMs?: number;
   /** Optional abort signal for cooperative cancellation. */
   readonly signal?: AbortSignal;
+}
+
+export interface SandboxLoopbackListener {
+  readonly name: string;
+  readonly host?: '127.0.0.1';
 }
 
 export interface SandboxExecResult {
@@ -134,6 +141,7 @@ export interface MacSeatbeltProfileInput {
   readonly readOnlyPaths: readonly string[];
   readonly allowedLoopbackPorts: readonly number[];
   readonly unixSocketDir?: string;
+  readonly loopbackListenerPorts?: readonly number[];
 }
 
 export interface LinuxBwrapArgsInput {
