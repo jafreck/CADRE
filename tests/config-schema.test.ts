@@ -904,6 +904,70 @@ describe('CadreConfigSchema', () => {
       });
       expect(result.success).toBe(false);
     });
+
+    it('should apply DeepSeek Harness defaults and preserve its options', () => {
+      const defaults = CadreConfigSchema.safeParse({
+        ...validConfig,
+        agent: { backend: 'deepseek' },
+      });
+      expect(defaults.success).toBe(true);
+      if (defaults.success) {
+        expect(defaults.data.agent.deepseek).toEqual({
+          cliCommand: 'dsh',
+          profile: 'headless',
+          agentDir: 'agents',
+          permissionMode: 'workspace-write',
+          approvalPolicy: 'never',
+          extraArgs: [],
+          structuredUsageOnly: false,
+        });
+      }
+
+      const configured = CadreConfigSchema.safeParse({
+        ...validConfig,
+        agent: {
+          backend: 'dsh',
+          deepseek: {
+            cliCommand: '/opt/dsh/bin/dsh',
+            profile: 'headless',
+            agentDir: '.dsh/agents',
+            permissionMode: 'danger-full-access',
+            approvalPolicy: 'ask',
+            provider: 'deepseek-official',
+            model: 'deepseek-reasoner',
+            reasoningEffort: 'high',
+            extraArgs: ['--patch', '/tmp/extra.yml'],
+            structuredUsageOnly: true,
+          },
+        },
+      });
+      expect(configured.success).toBe(true);
+      if (configured.success) {
+        expect(configured.data.agent.deepseek.provider).toBe('deepseek-official');
+        expect(configured.data.agent.deepseek.model).toBe('deepseek-reasoner');
+        expect(configured.data.agent.deepseek.approvalPolicy).toBe('ask');
+        expect(configured.data.agent.deepseek.extraArgs).toEqual(['--patch', '/tmp/extra.yml']);
+      }
+    });
+
+    it('should accept generic options for registered custom backends', () => {
+      const result = CadreConfigSchema.safeParse({
+        ...validConfig,
+        agent: {
+          backend: 'custom-plugin',
+          backends: {
+            'custom-plugin': { cliCommand: 'my-agent', agentDir: '/tmp/custom-agents' },
+          },
+        },
+      });
+      expect(result.success).toBe(true);
+      if (result.success) {
+        expect(result.data.agent.backends?.['custom-plugin']).toEqual({
+          cliCommand: 'my-agent',
+          agentDir: '/tmp/custom-agents',
+        });
+      }
+    });
   });
 
   describe('dag', () => {

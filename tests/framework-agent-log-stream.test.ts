@@ -395,6 +395,36 @@ describe('formatAgentOutputStream', () => {
       ].join('\n'),
     );
   });
+
+  it('formats DeepSeek Harness JSONL without repeating the final answer', () => {
+    const raw = [
+      JSON.stringify({ type: 'session', sessionId: 's1', cwd: '/repo' }),
+      JSON.stringify({ type: 'thinking', text: 'considering options' }),
+      JSON.stringify({ type: 'text', text: 'working' }),
+      JSON.stringify({ type: 'tool_call', callId: 'c1', tool: 'bash', input: { command: 'npm test' } }),
+      JSON.stringify({ type: 'tool_result', callId: 'c1', status: 'completed', result: 'ok' }),
+      JSON.stringify({ type: 'text', text: 'final answer' }),
+      JSON.stringify({ type: 'final', sessionId: 's1', reason: { kind: 'completed' }, text: 'final answer' }),
+    ].join('\n');
+
+    expect(formatAgentOutputStream(raw)).toBe([
+      '[thinking] considering options',
+      'working',
+      '[tool → bash] npm test',
+      '[tool ✓ bash]',
+      'final answer',
+    ].join('\n'));
+  });
+
+  it('formats a failed DeepSeek Harness final event as an error', () => {
+    const raw = JSON.stringify({
+      type: 'final',
+      reason: { kind: 'error', error: { code: 'MISSING_CREDENTIAL', message: 'no API key' } },
+      text: '',
+    });
+
+    expect(formatAgentOutputStream(raw)).toBe('[error] no API key');
+  });
 });
 
 describe('readAgentLogMetaFiles', () => {

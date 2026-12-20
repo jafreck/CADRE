@@ -1,4 +1,5 @@
 import type { RuntimeConfig } from '../../config/loader.js';
+import { resolveBackendAgentDir } from '../../config/backend-options.js';
 import { WorktreeManager } from '../../git/worktree.js';
 import { FleetCheckpointManager } from '../checkpoint.js';
 import type { PlatformProvider } from '../../platform/provider.js';
@@ -12,7 +13,7 @@ export class WorktreeLifecycleService {
   ) {}
 
   private get agentDir(): string {
-    return this.config.agent.copilot.agentDir;
+    return resolveBackendAgentDir(this.config.agent);
   }
 
   private get backend(): string {

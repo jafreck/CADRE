@@ -2,6 +2,7 @@ import { exec, hasAgentBackendFactory, listAgentBackendFactories } from '@cadre-
 import { exists } from '../util/fs.js';
 import type { PreRunValidator, ValidationResult } from './types.js';
 import type { RuntimeConfig } from '../config/loader.js';
+import { resolveBackendAgentDir, resolveBackendCliCommand } from '../config/backend-options.js';
 
 export const agentBackendValidator: PreRunValidator = {
   name: 'agent-backend-validator',
@@ -20,20 +21,8 @@ export const agentBackendValidator: PreRunValidator = {
       return { passed: false, errors, warnings };
     }
 
-    const backendKey = agent.backend as keyof typeof agent;
-    const backendConfig = (agent[backendKey] as Record<string, unknown> | undefined) ?? undefined;
-
-    const cliCommand = typeof backendConfig?.['cliCommand'] === 'string'
-      ? backendConfig['cliCommand']
-      : agent.backend === 'claude'
-        ? agent.claude.cliCommand
-        : agent.copilot.cliCommand;
-
-    const agentDir = typeof backendConfig?.['agentDir'] === 'string'
-      ? backendConfig['agentDir']
-      : agent.backend === 'claude'
-        ? agent.claude.agentDir
-        : agent.copilot.agentDir;
+    const cliCommand = resolveBackendCliCommand(agent);
+    const agentDir = resolveBackendAgentDir(agent);
 
     const whichResult = await exec('which', [cliCommand]);
     if (whichResult.exitCode !== 0) {

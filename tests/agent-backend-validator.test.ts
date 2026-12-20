@@ -35,8 +35,8 @@ const makeConfig = (overrides: Partial<{ cliCommand: string; agentDir: string }>
   });
 
 const makeConfigWithAgent = (
-  backend: 'copilot' | 'claude',
-  overrides: Partial<{ copilotCli: string; claudeCli: string; agentDir: string }> = {},
+  backend: 'copilot' | 'claude' | 'deepseek',
+  overrides: Partial<{ copilotCli: string; claudeCli: string; deepseekCli: string; agentDir: string; deepseekAgentDir: string }> = {},
 ) =>
   makeRuntimeConfig({
     copilot: {
@@ -49,6 +49,10 @@ const makeConfigWithAgent = (
       backend,
       copilot: { cliCommand: overrides.copilotCli ?? 'copilot', agentDir: '/tmp/agents' },
       claude: { cliCommand: overrides.claudeCli ?? 'claude', agentDir: overrides.agentDir ?? '/tmp/agents' },
+      deepseek: {
+        cliCommand: overrides.deepseekCli ?? 'dsh',
+        agentDir: overrides.deepseekAgentDir ?? overrides.agentDir ?? '/tmp/agents',
+      },
     },
   });
 
@@ -233,6 +237,28 @@ describe('agentBackendValidator', () => {
       expect(result.warnings).toHaveLength(2);
       expect(result.warnings.some((e) => e.includes('bad-claude'))).toBe(true);
       expect(result.warnings.some((e) => e.includes('/bad/dir'))).toBe(true);
+    });
+  });
+
+  describe('with config.agent.backend = "deepseek"', () => {
+    it('should use agent.deepseek.cliCommand when backend is deepseek', async () => {
+      vi.mocked(exec).mockResolvedValue({ exitCode: 0, stdout: '/usr/bin/dsh', stderr: '', signal: null, timedOut: false });
+      vi.mocked(exists).mockResolvedValue(true);
+
+      await agentBackendValidator.validate(makeConfigWithAgent('deepseek', { deepseekCli: 'dsh-custom' }));
+
+      expect(exec).toHaveBeenCalledWith('which', ['dsh-custom']);
+    });
+
+    it('should check agent.deepseek.agentDir when backend is deepseek', async () => {
+      vi.mocked(exec).mockResolvedValue({ exitCode: 0, stdout: '/usr/bin/dsh', stderr: '', signal: null, timedOut: false });
+      vi.mocked(exists).mockResolvedValue(true);
+
+      await agentBackendValidator.validate(
+        makeConfigWithAgent('deepseek', { deepseekAgentDir: '/custom/dsh/agents' }),
+      );
+
+      expect(exists).toHaveBeenCalledWith('/custom/dsh/agents');
     });
   });
 });

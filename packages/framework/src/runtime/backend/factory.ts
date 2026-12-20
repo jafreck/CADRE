@@ -6,7 +6,7 @@ import {
   type LoggerLike,
   type AgentBackend,
 } from './contract.js';
-import { CopilotBackend, ClaudeBackend } from './backend.js';
+import { CopilotBackend, ClaudeBackend, DeepSeekHarnessBackend } from './backend.js';
 
 export type { BackendFactory, BackendRuntimeConfig, BackendLoggerLike, LoggerLike, AgentBackend } from './contract.js';
 
@@ -23,6 +23,11 @@ function ensureBuiltInBackendsRegistered(): void {
   }
   if (!backendFactories.has('claude')) {
     registerAgentBackendFactory('claude', (config, logger) => new ClaudeBackend(config, logger));
+  }
+  for (const name of ['deepseek', 'deepseek-harness', 'dsh']) {
+    if (!backendFactories.has(name)) {
+      registerAgentBackendFactory(name, (config, logger) => new DeepSeekHarnessBackend(config, logger, name));
+    }
   }
 }
 

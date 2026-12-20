@@ -36,7 +36,7 @@ export class AgentLauncher {
   /**
    * Validate that all agent instruction files exist and are non-empty.
    * Returns an array of error strings for any missing or empty files.
-   * Copilot backend expects `{name}.agent.md`; Claude expects `{name}.md`.
+   * Source files in agentDir always use plain `{name}.md`.
    */
   static async validateAgentFiles(agentDir: string): Promise<string[]> {
     return FrameworkAgentLauncher.validateAgentFiles(agentDir, AGENT_DEFINITIONS);

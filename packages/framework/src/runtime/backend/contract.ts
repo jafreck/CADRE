@@ -62,6 +62,37 @@ export interface ClaudeBackendOptions extends BackendOptions {
   structuredUsageOnly?: boolean;
 }
 
+export type DeepSeekHarnessApprovalPolicy = 'ask' | 'never';
+
+export interface DeepSeekHarnessBackendOptions extends BackendOptions {
+  /** DSH executable. Defaults to `dsh`. */
+  cliCommand?: string;
+  /** DSH profile to boot. Defaults to `headless`. */
+  profile?: string;
+  /** Directory containing plain `{agent}.md` CADRE role instructions. Defaults to `agents`. */
+  agentDir?: string;
+  /** Permission preset forwarded as `--permission-mode`. Defaults to `workspace-write`. */
+  permissionMode?: string;
+  /** Approval behavior forwarded as `--approval-policy`. Defaults to `never` for unattended runs. */
+  approvalPolicy?: DeepSeekHarnessApprovalPolicy;
+  /** DSH provider route used when a model override is supplied. Defaults to `deepseek-official`. */
+  provider?: string;
+  /** DSH model id. When omitted, the active DSH profile's model selection is used. */
+  model?: string;
+  /** DSH reasoning effort, applied with a model override. */
+  reasoningEffort?: string;
+  /** Extra DSH arguments inserted before CADRE's managed arguments. */
+  extraArgs?: string[];
+  /**
+   * When true, disable plain-text regex token-usage fallbacks and return
+   * `tokenUsage: null` with `tokenUsageSource: 'none'` when structured usage is absent.
+   */
+  structuredUsageOnly?: boolean;
+}
+
+/** Short alias for {@link DeepSeekHarnessBackendOptions}. */
+export type DshBackendOptions = DeepSeekHarnessBackendOptions;
+
 export interface BackendAgentConfig {
   backend: string;
   model?: string;
@@ -69,6 +100,7 @@ export interface BackendAgentConfig {
   backends?: Record<string, BackendOptions | undefined>;
   copilot?: CopilotBackendOptions;
   claude?: ClaudeBackendOptions;
+  deepseek?: DeepSeekHarnessBackendOptions;
 }
 
 export interface BackendRuntimeConfig {
@@ -159,7 +191,9 @@ export function getAgentBackendOptions<TOptions extends object = BackendOptions>
     ? config.agent.copilot
     : normalizedName === 'claude'
       ? config.agent.claude
-      : undefined;
+      : normalizedName === 'deepseek' || normalizedName === 'deepseek-harness' || normalizedName === 'dsh'
+        ? config.agent.deepseek
+        : undefined;
 
   assertBackendOptionsShape(normalizedName, 'generic', explicit);
   assertBackendOptionsShape(normalizedName, 'built-in', builtin);

@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { Command } from 'commander';
 import chalk from 'chalk';
 import { loadConfig } from '../config/loader.js';
+import { resolveBackendAgentDir } from '../config/backend-options.js';
 import { AGENT_DEFINITIONS } from '../agents/types.js';
 import { withCommandHandler } from './command-error-handler.js';
 import { exists, statOrNull } from '../util/fs.js';
@@ -18,18 +19,14 @@ function getTemplateDir(): string {
 
 /**
  * Resolve the agent directory for the active (or overridden) backend.
- * Both Claude (.claude/agents/) and Copilot (.github/agents/) use plain
- * `{agentName}.md` files — the only difference is the root directory.
+ * Agent source files are always plain `{agentName}.md`; each backend's
+ * configured directory lives under `agent.<backend>.agentDir`.
  */
 function resolveAgentDir(
   config: Awaited<ReturnType<typeof loadConfig>>,
   overrideBackend?: string,
 ): string {
-  const backend = overrideBackend ?? config.agent.backend;
-  if (backend === 'claude') {
-    return config.agent.claude.agentDir;
-  }
-  return config.agent.copilot.agentDir;
+  return resolveBackendAgentDir(config.agent, overrideBackend);
 }
 
 /**

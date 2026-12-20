@@ -14,7 +14,7 @@ This monorepo is split into three packages with clear boundaries:
 
 - **`@cadre-dev/framework`** (`packages/framework/`): generic agent orchestration primitives published under five subpaths:
   - `@cadre-dev/framework/core`: logger (with `flush()`), generic `RuntimeEvent`, and `CostEstimator` (configurable input/output split and cache pricing)
-  - `@cadre-dev/framework/runtime`: agent backends (`CopilotBackend`, `ClaudeBackend`), backend factory registry, launcher, retry executor, process utilities (`exec`, `execShell`, `spawnProcess`, `killAllTrackedProcesses`), isolation providers (`HostProvider`, `ProviderRegistry`), command diagnostics, contract validation, and token tracking
+  - `@cadre-dev/framework/runtime`: agent backends (`CopilotBackend`, `ClaudeBackend`, `DeepSeekHarnessBackend`), backend factory registry, launcher, retry executor, process utilities (`exec`, `execShell`, `spawnProcess`, `killAllTrackedProcesses`), isolation providers (`HostProvider`, `ProviderRegistry`), command diagnostics, contract validation, and token tracking
   - `@cadre-dev/framework/flow`: declarative flow/graph DSL and `FlowRunner` with loops, conditionals, parallel fan-out/fan-in, `map` (dynamic fan-out), `catchError` (try/catch/finally), `sequence`, `gatedStep`, per-node timeout/retry, flow-level timeout, abort/cancellation, and checkpoint snapshots
   - `@cadre-dev/framework/util/fs`: atomic JSON/file write and directory filesystem helpers
   - `@cadre-dev/framework/workspace`: Git worktrees, isolated checkouts and CoW seed management
@@ -46,7 +46,7 @@ Cadre-specific subsystems live in `src/`:
 Cadre exposes extension points across the framework and application:
 
 - **Agent backends**: register backend factories with `registerAgentBackendFactory()` and resolve via `createAgentBackend()` from `@cadre-dev/framework/runtime`.
-- **Token accounting**: `parseCopilotUsageFile`, `parseCopilotJsonl`, and `parseClaudeJsonEnvelope` report inclusive `input`: cache reads and writes are disjoint subsets, not additional tokens. Do not add a separate `reasoning` count to `output`. JSONL can use a terminal token total or recover a **partial** lower bound from calls, messages and checkpoints. Replayed snapshots are not additional calls. No recognized counters means no measured usage; an explicit zero is valid.
+- **Token accounting**: `parseCopilotUsageFile`, `parseCopilotJsonl`, `parseClaudeJsonEnvelope`, and `parseDshJsonl` report inclusive `input`: cache reads and writes are disjoint subsets, not additional tokens. Do not add a separate `reasoning` count to `output`. JSONL can use a terminal token total or recover a **partial** lower bound from calls, messages and checkpoints. Replayed snapshots are not additional calls. DSH `step_end` usage samples are summed across disjoint steps, with `inputTokens` mapped to `freshInput` plus cache buckets; any missing step sample marks the aggregate partial. No recognized counters means no measured usage; an explicit zero is valid.
 - **Reconciling sources**: `reconcileTokenUsage(receipt, stream)` from `@cadre-dev/framework/runtime` combines overlapping observations of **one invocation**, without adding their totals. Prefer the receipt's label when complete, or a complete alternate source covering the same evidence. Contradictions produce a partial result retaining measured lower bounds. Sum results only across disjoint invocations.
 - **Confined Copilot receipts**: `withCopilotUsageReceipt(async receipt => …)` gives each invocation a private `path` for `--usage-output-file`. Grant only its `writableRoot` alongside the existing sandbox roots, never the temporary directory or the workspace of a read-only role. Call `await receipt.read()` after the process exits, inside the callback. Missing, unsafe or oversized receipts supply no evidence; host I/O errors surface. The helper cleans up on success and failure.
 - **Model attribution**: use optional `TokenUsageDetail.byModel` for a disjoint, balanced breakdown. An `unknown` row is measured but unattributed usage. Without a balanced split, only aggregate counters are returned; `model` is a display label that may be the selected or fallback model, not proof it incurred every token. `status` describes completeness of aggregate token counts, not billing or attribution.
@@ -94,6 +94,7 @@ graph TD
         AB["AgentBackend (@cadre-dev/framework/runtime)"]
         CB["ClaudeBackend"]
         CPB["CopilotBackend"]
+        DSB["DeepSeekHarnessBackend"]
         AL["AgentLauncher"]
         CTX["ContextBuilder"]
         RP["ResultParser"]
@@ -134,7 +135,7 @@ graph TD
     REG --> SCH
     RP --> SCH
     AL --> AB & ISO
-    AB --> CB & CPB
+    AB --> CB & CPB & DSB
     IPE --> SQ
 
     PP --> GHP & ADOP
@@ -374,6 +375,10 @@ classDiagram
         +invoke(invocation, worktreePath) AgentResult
     }
 
+    class DeepSeekHarnessBackend {
+        +invoke(invocation, worktreePath) AgentResult
+    }
+
     class PlatformProvider {
         <<interface>>
         +listIssues(params) IssueDetail[]
@@ -409,6 +414,7 @@ classDiagram
     AgentLauncher --> AgentBackend
     AgentBackend <|.. ClaudeBackend
     AgentBackend <|.. CopilotBackend
+    AgentBackend <|.. DeepSeekHarnessBackend
     PlatformProvider <|.. GitHubProvider
     PlatformProvider <|.. AzureDevOpsProvider
 ```
@@ -658,7 +664,7 @@ Adding a new phase requires only a single new object in `PHASE_MANIFEST`; all de
 | Principle | Implementation |
 |-----------|---------------|
 | **Resumability** | `CheckpointManager` persists every phase/task transition to disk; reruns skip completed phases |
-| **Pluggable backends** | `AgentBackend` interface — swap Claude ↔ Copilot via config |
+| **Pluggable backends** | `AgentBackend` interface — swap Claude ↔ Copilot ↔ DeepSeek Harness via config |
 | **Pluggable platforms** | `PlatformProvider` interface — GitHub and Azure DevOps implementations |
 | **Gate-driven quality** | Dedicated `PhaseGate` validates each phase's output before advancing |
 | **Fleet parallelism** | `FleetOrchestrator` runs multiple issues concurrently up to `maxParallelIssues` |

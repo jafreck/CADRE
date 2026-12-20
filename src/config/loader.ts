@@ -118,8 +118,31 @@ export async function loadConfig(configPath: string): Promise<RuntimeConfig> {
 
   // Normalize backend-specific agent directories to avoid cwd-dependent
   // relative path behavior.
+  const resolvedBackends = config.agent.backends
+    ? Object.fromEntries(
+        Object.entries(config.agent.backends).map(([name, options]) => {
+          if (
+            options !== null
+            && options !== undefined
+            && !Array.isArray(options)
+            && typeof options === 'object'
+            && typeof (options as Record<string, unknown>).agentDir === 'string'
+          ) {
+            return [
+              name,
+              {
+                ...options,
+                agentDir: resolveAgentDir((options as Record<string, unknown>).agentDir as string),
+              },
+            ];
+          }
+          return [name, options];
+        }),
+      )
+    : undefined;
   const agent = {
     ...config.agent,
+    ...(resolvedBackends !== undefined ? { backends: resolvedBackends } : {}),
     copilot: {
       ...config.agent.copilot,
       agentDir: resolveAgentDir(config.agent.copilot.agentDir),
@@ -127,6 +150,10 @@ export async function loadConfig(configPath: string): Promise<RuntimeConfig> {
     claude: {
       ...config.agent.claude,
       agentDir: resolveAgentDir(config.agent.claude.agentDir),
+    },
+    deepseek: {
+      ...config.agent.deepseek,
+      agentDir: resolveAgentDir(config.agent.deepseek.agentDir),
     },
   };
 

@@ -10,6 +10,7 @@ import { Command } from 'commander';
 import chalk from 'chalk';
 import { runInit } from './cli/init.js';
 import { loadConfig, applyOverrides } from './config/loader.js';
+import { resolveBackendAgentDir } from './config/backend-options.js';
 import { CadreRuntime } from './core/runtime.js';
 import { AgentLauncher } from './core/agent-launcher.js';
 import { registerAgentsCommand, scaffoldMissingAgents, refreshAgentsFromTemplates } from './cli/agents.js';
@@ -79,11 +80,7 @@ program
     }
 
     if (!opts.skipAgentValidation) {
-      const backend = config.agent.backend;
-      const agentDir =
-        backend === 'claude'
-          ? config.agent.claude.agentDir
-          : config.agent.copilot.agentDir;
+      const agentDir = resolveBackendAgentDir(config.agent);
 
       // Only overwrite existing agent files when explicitly requested so local
       // customizations are never silently clobbered.

@@ -3,6 +3,7 @@ import { readFile, writeFile, readdir, symlink, lstat, rename } from 'node:fs/pr
 import { Logger } from '@cadre-dev/framework/core';
 import { exists, ensureDir } from '../util/fs.js';
 import { AGENT_DEFINITIONS } from '../agents/types.js';
+import { isDeepSeekHarnessBackend } from '../config/backend-options.js';
 
 /**
  * Manages syncing agent instruction files into a worktree and bootstrapping
@@ -63,7 +64,11 @@ export class AgentFileSync {
 
       // Entries to protect: cadre state dir + backend-specific agent directory.
       const agentExcludeDir =
-        this.backend === 'claude' ? '.claude/agents/' : '.github/agents/';
+        this.backend === 'claude'
+          ? '.claude/agents/'
+          : isDeepSeekHarnessBackend(this.backend)
+            ? '.dsh/'
+            : '.github/agents/';
       const entriesToAdd = ['.cadre/', agentExcludeDir].filter(
         (entry) => !existingLines.some((l) => l === entry),
       );
@@ -94,11 +99,17 @@ export class AgentFileSync {
    * Subsequent worktree syncs create symlinks to these cached files
    * instead of duplicating them.
    *
+   * DeepSeek Harness has no worktree agent-discovery format; its backend reads
+   * the plain role files directly, so cache building is a no-op for it.
+   *
    * No-op when `agentDir` or `cacheDir` is unset, or the source dir
    * does not exist on disk.
    */
   async buildAgentCache(): Promise<void> {
     if (!this.agentDir || !this.cacheDir) return;
+    // DSH reads the CADRE role file explicitly through its backend; it has no
+    // worktree agent-discovery format to populate here.
+    if (isDeepSeekHarnessBackend(this.backend)) return;
     if (!(await exists(this.agentDir))) return;
 
     await ensureDir(this.cacheDir);
@@ -179,6 +190,7 @@ export class AgentFileSync {
    * No-op if cacheDir is not configured or does not exist.
    */
   async syncAgentFiles(worktreePath: string, issueNumber: number): Promise<string[]> {
+    if (isDeepSeekHarnessBackend(this.backend)) return [];
     if (!this.cacheDir) {
       return [];
     }

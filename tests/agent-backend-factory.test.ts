@@ -13,6 +13,7 @@ vi.mock('node:fs/promises', () => ({
 import {
   CopilotBackend,
   ClaudeBackend,
+  DeepSeekHarnessBackend,
   createAgentBackend,
   registerAgentBackendFactory,
   unregisterAgentBackendFactory,
@@ -56,6 +57,14 @@ describe('createAgentBackend', () => {
     const config = makeConfig('claude');
     const backend = createAgentBackend(config, makeLogger());
     expect(backend).toBeInstanceOf(ClaudeBackend);
+  });
+
+  it('returns a DeepSeekHarnessBackend for "deepseek" and its aliases', () => {
+    for (const name of ['deepseek', 'deepseek-harness', 'dsh']) {
+      const backend = createAgentBackend(makeConfig(name), makeLogger());
+      expect(backend).toBeInstanceOf(DeepSeekHarnessBackend);
+      expect(backend.name).toBe(name);
+    }
   });
 
   it('returns a CopilotBackend when config.agent.backend is omitted (defaults to "copilot")', () => {

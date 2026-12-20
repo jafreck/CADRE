@@ -3,6 +3,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import type { Logger } from '@cadre-dev/framework/core';
 import { ensureDir, exists } from '../../util/fs.js';
 import { type LoreConfig, LORE_DB_REL_PATH } from './lore-index-builder.js';
+import { isDeepSeekHarnessBackend } from '../../config/backend-options.js';
 
 /**
  * Writes MCP server configuration for the Lore knowledge-base tool into
@@ -11,6 +12,8 @@ import { type LoreConfig, LORE_DB_REL_PATH } from './lore-index-builder.js';
  *
  * - **Claude backend**: writes to `{worktree}/.claude/settings.local.json`
  * - **Copilot backend**: writes to `{worktree}/.github/copilot/mcp.json`
+ * - **DeepSeek Harness backend**: writes to `{worktree}/.dsh/mcp.json`, which
+ *   that backend turns into a per-invocation DSH mcp-client patch.
  *
  * The config files point at the worktree-specific Lore index so each issue
  * pipeline queries its own snapshot of the codebase.
@@ -37,9 +40,51 @@ export class LoreMcpConfigWriter {
 
     if (this.backend === 'claude') {
       await this.writeClaudeConfig(worktreePath, issueNumber);
+    } else if (isDeepSeekHarnessBackend(this.backend)) {
+      await this.writeDeepSeekHarnessConfig(worktreePath, issueNumber);
     } else {
       await this.writeCopilotConfig(worktreePath, issueNumber);
     }
+  }
+
+  // ── DeepSeek Harness ──
+
+  /**
+   * Write `{worktree}/.dsh/mcp.json` for the DeepSeek Harness backend. The
+   * backend translates these entries into a per-invocation DSH mcp-client
+   * patch; DSH headless profiles do not auto-discover workspace MCP config.
+   */
+  private async writeDeepSeekHarnessConfig(worktreePath: string, issueNumber: number): Promise<void> {
+    const configDir = join(worktreePath, '.dsh');
+    await ensureDir(configDir);
+    const configPath = join(configDir, 'mcp.json');
+
+    const dbPath = join(worktreePath, LORE_DB_REL_PATH);
+    const loreMcpEntry = {
+      command: this.loreConfig.command,
+      args: [...this.loreConfig.serveArgs, '--db', dbPath],
+    };
+
+    let config: Record<string, unknown> = {};
+    if (await exists(configPath)) {
+      try {
+        const raw = await readFile(configPath, 'utf-8');
+        config = JSON.parse(raw) as Record<string, unknown>;
+      } catch {
+        // Malformed JSON — start fresh.
+      }
+    }
+
+    const mcpServers = (config['mcpServers'] ?? {}) as Record<string, unknown>;
+    mcpServers['lore'] = loreMcpEntry;
+    config['mcpServers'] = mcpServers;
+
+    await writeFile(configPath, JSON.stringify(config, null, 2) + '\n', 'utf-8');
+
+    this.logger.debug('Wrote Lore MCP config for DeepSeek Harness backend', {
+      workItemId: String(issueNumber),
+      data: { configPath },
+    });
   }
 
   // ── Claude ──

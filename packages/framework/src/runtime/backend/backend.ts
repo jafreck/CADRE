@@ -1,7 +1,7 @@
-import { join } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
-import { randomUUID } from 'node:crypto';
-import { writeFile, readFile, unlink, mkdir, access } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { writeFile, readFile, unlink, mkdir, access, mkdtemp, rm } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import type { AgentInvocation, AgentResult, AgentTerminal, TokenUsageDetail } from '../context/types.js';
 import type { TimeoutAxis } from '../sandbox/types.js';
@@ -17,6 +17,8 @@ import {
   type AgentBackend,
   type CopilotBackendOptions,
   type ClaudeBackendOptions,
+  type DeepSeekHarnessBackendOptions,
+  type DeepSeekHarnessApprovalPolicy,
   type CopilotContextTier,
   type CopilotEffortLevel,
   type InvocationFallback,
@@ -29,6 +31,7 @@ import {
   type CopilotSessionError,
   type ParsedCopilotUsageFile,
 } from './copilot-jsonl.js';
+import { parseDshJsonl } from './dsh-jsonl.js';
 
 export type {
   AgentBackend,
@@ -37,6 +40,9 @@ export type {
   BackendRuntimeConfig,
   CopilotBackendOptions,
   ClaudeBackendOptions,
+  DeepSeekHarnessBackendOptions,
+  DeepSeekHarnessApprovalPolicy,
+  DshBackendOptions,
   CopilotContextTier,
   CopilotEffortLevel,
   LoggerLike,
@@ -53,6 +59,13 @@ export {
   type ParsedCopilotJsonl,
   type ParsedCopilotUsageFile,
 } from './copilot-jsonl.js';
+export {
+  parseDshJsonl,
+  type DshJsonlEvent,
+  type DshToolCall,
+  type DshTurnReason,
+  type ParsedDshJsonl,
+} from './dsh-jsonl.js';
 
 /** Parsed result of a Claude CLI `--output-format json` envelope. */
 export interface ParsedClaudeJsonEnvelope {
@@ -1044,6 +1057,265 @@ export class ClaudeBackend implements AgentBackend {
           ...transient,
         };
       },
+    });
+  }
+}
+
+function normalizeDshServerName(name: string): string {
+  if (/^[A-Za-z0-9_-]{1,32}$/.test(name)) return name;
+  const cleaned = name.replace(/[^A-Za-z0-9_-]/g, '-').replace(/^-+|-+$/g, '');
+  const hash = createHash('sha256').update(name).digest('hex').slice(0, 8);
+  return `${(cleaned || 'server').slice(0, 23)}-${hash}`;
+}
+
+function stringRecord(value: unknown): Record<string, string> | undefined {
+  if (!isRecord(value)) return undefined;
+  const entries = Object.entries(value).filter((entry): entry is [string, string] => typeof entry[1] === 'string');
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
+/**
+ * Backend that invokes CADRE agents through the DeepSeek Harness (`dsh`)
+ * headless profile's one-shot JSON event stream.
+ */
+export class DeepSeekHarnessBackend implements AgentBackend {
+  readonly name: string;
+
+  private readonly cliCommand: string;
+  private readonly profile: string;
+  private readonly agentDir: string;
+  private readonly permissionMode: string | undefined;
+  private readonly approvalPolicy: DeepSeekHarnessApprovalPolicy;
+  private readonly provider: string | undefined;
+  private readonly model: string | undefined;
+  private readonly reasoningEffort: string | undefined;
+  private readonly extraArgs: readonly string[];
+  private readonly structuredUsageOnly: boolean;
+
+  constructor(
+    private readonly config: BackendRuntimeConfig,
+    private readonly logger: LoggerLike,
+    name = 'deepseek',
+  ) {
+    this.name = name;
+    const options = getAgentBackendOptions<DeepSeekHarnessBackendOptions>(config, name);
+    this.cliCommand = options?.cliCommand?.trim() || 'dsh';
+    this.profile = options?.profile?.trim() || 'headless';
+    this.agentDir = options?.agentDir?.trim() || 'agents';
+    this.permissionMode = options?.permissionMode === undefined
+      ? 'workspace-write'
+      : options.permissionMode.trim() || undefined;
+    this.approvalPolicy = options?.approvalPolicy ?? 'never';
+    this.provider = options?.provider?.trim() || undefined;
+    this.model = options?.model?.trim() || undefined;
+    this.reasoningEffort = options?.reasoningEffort?.trim() || undefined;
+    this.extraArgs = options?.extraArgs ?? [];
+    this.structuredUsageOnly = options?.structuredUsageOnly ?? false;
+  }
+
+  async init(): Promise<void> {
+    this.logger.debug(`DeepSeekHarnessBackend initialized (cli: ${this.cliCommand}, profile: ${this.profile})`);
+  }
+
+  private async readAgentInstructions(agent: string, worktreePath: string): Promise<string> {
+    try {
+      const agentDir = isAbsolute(this.agentDir) ? this.agentDir : resolve(worktreePath, this.agentDir);
+      return (await readFile(join(agentDir, `${agent}.md`), 'utf-8')).trim();
+    } catch {
+      // Agent files are optional for generic framework consumers; CADRE scaffolds them.
+      return '';
+    }
+  }
+
+  private async buildPrompt(invocation: AgentInvocation, worktreePath: string): Promise<string> {
+    const agentInstructions = await this.readAgentInstructions(invocation.agent, worktreePath);
+    const task = invocation.prompt ?? `Read your context file at: ${invocation.contextPath}`;
+    const separator = invocation.promptSeparator ?? '\n\n';
+    return [agentInstructions, invocation.systemPrompt?.trim(), task]
+      .filter((part): part is string => part !== undefined && part.length > 0)
+      .join(separator);
+  }
+
+  private mapMcpServer(name: string, raw: Record<string, unknown>): {
+    id: string;
+    name: string;
+    config: Record<string, unknown>;
+  } {
+    const serverName = normalizeDshServerName(name);
+    let config: Record<string, unknown>;
+    if (typeof raw['command'] === 'string' && raw['command'].trim().length > 0) {
+      config = {
+        serverName,
+        transport: 'stdio',
+        command: raw['command'],
+        ...(Array.isArray(raw['args']) ? { args: raw['args'].filter((arg): arg is string => typeof arg === 'string') } : {}),
+        ...(stringRecord(raw['env']) ? { env: stringRecord(raw['env']) } : {}),
+        ...(typeof raw['cwd'] === 'string' ? { cwd: raw['cwd'] } : {}),
+      };
+    } else if (typeof raw['url'] === 'string' && raw['url'].trim().length > 0) {
+      config = {
+        serverName,
+        transport: 'streamable-http',
+        url: raw['url'],
+        ...(stringRecord(raw['headers']) ? { headers: stringRecord(raw['headers']) } : {}),
+      };
+    } else {
+      throw new Error(
+        `DeepSeek Harness backend cannot map MCP server "${name}" to a DSH mcp-client config `
+        + '(expected a string command or url)',
+      );
+    }
+    return {
+      id: `cadre-mcp-${serverName}`,
+      name: '@deepseek-ai/dsh-mcp-client',
+      config,
+    };
+  }
+
+  private async readWorkspaceMcpServers(worktreePath: string): Promise<Record<string, unknown>> {
+    try {
+      const raw = JSON.parse(await readFile(join(worktreePath, '.dsh', 'mcp.json'), 'utf-8')) as unknown;
+      if (!isRecord(raw) || !isRecord(raw['mcpServers'])) return {};
+      return raw['mcpServers'];
+    } catch {
+      return {};
+    }
+  }
+
+  private async buildPatchEntries(
+    invocation: AgentInvocation,
+    worktreePath: string,
+  ): Promise<Array<Record<string, unknown>>> {
+    const entries: Array<Record<string, unknown>> = [];
+    const model = invocation.modelOverride ?? this.model;
+    const effort = model === undefined ? undefined : (invocation.effort ?? this.reasoningEffort);
+    if (
+      model === undefined
+      && (this.provider !== undefined || invocation.effort !== undefined || this.reasoningEffort !== undefined)
+    ) {
+      this.logger.debug(
+        'DeepSeek Harness backend ignored provider/reasoningEffort because no model override was configured',
+      );
+    }
+    if (model !== undefined) {
+      entries.push({
+        id: 'agent-default-model',
+        config: {
+          provider: this.provider ?? 'deepseek-official',
+          model,
+          ...(effort !== undefined ? { reasoningEffort: effort } : {}),
+        },
+      });
+    }
+
+    const workspaceServers = await this.readWorkspaceMcpServers(worktreePath);
+    const servers: Record<string, unknown> = {
+      ...workspaceServers,
+      ...(invocation.mcpServers ?? {}),
+    };
+    const mcpEntries = Object.entries(servers).map(([name, raw]) => {
+      if (!isRecord(raw)) {
+        throw new Error(`DeepSeek Harness backend MCP server "${name}" config must be an object`);
+      }
+      return this.mapMcpServer(name, raw);
+    });
+    if (mcpEntries.length > 0) entries.push({ insert: mcpEntries });
+    return entries;
+  }
+
+  private async withPatchFile<T>(
+    entries: readonly Record<string, unknown>[],
+    options: AgentInvocationOptions | undefined,
+    run: (patchPath: string | undefined, options: AgentInvocationOptions | undefined) => Promise<T>,
+  ): Promise<T> {
+    if (entries.length === 0) return run(undefined, options);
+    const dir = await mkdtemp(join(tmpdir(), 'cadre-dsh-'));
+    try {
+      const patchPath = join(dir, 'patch.yml');
+      await writeFile(patchPath, JSON.stringify(entries), { encoding: 'utf-8', mode: 0o600 });
+      const nextOptions: AgentInvocationOptions | undefined = options === undefined
+        ? { readableRoots: [dir] }
+        : { ...options, readableRoots: [...(options.readableRoots ?? []), dir] };
+      return await run(patchPath, nextOptions);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  async invoke(
+    invocation: AgentInvocation,
+    worktreePath: string,
+    options?: AgentInvocationOptions,
+  ): Promise<AgentResult> {
+    const patchEntries = await this.buildPatchEntries(invocation, worktreePath);
+    const stdin = await this.buildPrompt(invocation, worktreePath);
+    const timeout = invocation.timeout ?? this.config.agent.timeout ?? 120_000;
+    const effectiveModel = invocation.modelOverride ?? this.model;
+
+    return this.withPatchFile(patchEntries, options, (patchPath, invocationOptions) => {
+      const args = ['--profile', this.profile];
+      if (patchPath) args.push('--patch', patchPath);
+      if (this.extraArgs.length > 0) args.push(...this.extraArgs);
+      args.push('--json');
+      if (this.permissionMode) args.push('--permission-mode', this.permissionMode);
+      args.push('--approval-policy', this.approvalPolicy);
+      for (const dir of invocation.addDirs ?? []) args.push('--add-dir', dir);
+      args.push('-');
+
+      return runCliInvocation({
+        cliCommand: this.cliCommand,
+        args,
+        stdin,
+        invocation,
+        worktreePath,
+        config: this.config,
+        logger: this.logger,
+        backendName: this.name,
+        timeout,
+        options: invocationOptions,
+        effectiveModel,
+        parseResult: (r) => {
+          const parsed = parseDshJsonl(r.stdout, effectiveModel);
+          if (!parsed.isJsonl) {
+            const success = r.exitCode === 0 && !r.timedOut;
+            const usage = parseTokenUsageWithSource(r, effectiveModel, this.structuredUsageOnly);
+            const transient = success ? {} : classifyTransientFailure(r.stderr);
+            return {
+              success,
+              terminal: { status: 'incomplete' as const },
+              stdout: r.stdout,
+              tokenUsage: usage.tokenUsage,
+              tokenUsageSource: usage.source,
+              error: success ? undefined : (r.stderr.trim() || `Exit code: ${r.exitCode}`),
+              ...transient,
+            };
+          }
+
+          const success = r.exitCode === 0
+            && !r.timedOut
+            && parsed.terminal.status === 'complete'
+            && parsed.errorEvents.length === 0;
+          const extraErrorText = [parsed.errorMessage, ...parsed.errorEvents].filter(Boolean).join('\n');
+          const transient = success
+            ? {}
+            : classifyTransientFailure(r.stderr, undefined, extraErrorText);
+          return {
+            success,
+            terminal: parsed.terminal,
+            stdout: parsed.textContent,
+            rawStdout: r.stdout,
+            tokenUsage: parsed.tokenUsage,
+            tokenUsageSource: parsed.tokenUsage ? 'jsonl' as const : 'none' as const,
+            toolCalls: parsed.toolCalls,
+            events: parsed.events,
+            error: success
+              ? undefined
+              : (parsed.errorMessage || parsed.errorEvents.join('; ') || r.stderr.trim() || `Exit code: ${r.exitCode}`),
+            ...transient,
+            ...(parsed.retryAfterMs !== undefined ? { retryAfterMs: parsed.retryAfterMs } : {}),
+          };
+        },
+      });
     });
   }
 }
