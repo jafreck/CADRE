@@ -81,7 +81,7 @@ The exact files present depend on how far a run has progressed, but this is the 
 - Git
 - A local clone of the repository you want CADRE to work on
 - A GitHub token in `GITHUB_TOKEN` when `platform` is `github`, or an Azure DevOps PAT when `platform` is `azure-devops`
-- An agent backend CLI on `PATH`. CADRE defaults to `copilot`. If your install exposes a different command such as `gh copilot`, set `agent.copilot.cliCommand` accordingly.
+- An agent backend CLI on `PATH`. CADRE defaults to `copilot`; `claude` and `dsh` (DeepSeek Harness) are also built in. If your install exposes a different command such as `gh copilot`, set the backend's `cliCommand` accordingly.
 - A GitHub MCP server command when `platform` is `github`. The default is `github-mcp-server stdio`, but a Docker-backed local server also works well on every OS.
 
 ### macOS
@@ -245,15 +245,67 @@ claude login
 }
 ```
 
-Relevant agent fields:
+Common agent fields:
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `agent.backend` | `"copilot" \| "claude"` | `"copilot"` | Which AI backend CADRE uses for agent invocations |
+| `agent.backend` | `"copilot" \| "claude" \| "deepseek"` | `"copilot"` | Which AI backend CADRE uses for agent invocations |
 | `agent.model` | `string` | backend default | Model override |
 | `agent.timeout` | `number` | backend default | Timeout in milliseconds |
 | `agent.copilot.cliCommand` | `string` | `"copilot"` | Copilot CLI executable |
 | `agent.claude.cliCommand` | `string` | `"claude"` | Claude CLI executable |
+
+## Using DeepSeek Harness
+
+DeepSeek Harness is available through its `dsh` CLI. Install and authenticate `dsh`, then select the `deepseek` backend:
+
+```json
+{
+  "agent": {
+    "backend": "deepseek",
+    "timeout": 600000,
+    "deepseek": {
+      "cliCommand": "dsh",
+      "profile": "headless",
+      "permissionMode": "workspace-write",
+      "approvalPolicy": "never",
+      "provider": "deepseek-official",
+      "model": "deepseek-v4.1-flash",
+      "reasoningEffort": "high"
+    }
+  }
+}
+```
+
+The backend runs `dsh --profile headless --json`, sends the task over stdin, and reads DSH's newline-delimited JSON events. It prepends the active CADRE role instructions from `agent.deepseek.agentDir` (`{name}.md`) to each task because DSH headless has no named-agent discovery flag.
+
+The example uses `deepseek-v4.1-flash` at `high` reasoning effort. The other supported model option in this example is `deepseek-v4-pro`:
+
+| Model option | `agent.deepseek.model` | `agent.deepseek.reasoningEffort` |
+| --- | --- | --- |
+| DeepSeek V4.1 Flash (high) | `deepseek-v4.1-flash` | `high` |
+| DeepSeek V4 Pro | `deepseek-v4-pro` | — |
+
+- `agent.deepseek.provider`, `agent.deepseek.model`, and `agent.deepseek.reasoningEffort` are optional. When a model override (or invocation-level model override) is set, CADRE supplies a temporary DSH profile patch. No model override is emitted by default, so the active DSH headless profile's model selection is used. The generic `agent.model` setting is not passed to DSH.
+- `agent.deepseek.permissionMode` defaults to `workspace-write`; `agent.deepseek.approvalPolicy` defaults to `never`, which is suitable for unattended runs.
+- `agent.deepseek.agentDir` defaults to `agents` and resolves like the Copilot and Claude agent directories. CADRE's generated role files are read directly by the backend rather than copied into a CLI-specific worktree directory.
+- MCP entries from the worktree's `.dsh/mcp.json` (including the `lore` entry CADRE writes) and `invocation.mcpServers` become a temporary DSH `mcp-client` patch for the run.
+
+Relevant `deepseek` options:
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `agent.backend` | `"copilot" \| "claude" \| "deepseek"` | `"copilot"` | Agent backend identifier |
+| `agent.deepseek.cliCommand` | `string` | `"dsh"` | DeepSeek Harness CLI executable |
+| `agent.deepseek.profile` | `string` | `"headless"` | `dsh` profile to boot |
+| `agent.deepseek.agentDir` | `string` | `"agents"` | Directory containing plain `{agent}.md` role instructions |
+| `agent.deepseek.permissionMode` | `string` | `"workspace-write"` | Permission preset passed as `--permission-mode` |
+| `agent.deepseek.approvalPolicy` | `"ask" \| "never"` | `"never"` | Approval policy passed as `--approval-policy` |
+| `agent.deepseek.provider` | `string` | `"deepseek-official"` when a model is set | DSH provider route for a model override |
+| `agent.deepseek.model` | `string` | — | DSH model id (`deepseek-v4.1-flash` or `deepseek-v4-pro`); omitted means use the profile selection |
+| `agent.deepseek.reasoningEffort` | `string` | — | DSH reasoning effort used with a model override (for example, `high` with `deepseek-v4.1-flash`) |
+| `agent.deepseek.extraArgs` | `string[]` | `[]` | Extra DSH arguments inserted before CADRE-managed arguments |
+| `agent.deepseek.structuredUsageOnly` | `boolean` | `false` | Disable plain-text token-usage fallback output |
 
 ## How The Application Works
 

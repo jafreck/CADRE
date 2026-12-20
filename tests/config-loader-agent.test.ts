@@ -9,6 +9,8 @@ vi.mock('node:fs/promises', () => ({
 }));
 
 import { readFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { exists } from '../src/util/fs.js';
 import { loadConfig } from '../src/config/loader.js';
 import { makeCadreConfigInput } from './helpers/make-cadre-config.js';
@@ -118,6 +120,35 @@ describe('loadConfig – agent configuration', () => {
     setupFs(BASE_CONFIG);
     const config = await loadConfig('/tmp/repo/cadre.config.json');
     expect(config.agent.copilot.agentDir).toBe('/tmp/repo/.github/agents');
+  });
+
+  it('should normalize the DeepSeek Harness agentDir from repo-relative config', async () => {
+    setupFs({
+      ...BASE_CONFIG,
+      agent: {
+        backend: 'deepseek',
+        deepseek: { cliCommand: 'dsh', agentDir: '.dsh/agents' },
+      },
+    });
+    const config = await loadConfig('/tmp/repo/cadre.config.json');
+    expect(config.agent.backend).toBe('deepseek');
+    expect(config.agent.deepseek.agentDir).toBe('/tmp/repo/.dsh/agents');
+  });
+
+  it('should normalize generic backend agentDir options', async () => {
+    setupFs({
+      ...BASE_CONFIG,
+      agent: {
+        backend: 'custom-plugin',
+        backends: {
+          'custom-plugin': { cliCommand: 'custom', agentDir: 'custom-agents' },
+        },
+      },
+    });
+    const config = await loadConfig('/tmp/repo/cadre.config.json');
+    expect(config.agent.backends?.['custom-plugin']?.agentDir).toBe(
+      join(homedir(), '.cadre', 'test-project', 'custom-agents'),
+    );
   });
 
   it('should default agent config when omitted', async () => {

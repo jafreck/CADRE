@@ -4,7 +4,7 @@
  * Persists live stdout/stderr chunks to `<logDir>/<safeId>.log`, tracks
  * running-to-completed invocation metadata in `<logDir>/<safeId>.meta.json`
  * via atomic writes, and formats Copilot JSONL, Claude JSON envelopes,
- * `[stderr]` lines, and plain-text agent output streams.
+ * DeepSeek Harness JSONL, `[stderr]` lines, and plain-text agent output streams.
  */
 
 import { appendFile, open, readdir } from 'node:fs/promises';
@@ -315,6 +315,7 @@ export function formatAgentOutputStream(raw: string): string {
   const segments: FormatSegment[] = [];
   const messageSegmentsById = new Map<string, Extract<FormatSegment, { kind: 'message' }>>();
   const toolCallNameById = new Map<string, string>();
+  let dshTextSeen = false;
 
   for (const line of lines) {
     const trimmed = line.trim();
@@ -487,6 +488,70 @@ export function formatAgentOutputStream(raw: string): string {
       }
       continue;
     }
+
+    if (type === 'text') {
+      const text = typeof parsed['text'] === 'string' ? parsed['text'] : '';
+      if (text.trim()) {
+        dshTextSeen = true;
+        segments.push({ kind: 'line', text });
+      }
+      continue;
+    }
+
+    if (type === 'thinking') {
+      const text = typeof parsed['text'] === 'string' ? parsed['text'] : '';
+      if (text.trim()) segments.push({ kind: 'line', text: `[thinking] ${text}` });
+      continue;
+    }
+
+    if (type === 'tool_call') {
+      const toolName =
+        typeof parsed['tool'] === 'string' && parsed['tool'].length > 0 ? parsed['tool'] : 'tool';
+      const callId =
+        typeof parsed['callId'] === 'string' && parsed['callId'].length > 0
+          ? parsed['callId']
+          : undefined;
+      if (callId) toolCallNameById.set(callId, toolName);
+      const detail = summarizeToolArgs(parsed['input']);
+      segments.push({
+        kind: 'line',
+        text: `[tool → ${toolName}]${detail ? ` ${detail}` : ''}`,
+      });
+      continue;
+    }
+
+    if (type === 'tool_result') {
+      const callId =
+        typeof parsed['callId'] === 'string' && parsed['callId'].length > 0
+          ? parsed['callId']
+          : undefined;
+      const toolName = (callId ? toolCallNameById.get(callId) : undefined) ?? 'tool';
+      const ok = parsed['status'] !== 'error';
+      const errMsg = !ok
+        ? extractErrorMessage(parsed['error']) ?? extractErrorMessage(parsed['result'])
+        : undefined;
+      segments.push({
+        kind: 'line',
+        text: `[tool ${ok ? '✓' : '✕'} ${toolName}]${errMsg ? `: ${errMsg}` : ''}`,
+      });
+      continue;
+    }
+
+    if (type === 'final') {
+      const text = typeof parsed['text'] === 'string' ? parsed['text'] : '';
+      if (text.trim() && !dshTextSeen) segments.push({ kind: 'line', text });
+      const reason = isRecord(parsed['reason']) ? parsed['reason'] : undefined;
+      if (reason && reason['kind'] !== 'completed') {
+        const errMsg = extractErrorMessage(reason['error']);
+        segments.push({
+          kind: 'line',
+          text: `[error] ${errMsg ?? (typeof reason['kind'] === 'string' ? reason['kind'] : 'DSH turn failed')}`,
+        });
+      }
+      continue;
+    }
+
+    if (type === 'session' || type === 'status') continue;
 
     if (typeof parsed['result'] === 'string' && parsed['result'].trim()) {
       segments.push({ kind: 'line', text: parsed['result'] });

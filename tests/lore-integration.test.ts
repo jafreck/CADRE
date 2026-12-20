@@ -306,6 +306,46 @@ describe('LoreMcpConfigWriter', () => {
     });
   });
 
+  describe('DeepSeek Harness backend', () => {
+    let writer: LoreMcpConfigWriter;
+
+    beforeEach(() => {
+      writer = new LoreMcpConfigWriter(defaultLoreConfig, 'deepseek', mockLogger as any);
+    });
+
+    it('should write .dsh/mcp.json with lore MCP entry', async () => {
+      await writer.writeMcpConfig('/tmp/worktree', 42);
+
+      expect(writeFile).toHaveBeenCalledWith(
+        '/tmp/worktree/.dsh/mcp.json',
+        expect.any(String),
+        'utf-8',
+      );
+
+      const written = JSON.parse(vi.mocked(writeFile).mock.calls[0][1] as string);
+      expect(written.mcpServers.lore).toEqual({
+        command: 'lore',
+        args: ['mcp', '--db', '/tmp/worktree/.cadre/lore.db'],
+      });
+    });
+
+    it('should merge into an existing DSH workspace MCP file', async () => {
+      vi.mocked(exists).mockResolvedValue(true);
+      vi.mocked(readFile).mockResolvedValue(JSON.stringify({
+        mcpServers: { other: { command: 'other-server', args: [] } },
+      }));
+
+      await writer.writeMcpConfig('/tmp/worktree', 7);
+
+      const written = JSON.parse(vi.mocked(writeFile).mock.calls[0][1] as string);
+      expect(written.mcpServers.other).toEqual({
+        command: 'other-server',
+        args: [],
+      });
+      expect(written.mcpServers.lore).toBeDefined();
+    });
+  });
+
   it('should include custom serveArgs in the MCP entry', async () => {
     const customConfig: LoreConfig = {
       ...defaultLoreConfig,

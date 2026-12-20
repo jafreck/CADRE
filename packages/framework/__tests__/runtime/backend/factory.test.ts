@@ -8,7 +8,7 @@ import {
   listAgentBackendFactories,
   resetAgentBackendFactories,
 } from '../../../src/runtime/backend/factory.js';
-import { CopilotBackend, ClaudeBackend } from '../../../src/runtime/backend/backend.js';
+import { CopilotBackend, ClaudeBackend, DeepSeekHarnessBackend } from '../../../src/runtime/backend/backend.js';
 import type { BackendRuntimeConfig, BackendLoggerLike } from '../../../src/runtime/backend/contract.js';
 
 function makeConfig(backend: string = 'copilot'): BackendRuntimeConfig {
@@ -36,6 +36,7 @@ describe('createAgentBackend', () => {
     resetAgentBackendFactories();
     expect(hasAgentBackendFactory('copilot')).toBe(true);
     expect(hasAgentBackendFactory('claude')).toBe(true);
+    expect(hasAgentBackendFactory('deepseek')).toBe(true);
   });
 
   it('keeps built-in backends registered when custom backend is registered first', () => {
@@ -71,6 +72,14 @@ describe('createAgentBackend', () => {
     const backend = createAgentBackend(makeConfig('claude'), makeLogger());
     expect(backend).toBeInstanceOf(ClaudeBackend);
     expect(backend.name).toBe('claude');
+  });
+
+  it('should resolve the DeepSeek Harness backend only by the deepseek name', () => {
+    const backend = createAgentBackend(makeConfig('deepseek'), makeLogger());
+    expect(backend).toBeInstanceOf(DeepSeekHarnessBackend);
+    expect(backend.name).toBe('deepseek');
+    expect(hasAgentBackendFactory('deepseek-harness')).toBe(false);
+    expect(hasAgentBackendFactory('dsh')).toBe(false);
   });
 
   it('should throw for unknown backend', () => {

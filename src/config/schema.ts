@@ -50,6 +50,31 @@ export type NotificationsConfig = z.infer<typeof NotificationsConfigSchema>;
 
 const CopilotEffortSchema = z.enum(['low', 'medium', 'high', 'xhigh']);
 
+const DeepSeekHarnessConfigSchema = z
+  .object({
+    /** DeepSeek Harness CLI executable. */
+    cliCommand: z.string().default('dsh'),
+    /** DSH profile used for one-shot agent runs. */
+    profile: z.string().default('headless'),
+    /** Directory where plain `{agent}.md` instruction files live. */
+    agentDir: z.string().default('agents'),
+    /** Permission preset forwarded to DSH as `--permission-mode`. */
+    permissionMode: z.string().default('workspace-write'),
+    /** Approval behavior forwarded to DSH as `--approval-policy`. */
+    approvalPolicy: z.enum(['ask', 'never']).default('never'),
+    /** Registered DSH provider route used when a model override is configured. */
+    provider: z.string().optional(),
+    /** DSH model id. Omit to use the active DSH profile's model selection. */
+    model: z.string().optional(),
+    /** Optional DSH reasoning effort applied alongside a model override. */
+    reasoningEffort: z.string().optional(),
+    /** Extra DSH arguments inserted before CADRE's managed arguments. */
+    extraArgs: z.array(z.string()).default([]),
+    /** Disable plain-text token-usage fallbacks for this backend. */
+    structuredUsageOnly: z.boolean().default(false),
+  })
+  .prefault({});
+
 export const AgentConfigSchema = z.object({
   /** Which AI backend to use for agent invocations. */
   backend: z.string().min(1).default('copilot'),
@@ -86,6 +111,10 @@ export const AgentConfigSchema = z.object({
       allowedTools: z.string().default('Bash,Read,Write,Edit,MultiEdit,Glob,Grep,TodoRead,TodoWrite,mcp__*'),
     })
     .prefault({}),
+  /** DeepSeek Harness (`dsh`) backend-specific options. */
+  deepseek: DeepSeekHarnessConfigSchema,
+  /** Arbitrary options for registered custom backends, keyed by backend name. */
+  backends: z.record(z.string(), z.record(z.string(), z.unknown()).optional()).optional(),
 });
 
 export const CadreConfigSchema = z.object({

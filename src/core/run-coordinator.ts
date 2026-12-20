@@ -1,5 +1,6 @@
 import { simpleGit } from 'simple-git';
 import type { RuntimeConfig } from '../config/loader.js';
+import { resolveBackendAgentDir } from '../config/backend-options.js';
 import { WorktreeManager } from '../git/worktree.js';
 import { AgentLauncher } from './agent-launcher.js';
 import { FleetOrchestrator, type FleetResult } from './fleet/fleet-orchestrator.js';
@@ -29,7 +30,7 @@ export class RunCoordinator {
   private interruptReject: ((err: RuntimeInterruptedError) => void) | null = null;
 
   private get agentDir(): string {
-    return this.config.agent.copilot.agentDir;
+    return resolveBackendAgentDir(this.config.agent);
   }
 
   private get backend(): string {

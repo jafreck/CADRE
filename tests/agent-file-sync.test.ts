@@ -74,6 +74,14 @@ describe('AgentFileSync', () => {
       expect(fsp.writeFile).not.toHaveBeenCalled();
     });
 
+    it('is a no-op for DeepSeek Harness, which reads role files explicitly', async () => {
+      vi.mocked(fsUtils.exists).mockResolvedValue(true);
+      const sync = new AgentFileSync('/tmp/agents', 'deepseek', mockLogger, '/tmp/state');
+      await sync.buildAgentCache();
+      expect(fsp.writeFile).not.toHaveBeenCalled();
+      expect(fsp.readdir).not.toHaveBeenCalled();
+    });
+
     it('generates .agent.md files with frontmatter into cache for copilot', async () => {
       vi.mocked(fsUtils.exists).mockImplementation(async (p: string) => {
         if (typeof p === 'string' && p.includes('partials')) return false;
@@ -207,6 +215,13 @@ describe('AgentFileSync', () => {
       );
     });
 
+    it('returns [] for DeepSeek Harness without reaching cache discovery', async () => {
+      const sync = new AgentFileSync('/tmp/agents', 'deepseek', mockLogger, '/tmp/state');
+      const result = await sync.syncAgentFiles('/tmp/worktree', 1);
+      expect(result).toEqual([]);
+      expect(fsp.readdir).not.toHaveBeenCalled();
+    });
+
     it('creates symlinks for copilot backend', async () => {
       vi.mocked(fsUtils.exists).mockResolvedValue(true);
       vi.mocked(fsp.readdir as ReturnType<typeof vi.fn>).mockResolvedValue(['code-writer.agent.md']);
@@ -318,6 +333,17 @@ describe('AgentFileSync', () => {
       const writeCall = vi.mocked(fsp.writeFile as ReturnType<typeof vi.fn>).mock.calls[0];
       expect(writeCall[1]).toContain('.cadre/');
       expect(writeCall[1]).toContain('.claude/agents/');
+    });
+
+    it('writes the DeepSeek Harness workspace config exclusion', async () => {
+      vi.mocked(fsp.readFile as ReturnType<typeof vi.fn>).mockResolvedValue('');
+      const sync = new AgentFileSync(undefined, 'deepseek', mockLogger);
+      await sync.initCadreDir('/tmp/worktree', 1);
+
+      const writeCall = vi.mocked(fsp.writeFile as ReturnType<typeof vi.fn>).mock.calls[0];
+      expect(writeCall[1]).toContain('.cadre/');
+      expect(writeCall[1]).toContain('.dsh/');
+      expect(writeCall[1]).not.toContain('.github/agents/');
     });
 
     it('is non-fatal when git-dir lookup fails', async () => {

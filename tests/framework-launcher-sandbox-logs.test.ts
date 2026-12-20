@@ -483,4 +483,45 @@ describe('AgentLauncher + agentLogDir live streaming integration', () => {
     expect(entries[0]!.meta.error).toBe('Writable root overlaps protected root');
     expect(entries[0]!.meta.completedAt).toBeDefined();
   });
+
+  it('uses the DeepSeek Harness model option for log metadata instead of the generic agent.model', async () => {
+    const baseDir = await makeWorkDir();
+    const worktreePath = join(baseDir, 'worktree');
+    const agentLogDir = join(baseDir, 'agent-logs');
+    await mkdir(worktreePath, { recursive: true });
+    const baseConfig = makeRuntimeConfig('claude');
+    const config: BackendRuntimeConfig = {
+      ...baseConfig,
+      agent: {
+        ...baseConfig.agent,
+        backend: 'deepseek',
+        model: 'claude-sonnet-4.6',
+        deepseek: { model: 'deepseek-chat' },
+      },
+    };
+    const backend = {
+      name: 'deepseek',
+      init: async () => {},
+      invoke: async (invocation: AgentInvocation) => ({
+        agent: invocation.agent,
+        success: true,
+        exitCode: 0,
+        timedOut: false,
+        duration: 1,
+        stdout: '',
+        stderr: '',
+        tokenUsage: null,
+        outputPath: invocation.outputPath,
+        outputExists: true,
+      }),
+    };
+    const launcher = new AgentLauncher(config, makeLogger(), { backend, agentLogDir });
+
+    await launcher.launchAgent(makeInvocation(worktreePath), worktreePath, {
+      logInvocationId: 'dsh-model',
+    });
+
+    const entries = await readAgentLogMetaFiles(agentLogDir);
+    expect(entries[0]?.meta.model).toBe('deepseek-chat');
+  });
 });

@@ -59,6 +59,13 @@ function defaultPacingSleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+function configuredLogModel(config: BackendRuntimeConfig, backendName: string): string | undefined {
+  if (backendName === 'deepseek') {
+    return config.agent.deepseek?.model;
+  }
+  return config.agent.model;
+}
+
 async function statOrNull(filePath: string): Promise<{ size: number } | null> {
   try {
     return await stat(filePath);
@@ -140,7 +147,7 @@ export class AgentLauncher {
   /**
    * Validate that all agent instruction files exist and are non-empty.
    * Returns an array of error strings for any missing or empty files.
-   * Copilot backend expects `{name}.agent.md`; Claude expects `{name}.md`.
+   * Source files in agentDir always use plain `{name}.md`.
    */
   static async validateAgentFiles(agentDir: string, agentDefinitions: readonly AgentDefinitionLike[]): Promise<string[]> {
     const resolvedDir = resolve(agentDir);
@@ -182,7 +189,9 @@ export class AgentLauncher {
         options?.logInvocationId ??
         `${invocation.agent}-${invocation.workItemId}${invocation.sessionId ? `-${invocation.sessionId}` : ''}-${randomUUID().slice(0, 8)}`;
       const metaOverrides = options?.logMeta;
-      const effectiveModel = invocation.modelOverride ?? this.config.agent.model ?? 'unknown';
+      const effectiveModel = invocation.modelOverride
+        ?? configuredLogModel(this.config, this.backend.name)
+        ?? 'unknown';
       logWriter = new AgentLogStreamWriter({
         logDir: this.agentLogDir,
         invocationId,

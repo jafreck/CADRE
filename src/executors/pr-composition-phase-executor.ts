@@ -18,7 +18,7 @@ const MAX_MERGE_RESOLUTION_ATTEMPTS = 3;
 const BASE_POST_RESOLVE_DELAY_MS = 15_000;
 
 /** Cadre artifact path patterns used to detect cadre-only conflicts. */
-const CADRE_ARTIFACT_PATTERNS = ['.cadre/', 'task-', '.github/agents/', '.claude/agents/'];
+const CADRE_ARTIFACT_PATTERNS = ['.cadre/', 'task-', '.github/agents/', '.claude/agents/', '.dsh/'];
 
 type MergeBlockReason = 'dirty' | 'checks-failed' | 'blocked';
 
