@@ -440,6 +440,30 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
       allowedLoopbackPorts: [],
     });
     expect(macOffline).toContain('(deny network*)');
+    expect(macOffline).not.toContain('AF_UNIX');
+
+    const socketDir = join(work, 'sockets');
+    const macOfflineSockets = buildMacSeatbeltProfile({
+      profile: 'offline-verify',
+      readRoots: ['/usr'],
+      writableDirs: [work],
+      strictDenyWriteRoots: [],
+      defaultDenyParentRoots: [],
+      readOnlyPaths: [],
+      allowedLoopbackPorts: [],
+      unixSocketDir: socketDir,
+    });
+    const socketFilter = `(subpath ${JSON.stringify(socketDir)})`;
+    expect(macOfflineSockets).toContain('(allow system-socket (socket-domain AF_UNIX))');
+    expect(macOfflineSockets).toContain(
+      `(allow network-bind (local unix-socket ${socketFilter}))`,
+    );
+    expect(macOfflineSockets).toContain(
+      `(allow network-outbound (remote unix-socket ${socketFilter}))`,
+    );
+    expect(macOfflineSockets.indexOf(socketFilter)).toBeGreaterThan(
+      macOfflineSockets.indexOf('(deny network*)'),
+    );
 
     // Pure Linux bubblewrap argument builder
     const linuxOffline = buildLinuxBwrapArgs({
@@ -465,6 +489,134 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
       readOnlyPaths: [],
     });
     expect(linuxOnline).toContain('--share-net');
+  });
+
+  it.skipIf(process.platform !== 'darwin')(
+    'allows Unix sockets only in the requested directory while TCP stays confined',
+    async () => {
+      const root = await makeTempDir('unix');
+      const work = join(root, 'w');
+      const sockets = join(work, 's');
+      await mkdir(sockets, { recursive: true });
+      const sandbox = new SandboxService({
+        confinementEnabled: true,
+        scratchBaseDir: join(root, 'scratch'),
+      });
+      const output = join(sockets, 'a');
+      const roundTrip = [
+        `const net = require('node:net');`,
+        `const server = net.createServer(socket => socket.pipe(socket));`,
+        `server.listen(process.argv[1], () => {`,
+        `  const client = net.connect(process.argv[1]);`,
+        `  client.write('ok');`,
+        `  client.on('data', data => process.exit(String(data) === 'ok' ? 0 : 2));`,
+        `});`,
+        `server.on('error', () => process.exit(4));`,
+        `setTimeout(() => process.exit(5), 3000);`,
+      ].join('\n');
+      const request = {
+        cwd: work,
+        profile: 'offline-verify' as const,
+        writableRoots: [work],
+        unixSocketDir: sockets,
+      };
+      const allowed = await sandbox.exec({
+        ...request,
+        command: process.execPath,
+        args: ['-e', roundTrip, output],
+      });
+      expect(allowed.exitCode, allowed.stderr).toBe(0);
+
+      const outside = join(work, 'outside');
+      const deniedBind = [
+        `const net = require('node:net');`,
+        `const server = net.createServer();`,
+        `server.on('error', error => process.exit(error.code === 'EPERM' ? 42 : 43));`,
+        `server.listen(process.argv[1], () => process.exit(0));`,
+        `setTimeout(() => process.exit(44), 3000);`,
+      ].join('\n');
+      const bind = await sandbox.exec({
+        ...request,
+        command: process.execPath,
+        args: ['-e', deniedBind, outside],
+      });
+      expect(bind.exitCode, bind.stderr).toBe(42);
+
+      const outsideServer = createServer(socket => socket.end());
+      try {
+        await new Promise<void>((resolve, reject) => {
+          outsideServer.once('error', reject);
+          outsideServer.listen(outside, resolve);
+        });
+        const deniedConnect = [
+          `const net = require('node:net');`,
+          `const socket = net.connect(process.argv[1]);`,
+          `socket.on('connect', () => process.exit(0));`,
+          `socket.on('error', error => process.exit(error.code === 'EPERM' ? 42 : 43));`,
+          `setTimeout(() => process.exit(44), 3000);`,
+        ].join('\n');
+        const connect = await sandbox.exec({
+          ...request,
+          command: process.execPath,
+          args: ['-e', deniedConnect, outside],
+        });
+        expect(connect.exitCode, connect.stderr).toBe(42);
+      } finally {
+        await new Promise<void>((resolve) => outsideServer.close(() => resolve()));
+      }
+
+      const tcpServer = createServer(socket => socket.end());
+      try {
+        await new Promise<void>((resolve, reject) => {
+          tcpServer.once('error', reject);
+          tcpServer.listen(0, '127.0.0.1', resolve);
+        });
+        const address = tcpServer.address();
+        if (!address || typeof address === 'string') throw new Error('Missing TCP port');
+        const probe = await sandbox.exec({
+          ...request,
+          command: process.execPath,
+          args: [
+            '-e',
+            [
+              `const net = require('node:net');`,
+              `const socket = net.connect(${address.port}, '127.0.0.1');`,
+              `socket.on('connect', () => process.exit(0));`,
+              `socket.on('error', () => process.exit(42));`,
+              `setTimeout(() => process.exit(43), 3000);`,
+            ].join('\n'),
+          ],
+        });
+        expect(probe.exitCode, probe.stderr).toBe(42);
+      } finally {
+        await new Promise<void>((resolve) => tcpServer.close(() => resolve()));
+      }
+    },
+  );
+
+  it('rejects a Unix socket directory outside a writable root', async () => {
+    const root = await makeTempDir('unix-policy');
+    const work = join(root, 'work');
+    const sockets = join(work, 'sockets');
+    const outside = join(root, 'outside');
+    await Promise.all([mkdir(sockets, { recursive: true }), mkdir(outside)]);
+    const sandbox = new SandboxService({
+      confinementEnabled: false,
+      scratchBaseDir: join(root, 'scratch'),
+    });
+    const request = {
+      command: process.execPath,
+      args: ['-e', ''],
+      cwd: work,
+      profile: 'offline-verify' as const,
+      writableRoots: [work],
+    };
+    for (const unixSocketDir of [outside, work, join(work, 'missing')]) {
+      await expect(sandbox.exec({ ...request, unixSocketDir })).rejects.toBeInstanceOf(
+        SandboxPolicyError,
+      );
+    }
+    expect((await sandbox.exec({ ...request, unixSocketDir: sockets })).exitCode).toBe(0);
   });
 
   it('supports stdin, onOutputChunk streaming, three-axis timeouts, and AbortSignal cancellation', async () => {
