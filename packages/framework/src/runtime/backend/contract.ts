@@ -191,7 +191,7 @@ export function getAgentBackendOptions<TOptions extends object = BackendOptions>
     ? config.agent.copilot
     : normalizedName === 'claude'
       ? config.agent.claude
-      : normalizedName === 'deepseek' || normalizedName === 'deepseek-harness' || normalizedName === 'dsh'
+      : normalizedName === 'deepseek'
         ? config.agent.deepseek
         : undefined;
 

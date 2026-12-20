@@ -60,7 +60,7 @@ function defaultPacingSleep(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 function configuredLogModel(config: BackendRuntimeConfig, backendName: string): string | undefined {
-  if (backendName === 'deepseek' || backendName === 'deepseek-harness' || backendName === 'dsh') {
+  if (backendName === 'deepseek') {
     return config.agent.deepseek?.model;
   }
   return config.agent.model;

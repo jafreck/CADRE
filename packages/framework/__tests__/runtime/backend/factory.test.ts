@@ -37,8 +37,6 @@ describe('createAgentBackend', () => {
     expect(hasAgentBackendFactory('copilot')).toBe(true);
     expect(hasAgentBackendFactory('claude')).toBe(true);
     expect(hasAgentBackendFactory('deepseek')).toBe(true);
-    expect(hasAgentBackendFactory('deepseek-harness')).toBe(true);
-    expect(hasAgentBackendFactory('dsh')).toBe(true);
   });
 
   it('keeps built-in backends registered when custom backend is registered first', () => {
@@ -76,12 +74,12 @@ describe('createAgentBackend', () => {
     expect(backend.name).toBe('claude');
   });
 
-  it('should resolve DeepSeek Harness backend names and aliases', () => {
-    for (const name of ['deepseek', 'deepseek-harness', 'dsh']) {
-      const backend = createAgentBackend(makeConfig(name), makeLogger());
-      expect(backend).toBeInstanceOf(DeepSeekHarnessBackend);
-      expect(backend.name).toBe(name);
-    }
+  it('should resolve the DeepSeek Harness backend only by the deepseek name', () => {
+    const backend = createAgentBackend(makeConfig('deepseek'), makeLogger());
+    expect(backend).toBeInstanceOf(DeepSeekHarnessBackend);
+    expect(backend.name).toBe('deepseek');
+    expect(hasAgentBackendFactory('deepseek-harness')).toBe(false);
+    expect(hasAgentBackendFactory('dsh')).toBe(false);
   });
 
   it('should throw for unknown backend', () => {

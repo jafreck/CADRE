@@ -1079,7 +1079,7 @@ function stringRecord(value: unknown): Record<string, string> | undefined {
  * headless profile's one-shot JSON event stream.
  */
 export class DeepSeekHarnessBackend implements AgentBackend {
-  readonly name: string;
+  readonly name = 'deepseek';
 
   private readonly cliCommand: string;
   private readonly profile: string;
@@ -1095,10 +1095,8 @@ export class DeepSeekHarnessBackend implements AgentBackend {
   constructor(
     private readonly config: BackendRuntimeConfig,
     private readonly logger: LoggerLike,
-    name = 'deepseek',
   ) {
-    this.name = name;
-    const options = getAgentBackendOptions<DeepSeekHarnessBackendOptions>(config, name);
+    const options = getAgentBackendOptions<DeepSeekHarnessBackendOptions>(config, this.name);
     this.cliCommand = options?.cliCommand?.trim() || 'dsh';
     this.profile = options?.profile?.trim() || 'headless';
     this.agentDir = options?.agentDir?.trim() || 'agents';

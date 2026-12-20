@@ -249,7 +249,7 @@ Common agent fields:
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `agent.backend` | `"copilot" \| "claude" \| "deepseek" \| "deepseek-harness" \| "dsh"` | `"copilot"` | Which AI backend CADRE uses for agent invocations |
+| `agent.backend` | `"copilot" \| "claude" \| "deepseek"` | `"copilot"` | Which AI backend CADRE uses for agent invocations |
 | `agent.model` | `string` | backend default | Model override |
 | `agent.timeout` | `number` | backend default | Timeout in milliseconds |
 | `agent.copilot.cliCommand` | `string` | `"copilot"` | Copilot CLI executable |
@@ -257,7 +257,7 @@ Common agent fields:
 
 ## Using DeepSeek Harness
 
-DeepSeek Harness is available through its `dsh` CLI. Install and authenticate `dsh`, then select the `deepseek` backend (`deepseek-harness` and `dsh` are accepted aliases):
+DeepSeek Harness is available through its `dsh` CLI. Install and authenticate `dsh`, then select the `deepseek` backend:
 
 ```json
 {
@@ -270,13 +270,21 @@ DeepSeek Harness is available through its `dsh` CLI. Install and authenticate `d
       "permissionMode": "workspace-write",
       "approvalPolicy": "never",
       "provider": "deepseek-official",
-      "model": "deepseek-reasoner"
+      "model": "deepseek-v4.1-flash",
+      "reasoningEffort": "high"
     }
   }
 }
 ```
 
 The backend runs `dsh --profile headless --json`, sends the task over stdin, and reads DSH's newline-delimited JSON events. It prepends the active CADRE role instructions from `agent.deepseek.agentDir` (`{name}.md`) to each task because DSH headless has no named-agent discovery flag.
+
+The example uses `deepseek-v4.1-flash` at `high` reasoning effort. The other supported model option in this example is `deepseek-v4-pro`:
+
+| Model option | `agent.deepseek.model` | `agent.deepseek.reasoningEffort` |
+| --- | --- | --- |
+| DeepSeek V4.1 Flash (high) | `deepseek-v4.1-flash` | `high` |
+| DeepSeek V4 Pro | `deepseek-v4-pro` | — |
 
 - `agent.deepseek.provider`, `agent.deepseek.model`, and `agent.deepseek.reasoningEffort` are optional. When a model override (or invocation-level model override) is set, CADRE supplies a temporary DSH profile patch. No model override is emitted by default, so the active DSH headless profile's model selection is used. The generic `agent.model` setting is not passed to DSH.
 - `agent.deepseek.permissionMode` defaults to `workspace-write`; `agent.deepseek.approvalPolicy` defaults to `never`, which is suitable for unattended runs.
@@ -287,15 +295,15 @@ Relevant `deepseek` options:
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `agent.backend` | `"copilot" \| "claude" \| "deepseek" \| "deepseek-harness" \| "dsh"` | `"copilot"` | Agent backend identifier |
+| `agent.backend` | `"copilot" \| "claude" \| "deepseek"` | `"copilot"` | Agent backend identifier |
 | `agent.deepseek.cliCommand` | `string` | `"dsh"` | DeepSeek Harness CLI executable |
 | `agent.deepseek.profile` | `string` | `"headless"` | `dsh` profile to boot |
 | `agent.deepseek.agentDir` | `string` | `"agents"` | Directory containing plain `{agent}.md` role instructions |
 | `agent.deepseek.permissionMode` | `string` | `"workspace-write"` | Permission preset passed as `--permission-mode` |
 | `agent.deepseek.approvalPolicy` | `"ask" \| "never"` | `"never"` | Approval policy passed as `--approval-policy` |
 | `agent.deepseek.provider` | `string` | `"deepseek-official"` when a model is set | DSH provider route for a model override |
-| `agent.deepseek.model` | `string` | — | DSH model id; omitted means use the profile selection |
-| `agent.deepseek.reasoningEffort` | `string` | — | DSH reasoning effort used with a model override |
+| `agent.deepseek.model` | `string` | — | DSH model id (`deepseek-v4.1-flash` or `deepseek-v4-pro`); omitted means use the profile selection |
+| `agent.deepseek.reasoningEffort` | `string` | — | DSH reasoning effort used with a model override (for example, `high` with `deepseek-v4.1-flash`) |
 | `agent.deepseek.extraArgs` | `string[]` | `[]` | Extra DSH arguments inserted before CADRE-managed arguments |
 | `agent.deepseek.structuredUsageOnly` | `boolean` | `false` | Disable plain-text token-usage fallback output |
 

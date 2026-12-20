@@ -59,11 +59,12 @@ describe('createAgentBackend', () => {
     expect(backend).toBeInstanceOf(ClaudeBackend);
   });
 
-  it('returns a DeepSeekHarnessBackend for "deepseek" and its aliases', () => {
-    for (const name of ['deepseek', 'deepseek-harness', 'dsh']) {
-      const backend = createAgentBackend(makeConfig(name), makeLogger());
-      expect(backend).toBeInstanceOf(DeepSeekHarnessBackend);
-      expect(backend.name).toBe(name);
+  it('returns a DeepSeekHarnessBackend only for "deepseek"', () => {
+    const backend = createAgentBackend(makeConfig('deepseek'), makeLogger());
+    expect(backend).toBeInstanceOf(DeepSeekHarnessBackend);
+    expect(backend.name).toBe('deepseek');
+    for (const name of ['deepseek-harness', 'dsh']) {
+      expect(() => createAgentBackend(makeConfig(name), makeLogger())).toThrow(/Unknown agent backend/);
     }
   });
 

@@ -45,13 +45,13 @@ describe('backend contract helpers', () => {
     expect(options).toEqual({ cliCommand: 'copilot-enterprise', agentDir: '.github/agents' });
   });
 
-  it('reads DeepSeek Harness options for the canonical name and aliases', () => {
+  it('reads DeepSeek Harness options for the deepseek name', () => {
     const config = makeConfig();
     config.agent.deepseek = { cliCommand: 'dsh-alt', approvalPolicy: 'never', profile: 'headless' };
 
     expect(getAgentBackendOptions(config, 'deepseek')).toEqual(config.agent.deepseek);
-    expect(getAgentBackendOptions(config, 'deepseek-harness')).toEqual(config.agent.deepseek);
-    expect(getAgentBackendOptions(config, 'dsh')).toEqual(config.agent.deepseek);
+    expect(getAgentBackendOptions(config, 'deepseek-harness')).toBeUndefined();
+    expect(getAgentBackendOptions(config, 'dsh')).toBeUndefined();
   });
 
   it('throws when generic backend options are not objects', () => {

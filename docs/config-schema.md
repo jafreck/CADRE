@@ -143,7 +143,7 @@ Agent backend configuration.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `backend` | `string` | `"copilot"` | AI backend identifier. Built-ins: `"copilot"`, `"claude"`, `"deepseek"` (aliases `"deepseek-harness"`, `"dsh"`). Additional backends can be registered via plugin API. |
+| `backend` | `string` | `"copilot"` | AI backend identifier. Built-ins: `"copilot"`, `"claude"`, `"deepseek"`. Additional backends can be registered via plugin API. |
 | `model` | `string` | `"claude-sonnet-4.6"` | Model identifier override (takes precedence over backend-specific default). |
 | `timeout` | `number` | `300000` | Timeout in ms override for all agents. |
 | `copilot.cliCommand` | `string` | `"copilot"` | Copilot CLI executable. |
@@ -161,8 +161,8 @@ Agent backend configuration.
 | `deepseek.permissionMode` | `string` | `"workspace-write"` | DSH permission preset passed as `--permission-mode`. |
 | `deepseek.approvalPolicy` | `"ask" \| "never"` | `"never"` | DSH approval policy passed as `--approval-policy`. |
 | `deepseek.provider` | `string` | `"deepseek-official"` when a model is set | DSH provider route used with a model override. |
-| `deepseek.model` | `string` | — | DSH model id. Omit to use the active DSH profile's model selection. |
-| `deepseek.reasoningEffort` | `string` | — | DSH reasoning effort used with a model override. |
+| `deepseek.model` | `string` | — | DSH model id (`deepseek-v4.1-flash` or `deepseek-v4-pro`). Omit to use the active DSH profile's model selection. |
+| `deepseek.reasoningEffort` | `string` | — | DSH reasoning effort used with a model override (for example, `high` with `deepseek-v4.1-flash`). |
 | `deepseek.extraArgs` | `string[]` | `[]` | Extra DSH arguments inserted before CADRE's managed arguments. |
 | `deepseek.structuredUsageOnly` | `boolean` | `false` | Disable plain-text token-usage fallbacks. |
 | `backends` | `Record<string, Record<string, unknown>>` | — | Generic option objects for registered custom backends, keyed by normalized backend name. |

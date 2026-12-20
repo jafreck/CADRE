@@ -216,7 +216,7 @@ describe('AgentFileSync', () => {
     });
 
     it('returns [] for DeepSeek Harness without reaching cache discovery', async () => {
-      const sync = new AgentFileSync('/tmp/agents', 'dsh', mockLogger, '/tmp/state');
+      const sync = new AgentFileSync('/tmp/agents', 'deepseek', mockLogger, '/tmp/state');
       const result = await sync.syncAgentFiles('/tmp/worktree', 1);
       expect(result).toEqual([]);
       expect(fsp.readdir).not.toHaveBeenCalled();

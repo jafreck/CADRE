@@ -24,10 +24,8 @@ function ensureBuiltInBackendsRegistered(): void {
   if (!backendFactories.has('claude')) {
     registerAgentBackendFactory('claude', (config, logger) => new ClaudeBackend(config, logger));
   }
-  for (const name of ['deepseek', 'deepseek-harness', 'dsh']) {
-    if (!backendFactories.has(name)) {
-      registerAgentBackendFactory(name, (config, logger) => new DeepSeekHarnessBackend(config, logger, name));
-    }
+  if (!backendFactories.has('deepseek')) {
+    registerAgentBackendFactory('deepseek', (config, logger) => new DeepSeekHarnessBackend(config, logger));
   }
 }
 

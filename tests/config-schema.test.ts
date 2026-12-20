@@ -926,7 +926,7 @@ describe('CadreConfigSchema', () => {
       const configured = CadreConfigSchema.safeParse({
         ...validConfig,
         agent: {
-          backend: 'dsh',
+          backend: 'deepseek',
           deepseek: {
             cliCommand: '/opt/dsh/bin/dsh',
             profile: 'headless',

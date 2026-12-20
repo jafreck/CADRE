@@ -15,10 +15,11 @@ const base = {
 };
 
 describe('CADRE backend option resolution', () => {
-  it('recognizes the DeepSeek Harness aliases case-insensitively', () => {
+  it('recognizes only deepseek as the DeepSeek Harness backend name', () => {
     expect(isDeepSeekHarnessBackend('deepseek')).toBe(true);
-    expect(isDeepSeekHarnessBackend('  DSH ')).toBe(true);
-    expect(isDeepSeekHarnessBackend('deepseek-harness')).toBe(true);
+    expect(isDeepSeekHarnessBackend('  DEEPSEEK ')).toBe(true);
+    expect(isDeepSeekHarnessBackend('deepseek-harness')).toBe(false);
+    expect(isDeepSeekHarnessBackend('dsh')).toBe(false);
     expect(isDeepSeekHarnessBackend('claude')).toBe(false);
   });
 
@@ -33,8 +34,6 @@ describe('CADRE backend option resolution', () => {
 
     expect(resolveBackendAgentDir(agent)).toBe('/tmp/dsh-agents');
     expect(resolveBackendCliCommand(agent)).toBe('/opt/dsh');
-    expect(resolveBackendAgentDir(agent, 'dsh')).toBe('/tmp/dsh-agents');
-    expect(resolveBackendCliCommand(agent, 'deepseek-harness')).toBe('/opt/dsh');
   });
 
   it('prefers generic options for custom backends and falls back for unknown ones', () => {

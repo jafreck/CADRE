@@ -1,7 +1,5 @@
 import type { CadreConfig } from './schema.js';
 
-export const DEEPSEEK_HARNESS_BACKEND_NAMES = ['deepseek', 'deepseek-harness', 'dsh'] as const;
-
 type AgentConfiguration = NonNullable<CadreConfig['agent']>;
 
 export function normalizeBackendName(name: string): string {
@@ -9,7 +7,7 @@ export function normalizeBackendName(name: string): string {
 }
 
 export function isDeepSeekHarnessBackend(name: string): boolean {
-  return (DEEPSEEK_HARNESS_BACKEND_NAMES as readonly string[]).includes(normalizeBackendName(name));
+  return normalizeBackendName(name) === 'deepseek';
 }
 
 function genericOption(agent: AgentConfiguration, backend: string, key: string): string | undefined {
