@@ -13,7 +13,7 @@ import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { constants, type Dirent } from 'node:fs';
 import { access, chmod, lstat, mkdir, readdir, realpath, rm, stat, symlink } from 'node:fs/promises';
-import { createServer } from 'node:net';
+import { createServer, type Server } from 'node:net';
 import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
@@ -34,6 +34,102 @@ import {
 } from './types.js';
 
 let cachedGhTokenPromise: Promise<string | undefined> | undefined;
+
+const LOOPBACK_LISTENER_PORTS_ENV = 'CADRE_LOOPBACK_PORTS';
+
+interface ActiveLoopbackListener {
+  readonly name: string;
+  readonly port: number;
+  readonly fd: number;
+  readonly server: Server;
+}
+
+interface PreparedLoopbackListeners {
+  readonly listeners: readonly ActiveLoopbackListener[];
+  readonly environment: Readonly<Record<string, string>>;
+}
+
+function listenerFileDescriptor(server: Server): number {
+  const handle: unknown = Reflect.get(server, '_handle');
+  if (typeof handle !== 'object' || handle === null || !('fd' in handle)) {
+    throw new Error('Loopback listener has no file descriptor');
+  }
+  const fd = Reflect.get(handle, 'fd');
+  if (typeof fd !== 'number' || !Number.isInteger(fd) || fd < 0) {
+    throw new Error('Loopback listener has an invalid file descriptor');
+  }
+  return fd;
+}
+
+function validateLoopbackListeners(requests: readonly { readonly name: string; readonly host?: '127.0.0.1' }[]): void {
+  if (requests.length === 0) return;
+  if (process.platform !== 'darwin') {
+    throw new SandboxUnavailableError('Loopback listener handoff is supported only on macOS');
+  }
+  const names = new Set<string>();
+  for (const request of requests) {
+    if (!/^[A-Za-z][A-Za-z0-9_.-]{0,63}$/.test(request.name)) {
+      throw new SandboxPolicyError(`Invalid loopback listener name: ${request.name}`);
+    }
+    if (names.has(request.name)) {
+      throw new SandboxPolicyError(`Duplicate loopback listener name: ${request.name}`);
+    }
+    if (request.host !== undefined && request.host !== '127.0.0.1') {
+      throw new SandboxPolicyError(`Unsupported loopback listener host: ${request.host}`);
+    }
+    names.add(request.name);
+  }
+}
+
+async function openLoopbackListeners(
+  requests: readonly { readonly name: string }[],
+): Promise<PreparedLoopbackListeners> {
+  const listeners: ActiveLoopbackListener[] = [];
+  try {
+    for (const request of requests) {
+      const server = createServer();
+      await new Promise<void>((resolve, reject) => {
+        const failed = (error: Error): void => reject(error);
+        server.once('error', failed);
+        server.listen(0, '127.0.0.1', () => {
+          server.off('error', failed);
+          resolve();
+        });
+      });
+      const address = server.address();
+      if (address === null || typeof address === 'string') {
+        throw new Error(`Loopback listener ${request.name} has no TCP address`);
+      }
+      listeners.push({
+        name: request.name,
+        port: address.port,
+        fd: listenerFileDescriptor(server),
+        server,
+      });
+    }
+  } catch (error) {
+    closeLoopbackListeners(listeners);
+    throw error;
+  }
+  return {
+    listeners,
+    environment: listeners.length === 0
+      ? {}
+      : {
+          LISTEN_FDS: String(listeners.length),
+          LISTEN_FDNAMES: listeners.map(({ name }) => name).join(':'),
+          [LOOPBACK_LISTENER_PORTS_ENV]: JSON.stringify(
+            Object.fromEntries(listeners.map(({ name, port }) => [name, port])),
+          ),
+        },
+  };
+}
+
+function closeLoopbackListeners(listeners: readonly ActiveLoopbackListener[]): void {
+  for (const { server } of listeners) {
+    if (server.listening) server.close();
+  }
+}
 
 const DEFAULT_ONLINE_AUTH_ENV_KEYS: readonly string[] = [
   'COPILOT_GITHUB_TOKEN',
@@ -308,9 +404,12 @@ export function buildMacSeatbeltProfile(input: MacSeatbeltProfileInput): string 
     const validPorts = input.allowedLoopbackPorts.filter(
       (port) => Number.isInteger(port) && port > 0 && port <= 65535,
     );
+    const listenerPorts = (input.loopbackListenerPorts ?? []).filter(
+      (port) => Number.isInteger(port) && port > 0 && port <= 65535,
+    );
     const outboundTargets = [
       '(remote tcp "*:443")',
-      ...validPorts.map((port) => `(remote tcp "localhost:${port}")`),
+      ...[...validPorts, ...listenerPorts].map((port) => `(remote tcp "localhost:${port}")`),
       '(literal "/private/var/run/mDNSResponder")',
     ];
     rules.push(
@@ -319,6 +418,14 @@ export function buildMacSeatbeltProfile(input: MacSeatbeltProfileInput): string 
     );
   } else {
     rules.push('(deny network*)');
+    const listenerPorts = (input.loopbackListenerPorts ?? []).filter(
+      (port) => Number.isInteger(port) && port > 0 && port <= 65535,
+    );
+    if (listenerPorts.length > 0) {
+      rules.push(
+        `(allow network-outbound ${listenerPorts.map((port) => `(remote tcp "localhost:${port}")`).join(' ')})`,
+      );
+    }
   }
 
   if (input.unixSocketDir !== undefined) {
@@ -594,6 +701,7 @@ export class SandboxService implements SandboxExecutor {
     const cwd = resolve(request.cwd);
     const requestedWritable = (request.writableRoots ?? [cwd]).map((p) => resolve(p));
     const requestedReadable = (request.readableRoots ?? []).map((p) => resolve(p));
+    validateLoopbackListeners(request.loopbackListeners ?? []);
     let unixSocketDir: string | undefined;
     if (request.unixSocketDir !== undefined) {
       const requested = resolve(request.unixSocketDir);
@@ -616,6 +724,9 @@ export class SandboxService implements SandboxExecutor {
     await this.assertWritableRootsSafe(requestedWritable);
 
     if (!this.confined) {
+      if ((request.loopbackListeners ?? []).length > 0) {
+        throw new SandboxUnavailableError('Loopback listener handoff requires OS confinement');
+      }
       return this.spawnDirect(request, cwd);
     }
 
@@ -719,41 +830,49 @@ export class SandboxService implements SandboxExecutor {
       const targetCmd = request.shell ? '/bin/sh' : request.command;
       const targetArgs = request.shell ? ['-c', request.command] : [...(request.args ?? [])];
 
-      if (mechanism === 'sandbox-exec') {
-        const sbpl = buildMacSeatbeltProfile({
+      const prepared = await openLoopbackListeners(request.loopbackListeners ?? []);
+      Object.assign(env, prepared.environment);
+      try {
+        if (mechanism === 'sandbox-exec') {
+          const sbpl = buildMacSeatbeltProfile({
+            profile: request.profile,
+            readRoots,
+            writableDirs,
+            strictDenyWriteRoots,
+            defaultDenyParentRoots,
+            readOnlyPaths,
+            allowedLoopbackPorts: [...this.allowedLoopbackPorts],
+            unixSocketDir,
+            loopbackListenerPorts: prepared.listeners.map(({ port }) => port),
+          });
+          return await this.spawnProcess(
+            '/usr/bin/sandbox-exec',
+            ['-p', sbpl, targetCmd, ...targetArgs],
+            cwd,
+            env,
+            request,
+            prepared.listeners,
+          );
+        }
+
+        // Linux bubblewrap
+        const bwrapArgs = buildLinuxBwrapArgs({
           profile: request.profile,
+          cwd,
           readRoots,
           writableDirs,
-          strictDenyWriteRoots,
-          defaultDenyParentRoots,
           readOnlyPaths,
-          allowedLoopbackPorts: [...this.allowedLoopbackPorts],
-          unixSocketDir,
         });
         return await this.spawnProcess(
-          '/usr/bin/sandbox-exec',
-          ['-p', sbpl, targetCmd, ...targetArgs],
+          '/usr/bin/bwrap',
+          [...bwrapArgs, targetCmd, ...targetArgs],
           cwd,
           env,
           request,
         );
+      } finally {
+        closeLoopbackListeners(prepared.listeners);
       }
-
-      // Linux bubblewrap
-      const bwrapArgs = buildLinuxBwrapArgs({
-        profile: request.profile,
-        cwd,
-        readRoots,
-        writableDirs,
-        readOnlyPaths,
-      });
-      return await this.spawnProcess(
-        '/usr/bin/bwrap',
-        [...bwrapArgs, targetCmd, ...targetArgs],
-        cwd,
-        env,
-        request,
-      );
     } finally {
       await makeTreeRemovable(invocationDir);
       await rm(invocationDir, { recursive: true, force: true }).catch(() => undefined);
@@ -913,6 +1032,7 @@ export class SandboxService implements SandboxExecutor {
     cwd: string,
     env: NodeJS.ProcessEnv,
     request: SandboxExecRequest,
+    loopbackListeners: readonly ActiveLoopbackListener[] = [],
   ): Promise<SandboxExecResult> {
     if (request.signal?.aborted) {
       return Promise.resolve({
@@ -927,13 +1047,18 @@ export class SandboxService implements SandboxExecutor {
     const startedAt = performance.now();
     return new Promise<SandboxExecResult>((resolvePromise, rejectPromise) => {
       const useProcessGroup = process.platform !== 'win32';
-      const child = spawn(executable, [...args], {
-        cwd,
-        env,
-        stdio: ['pipe', 'pipe', 'pipe'],
-        detached: useProcessGroup,
-      });
+      const options = { cwd, env, detached: useProcessGroup };
+      const child = loopbackListeners.length === 0
+        ? spawn(executable, [...args], { ...options, stdio: ['pipe', 'pipe', 'pipe'] })
+        : spawn(executable, [...args], {
+            ...options,
+            stdio: ['pipe', 'pipe', 'pipe', ...loopbackListeners.map(({ fd }) => fd)],
+          });
+      closeLoopbackListeners(loopbackListeners);
       trackProcess(child);
+      const stdin = child.stdin!;
+      const stdout = child.stdout!;
+      const stderr = child.stderr!;
 
       const stdoutChunks: Buffer[] = [];
       const stderrChunks: Buffer[] = [];
@@ -981,7 +1106,7 @@ export class SandboxService implements SandboxExecutor {
         },
       });
 
-      child.stdout.on('data', (chunk: Buffer) => {
+      stdout.on('data', (chunk: Buffer) => {
         stdoutChunks.push(chunk);
         timeoutController.noteActivity();
         if (request.isProgressChunk || request.onOutputChunk) {
@@ -992,7 +1117,7 @@ export class SandboxService implements SandboxExecutor {
           request.onOutputChunk?.(text, 'stdout');
         }
       });
-      child.stderr.on('data', (chunk: Buffer) => {
+      stderr.on('data', (chunk: Buffer) => {
         stderrChunks.push(chunk);
         timeoutController.noteActivity();
         if (request.isProgressChunk || request.onOutputChunk) {
@@ -1048,11 +1173,11 @@ export class SandboxService implements SandboxExecutor {
         });
       });
 
-      child.stdin.on('error', () => undefined);
+      stdin.on('error', () => undefined);
       if (request.stdin !== undefined) {
-        child.stdin.end(request.stdin, 'utf-8');
+        stdin.end(request.stdin, 'utf-8');
       } else {
-        child.stdin.end();
+        stdin.end();
       }
     });
   }

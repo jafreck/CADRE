@@ -465,6 +465,25 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
       macOfflineSockets.indexOf('(deny network*)'),
     );
 
+    const macOfflineListeners = buildMacSeatbeltProfile({
+      profile: 'offline-verify',
+      readRoots: ['/usr'],
+      writableDirs: [work],
+      strictDenyWriteRoots: [],
+      defaultDenyParentRoots: [],
+      readOnlyPaths: [],
+      allowedLoopbackPorts: [],
+      loopbackListenerPorts: [54321],
+    });
+    expect(macOfflineListeners).toContain(
+      '(allow network-outbound (remote tcp "localhost:54321"))',
+    );
+    expect(macOfflineListeners).not.toContain('network-bind');
+    expect(macOfflineListeners).not.toContain('network-inbound');
+    expect(macOfflineListeners.indexOf('localhost:54321')).toBeGreaterThan(
+      macOfflineListeners.indexOf('(deny network*)'),
+    );
+
     // Pure Linux bubblewrap argument builder
     const linuxOffline = buildLinuxBwrapArgs({
       profile: 'offline-verify',
@@ -618,6 +637,78 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
     }
     expect((await sandbox.exec({ ...request, unixSocketDir: sockets })).exitCode).toBe(0);
   });
+
+  it.skipIf(process.platform !== 'darwin')(
+    'passes named loopback listeners and permits only their outbound ports',
+    async () => {
+      const root = await makeTempDir('listeners');
+      const work = join(root, 'w');
+      await mkdir(work);
+      const unrelated = createServer(socket => socket.end());
+      await new Promise<void>((resolve, reject) => {
+        unrelated.once('error', reject);
+        unrelated.listen(0, '127.0.0.1', resolve);
+      });
+      const address = unrelated.address();
+      if (!address || typeof address === 'string') throw new Error('Missing TCP port');
+      try {
+        const script = [
+          `import errno,json,os,socket,sys,threading`,
+          `ports=json.loads(os.environ["CADRE_LOOPBACK_PORTS"])`,
+          `port=ports["worker"]`,
+          `listener=socket.socket(fileno=3)`,
+          `def serve():`,
+          `    conn,_=listener.accept()`,
+          `    data=conn.recv(4)`,
+          `    conn.sendall(data)`,
+          `    conn.close()`,
+          `thread=threading.Thread(target=serve,daemon=True)`,
+          `thread.start()`,
+          `client=socket.create_connection(("127.0.0.1",port),timeout=2)`,
+          `client.sendall(b"ping")`,
+          `roundtrip=client.recv(4)==b"ping"`,
+          `client.close()`,
+          `thread.join()`,
+          `try:`,
+          `    blank=socket.socket()`,
+          `    blank.bind(("127.0.0.1",0))`,
+          `    bind_denied=False`,
+          `except OSError as error:`,
+          `    bind_denied=error.errno==errno.EPERM`,
+          `try:`,
+          `    other=socket.create_connection(("127.0.0.1",int(sys.argv[1])),timeout=2)`,
+          `    other.close()`,
+          `    connect_denied=False`,
+          `except OSError as error:`,
+          `    connect_denied=error.errno==errno.EPERM`,
+          `print(json.dumps({"fds":os.environ.get("LISTEN_FDS"),"names":os.environ.get("LISTEN_FDNAMES"),"port":port,"roundtrip":roundtrip,"bindDenied":bind_denied,"connectDenied":connect_denied}))`,
+        ].join('\n');
+        const result = await new SandboxService({
+          confinementEnabled: true,
+          scratchBaseDir: join(root, 'scratch'),
+        }).exec({
+          command: 'python3',
+          args: ['-c', script, String(address.port)],
+          cwd: work,
+          profile: 'offline-verify',
+          writableRoots: [work],
+          loopbackListeners: [{ name: 'worker' }],
+          timeoutMs: 10_000,
+        });
+        expect(result.exitCode, result.stderr).toBe(0);
+        expect(JSON.parse(result.stdout.trim())).toEqual({
+          fds: '1',
+          names: 'worker',
+          port: expect.any(Number),
+          roundtrip: true,
+          bindDenied: true,
+          connectDenied: true,
+        });
+      } finally {
+        await new Promise<void>(resolve => unrelated.close(() => resolve()));
+      }
+    },
+  );
 
   it('supports stdin, onOutputChunk streaming, three-axis timeouts, and AbortSignal cancellation', async () => {
     const root = await makeTempDir('lifecycle');
