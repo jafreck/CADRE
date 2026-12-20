@@ -33,6 +33,8 @@ export interface SandboxExecRequest {
   readonly writableRoots?: readonly string[];
   /** Explicit read-only directory roots allowed inside confinement. */
   readonly readableRoots?: readonly string[];
+  /** macOS directory below a writable root granted for Unix-domain socket bind and connect. */
+  readonly unixSocketDir?: string;
   /** Optional standard input written to the subprocess. */
   readonly stdin?: string;
   /** Total budget timeout in milliseconds before terminating the subprocess. */
@@ -131,6 +133,7 @@ export interface MacSeatbeltProfileInput {
   readonly defaultDenyParentRoots: readonly string[];
   readonly readOnlyPaths: readonly string[];
   readonly allowedLoopbackPorts: readonly number[];
+  readonly unixSocketDir?: string;
 }
 
 export interface LinuxBwrapArgsInput {

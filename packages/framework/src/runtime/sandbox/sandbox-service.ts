@@ -321,6 +321,15 @@ export function buildMacSeatbeltProfile(input: MacSeatbeltProfileInput): string 
     rules.push('(deny network*)');
   }
 
+  if (input.unixSocketDir !== undefined) {
+    const socketPaths = `(subpath ${JSON.stringify(input.unixSocketDir)})`;
+    rules.push(
+      '(allow system-socket (socket-domain AF_UNIX))',
+      `(allow network-bind (local unix-socket ${socketPaths}))`,
+      `(allow network-outbound (remote unix-socket ${socketPaths}))`,
+    );
+  }
+
   return rules.join('\n');
 }
 
@@ -585,6 +594,23 @@ export class SandboxService implements SandboxExecutor {
     const cwd = resolve(request.cwd);
     const requestedWritable = (request.writableRoots ?? [cwd]).map((p) => resolve(p));
     const requestedReadable = (request.readableRoots ?? []).map((p) => resolve(p));
+    let unixSocketDir: string | undefined;
+    if (request.unixSocketDir !== undefined) {
+      const requested = resolve(request.unixSocketDir);
+      const canonical = await realpath(requested).catch(() => {
+        throw new SandboxPolicyError(`Unix socket directory does not exist: ${requested}`);
+      });
+      if (!(await stat(canonical)).isDirectory()) {
+        throw new SandboxPolicyError(`Unix socket path is not a directory: ${requested}`);
+      }
+      const writable = (await Promise.all(requestedWritable.map(resolveCanonicalMaybeMissing))).flat();
+      if (!writable.some((root) => root !== canonical && isPathInside(root, canonical))) {
+        throw new SandboxPolicyError(
+          `Unix socket directory ${requested} must be inside a writable root`,
+        );
+      }
+      unixSocketDir = canonical;
+    }
 
     // Validate that no requested writable root overlaps a strictly protected root.
     await this.assertWritableRootsSafe(requestedWritable);
@@ -702,6 +728,7 @@ export class SandboxService implements SandboxExecutor {
           defaultDenyParentRoots,
           readOnlyPaths,
           allowedLoopbackPorts: [...this.allowedLoopbackPorts],
+          unixSocketDir,
         });
         return await this.spawnProcess(
           '/usr/bin/sandbox-exec',
