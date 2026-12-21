@@ -422,6 +422,16 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
     expect(macOnline).toContain('(remote tcp "*:443")');
     expect(macOnline).toContain('(remote tcp "localhost:9999")');
     expect(macOnline).toContain('(deny file-link)');
+    expect(macOnline).toContain(`(allow file-link (subpath ${JSON.stringify(work)}))`);
+    expect(macOnline).toContain(
+      `(deny file-link (subpath "/protected/root") (subpath ${JSON.stringify(join(work, '.git'))}))`,
+    );
+    expect(macOnline.indexOf(`(allow file-link (subpath ${JSON.stringify(work)})`)).toBeGreaterThan(
+      macOnline.indexOf('(deny file-link)'),
+    );
+    expect(macOnline.lastIndexOf('(deny file-link')).toBeGreaterThan(
+      macOnline.indexOf(`(allow file-link (subpath ${JSON.stringify(work)})`),
+    );
     // defaultDenyParentRoots deny must precede writableDirs allow, and strictDenyWriteRoots must follow it
     const parentDenyIdx = macOnline.indexOf('(subpath "/state/root")');
     const writableAllowIdx = macOnline.indexOf(`file-write* (subpath ${JSON.stringify(work)})`);
@@ -1202,4 +1212,38 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
       args: ['/d', '/s', '/c', 'echo hi'],
     });
   });
+
+  it.skipIf(process.platform !== 'darwin')(
+    'allows hard links within writable roots while denying links to protected paths',
+    async () => {
+      const root = await makeTempDir('links');
+      const work = join(root, 'work');
+      const source = join(root, 'source');
+      await mkdir(join(work, '.git'), { recursive: true });
+      await mkdir(source, { recursive: true });
+      await writeFile(join(work, 'raw.txt'), 'data');
+      await writeFile(join(work, '.git', 'config'), 'git');
+      await writeFile(join(source, 'input.txt'), 'source');
+
+      const sandbox = new SandboxService({
+        confinementEnabled: true,
+        protectedRoots: { readOnlyRoots: [source] },
+        scratchBaseDir: join(root, 'scratch'),
+      });
+      const link = (from: string, to: string) => sandbox.exec({
+        command: '/bin/ln',
+        args: [from, to],
+        cwd: work,
+        profile: 'offline-verify',
+        writableRoots: [work],
+      });
+
+      const allowed = await link(join(work, 'raw.txt'), join(work, 'linked.txt'));
+      expect(allowed.exitCode).toBe(0);
+      expect(await readFile(join(work, 'linked.txt'), 'utf8')).toBe('data');
+
+      expect((await link(join(source, 'input.txt'), join(work, 'stolen.txt'))).exitCode).not.toBe(0);
+      expect((await link(join(work, '.git', 'config'), join(work, 'config-link'))).exitCode).not.toBe(0);
+    },
+  );
 });

@@ -385,6 +385,12 @@ export function buildMacSeatbeltProfile(input: MacSeatbeltProfileInput): string 
 
   rules.push('(allow file-write-data (literal "/dev/null"))');
   rules.push('(deny file-link)');
+  // Some tools publish files with link(2). Seatbelt checks both link operands
+  // against a path filter, so restricting links to writable roots still
+  // excludes every read-only path.
+  if (input.writableDirs.length > 0) {
+    rules.push(`(allow file-link ${subpathList(input.writableDirs)})`);
+  }
 
   // Explicit post-allow denials: prevent mutating protected roots, renaming
   // granted root directories themselves, or altering worktree `.git` markers.
@@ -395,6 +401,9 @@ export function buildMacSeatbeltProfile(input: MacSeatbeltProfileInput): string 
     if (denyLiterals.length > 0) parts.push(literalList(denyLiterals));
     if (denySubpaths.length > 0) parts.push(subpathList(denySubpaths));
     rules.push(`(deny file-write* ${parts.join(' ')})`);
+  }
+  if (denySubpaths.length > 0) {
+    rules.push(`(deny file-link ${subpathList(denySubpaths)})`);
   }
 
   if (input.profile === 'online-agent') {
