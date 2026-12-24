@@ -19,6 +19,7 @@ function makeProvider(name: string): IsolationProvider {
         sessionId: `${name}-session`,
         async exec() { return { exitCode: 0, stdout: '', stderr: '' }; },
         async destroy() {},
+        async [Symbol.asyncDispose]() {},
       };
     },
   };
@@ -99,10 +100,14 @@ describe('ProviderRegistry', () => {
     expect(called).toBe(1);
   });
 
-  it('resolve() prefers direct registration over factory', () => {
+  it('later registration replaces earlier direct or factory registration', () => {
     const direct = makeProvider('docker');
+    const fromFactory = makeProvider('docker');
     registry.register(direct);
-    registry.registerFactory('docker', () => makeProvider('docker'));
+    registry.registerFactory('docker', () => fromFactory);
+    expect(registry.resolve('docker')).toBe(fromFactory);
+
+    registry.register(direct);
     expect(registry.resolve('docker')).toBe(direct);
   });
 

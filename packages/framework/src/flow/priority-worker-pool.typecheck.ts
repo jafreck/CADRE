@@ -1,7 +1,33 @@
+import { defineFlow, step, subflow } from './dsl.js';
 import { PriorityWorkerPool } from './priority-worker-pool.js';
 import type { FlowExecutionContext, FlowRunnerOptions, FlowWorkerPool } from './types.js';
 
 type Priority = { rank: number; id: string };
+
+export function verifySubflowAssignability(): void {
+  type ParentCtx = { repo: string; count: number };
+  type ChildCtx = { item: string };
+
+  const childFlow = defineFlow<ChildCtx>('child', [
+    step<ChildCtx>({ id: 'work', run: (ctx) => ctx.context.item.toUpperCase() }),
+  ]);
+
+  const parentFlow = defineFlow<ParentCtx>('parent', [
+    subflow<ParentCtx, ChildCtx>({
+      id: 'sub-plain',
+      flow: childFlow,
+      contextMap: (ctx) => ({ item: ctx.context.repo }),
+    }),
+    subflow<ParentCtx, ChildCtx>({
+      id: 'sub-with-opts',
+      flow: () => childFlow,
+      contextMap: (ctx) => ({ item: `${ctx.context.repo}:${ctx.context.count}` }),
+      runnerOptions: { concurrency: 2 },
+    }),
+  ]);
+
+  void parentFlow;
+}
 
 export function verifyWorkerPoolTypes(ctx: FlowExecutionContext): void {
   const numeric: FlowWorkerPool<number> | undefined = ctx.getWorkerPool();

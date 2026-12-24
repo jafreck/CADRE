@@ -224,11 +224,16 @@ export class ClaudeBackend implements AgentBackend {
     }
     if (invocation.effort) args.push('--effort', invocation.effort);
     for (const dir of invocation.addDirs ?? []) args.push('--add-dir', dir);
-    if (policy?.builtIn && policy.builtIn.length > 0) {
+    if (policy?.builtIn !== undefined) {
+      if (policy.builtIn.length === 0) {
+        throw new RangeError('toolPolicy.builtIn must not be empty when specified');
+      }
       args.push('--tools', policy.builtIn.join(','));
     }
-    if (policy?.allow && policy.allow.length > 0) {
-      args.push('--allowedTools', policy.allow.join(','));
+    if (policy?.allow !== undefined) {
+      if (policy.allow.length > 0) {
+        args.push('--allowedTools', policy.allow.join(','));
+      }
     } else if (this.allowedTools) {
       args.push('--allowedTools', this.allowedTools);
     }

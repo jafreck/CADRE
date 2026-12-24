@@ -25,7 +25,7 @@ export interface AgentDefinitionLike {
 /** Optional dependency-injection and runtime controls for AgentLauncher. */
 export interface AgentLauncherOptions<TAgent extends string = string> {
   /** Pre-constructed AgentBackend instance to use for this launcher. */
-  backend?: AgentBackend;
+  backend?: AgentBackend<TAgent>;
   /** Scoped BackendFactory invoked for this launcher without touching global factories. */
   backendFactory?: BackendFactory;
   /** Optional shared rate-limit / transport-storm backoff gate across concurrent launches. */
@@ -73,7 +73,7 @@ async function statOrNull(filePath: string): Promise<{ size: number } | null> {
  * Spawns agent invocations as headless child processes via the configured backend.
  */
 export class AgentLauncher<TAgent extends string = string> {
-  private readonly backend: AgentBackend;
+  private readonly backend: AgentBackend<TAgent> | AgentBackend;
   private readonly rateLimitGate?: RateLimitGate;
   private readonly invocationDelayMs: number;
   private readonly now: () => number;
@@ -211,7 +211,7 @@ export class AgentLauncher<TAgent extends string = string> {
       await logWriter.start();
     }
 
-    const effectiveExecutor = options?.executor ?? this.executor;
+    const effectiveExecutor = options?.executor ?? (options?.sandbox ? undefined : this.executor);
     const effectiveSandbox = options?.sandbox ?? this.sandbox;
     const callerOnData = options?.onData;
     const wrappedOnData = logWriter
@@ -243,9 +243,10 @@ export class AgentLauncher<TAgent extends string = string> {
 
     let rawResult: AgentResult<TAgent>;
     try {
+      const invokeBackend = this.backend as AgentBackend<TAgent>;
       rawResult = effectiveOptions !== undefined
-        ? await this.backend.invoke(invocation, worktreePath, effectiveOptions)
-        : await this.backend.invoke(invocation, worktreePath);
+        ? await invokeBackend.invoke(invocation, worktreePath, effectiveOptions)
+        : await invokeBackend.invoke(invocation, worktreePath);
     } catch (err) {
       if (logWriter) {
         const aborted = options?.signal?.aborted === true;
@@ -266,11 +267,14 @@ export class AgentLauncher<TAgent extends string = string> {
           ? 'cancelled'
           : 'failed';
       const usageDetail = rawResult.tokenUsage ?? undefined;
+      const hasSplitUsage =
+        usageDetail !== undefined
+        && !(usageDetail.input === 0 && usageDetail.output === 0 && usageDetail.status === 'estimated');
       await logWriter.complete({
         status,
         completedAt: new Date(this.now()).toISOString(),
         durationMs: rawResult.duration,
-        ...(usageDetail
+        ...(hasSplitUsage
           ? {
               inputTokens: usageDetail.input,
               outputTokens: usageDetail.output,

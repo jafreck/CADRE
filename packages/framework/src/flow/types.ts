@@ -167,13 +167,21 @@ export interface FlowSubflowNode<TContext = Record<string, unknown>, TChildConte
     | ((ctx: FlowExecutionContext<TContext>) => MaybePromise<FlowRunnerOptions<TChildContext>>);
 }
 
-/** Opaque subflow node member allowing child flows with arbitrary context types in a parent node list. */
+/**
+ * Existential subflow node member allowing child flows with arbitrary invariant
+ * context types (`FlowDefinition<ChildCtx>`) to be placed in a parent `FlowNode<TContext>[]`.
+ */
 export interface FlowSubflowNodeBase<TContext = Record<string, unknown>> extends FlowNodeBase<TContext> {
   kind: 'subflow';
-  flow: FlowDefinition<never> | ((ctx: FlowExecutionContext<TContext>) => MaybePromise<FlowDefinition<never>>);
+  // Child context type is erased at the parent node-list boundary; individual
+  // `subflow<TParent, TChild>()` calls remain strictly typed via `FlowSubflowNode`.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  flow: FlowDefinition<any> | ((ctx: FlowExecutionContext<TContext>) => MaybePromise<FlowDefinition<any>>);
   contextMap(ctx: FlowExecutionContext<TContext>): MaybePromise<unknown>;
-  runnerOptions?: FlowRunnerOptions<never>
-    | ((ctx: FlowExecutionContext<TContext>) => MaybePromise<FlowRunnerOptions<never>>);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  runnerOptions?: FlowRunnerOptions<any>
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    | ((ctx: FlowExecutionContext<TContext>) => MaybePromise<FlowRunnerOptions<any>>);
 }
 
 export type FlowNode<TContext = Record<string, unknown>, TChildContext = unknown> =

@@ -5,6 +5,10 @@ import type { AgentInvocation, AgentResult, AgentTerminal, TokenUsageDetail } fr
 import type { SandboxExecutor } from '../sandbox/types.js';
 import type { CommandExecRequest, CommandExecResult, CommandExecutor } from '../types.js';
 import { spawnProcess, stripVSCodeEnv, trackProcess, type ProcessResult } from '../commands/exec.js';
+import {
+  ThreeAxisTimeoutController,
+  type MonotonicTimeoutAxis,
+} from '../process/three-axis-timeout.js';
 import { isRecord, readFiniteNumber } from '../../internal/guards.js';
 import {
   classifyTransientFailure,
@@ -116,6 +120,7 @@ function buildAgentEnvOverrides(
 function adaptSandboxExecutor(sandbox: SandboxExecutor): CommandExecutor {
   return {
     confined: sandbox.confined,
+    supportsWritableRoots: true,
     async run(request: CommandExecRequest): Promise<CommandExecResult> {
       const res = await sandbox.exec({
         command: request.command,
@@ -151,35 +156,122 @@ function adaptSandboxExecutor(sandbox: SandboxExecutor): CommandExecutor {
 function createDirectHostExecutor(config: BackendRuntimeConfig, logger: LoggerLike): CommandExecutor {
   return {
     confined: false,
+    supportsWritableRoots: false,
     async run(request: CommandExecRequest): Promise<CommandExecResult> {
-      const env = buildEnv({ ...(request.env ?? {}) }, config);
-      const { promise, process: child } = spawnProcess(
-        request.command,
-        [...(request.args ?? [])],
-        {
-          cwd: request.cwd,
-          env,
-          timeout: request.timeoutMs,
-          exitCloseGraceMs: 1200,
-          onData: request.onData,
-          signal: request.signal,
-        },
-      );
-      trackProcess(child);
-      if (request.stdin !== undefined) {
-        child.stdin?.on('error', (error) => logger.debug(`Agent input stream closed: ${error.message}`));
-        child.stdin?.end(request.stdin, 'utf8');
+      if (request.signal?.aborted) {
+        return {
+          exitCode: null,
+          stdout: '',
+          stderr: 'Aborted before start',
+          durationMs: 0,
+          timedOut: false,
+          cancelled: true,
+        };
       }
-      const res = await promise;
-      return {
-        exitCode: res.exitCode,
-        stdout: res.stdout,
-        stderr: res.stderr,
-        durationMs: res.duration,
-        timedOut: res.timedOut,
-        ...(res.cancelled !== undefined ? { cancelled: res.cancelled } : {}),
-        ...(res.signal ? { signal: res.signal } : {}),
+      const env = buildEnv({ ...(request.env ?? {}) }, config);
+      const useThreeAxis =
+        request.inactivityTimeoutMs !== undefined || request.progressTimeoutMs !== undefined;
+
+      if (!useThreeAxis) {
+        const { promise, process: child } = spawnProcess(
+          request.command,
+          [...(request.args ?? [])],
+          {
+            cwd: request.cwd,
+            env,
+            ...(request.shell !== undefined ? { shell: request.shell } : {}),
+            timeout: request.timeoutMs,
+            exitCloseGraceMs: 1200,
+            onData: request.onData,
+            signal: request.signal,
+          },
+        );
+        trackProcess(child);
+        child.stdin?.on('error', (error) => logger.debug(`Agent input stream closed: ${error.message}`));
+        if (request.stdin !== undefined) {
+          child.stdin?.end(request.stdin, 'utf8');
+        } else {
+          child.stdin?.end();
+        }
+        const res = await promise;
+        return {
+          exitCode: res.exitCode,
+          stdout: res.stdout,
+          stderr: res.stderr,
+          durationMs: res.duration,
+          timedOut: res.timedOut,
+          ...(res.cancelled !== undefined ? { cancelled: res.cancelled } : {}),
+          ...(res.signal ? { signal: res.signal } : {}),
+        };
+      }
+
+      const controller = new AbortController();
+      let timedOut = false;
+      let timeoutAxis: MonotonicTimeoutAxis | undefined;
+      let timeoutController: ThreeAxisTimeoutController | undefined;
+
+      const onParentAbort = (): void => {
+        timeoutController?.dispose();
+        if (!controller.signal.aborted) {
+          controller.abort(request.signal?.reason);
+        }
       };
+      request.signal?.addEventListener('abort', onParentAbort, { once: true });
+
+      timeoutController = new ThreeAxisTimeoutController({
+        inactivityTimeoutMs: request.inactivityTimeoutMs,
+        progressTimeoutMs: request.progressTimeoutMs,
+        totalTimeoutMs: request.timeoutMs,
+        onTimeout: (axis) => {
+          if (controller.signal.aborted) return;
+          timedOut = true;
+          timeoutAxis = axis;
+          controller.abort(new Error(`Agent timed out on ${axis} axis`));
+        },
+      });
+
+      try {
+        const { promise, process: child } = spawnProcess(
+          request.command,
+          [...(request.args ?? [])],
+          {
+            cwd: request.cwd,
+            env,
+            ...(request.shell !== undefined ? { shell: request.shell } : {}),
+            exitCloseGraceMs: 1200,
+            onData: (chunk, stream) => {
+              timeoutController!.noteActivity();
+              if (request.isProgressChunk?.(chunk, stream)) {
+                timeoutController!.noteProgress();
+              }
+              request.onData?.(chunk, stream);
+            },
+            signal: controller.signal,
+          },
+        );
+        trackProcess(child);
+        child.stdin?.on('error', (error) => logger.debug(`Agent input stream closed: ${error.message}`));
+        if (request.stdin !== undefined) {
+          child.stdin?.end(request.stdin, 'utf8');
+        } else {
+          child.stdin?.end();
+        }
+        const res = await promise;
+        const cancelled = !timedOut && (res.cancelled === true || request.signal?.aborted === true);
+        return {
+          exitCode: res.exitCode,
+          stdout: res.stdout,
+          stderr: res.stderr,
+          durationMs: res.duration,
+          timedOut: timedOut || res.timedOut,
+          ...(timeoutAxis !== undefined ? { timeoutAxis } : {}),
+          ...(cancelled ? { cancelled: true } : {}),
+          ...(res.signal ? { signal: res.signal } : {}),
+        };
+      } finally {
+        timeoutController.dispose();
+        request.signal?.removeEventListener('abort', onParentAbort);
+      }
     },
   };
 }
@@ -268,7 +360,9 @@ export async function runPhysicalInvocation<TUsage = unknown, TAgent extends str
   fallbackFor?: (result: AgentResult<TAgent>) => InvocationFallback | undefined,
 ): Promise<{ result: AgentResult<TAgent>; fallback: InvocationFallback | undefined }> {
   const { onInvocation, signal } = params.options ?? {};
-  const isConfined = params.options?.sandbox?.confined || params.options?.executor?.confined;
+  const isConfined = params.options?.executor
+    ? params.options.executor.confined
+    : Boolean(params.options?.sandbox?.confined);
   if (isConfined && params.usageFilePath && !params.readUsageReceipt) {
     throw new Error('Confined usage receipts require a secured readUsageReceipt callback');
   }

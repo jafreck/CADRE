@@ -8,14 +8,13 @@
  * @module workspace/git-worktree-provisioner
  */
 
-import { lstat, mkdir, readFile, rm } from 'node:fs/promises';
+import { lstat, mkdir, readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { CowSeedCache, makeTreeRemovable } from '../util/cow.js';
 import { ensureDir, exists } from '../util/fs.js';
 import {
   checkoutDetachedTree,
   checkoutWorktreeWithCowSeed,
-  getGitDirWorktreeLock,
   type CowWorktreeCheckoutOptions,
   type CowWorktreeCheckoutResult,
   type WorktreeCheckoutMode,
@@ -24,7 +23,6 @@ import {
   canonicalPath,
   runGitInCwd,
   runGitStatusCode,
-  runGitWithGitDir,
 } from './git-exec.js';
 import {
   GitWorktreeError,
@@ -32,7 +30,6 @@ import {
   type GitWorktreeProvisionerOptions,
   type GitWorktreeSession,
   type PrepareGitWorktreeOptions,
-  type WorktreeCheckoutStrategy,
 } from './types.js';
 
 export {

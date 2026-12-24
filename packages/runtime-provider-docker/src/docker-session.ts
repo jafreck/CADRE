@@ -39,6 +39,7 @@ export function createStreamingDockerRunner(): DockerRunner {
       const stderrChunks: Buffer[] = [];
       let cancelled = false;
       let settled = false;
+      let killEscalationTimer: ReturnType<typeof setTimeout> | undefined;
 
       const onAbort = (): void => {
         cancelled = true;
@@ -47,10 +48,22 @@ export function createStreamingDockerRunner(): DockerRunner {
         } catch {
           // Process already exited
         }
+        killEscalationTimer = setTimeout(() => {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // Process already exited
+          }
+        }, 500);
+        killEscalationTimer.unref?.();
       };
       options?.signal?.addEventListener('abort', onAbort, { once: true });
 
       const cleanup = (): void => {
+        if (killEscalationTimer !== undefined) {
+          clearTimeout(killEscalationTimer);
+          killEscalationTimer = undefined;
+        }
         options?.signal?.removeEventListener('abort', onAbort);
       };
 
@@ -70,7 +83,7 @@ export function createStreamingDockerRunner(): DockerRunner {
         resolve({ exitCode: 1, stdout: '', stderr: err.message, cancelled });
       });
 
-      child.on('close', (code) => {
+      child.on('close', (code, sig) => {
         if (settled) return;
         settled = true;
         cleanup();
@@ -79,6 +92,7 @@ export function createStreamingDockerRunner(): DockerRunner {
           stdout: Buffer.concat(stdoutChunks).toString('utf8'),
           stderr: Buffer.concat(stderrChunks).toString('utf8'),
           ...(cancelled ? { cancelled: true } : {}),
+          ...(sig ? { signal: sig } : {}),
         });
       });
 
@@ -94,6 +108,7 @@ export function createStreamingDockerRunner(): DockerRunner {
 export class DockerSession implements IsolationSession, CommandExecutor, AsyncDisposable {
   readonly sessionId: string;
   readonly confined = true;
+  readonly supportsWritableRoots = false;
   private destroyed = false;
 
   constructor(private readonly opts: DockerSessionOptions) {
@@ -118,31 +133,40 @@ export class DockerSession implements IsolationSession, CommandExecutor, AsyncDi
       }
     }
     if (options?.shell) {
-      execArgs.push(this.opts.containerId, '/bin/sh', '-c', command);
+      const shellCommand = args.length > 0 ? [command, ...args].join(' ') : command;
+      execArgs.push(this.opts.containerId, '/bin/sh', '-c', shellCommand);
     } else {
       execArgs.push(this.opts.containerId, command, ...args);
     }
 
     const useThreeAxis =
       options?.inactivityTimeoutMs !== undefined || options?.progressTimeoutMs !== undefined;
+    const hasTimeoutOrAbort =
+      useThreeAxis || options?.timeoutMs != null || options?.signal !== undefined;
 
     const controller = new AbortController();
     let timedOut = false;
     let timeoutAxis: MonotonicTimeoutAxis | undefined;
+    let timeoutController: ThreeAxisTimeoutController | undefined;
     let onParentAbort: (() => void) | undefined;
 
     if (options?.signal) {
-      onParentAbort = () => controller.abort(options.signal!.reason);
+      onParentAbort = () => {
+        timeoutController?.dispose();
+        if (!controller.signal.aborted) {
+          controller.abort(options.signal!.reason);
+        }
+      };
       options.signal.addEventListener('abort', onParentAbort, { once: true });
     }
 
-    let timeoutController: ThreeAxisTimeoutController | undefined;
     if (useThreeAxis) {
       timeoutController = new ThreeAxisTimeoutController({
         inactivityTimeoutMs: options?.inactivityTimeoutMs,
         progressTimeoutMs: options?.progressTimeoutMs,
         totalTimeoutMs: options?.timeoutMs,
         onTimeout: (axis) => {
+          if (controller.signal.aborted) return;
           timedOut = true;
           timeoutAxis = axis;
           controller.abort(new Error(`Docker command timed out on ${axis} axis`));
@@ -151,7 +175,7 @@ export class DockerSession implements IsolationSession, CommandExecutor, AsyncDi
     }
 
     const runnerOpts: DockerRunnerOptions | undefined =
-      options?.stdin !== undefined || options?.onData !== undefined || options?.signal !== undefined || useThreeAxis
+      options?.stdin !== undefined || options?.onData !== undefined || hasTimeoutOrAbort
         ? {
             ...(options?.stdin !== undefined ? { stdin: options.stdin } : {}),
             ...(options?.onData !== undefined || timeoutController !== undefined
@@ -165,7 +189,7 @@ export class DockerSession implements IsolationSession, CommandExecutor, AsyncDi
                   },
                 }
               : {}),
-            ...(options?.signal !== undefined || useThreeAxis ? { signal: controller.signal } : {}),
+            ...(hasTimeoutOrAbort ? { signal: controller.signal } : {}),
           }
         : undefined;
 
@@ -259,6 +283,7 @@ export class DockerSession implements IsolationSession, CommandExecutor, AsyncDi
       timedOut: res.timedOut ?? false,
       ...(res.timeoutAxis !== undefined ? { timeoutAxis: res.timeoutAxis } : {}),
       ...(res.cancelled !== undefined ? { cancelled: res.cancelled } : {}),
+      ...(res.signal !== undefined ? { signal: res.signal } : {}),
     };
   }
 

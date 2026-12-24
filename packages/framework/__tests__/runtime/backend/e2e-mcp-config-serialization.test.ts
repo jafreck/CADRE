@@ -27,13 +27,13 @@ vi.mock('node:fs/promises', () => ({
 
 import { CopilotBackend } from '../../../src/runtime/backend/copilot-backend.js';
 import { ClaudeBackend } from '../../../src/runtime/backend/claude-backend.js';
-import type { BackendRuntimeConfig, BackendLoggerLike } from '../../../src/runtime/backend/contract.js';
+import type { BackendRuntimeConfig, LoggerLike } from '../../../src/runtime/backend/contract.js';
 import type { AgentInvocation } from '../../../src/runtime/context/types.js';
 import { spawnProcess } from '../../../src/runtime/commands/exec.js';
 
 const mockSpawnProcess = vi.mocked(spawnProcess);
 
-function makeLogger(): BackendLoggerLike {
+function makeLogger(): LoggerLike {
   return { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
 }
 

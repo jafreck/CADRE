@@ -7,7 +7,7 @@ import {
   resetAgentBackendFactories,
   unregisterAgentBackendFactory,
   type AgentBackend,
-  type BackendLoggerLike,
+  type LoggerLike,
   type BackendRuntimeConfig,
 } from '../../../src/index.ts';
 
@@ -25,7 +25,7 @@ function makeConfig(backend: string): BackendRuntimeConfig {
   };
 }
 
-function makeLogger(): BackendLoggerLike {
+function makeLogger(): LoggerLike {
   return {
     debug: vi.fn(),
     info: vi.fn(),
@@ -67,7 +67,7 @@ describe('backend registration/resolution e2e (framework public api)', () => {
         duration: 0,
         stdout: 'ok',
         stderr: '',
-        tokenUsage: 0,
+        tokenUsage: null,
         outputPath: invocation.outputPath,
         outputExists: true,
       }),

@@ -14,11 +14,11 @@ import {
   unregisterAgentBackendFactory,
   type AgentBackendDescriptor,
   type AgentInvocationOptions,
-  type BackendLoggerLike,
+  type LoggerLike,
   type BackendRuntimeConfig,
 } from '../../../src/runtime/index.js';
 
-function makeLogger(): BackendLoggerLike {
+function makeLogger(): LoggerLike {
   return { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
 }
 
@@ -75,7 +75,7 @@ describe('unified AgentBackend descriptor interface', () => {
         duration: 1,
         stdout: '',
         stderr: '',
-        tokenUsage: 0,
+        tokenUsage: null,
         outputPath: '',
         outputExists: true,
       }),
@@ -113,7 +113,7 @@ describe('unified AgentBackend descriptor interface', () => {
           name: 'acme',
           descriptor: customDescriptor,
           init: async () => {},
-          invoke: async (_inv, _wt, opts) => {
+          invoke: async (_inv, _wt, opts?: AgentInvocationOptions) => {
             opts?.onData?.('{"kind":"acme-say","msg":"hello world"}\n', 'stdout');
             return {
               agent: 'code-writer',
@@ -233,7 +233,7 @@ describe('unified AgentBackend descriptor interface', () => {
         name: 'deepseek',
         descriptor: getAgentBackendDescriptor('deepseek'),
         init: async () => {},
-        invoke: async (_inv, _wt, opts) => {
+        invoke: async (_inv, _wt, opts?: AgentInvocationOptions) => {
           seenOptions = opts;
           return {
             agent: 'code-writer',

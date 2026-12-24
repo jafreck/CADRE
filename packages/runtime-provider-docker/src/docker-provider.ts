@@ -1,10 +1,8 @@
 import type {
-  ExecResult,
   IsolationCapabilities,
   IsolationPolicy,
   IsolationProvider,
   IsolationProviderHealthCheckResult,
-  IsolationSession,
 } from '@cadre-dev/framework/runtime';
 import { DockerSession, createStreamingDockerRunner, type DockerRunner } from './docker-session.js';
 
@@ -51,7 +49,7 @@ export class DockerProvider implements IsolationProvider {
     }
   }
 
-  async createSession(policy: IsolationPolicy): Promise<IsolationSession> {
+  async createSession(policy: IsolationPolicy): Promise<DockerSession> {
     const runner = this.opts.runner ?? createDefaultRunner();
     const runArgs = this.buildRunArgs(policy);
     const result = await runner(runArgs);

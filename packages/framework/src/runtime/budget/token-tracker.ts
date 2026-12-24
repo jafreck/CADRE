@@ -139,6 +139,9 @@ export class TokenTracker {
     assertFiniteNonNegative('budget', limit);
     if (limit === 0) return 'ok';
     const warnRatio = options?.warnRatio ?? 0.8;
+    if (!Number.isFinite(warnRatio) || warnRatio < 0 || warnRatio > 1) {
+      throw new RangeError(`warnRatio must be a finite number between 0 and 1 (received ${warnRatio})`);
+    }
     const used = options?.workItemId !== undefined
       ? this.getWorkItemTotal(options.workItemId)
       : this.total;
@@ -172,6 +175,7 @@ export class TokenTracker {
     return {
       total: this.total,
       cachedInput: this.cachedInputTotal,
+      recordCount: this.recordCount,
       byPhase: { ...this.byPhase },
       byAgent: { ...this.byAgent },
       byWorkItem: { ...this.byWorkItem },
@@ -186,6 +190,12 @@ export class TokenTracker {
 
   /** Replace records and recompute running aggregates from them. */
   importRecords(records: TokenRecord[]): void {
+    for (const rec of records) {
+      assertFiniteNonNegative('tokens', rec.tokens);
+      if (rec.input !== undefined) assertFiniteNonNegative('input', rec.input);
+      if (rec.output !== undefined) assertFiniteNonNegative('output', rec.output);
+      if (rec.cachedInput !== undefined) assertFiniteNonNegative('cachedInput', rec.cachedInput);
+    }
     this.records = this.retainRecords ? [...records] : [];
     this.recordCount = records.length;
     this.total = 0;
@@ -205,10 +215,39 @@ export class TokenTracker {
    */
   loadFromAggregates(data: TokenAggregateData): void {
     assertFiniteNonNegative('total', data.total);
-    this.total += data.total;
     if (data.cachedInput !== undefined) {
       assertFiniteNonNegative('cachedInput', data.cachedInput);
+    }
+    if (data.recordCount !== undefined) {
+      assertFiniteNonNegative('recordCount', data.recordCount);
+    }
+    if (data.byPhase) {
+      for (const tokens of Object.values(data.byPhase)) {
+        assertFiniteNonNegative('byPhase', tokens);
+      }
+    }
+    if (data.byAgent) {
+      for (const tokens of Object.values(data.byAgent)) {
+        assertFiniteNonNegative('byAgent', tokens);
+      }
+    }
+    if (data.byWorkItem) {
+      for (const tokens of Object.values(data.byWorkItem)) {
+        assertFiniteNonNegative('byWorkItem', tokens);
+      }
+    }
+    if (data.byTask) {
+      for (const tokens of Object.values(data.byTask)) {
+        assertFiniteNonNegative('byTask', tokens);
+      }
+    }
+
+    this.total += data.total;
+    if (data.cachedInput !== undefined) {
       this.cachedInputTotal += data.cachedInput;
+    }
+    if (data.recordCount !== undefined) {
+      this.recordCount += data.recordCount;
     }
     if (data.byPhase) {
       for (const [phase, tokens] of Object.entries(data.byPhase)) {
@@ -237,6 +276,7 @@ export class TokenTracker {
 export interface TokenAggregateData {
   total: number;
   cachedInput?: number;
+  recordCount?: number;
   byPhase?: Record<number, number>;
   byAgent?: Record<string, number>;
   byWorkItem?: Record<string, number>;

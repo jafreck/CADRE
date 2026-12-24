@@ -78,6 +78,7 @@ export class BackendRegistry {
   }
 
   register(name: string, factory: BackendFactory, descriptor?: AgentBackendDescriptor): void {
+    this.ensureBuiltins();
     const normalized = ensureValidAgentBackendName(name, 'registration name');
     if (typeof factory !== 'function') {
       throw new Error(`Agent backend factory for "${normalized}" must be a function.`);
@@ -95,6 +96,7 @@ export class BackendRegistry {
   }
 
   unregister(name: string): void {
+    this.ensureBuiltins();
     const normalized = ensureValidAgentBackendName(name, 'unregistration name');
     this.factories.unregister(normalized);
     this.descriptors.delete(normalized);

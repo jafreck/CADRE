@@ -83,6 +83,8 @@ export interface CostEstimatorConfig {
 export interface TokenUsageInput {
   readonly input: number;
   readonly output: number;
+  /** Optional total token count used when `input` and `output` are both 0 (e.g. plain-text estimated usage). */
+  readonly total?: number;
   readonly cachedInput?: number;
   readonly cacheWriteInput?: number;
   readonly model?: string;
@@ -182,6 +184,16 @@ export class CostEstimator {
     }
 
     const effectiveModel = model ?? usage.model;
+    if (
+      usage.input === 0 &&
+      usage.output === 0 &&
+      usage.total !== undefined &&
+      usage.total > 0 &&
+      usage.cachedInput === undefined &&
+      usage.cacheWriteInput === undefined
+    ) {
+      return this.estimate(usage.total, effectiveModel);
+    }
     if (usage.cachedInput !== undefined || usage.cacheWriteInput !== undefined) {
       return this.estimateWithCache(
         usage.input,

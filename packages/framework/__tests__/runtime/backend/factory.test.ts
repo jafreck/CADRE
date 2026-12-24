@@ -12,7 +12,7 @@ import { AntigravityBackend } from '../../../src/runtime/backend/antigravity-bac
 import { CopilotBackend } from '../../../src/runtime/backend/copilot-backend.js';
 import { ClaudeBackend } from '../../../src/runtime/backend/claude-backend.js';
 import { DeepSeekHarnessBackend } from '../../../src/runtime/backend/deepseek-backend.js';
-import type { BackendRuntimeConfig, BackendLoggerLike } from '../../../src/runtime/backend/contract.js';
+import type { BackendRuntimeConfig, LoggerLike } from '../../../src/runtime/backend/contract.js';
 
 function makeConfig(backend: string = 'copilot'): BackendRuntimeConfig {
   return {
@@ -28,7 +28,7 @@ function makeConfig(backend: string = 'copilot'): BackendRuntimeConfig {
   };
 }
 
-function makeLogger(): BackendLoggerLike {
+function makeLogger(): LoggerLike {
   return { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
 }
 
@@ -57,7 +57,7 @@ describe('createAgentBackend', () => {
         duration: 0,
         stdout: '',
         stderr: '',
-        tokenUsage: 0,
+        tokenUsage: null,
         outputPath: '',
         outputExists: true,
       }),
@@ -113,7 +113,7 @@ describe('createAgentBackend', () => {
         duration: 0,
         stdout: '',
         stderr: '',
-        tokenUsage: 0,
+        tokenUsage: null,
         outputPath: '',
         outputExists: true,
       }),
@@ -141,7 +141,7 @@ describe('createAgentBackend', () => {
             duration: 0,
             stdout: '',
             stderr: '',
-            tokenUsage: 0,
+            tokenUsage: null,
             outputPath: '',
             outputExists: true,
           }),
@@ -160,7 +160,7 @@ describe('createAgentBackend', () => {
             duration: 0,
             stdout: '',
             stderr: '',
-            tokenUsage: 0,
+            tokenUsage: null,
             outputPath: '',
             outputExists: true,
           }),
@@ -183,7 +183,7 @@ describe('createAgentBackend', () => {
         duration: 0,
         stdout: '',
         stderr: '',
-        tokenUsage: 0,
+        tokenUsage: null,
         outputPath: '',
         outputExists: true,
       }),
@@ -205,7 +205,7 @@ describe('createAgentBackend', () => {
         duration: 0,
         stdout: '',
         stderr: '',
-        tokenUsage: 0,
+        tokenUsage: null,
         outputPath: '',
         outputExists: true,
       }),
@@ -214,5 +214,14 @@ describe('createAgentBackend', () => {
 
   it('throws for empty backend selections', () => {
     expect(() => createAgentBackend(makeConfig('   '), makeLogger())).toThrow(/must be a non-empty string/);
+  });
+
+  it('permanently unregisters a built-in backend even before the first lookup', async () => {
+    const { BackendRegistry } = await import('../../../src/runtime/backend/factory.js');
+    const registry = new BackendRegistry(true);
+    registry.unregister('copilot');
+    expect(registry.has('copilot')).toBe(false);
+    expect(registry.list()).not.toContain('copilot');
+    expect(registry.getDescriptor('copilot')).toBeUndefined();
   });
 });

@@ -195,5 +195,29 @@ describe('DockerSession', () => {
       expect(res.timeoutAxis).toBe('inactivity');
       expect(res.exitCode).toBe(124);
     });
+
+    it('aborts the runner signal on simple timeoutMs, joins args in shell mode, and forwards signal', async () => {
+      let abortedOnTimeout = false;
+      const timeoutRunner: DockerRunner = vi.fn(
+        (_args, options) =>
+          new Promise((resolve) => {
+            options?.signal?.addEventListener('abort', () => {
+              abortedOnTimeout = true;
+              resolve({ exitCode: 124, stdout: '', stderr: 'terminated' });
+            });
+          }),
+      );
+      const session1 = new DockerSession({ containerId: CONTAINER_ID, runner: timeoutRunner });
+      const timed = await session1.exec('sleep', ['10'], { timeoutMs: 30 });
+      expect(timed.timedOut).toBe(true);
+      expect(abortedOnTimeout).toBe(true);
+
+      const shellRunner = makeRunner({ exitCode: 137, stdout: '', stderr: '', signal: 'SIGKILL' });
+      const session2 = new DockerSession({ containerId: CONTAINER_ID, runner: shellRunner });
+      const res = await session2.run({ command: 'echo', args: ['hello', 'world'], shell: true });
+      const args = (shellRunner as ReturnType<typeof vi.fn>).mock.calls[0][0] as string[];
+      expect(args.slice(-3)).toEqual(['/bin/sh', '-c', 'echo hello world']);
+      expect(res.signal).toBe('SIGKILL');
+    });
   });
 });

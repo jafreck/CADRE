@@ -287,7 +287,8 @@ export function formatAgentOutputStream(raw: string, backendName?: string): stri
   if (!raw.trim()) return '';
 
   const formatters: AgentOutputEventFormatter[] = [];
-  const preferred = backendName ? getAgentBackendDescriptor(backendName) : undefined;
+  const trimmedBackend = backendName?.trim();
+  const preferred = trimmedBackend ? getAgentBackendDescriptor(trimmedBackend) : undefined;
   if (preferred?.formatOutputEvent) {
     formatters.push(preferred.formatOutputEvent);
   }

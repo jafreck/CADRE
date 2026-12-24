@@ -22,7 +22,7 @@ vi.mock('node:fs/promises', () => ({
 
 import { CopilotBackend, isCopilotCliInvocationError } from '../../../src/runtime/backend/copilot-backend.js';
 import { ClaudeBackend, parseClaudeJsonEnvelope } from '../../../src/runtime/backend/claude-backend.js';
-import type { BackendRuntimeConfig, BackendLoggerLike, AgentBackend, PhysicalInvocationEvent } from '../../../src/runtime/backend/contract.js';
+import type { BackendRuntimeConfig, LoggerLike, AgentBackend, PhysicalInvocationEvent } from '../../../src/runtime/backend/contract.js';
 import type { AgentInvocation } from '../../../src/runtime/context/types.js';
 import { AgentLauncher } from '../../../src/runtime/launcher/agent-launcher.js';
 import type { SandboxExecRequest } from '../../../src/runtime/sandbox/types.js';
@@ -48,7 +48,7 @@ function makeConfig(overrides: Partial<BackendRuntimeConfig> = {}): BackendRunti
   };
 }
 
-function makeLogger(): BackendLoggerLike {
+function makeLogger(): LoggerLike {
   return { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
 }
 
@@ -107,7 +107,7 @@ describe('isCopilotCliInvocationError', () => {
 
 describe('CopilotBackend', () => {
   let backend: CopilotBackend;
-  let logger: BackendLoggerLike;
+  let logger: LoggerLike;
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -417,7 +417,7 @@ describe('CopilotBackend', () => {
 
 describe('ClaudeBackend', () => {
   let backend: ClaudeBackend;
-  let logger: BackendLoggerLike;
+  let logger: LoggerLike;
 
   beforeEach(() => {
     vi.clearAllMocks();

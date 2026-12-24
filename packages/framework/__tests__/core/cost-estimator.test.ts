@@ -238,5 +238,12 @@ describe('CostEstimator', () => {
         expect(DEFAULT_MODEL_PRICING[model].output).toBeGreaterThan(0);
       }
     });
+
+    it('estimates plain-text TokenUsageInput with input: 0, output: 0, total: N using defaultInputRatio', () => {
+      const est = estimator.estimate({ input: 0, output: 0, total: 10_000, model: 'gpt-4o' });
+      const numeric = estimator.estimate(10_000, 'gpt-4o');
+      expect(est).toEqual(numeric);
+      expect(est.totalCost).toBeGreaterThan(0);
+    });
   });
 });

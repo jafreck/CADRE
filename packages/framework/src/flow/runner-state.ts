@@ -135,7 +135,11 @@ export async function loadFlowCheckpoint<TContext>(
     }
     if (state.fanOuts.has(executionId)) {
       state.executionOutputs[executionId] = joinFanOut(state, executionId);
-      if (nodeId) state.outputs[nodeId] = state.executionOutputs[executionId];
+    }
+  }
+  for (const [nodeId, executionId] of state.outputOwners) {
+    if (state.fanOuts.has(executionId)) {
+      state.outputs[nodeId] = state.executionOutputs[executionId];
     }
   }
   if (snapshot.metadata !== undefined) {

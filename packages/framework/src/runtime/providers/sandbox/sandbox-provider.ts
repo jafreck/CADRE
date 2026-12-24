@@ -19,6 +19,7 @@ export interface SandboxSessionDefaults {
   readonly cwd?: string;
   readonly writableRoots?: readonly string[];
   readonly readableRoots?: readonly string[];
+  readonly envAllowlist?: readonly string[];
 }
 
 /**
@@ -28,6 +29,7 @@ export interface SandboxSessionDefaults {
 export class SandboxSession implements IsolationSession, CommandExecutor, AsyncDisposable {
   readonly sessionId: string;
   readonly confined: boolean;
+  readonly supportsWritableRoots = true;
   private destroyed = false;
 
   constructor(
@@ -37,6 +39,28 @@ export class SandboxSession implements IsolationSession, CommandExecutor, AsyncD
   ) {
     this.sessionId = sessionId;
     this.confined = service.confined;
+  }
+
+  private filterEnv(
+    requestEnv?: Readonly<Record<string, string | undefined>>,
+  ): Readonly<Record<string, string | undefined>> | undefined {
+    const allowlist = this.defaults.envAllowlist;
+    if (allowlist === undefined) return requestEnv;
+    const allowed = new Set(allowlist);
+    const filtered: Record<string, string | undefined> = {};
+    for (const key of Object.keys(process.env)) {
+      if (!allowed.has(key)) {
+        filtered[key] = undefined;
+      }
+    }
+    if (requestEnv) {
+      for (const [key, value] of Object.entries(requestEnv)) {
+        if (value === undefined || allowed.has(key)) {
+          filtered[key] = value;
+        }
+      }
+    }
+    return filtered;
   }
 
   async run(request: CommandExecRequest): Promise<CommandExecResult> {
@@ -50,7 +74,7 @@ export class SandboxSession implements IsolationSession, CommandExecutor, AsyncD
       shell: request.shell,
       cwd,
       profile: this.defaults.profile,
-      env: request.env,
+      env: this.filterEnv(request.env),
       writableRoots: request.writableRoots ?? this.defaults.writableRoots,
       readableRoots: request.readableRoots ?? this.defaults.readableRoots,
       stdin: request.stdin,
@@ -127,7 +151,7 @@ export class SandboxProvider implements IsolationProvider {
   capabilities(): IsolationCapabilities {
     return {
       mounts: true,
-      networkModes: ['none', 'allowlist'],
+      networkModes: ['none', 'full'],
       envAllowlist: true,
       secrets: false,
       resources: false,
@@ -150,6 +174,11 @@ export class SandboxProvider implements IsolationProvider {
   }
 
   async createSession(policy: IsolationPolicy): Promise<SandboxSession> {
+    if (policy.networkMode === 'allowlist') {
+      throw new Error(
+        'SandboxProvider does not enforce egress host allowlists; use networkMode "none" or "full".',
+      );
+    }
     const profile: SandboxProfile =
       policy.networkMode === 'none' ? 'offline-verify' : 'online-agent';
     const writableRoots = policy.mounts
@@ -163,6 +192,7 @@ export class SandboxProvider implements IsolationProvider {
       profile,
       ...(writableRoots !== undefined ? { writableRoots } : {}),
       ...(readableRoots !== undefined ? { readableRoots } : {}),
+      ...(policy.envAllowlist !== undefined ? { envAllowlist: [...policy.envAllowlist] } : {}),
     });
   }
 }

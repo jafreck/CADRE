@@ -12,8 +12,6 @@ import {
   SandboxService,
   SandboxUnavailableError,
   ThreeAxisTimeoutController,
-  buildLinuxBwrapArgs,
-  buildMacSeatbeltProfile,
   createAgentBackend,
   formatAgentOutputStream,
   readAgentLogMetaFiles,
@@ -93,8 +91,6 @@ describe('Framework barrel exports for sandbox, logs, and three-axis timeout', (
     expect(SandboxProfileSchema).toBe(runtimeBarrel.SandboxProfileSchema);
     expect(SandboxUnavailableError).toBe(runtimeBarrel.SandboxUnavailableError);
     expect(SandboxPolicyError).toBe(runtimeBarrel.SandboxPolicyError);
-    expect(buildMacSeatbeltProfile).toBe(runtimeBarrel.buildMacSeatbeltProfile);
-    expect(buildLinuxBwrapArgs).toBe(runtimeBarrel.buildLinuxBwrapArgs);
     expect(AgentLogStreamWriter).toBe(runtimeBarrel.AgentLogStreamWriter);
     expect(formatAgentOutputStream).toBe(runtimeBarrel.formatAgentOutputStream);
     expect(readAgentLogMetaFiles).toBe(runtimeBarrel.readAgentLogMetaFiles);

@@ -29,7 +29,7 @@ export interface CopilotBackendOptions extends BackendOptions {
   /** Pass --context <tier> to the Copilot CLI. */
   context?: CopilotContextTier;
   /**
-   * How `invocation.excludedTools` is formatted into CLI flags.
+   * How `invocation.toolPolicy?.exclude` is formatted into CLI flags.
    * `'repeated'` (default) emits `--excluded-tools=<tool>` per entry;
    * `'csv'` emits a single `--excluded-tools=a,b,c` flag.
    */
@@ -170,15 +170,15 @@ export interface AgentInvocationOptions {
   executor?: CommandExecutor;
   /** Optional OS-confinement executor; when provided, CLI backends run via `sandbox.exec()` with `profile: 'online-agent'`. */
   sandbox?: SandboxExecutor;
-  /** Explicit writable directory roots passed to `sandbox.exec()` (pass `[]` for read-only roles). */
+  /** Explicit writable directory roots passed to a confined executor or `sandbox.exec()` (pass `[]` for read-only roles). */
   writableRoots?: readonly string[];
-  /** Explicit read-only directory roots passed to `sandbox.exec()`. */
+  /** Explicit read-only directory roots passed to a confined executor or `sandbox.exec()`. */
   readableRoots?: readonly string[];
-  /** Monotonic inactivity timeout (ms) forwarded to `sandbox.exec()`. */
+  /** Monotonic inactivity timeout (ms) enforced across host, sandbox, and container executors. */
   inactivityTimeoutMs?: number;
-  /** Monotonic progress timeout (ms) forwarded to `sandbox.exec()`. */
+  /** Monotonic progress timeout (ms) enforced across host, sandbox, and container executors. */
   progressTimeoutMs?: number;
-  /** Optional predicate identifying stdout/stderr chunks that count as meaningful progress for `sandbox.exec()`. */
+  /** Optional predicate identifying stdout/stderr chunks that count as meaningful progress for `progressTimeoutMs`. */
   isProgressChunk?: (chunk: string, stream: 'stdout' | 'stderr') => boolean;
   /** Optional explicit invocation ID used for `AgentLogStreamWriter` filenames when `agentLogDir` is configured. */
   logInvocationId?: string;
@@ -288,14 +288,14 @@ export interface AgentBackendDescriptor {
   readonly isProgressEvent?: AgentProgressEventPredicate;
 }
 
-export interface AgentBackend {
+export interface AgentBackend<TAgent extends string = string> {
   readonly name: string;
   /** Optional descriptor exposing backend capabilities, defaults, and worktree conventions. */
   readonly descriptor?: AgentBackendDescriptor;
   /** Optional configured default model used for log metadata (distinguishes explicit `undefined` from absent). */
   getDefaultModel?(): string | undefined;
   init(): Promise<void>;
-  invoke<TAgent extends string = string>(
+  invoke(
     invocation: AgentInvocation<TAgent>,
     worktreePath: string,
     options?: AgentInvocationOptions,

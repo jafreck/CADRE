@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  AgentLauncher,
   BackendRegistry,
   HostProvider,
   ProviderRegistry,
@@ -11,6 +12,7 @@ import {
   type CommandExecutor,
   type IsolationSession,
 } from '../../src/runtime/index.js';
+import { CopilotBackend } from '../../src/runtime/backend/copilot-backend.js';
 import { captureBaseline, verifyCommand } from '../../src/diagnostics/index.js';
 
 describe('Unified CommandExecutor & SandboxProvider', () => {
@@ -58,6 +60,7 @@ describe('Unified CommandExecutor & SandboxProvider', () => {
         return { exitCode: 0, stdout: `${command}:${args.join(',')}`, stderr: '' };
       },
       async destroy() {},
+      async [Symbol.asyncDispose]() {},
     };
     const executor = sessionToCommandExecutor(legacySession);
     const res = await executor.run({ command: 'echo', args: ['a', 'b'] });
@@ -194,5 +197,147 @@ describe('Unified CommandExecutor & SandboxProvider', () => {
     expect(capturedEnvs[0]?.CADRE_WORK_ITEM_ID).toBeUndefined();
     expect(capturedEnvs[1]?.CADRE_WORK_ITEM_ID).toBeUndefined();
     expect(capturedEnvs[1]?.MYAPP_WORK_ITEM_ID).toBeUndefined();
+  });
+
+  it('merges env overrides onto process.env, closes stdin, short-circuits aborts, and enforces destroy() in HostSession', async () => {
+    const provider = new HostProvider();
+    const session = await provider.createSession({});
+
+    // Env merge preserves PATH so `node` resolves, while applying override
+    const envRes = await session.run({
+      command: process.execPath,
+      args: ['-e', 'process.stdout.write(process.env.CUSTOM_HOST_TEST_VAR ?? "")'],
+      env: { CUSTOM_HOST_TEST_VAR: 'merged-ok' },
+    });
+    expect(envRes.exitCode).toBe(0);
+    expect(envRes.stdout).toBe('merged-ok');
+
+    // Stdin is closed when omitted so stdin readers terminate cleanly instead of hanging
+    const stdinRes = await session.run({
+      command: process.execPath,
+      args: ['-e', 'process.stdin.resume(); process.stdin.on("end", () => process.stdout.write("eof"));'],
+      timeoutMs: 2_000,
+    });
+    expect(stdinRes.exitCode).toBe(0);
+    expect(stdinRes.stdout).toBe('eof');
+
+    // Pre-aborted signal short-circuits without spawning
+    const aborted = new AbortController();
+    aborted.abort();
+    const abortRes = await session.run({
+      command: process.execPath,
+      args: ['-e', 'process.stdout.write("should-not-run")'],
+      signal: aborted.signal,
+    });
+    expect(abortRes.cancelled).toBe(true);
+    expect(abortRes.stdout).toBe('');
+
+    await session.destroy();
+    await expect(session.run({ command: process.execPath, args: ['-v'] })).rejects.toThrow(/destroyed/);
+  });
+
+  it('enforces policy.envAllowlist and rejects unsupported networkMode in SandboxProvider', async () => {
+    const service = new SandboxService({
+      confinementEnabled: false,
+      scratchBaseDir: '/tmp/cadre-sandbox-allowlist-test',
+    });
+    const provider = new SandboxProvider(service);
+    expect(provider.capabilities().networkModes).toEqual(['none', 'full']);
+    await expect(provider.createSession({ networkMode: 'allowlist' })).rejects.toThrow(/allowlist/i);
+
+    await using session = await provider.createSession({
+      networkMode: 'none',
+      envAllowlist: ['ALLOWED_VAR', 'PATH'],
+    });
+    const res = await session.run({
+      command: process.execPath,
+      args: ['-e', 'process.stdout.write(JSON.stringify({ a: process.env.ALLOWED_VAR, b: process.env.BLOCKED_VAR }))'],
+      cwd: process.cwd(),
+      env: { ALLOWED_VAR: 'yes', BLOCKED_VAR: 'no' },
+    });
+    expect(res.exitCode).toBe(0);
+    expect(JSON.parse(res.stdout)).toEqual({ a: 'yes' });
+  });
+
+  it('allows CopilotBackend to run under confined container executor without throwing on host receipt', async () => {
+    const run = vi.fn(async (_req: { args?: readonly string[] }) => ({
+      exitCode: 0,
+      stdout: JSON.stringify({ type: 'result', data: { exitCode: 0, usage: { inputTokens: 10, outputTokens: 5 } } }),
+      stderr: '',
+      durationMs: 10,
+      timedOut: false,
+    }));
+    const containerExecutor: CommandExecutor = {
+      confined: true,
+      supportsWritableRoots: false,
+      run,
+    };
+    const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const backend = new CopilotBackend(
+      { agent: { backend: 'copilot', backends: { copilot: { cliCommand: 'copilot' } } }, environment: { extraPath: [] } },
+      logger,
+    );
+    const result = await backend.invoke(
+      {
+        agent: 'coder',
+        workItemId: '1',
+        phase: 1,
+        contextPath: '/tmp/ctx.json',
+        outputPath: '/tmp/out.md',
+        prompt: 'hi',
+      },
+      '/tmp/wt',
+      { executor: containerExecutor },
+    );
+    expect(result.success).toBe(true);
+    expect(run).toHaveBeenCalledOnce();
+    const argsPassed = run.mock.calls[0]?.[0]?.args ?? [];
+    expect(argsPassed).not.toContain('--usage-output-file');
+  });
+
+  it('gives per-call options.sandbox precedence over launcher-default executor and handles whitespace backendName', async () => {
+    const defaultExecutor: CommandExecutor = {
+      confined: false,
+      run: vi.fn(async () => ({ exitCode: 0, stdout: 'from-default', stderr: '', durationMs: 1, timedOut: false })),
+    };
+    const perCallSandbox = {
+      confined: false,
+      exec: vi.fn(async () => ({ exitCode: 0, stdout: 'from-sandbox', stderr: '', durationMs: 1, timedOut: false })),
+    };
+    let seenOpts: { executor?: CommandExecutor; sandbox?: unknown } | undefined;
+    const launcher = new AgentLauncher(
+      { agent: { backend: 'custom' }, environment: { extraPath: [] } },
+      { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      {
+        executor: defaultExecutor,
+        backend: {
+          name: 'custom',
+          init: async () => {},
+          invoke: async (inv, _wt, opts) => {
+            seenOpts = opts;
+            return {
+              agent: inv.agent,
+              success: true,
+              exitCode: 0,
+              timedOut: false,
+              duration: 1,
+              stdout: '',
+              stderr: '',
+              tokenUsage: null,
+              outputPath: inv.outputPath,
+              outputExists: true,
+            };
+          },
+        },
+      },
+    );
+    await launcher.launchAgent(
+      { agent: 'coder', workItemId: '1', phase: 1, contextPath: '/tmp/ctx.json', outputPath: '/tmp/out.md' },
+      '/tmp/wt',
+      { sandbox: perCallSandbox },
+    );
+    expect(seenOpts?.executor).toBeUndefined();
+    expect(seenOpts?.sandbox).toBe(perCallSandbox);
+    expect(() => formatAgentOutputStream('plain line', '   ')).not.toThrow();
   });
 });

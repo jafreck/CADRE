@@ -51,6 +51,7 @@ export class Registry<TInstance, TArgs extends unknown[] = []> {
   /** Register a ready-to-use instance under `name`. */
   register(name: string, instance: TInstance): void {
     const key = assertRegistryKey(name, `${this.label} registration name`);
+    this.factories.delete(key);
     this.instances.set(key, instance);
   }
 
@@ -60,6 +61,7 @@ export class Registry<TInstance, TArgs extends unknown[] = []> {
     if (typeof factory !== 'function') {
       throw new Error(`Factory for ${this.label} "${key}" must be a function.`);
     }
+    this.instances.delete(key);
     this.factories.set(key, factory);
   }
 

@@ -49,4 +49,21 @@ describe('Registry', () => {
     expect(reg.unregister('missing')).toBe(false);
     expect(() => reg.resolve('missing')).toThrow(/Unknown plugin "missing".*Registered plugins: b/);
   });
+
+  it('evicts cached instances on registerFactory and evicts factories on register', () => {
+    const reg = new Registry<string>({ cacheInstances: true });
+    reg.register('svc', 'eager-v1');
+    expect(reg.resolve('svc')).toBe('eager-v1');
+
+    reg.registerFactory('svc', () => 'lazy-v2');
+    expect(reg.getRegistrationKind('svc')).toBe('factory');
+    expect(reg.resolve('svc')).toBe('lazy-v2');
+    expect(reg.getRegistrationKind('svc')).toBe('instance');
+
+    reg.registerFactory('svc', () => 'lazy-v3');
+    expect(reg.resolve('svc')).toBe('lazy-v3');
+
+    reg.register('svc', 'eager-v4');
+    expect(reg.resolve('svc')).toBe('eager-v4');
+  });
 });

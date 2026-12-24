@@ -436,8 +436,17 @@ export class CopilotBackend implements AgentBackend {
         },
       }, reason, usageFilePath || receipt ? copilotFallback : undefined);
 
-    const confined = options?.sandbox?.confined;
-    if (!this.supportsUsageOutputFile || (confined && process.platform !== 'darwin' && process.platform !== 'linux')) {
+    const confined = options?.executor
+      ? options.executor.confined
+      : Boolean(options?.sandbox?.confined);
+    const supportsHostReceipt = options?.executor
+      ? !options.executor.confined || options.executor.supportsWritableRoots === true
+      : true;
+    if (
+      !this.supportsUsageOutputFile
+      || !supportsHostReceipt
+      || (confined && process.platform !== 'darwin' && process.platform !== 'linux')
+    ) {
       return (await runWith()).result;
     }
     const { result, fallback } = confined

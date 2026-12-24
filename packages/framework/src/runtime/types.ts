@@ -107,16 +107,22 @@ export interface CommandExecResult {
 export interface CommandExecutor {
   /** Whether OS or container confinement is actively enforced by this executor. */
   readonly confined: boolean;
+  /**
+   * Whether `request.writableRoots` / `request.readableRoots` refer to host filesystem
+   * paths honored by this executor (true for OS sandboxes, false for isolated containers).
+   */
+  readonly supportsWritableRoots?: boolean;
   run(request: CommandExecRequest): Promise<CommandExecResult>;
 }
 
-export interface IsolationSession {
+export interface IsolationSession extends AsyncDisposable {
   readonly sessionId: string;
   readonly confined?: boolean;
+  readonly supportsWritableRoots?: boolean;
   exec(command: string, args: string[], options?: ExecOptions): Promise<ExecResult>;
   run?(request: CommandExecRequest): Promise<CommandExecResult>;
   destroy(): Promise<void>;
-  [Symbol.asyncDispose]?(): Promise<void>;
+  [Symbol.asyncDispose](): Promise<void>;
 }
 
 /** Adapt any {@link IsolationSession} into a {@link CommandExecutor}. */
@@ -124,11 +130,17 @@ export function sessionToCommandExecutor(session: IsolationSession): CommandExec
   if (typeof session.run === 'function') {
     return {
       confined: session.confined ?? false,
+      ...(session.supportsWritableRoots !== undefined
+        ? { supportsWritableRoots: session.supportsWritableRoots }
+        : {}),
       run: (request) => session.run!(request),
     };
   }
   return {
     confined: session.confined ?? false,
+    ...(session.supportsWritableRoots !== undefined
+      ? { supportsWritableRoots: session.supportsWritableRoots }
+      : {}),
     async run(request: CommandExecRequest): Promise<CommandExecResult> {
       const startedAt = Date.now();
       const result = await session.exec(request.command, [...(request.args ?? [])], {

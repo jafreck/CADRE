@@ -19,7 +19,7 @@ import {
   DeepSeekHarnessBackend,
 } from '../../../src/runtime/backend/deepseek-backend.js';
 import type {
-  BackendLoggerLike,
+  LoggerLike,
   BackendRuntimeConfig,
   DeepSeekHarnessBackendOptions,
 } from '../../../src/runtime/backend/contract.js';
@@ -35,7 +35,7 @@ async function tempDir(): Promise<string> {
   return dir;
 }
 
-function makeLogger(): BackendLoggerLike {
+function makeLogger(): LoggerLike {
   return { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
 }
 
@@ -107,7 +107,7 @@ function completedStream(): string {
 }
 
 describe('DeepSeekHarnessBackend', () => {
-  let logger: BackendLoggerLike;
+  let logger: LoggerLike;
 
   beforeEach(() => {
     vi.clearAllMocks();
