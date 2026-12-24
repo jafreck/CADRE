@@ -12,7 +12,8 @@ permissions:
   contents: read
 
 jobs:
-  build-and-test:
+  build-and-test-matrix:
+    name: build-and-test (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -67,6 +68,15 @@ jobs:
           use_oidc: true
           files: ./coverage/lcov.info
           fail_ci_if_error: false
+
+  build-and-test:
+    needs: build-and-test-matrix
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require all matrix builds to pass
+        run: test "${{ needs.build-and-test-matrix.result }}" = "success"
 
   macos-sandbox:
     runs-on: macos-15
