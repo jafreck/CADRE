@@ -6,7 +6,6 @@ export {
   ProcessTracker,
   isProcessGroupAlive,
   terminateProcessGroup,
-  stripVSCodeEnv,
   spawnProcess,
   exec,
   execOrThrow,
@@ -16,7 +15,6 @@ export {
   killAllTrackedProcessesAsync,
   getTrackedProcessCount,
   resolveLoginShellEnv,
-  _resetLoginShellEnvCache,
 } from '../commands/exec.js';
 
 export {

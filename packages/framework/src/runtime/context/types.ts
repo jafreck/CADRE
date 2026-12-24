@@ -2,21 +2,44 @@ import type { MonotonicTimeoutAxis } from '../process/three-axis-timeout.js';
 import type { CopilotContextTier, CopilotEffortLevel } from '../backend/contract.js';
 
 /**
- * Generic agent runtime types.
- *
- * These types are framework-agnostic — they use `string` for the agent field
- * so downstream consumers can narrow to their own agent name union.
+ * Portable tool-access policy for an agent invocation.
+ * Each backend maps applicable fields to its native CLI flags.
  */
+export interface ToolPolicy {
+  /** Tools explicitly allowed for this invocation (e.g. Copilot `--allow-tool`, Claude `--allowedTools`). */
+  readonly allow?: readonly string[];
+  /** Tools explicitly denied for this invocation (e.g. Copilot `--deny-tool`, Claude `--disallowedTools`). */
+  readonly deny?: readonly string[];
+  /** Built-in tool allowlist (e.g. Claude `--tools`, Copilot `--available-tools`). */
+  readonly builtIn?: readonly string[];
+  /** Tools excluded from the model's tool list (e.g. Copilot `--excluded-tools`). */
+  readonly exclude?: readonly string[];
+}
 
-/** An invocation request for an agent. */
-export interface AgentInvocation {
+/** Optional backend-specific per-invocation overrides. */
+export interface AgentBackendInvocationOptions {
+  readonly copilot?: {
+    readonly promptTransport?: 'argv' | 'stdin';
+    readonly context?: CopilotContextTier;
+  };
+  readonly claude?: {
+    readonly strictMcpConfig?: boolean;
+  };
+  readonly [backendName: string]: Readonly<Record<string, unknown>> | undefined;
+}
+
+/**
+ * Generic invocation request for an agent.
+ * Parameterize `TAgent` to narrow `agent` to an application-specific agent name union.
+ */
+export interface AgentInvocation<TAgent extends string = string> {
   /** Which agent to launch. */
-  agent: string;
+  agent: TAgent;
   /** The work item identifier. */
   workItemId: string;
   /** Current pipeline phase. */
   phase: number;
-  /** Optional session ID (for Implementation phase). */
+  /** Optional session ID. */
   sessionId?: string;
   /** Path to the context JSON file the agent should read. */
   contextPath: string;
@@ -26,34 +49,22 @@ export interface AgentInvocation {
   timeout?: number;
   /** Override the model for this invocation (for per-invocation routing, A/B testing, or fallback). */
   modelOverride?: string;
+  /** Optional reasoning effort level. */
   effort?: CopilotEffortLevel;
+  /** Additional directories granted to the agent CLI (`--add-dir`). */
   addDirs?: readonly string[];
-  copilot?: {
-    promptTransport?: 'argv' | 'stdin';
-    context?: CopilotContextTier;
-    availableTools?: readonly string[];
-    allowTools?: readonly string[];
-  };
   /** MCP servers to forward to the agent CLI subprocess. Key = server name, value = backend-specific server config. */
   mcpServers?: Record<string, Record<string, unknown>>;
-  /** Inline prompt text. When provided, overrides the default context-file prompt (and skips `--agent` on Copilot). */
+  /** Inline prompt text. When provided, overrides the default context-file prompt. */
   prompt?: string;
   /** Optional system prompt instructions appended/prepended to the invocation. */
   systemPrompt?: string;
   /** Separator used when combining `systemPrompt` and `prompt` on backends without a separate system-prompt CLI flag (defaults to `'\n\n'`). */
   promptSeparator?: string;
-  /** Copilot CLI `--excluded-tools` entries to exclude from the model's tool list. */
-  excludedTools?: string[];
-  /** Per-invocation built-in tool allowlist (Claude CLI `--tools`). */
-  builtInTools?: string[];
-  /** Per-invocation allowed tools (Claude CLI `--allowedTools`). */
-  allowedTools?: string[];
-  /** Per-invocation disallowed tools (Claude CLI `--disallowedTools`). */
-  disallowedTools?: string[];
-  /** Per-invocation strict MCP config override (Claude CLI `--strict-mcp-config`). */
-  strictMcpConfig?: boolean;
-  /** Per-invocation deny tool rules (Copilot CLI `--deny-tool`). */
-  denyTools?: string[];
+  /** Portable per-invocation tool allow/deny/built-in/exclude policy. */
+  toolPolicy?: ToolPolicy;
+  /** Backend-specific invocation overrides that do not map to portable fields. */
+  backendOptions?: AgentBackendInvocationOptions;
 }
 
 /** Detailed token usage split by input/output tokens and model. */
@@ -64,6 +75,8 @@ export interface TokenUsageDetail {
   freshInput?: number;
   /** Output / completion tokens. */
   output: number;
+  /** Aggregate total when only an unsplit total estimate was parsed from plain text. */
+  total?: number;
   model: string;
   /** Cached input tokens read from prompt cache (subset of `input`). */
   cachedInput?: number;
@@ -81,10 +94,13 @@ export type AgentTerminal =
   | { status: 'complete'; content: string }
   | { status: 'incomplete' | 'error' };
 
-/** Result of an agent invocation. */
-export interface AgentResult {
+/**
+ * Result of an agent invocation.
+ * Parameterize `TAgent` to narrow `agent` to an application-specific agent name union.
+ */
+export interface AgentResult<TAgent extends string = string> {
   /** Which agent was invoked. */
-  agent: string;
+  agent: TAgent;
   /** Whether the agent completed successfully. */
   success: boolean;
   /** Process exit code. */
@@ -108,8 +124,8 @@ export interface AgentResult {
   rawStdout?: string;
   /** Full stderr from the agent process. */
   stderr: string;
-  /** Token usage (parsed from output if available), or null if not reported. */
-  tokenUsage: TokenUsageDetail | number | null;
+  /** Structured token usage (parsed from output if available), or null if not reported. */
+  tokenUsage: TokenUsageDetail | null;
   /** Provenance of `tokenUsage` when known. */
   tokenUsageSource?: 'usage-file' | 'jsonl' | 'json-envelope' | 'text' | 'none';
   /** Estimated premium requests consumed (Copilot CLI only). */
@@ -128,84 +144,4 @@ export interface AgentResult {
   failureKind?: 'rate-limit' | 'transport';
   /** Suggested retry delay in ms parsed from rate-limit / transient error output, if available. */
   retryAfterMs?: number;
-}
-
-/** A discrete unit of work within an agent session. */
-export interface AgentStep {
-  /** Unique step ID (e.g. "session-001-step-001"). */
-  id: string;
-  /** Human-readable step name. */
-  name: string;
-  /** Description of what this step changes and why. */
-  description: string;
-  /** Source files to modify or create. */
-  files: string[];
-  /** Complexity estimate for this step. */
-  complexity: 'simple' | 'moderate' | 'complex';
-  /** Testable acceptance criteria. */
-  acceptanceCriteria: string[];
-}
-
-/** A single code-writer agent invocation, containing an ordered list of steps. */
-export interface AgentSession {
-  /** Unique session ID (e.g. "session-001"). */
-  id: string;
-  /** Short human-readable label. */
-  name: string;
-  /** Why these steps are grouped together. */
-  rationale: string;
-  /** Session IDs that must complete before this session starts. */
-  dependencies: string[];
-  /** Ordered steps to execute within this session. */
-  steps: AgentStep[];
-  /** Whether to launch a test-writer for this session. Defaults to true. Set to false for sessions that produce no directly testable logic (e.g., docs-only, config-only, lockfile, type-definition-only). */
-  testable?: boolean;
-}
-
-/** Result of a quality gate evaluation. */
-export interface GateResult {
-  status: 'pass' | 'warn' | 'fail';
-  warnings: string[];
-  errors: string[];
-}
-
-/** Phase result. */
-export interface PhaseResult {
-  phase: number;
-  phaseName: string;
-  success: boolean;
-  duration: number;
-  tokenUsage: TokenUsageDetail | number | null;
-  outputPath?: string;
-  error?: string;
-  gateResult?: GateResult;
-}
-
-/** Agent context file structure written before launching an agent.
- *
- *  `TPayload` defaults to `Record<string, unknown>`.
- *  Narrow it to a phase-specific input type (e.g. `AgentContext<AnalysisInput>`)
- *  for compile-time safety on `payload`. */
-export interface AgentContext<TPayload = Record<string, unknown>> {
-  agent: string;
-  workItemId: string;
-  projectName: string;
-  repository: string;
-  worktreePath: string;
-  phase: number;
-  sessionId?: string;
-  config: {
-    commands: {
-      install?: string;
-      build?: string;
-      test?: string;
-      lint?: string;
-    };
-  };
-  inputFiles: string[];
-  outputPath: string;
-  /** Typed payload — per-phase structured input passed to the agent.
-   *  When `TPayload` is narrowed, this field is fully typed at compile time. */
-  payload?: TPayload;
-  outputSchema?: Record<string, unknown>;
 }

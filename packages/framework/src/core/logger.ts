@@ -1,6 +1,5 @@
 import { appendFile, mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { homedir } from 'node:os';
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 
@@ -8,11 +7,9 @@ export interface LogEntry {
   timestamp: string;
   level: LogLevel;
   source: string;
-  workItemId?: string;
-  phase?: number;
-  taskId?: string;
   message: string;
   data?: Record<string, unknown>;
+  [key: string]: unknown;
 }
 
 export interface RuntimeEvent {
@@ -28,13 +25,12 @@ export interface LoggerLike {
 }
 
 export interface LoggerConfig {
-  logDir: string;
+  /** Directory for JSONL log file output. Omit for console-only logging. */
+  logDir?: string;
   level: LogLevel;
   console: boolean;
   source: string;
 }
-
-export type LoggerOptions = LoggerConfig;
 
 const LOG_LEVELS: Record<LogLevel, number> = {
   debug: 0,
@@ -44,21 +40,23 @@ const LOG_LEVELS: Record<LogLevel, number> = {
 };
 
 export class Logger implements LoggerLike {
-  private readonly opts: LoggerOptions;
-  private readonly logFile: string;
+  private readonly opts: LoggerConfig;
+  private readonly logFile: string | undefined;
   private initPromise: Promise<unknown> | null = null;
+  private pendingWrites: Promise<unknown>[] = [];
 
-  constructor(opts: Partial<LoggerOptions> & { source: string }) {
+  constructor(opts: Partial<LoggerConfig> & { source: string }) {
     this.opts = {
-      logDir: opts.logDir ?? join(homedir(), '.cadre', 'logs'),
+      logDir: opts.logDir,
       level: opts.level ?? 'info',
       console: opts.console ?? true,
       source: opts.source,
     };
-    this.logFile = join(this.opts.logDir, `${this.opts.source}.log`);
+    this.logFile = this.opts.logDir ? join(this.opts.logDir, `${this.opts.source}.log`) : undefined;
   }
 
   private async ensureDir(): Promise<void> {
+    if (!this.logFile) return;
     if (!this.initPromise) {
       this.initPromise = mkdir(dirname(this.logFile), { recursive: true });
     }
@@ -73,17 +71,15 @@ export class Logger implements LoggerLike {
     const ts = entry.timestamp.slice(11, 23);
     const levelTag = entry.level.toUpperCase().padEnd(5);
     const ctx = [
-      entry.workItemId != null ? `#${entry.workItemId}` : null,
-      entry.phase != null ? `P${entry.phase}` : null,
-      entry.taskId ?? null,
+      entry['workItemId'] != null ? `#${String(entry['workItemId'])}` : null,
+      entry['phase'] != null ? `P${String(entry['phase'])}` : null,
+      typeof entry['taskId'] === 'string' ? entry['taskId'] : null,
     ]
       .filter(Boolean)
       .join(' ');
     const ctxStr = ctx ? ` [${ctx}]` : '';
     return `${ts} ${levelTag} [${entry.source}]${ctxStr} ${entry.message}`;
   }
-
-  private pendingWrites: Promise<unknown>[] = [];
 
   private async writeEntry(entry: LogEntry): Promise<void> {
     if (!this.shouldLog(entry.level)) return;
@@ -99,16 +95,19 @@ export class Logger implements LoggerLike {
       }
     }
 
+    if (!this.logFile) return;
+
+    const targetFile = this.logFile;
     const writePromise = (async () => {
       try {
         await this.ensureDir();
         const line = JSON.stringify(entry) + '\n';
-        await appendFile(this.logFile, line, 'utf-8');
+        await appendFile(targetFile, line, 'utf-8');
       } catch {
+        // Best-effort log persistence
       }
     })();
     this.pendingWrites.push(writePromise);
-    // Clean up resolved promises to avoid unbounded growth
     writePromise.finally(() => {
       const idx = this.pendingWrites.indexOf(writePromise);
       if (idx >= 0) this.pendingWrites.splice(idx, 1);
@@ -128,11 +127,11 @@ export class Logger implements LoggerLike {
     context?: Record<string, unknown>,
   ): LogEntry {
     return {
+      ...context,
       timestamp: new Date().toISOString(),
       level,
       source: this.opts.source,
       message,
-      ...(context as Partial<LogEntry> | undefined),
     };
   }
 
@@ -155,26 +154,31 @@ export class Logger implements LoggerLike {
   event(event: RuntimeEvent, level: LogLevel = 'info'): void {
     void this.writeEntry(
       this.buildEntry(level, event.type, {
-        data: event as unknown as Record<string, unknown>,
+        data: event as Record<string, unknown>,
       }),
     );
   }
 
-  child(workItemId: string, logDir?: string): Logger {
+  /**
+   * Create a child logger with an explicit source name or config overrides.
+   */
+  child(
+    sourceOrOverrides: string | (Partial<LoggerConfig> & { source: string }),
+    logDir?: string,
+  ): Logger {
+    if (typeof sourceOrOverrides === 'string') {
+      return new Logger({
+        logDir: logDir ?? this.opts.logDir,
+        level: this.opts.level,
+        console: this.opts.console,
+        source: sourceOrOverrides,
+      });
+    }
     return new Logger({
-      logDir: logDir ?? this.opts.logDir,
-      level: this.opts.level,
-      console: this.opts.console,
-      source: `workitem-${workItemId}`,
-    });
-  }
-
-  agentLogger(agentName: string, workItemId: string, logDir: string): Logger {
-    return new Logger({
-      logDir,
-      level: 'debug',
-      console: false,
-      source: agentName,
+      logDir: sourceOrOverrides.logDir ?? this.opts.logDir,
+      level: sourceOrOverrides.level ?? this.opts.level,
+      console: sourceOrOverrides.console ?? this.opts.console,
+      source: sourceOrOverrides.source,
     });
   }
 }

@@ -1,5 +1,5 @@
 import { isAbsolute, join, resolve } from 'node:path';
-import { writeFile, readFile, unlink, mkdir, access } from 'node:fs/promises';
+import { readFile, unlink, access } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import type { AgentInvocation, AgentResult, AgentTerminal, TokenUsageDetail } from '../context/types.js';
 import type { TimeoutAxis } from '../sandbox/types.js';
@@ -29,7 +29,7 @@ export interface ParsedCliInvocationResult {
   providerCostUsd?: number;
   stdout?: string;
   rawStdout?: string;
-  tokenUsage?: TokenUsageDetail | number | null;
+  tokenUsage?: TokenUsageDetail | null;
   tokenUsageSource?: 'usage-file' | 'jsonl' | 'json-envelope' | 'text' | 'none';
   premiumRequests?: number;
   toolCalls?: Array<{ name: string; status: string }>;
@@ -41,11 +41,11 @@ export interface ParsedCliInvocationResult {
 }
 
 /** Parameters for the shared CLI invocation pipeline helper. */
-export interface CliInvocationParams<TUsage = unknown> {
+export interface CliInvocationParams<TUsage = unknown, TAgent extends string = string> {
   cliCommand: string;
   args: string[];
   stdin?: string;
-  invocation: AgentInvocation;
+  invocation: AgentInvocation<TAgent>;
   worktreePath: string;
   config: BackendRuntimeConfig;
   logger: LoggerLike;
@@ -75,10 +75,6 @@ async function fsExists(path: string): Promise<boolean> {
   } catch {
     return false;
   }
-}
-
-async function ensureDir(dirPath: string): Promise<void> {
-  await mkdir(dirPath, { recursive: true });
 }
 
 /**
@@ -258,13 +254,14 @@ export function classifyTransientFailure(
 }
 
 /**
- * Backend-agnostic plain-text regex fallback for extracting a total token count.
- * When `structuredUsageOnly` is true, returns `{ tokenUsage: null, source: 'none' }`.
+ * Backend-agnostic plain-text regex fallback for extracting an estimated token usage detail.
+ * When `structuredUsageOnly` is true or no usage pattern matches, returns `{ tokenUsage: null, source: 'none' }`.
  */
 export function parsePlainTextTokenUsage(
   result: Pick<ProcessResult, 'stdout' | 'stderr'>,
   structuredUsageOnly = false,
-): { tokenUsage: number | null; source: 'text' | 'none' } {
+  model?: string,
+): { tokenUsage: TokenUsageDetail | null; source: 'text' | 'none' } {
   if (structuredUsageOnly) {
     return { tokenUsage: null, source: 'none' };
   }
@@ -280,50 +277,22 @@ export function parsePlainTextTokenUsage(
     const match = combined.match(pattern);
     if (match) {
       const count = Number(match[1].replace(/,/g, ''));
-      if (Number.isSafeInteger(count)) return { tokenUsage: count, source: 'text' };
+      if (Number.isSafeInteger(count)) {
+        return {
+          tokenUsage: {
+            input: 0,
+            output: 0,
+            total: count,
+            model: model ?? 'unknown',
+            status: 'estimated',
+          },
+          source: 'text',
+        };
+      }
     }
   }
 
-  return { tokenUsage: 0, source: 'none' };
-}
-
-/**
- * Write a structured log file for an agent invocation.
- *
- * Exported as a convenience utility — consumers can call this after `invoke()`
- * to persist raw agent output to disk. The framework invoke pipeline itself
- * does not write logs; this is opt-in.
- */
-export async function writeAgentLog(
-  logDir: string,
-  invocation: AgentInvocation,
-  result: AgentResult,
-): Promise<void> {
-  try {
-    await ensureDir(logDir);
-    const sessionSuffix = invocation.sessionId ? `-${invocation.sessionId}` : '';
-    const logFile = join(logDir, `${invocation.agent}${sessionSuffix}-${Date.now()}.log`);
-    const logContent = [
-      `=== Agent: ${invocation.agent} ===`,
-      `=== Work Item: ${invocation.workItemId} ===`,
-      `=== Phase: ${invocation.phase} ===`,
-      invocation.sessionId ? `=== Session: ${invocation.sessionId} ===` : '',
-      `=== Duration: ${result.duration}ms ===`,
-      `=== Exit Code: ${result.exitCode} ===`,
-      `=== Timed Out: ${result.timedOut} ===`,
-      '',
-      '--- STDOUT ---',
-      result.stdout,
-      '',
-      '--- STDERR ---',
-      result.stderr,
-    ]
-      .filter(Boolean)
-      .join('\n');
-    await writeFile(logFile, logContent, 'utf-8');
-  } catch {
-    // Best-effort log writing
-  }
+  return { tokenUsage: null, source: 'none' };
 }
 
 /**
@@ -333,26 +302,27 @@ export async function writeAgentLog(
  * process tracking, timeout/abort forwarding, optional usage-receipt read &
  * cleanup, output existence check, and structured lifecycle logging.
  */
-export async function runCliInvocation<TUsage = unknown>(
-  params: CliInvocationParams<TUsage>,
-): Promise<AgentResult> {
+export async function runCliInvocation<TUsage = unknown, TAgent extends string = string>(
+  params: CliInvocationParams<TUsage, TAgent>,
+): Promise<AgentResult<TAgent>> {
   return (await runPhysicalInvocation(params)).result;
 }
 
-export async function runPhysicalInvocation<TUsage = unknown>(
-  params: CliInvocationParams<TUsage>,
+export async function runPhysicalInvocation<TUsage = unknown, TAgent extends string = string>(
+  params: CliInvocationParams<TUsage, TAgent>,
   reason: PhysicalInvocationEvent['reason'] = 'initial',
-  fallbackFor?: (result: AgentResult) => InvocationFallback | undefined,
-): Promise<{ result: AgentResult; fallback: InvocationFallback | undefined }> {
+  fallbackFor?: (result: AgentResult<TAgent>) => InvocationFallback | undefined,
+): Promise<{ result: AgentResult<TAgent>; fallback: InvocationFallback | undefined }> {
   const { onInvocation, signal } = params.options ?? {};
-  if (params.options?.sandbox?.confined && params.usageFilePath && !params.readUsageReceipt) {
+  const isConfined = params.options?.sandbox?.confined || params.options?.executor?.confined;
+  if (isConfined && params.usageFilePath && !params.readUsageReceipt) {
     throw new Error('Confined usage receipts require a secured readUsageReceipt callback');
   }
   if (onInvocation) {
     signal?.throwIfAborted();
     await onInvocation({ phase: 'before', reason });
   }
-  let result: AgentResult;
+  let result: AgentResult<TAgent>;
   try {
     if (onInvocation) signal?.throwIfAborted();
     result = await executeCliInvocation(params);
@@ -365,7 +335,9 @@ export async function runPhysicalInvocation<TUsage = unknown>(
   return { result, fallback };
 }
 
-async function executeCliInvocation<TUsage>(params: CliInvocationParams<TUsage>): Promise<AgentResult> {
+async function executeCliInvocation<TUsage, TAgent extends string>(
+  params: CliInvocationParams<TUsage, TAgent>,
+): Promise<AgentResult<TAgent>> {
   const {
     cliCommand,
     args,
@@ -395,7 +367,31 @@ async function executeCliInvocation<TUsage>(params: CliInvocationParams<TUsage>)
   let timeoutAxis: TimeoutAxis | undefined;
   const overrides = { ...options?.env, ...buildAgentEnvOverrides(invocation, worktreePath) };
 
-  if (options?.sandbox) {
+  if (options?.executor) {
+    const execResult = await options.executor.run({
+      command: cliCommand,
+      args,
+      cwd: worktreePath,
+      env: options.executor.confined ? overrides : buildEnv(overrides, config),
+      ...(stdin !== undefined ? { stdin } : {}),
+      timeoutMs: timeout,
+      ...(options.inactivityTimeoutMs !== undefined ? { inactivityTimeoutMs: options.inactivityTimeoutMs } : {}),
+      ...(options.progressTimeoutMs !== undefined ? { progressTimeoutMs: options.progressTimeoutMs } : {}),
+      ...(options.isProgressChunk !== undefined ? { isProgressChunk: options.isProgressChunk } : {}),
+      ...(options.onData !== undefined ? { onData: options.onData } : {}),
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+    });
+    timeoutAxis = execResult.timeoutAxis;
+    processResult = {
+      exitCode: execResult.exitCode,
+      stdout: execResult.stdout,
+      stderr: execResult.stderr,
+      signal: (execResult.signal ?? null) as NodeJS.Signals | null,
+      timedOut: execResult.timedOut,
+      ...(execResult.cancelled !== undefined ? { cancelled: execResult.cancelled } : {}),
+      duration: execResult.durationMs,
+    };
+  } else if (options?.sandbox) {
     const sandboxResult = await options.sandbox.exec({
       command: cliCommand,
       args,
@@ -468,7 +464,7 @@ async function executeCliInvocation<TUsage>(params: CliInvocationParams<TUsage>)
   const parsed: ParsedCliInvocationResult = parseResult
     ? parseResult(processResult, usageFileResult)
     : (() => {
-        const output = parsePlainTextTokenUsage(processResult, false);
+        const output = parsePlainTextTokenUsage(processResult, false, params.effectiveModel);
         const ok = processResult.exitCode === 0 && !processResult.timedOut && !cancelled;
         return {
           success: ok,
@@ -490,7 +486,7 @@ async function executeCliInvocation<TUsage>(params: CliInvocationParams<TUsage>)
   const rawStdout = parsed.rawStdout;
   const tokenUsage = parsed.tokenUsage !== undefined
     ? parsed.tokenUsage
-    : (parsePlainTextTokenUsage(processResult, false).tokenUsage ?? 0);
+    : parsePlainTextTokenUsage(processResult, false, params.effectiveModel).tokenUsage;
   const tokenUsageSource = parsed.tokenUsageSource;
   const premiumRequests = parsed.premiumRequests;
   const outputExists = await fsExists(invocation.outputPath);

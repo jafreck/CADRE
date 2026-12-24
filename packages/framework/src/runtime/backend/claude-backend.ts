@@ -210,31 +210,33 @@ export class ClaudeBackend implements AgentBackend {
     this.logger.debug(`ClaudeBackend initialized (cli: ${this.cliCommand})`);
   }
 
-  async invoke(
-    invocation: AgentInvocation,
+  async invoke<TAgent extends string = string>(
+    invocation: AgentInvocation<TAgent>,
     worktreePath: string,
     options?: AgentInvocationOptions,
-  ): Promise<AgentResult> {
+  ): Promise<AgentResult<TAgent>> {
     const prompt = invocation.prompt ?? `Read your context file at: ${invocation.contextPath}`;
     const args = ['-p', prompt];
+    const policy = invocation.toolPolicy;
+    const claudeOpts = invocation.backendOptions?.claude;
 
     if (invocation.systemPrompt) {
       args.push('--append-system-prompt', invocation.systemPrompt);
     }
     if (invocation.effort) args.push('--effort', invocation.effort);
     for (const dir of invocation.addDirs ?? []) args.push('--add-dir', dir);
-    if (invocation.builtInTools && invocation.builtInTools.length > 0) {
-      args.push('--tools', invocation.builtInTools.join(','));
+    if (policy?.builtIn && policy.builtIn.length > 0) {
+      args.push('--tools', policy.builtIn.join(','));
     }
-    if (invocation.allowedTools && invocation.allowedTools.length > 0) {
-      args.push('--allowedTools', invocation.allowedTools.join(','));
+    if (policy?.allow && policy.allow.length > 0) {
+      args.push('--allowedTools', policy.allow.join(','));
     } else if (this.allowedTools) {
       args.push('--allowedTools', this.allowedTools);
     }
-    if (invocation.disallowedTools && invocation.disallowedTools.length > 0) {
-      args.push('--disallowedTools', invocation.disallowedTools.join(','));
+    if (policy?.deny && policy.deny.length > 0) {
+      args.push('--disallowedTools', policy.deny.join(','));
     }
-    if (invocation.strictMcpConfig ?? this.strictMcpConfig) {
+    if (claudeOpts?.strictMcpConfig ?? this.strictMcpConfig) {
       args.push('--strict-mcp-config');
     }
 
@@ -254,7 +256,7 @@ export class ClaudeBackend implements AgentBackend {
     }
     const timeout = invocation.timeout ?? this.defaultTimeout;
 
-    return runCliInvocation({
+    return runCliInvocation<unknown, TAgent>({
       cliCommand: this.cliCommand,
       args,
       invocation,
@@ -276,8 +278,8 @@ export class ClaudeBackend implements AgentBackend {
             ? {}
             : classifyTransientFailure(r.stderr, undefined, envelope.errorMessage);
           const usageParsed = envelope.tokenUsage
-            ? { tokenUsage: envelope.tokenUsage as TokenUsageDetail | number | null, source: 'json-envelope' as const }
-            : parsePlainTextTokenUsage(r, this.structuredUsageOnly);
+            ? { tokenUsage: envelope.tokenUsage as TokenUsageDetail | null, source: 'json-envelope' as const }
+            : parsePlainTextTokenUsage(r, this.structuredUsageOnly, model);
           return {
             success,
             terminal: envelope.terminal,
@@ -294,7 +296,7 @@ export class ClaudeBackend implements AgentBackend {
 
         const success = r.exitCode === 0 && !r.timedOut;
         const transient = success ? {} : classifyTransientFailure(r.stderr);
-        const usageParsed = parsePlainTextTokenUsage(r, this.structuredUsageOnly);
+        const usageParsed = parsePlainTextTokenUsage(r, this.structuredUsageOnly, model);
         return {
           success,
           terminal: { status: 'incomplete' },
