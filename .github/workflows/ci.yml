@@ -12,8 +12,75 @@ permissions:
   contents: read
 
 jobs:
+  build-and-test-matrix:
+    name: build-and-test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: "26"
+          cache: "npm"
+      - name: Install bubblewrap on Linux
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: Install Rust toolchain on Windows
+        if: matrix.os == 'windows-latest'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Cache Rust build on Windows
+        if: matrix.os == 'windows-latest'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/framework/native/windows-sandbox -> target
+      - name: Build Windows AppContainer helper
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          cargo build --release --manifest-path packages/framework/native/windows-sandbox/Cargo.toml --target x86_64-pc-windows-msvc
+          mkdir -p packages/framework/bin/win32-x64
+          cp packages/framework/native/windows-sandbox/target/x86_64-pc-windows-msvc/release/cadre-appcontainer.exe packages/framework/bin/win32-x64/cadre-appcontainer.exe
+      - run: npm ci --strict-peer-deps --legacy-peer-deps=false
+      - run: npm run typecheck
+      - run: npm run build
+      - name: Verify built CLI entrypoint
+        run: node dist/index.js --version && node dist/index.js --help > /dev/null
+        shell: bash
+      - name: Run sandbox tests
+        if: matrix.os != 'ubuntu-latest'
+        run: npx vitest run tests/framework-sandbox.test.ts tests/framework-cow-fs.test.ts
+      - name: Run full test suite with coverage
+        if: matrix.os == 'ubuntu-latest'
+        run: npx vitest run --coverage --exclude 'tests/e2e-*.test.ts'
+      - name: Upload coverage to Codecov
+        if: matrix.os == 'ubuntu-latest'
+        uses: codecov/codecov-action@v7.1.1
+        with:
+          use_oidc: true
+          files: ./coverage/lcov.info
+          fail_ci_if_error: false
+
   build-and-test:
+    needs: build-and-test-matrix
+    if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require all matrix builds to pass
+        run: test "${{ needs.build-and-test-matrix.result }}" = "success"
+
+  macos-sandbox:
+    runs-on: macos-15
+    continue-on-error: true
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7.0.1
@@ -26,10 +93,6 @@ jobs:
       - run: npm run build
       - name: Verify built CLI entrypoint
         run: node dist/index.js --version && node dist/index.js --help > /dev/null
-      - run: npx vitest run --coverage --exclude 'tests/e2e-*.test.ts'
-      - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v7.1.1
-        with:
-          use_oidc: true
-          files: ./coverage/lcov.info
-          fail_ci_if_error: false
+        shell: bash
+      - name: Run sandbox tests
+        run: npx vitest run tests/framework-sandbox.test.ts tests/framework-cow-fs.test.ts

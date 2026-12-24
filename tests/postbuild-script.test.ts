@@ -40,7 +40,7 @@ describe('package.json postbuild script', () => {
   });
 
   it('should use a copy command in postbuild script', () => {
-    expect(pkg.scripts.postbuild).toMatch(/cp\s/);
+    expect(pkg.scripts.postbuild).toMatch(/\bcp\s|cpSync\(/);
   });
 });
 

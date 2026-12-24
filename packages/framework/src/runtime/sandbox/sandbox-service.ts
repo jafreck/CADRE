@@ -12,10 +12,10 @@
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { constants, type Dirent } from 'node:fs';
-import { access, chmod, lstat, mkdir, readdir, realpath, rm, stat, symlink } from 'node:fs/promises';
+import { access, chmod, lstat, mkdir, readdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:net';
-import { homedir } from 'node:os';
-import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { devNull, homedir } from 'node:os';
+import { delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { isProcessGroupAlive, stripVSCodeEnv, trackProcess } from '../commands/exec.js';
 import { ThreeAxisTimeoutController } from '../process/three-axis-timeout.js';
@@ -29,9 +29,15 @@ import {
   type SandboxExecRequest,
   type SandboxExecResult,
   type SandboxExecutor,
+  type SandboxLoopbackListener,
   type SandboxServiceOptions,
   type TimeoutAxis,
 } from './types.js';
+import {
+  isWindowsSystemRoot,
+  resolveWindowsAppContainerLauncher,
+  serializeWindowsLauncherConfig,
+} from './windows-appcontainer.js';
 
 let cachedGhTokenPromise: Promise<string | undefined> | undefined;
 
@@ -63,8 +69,10 @@ function listenerFileDescriptor(server: Server): number {
 
 function validateLoopbackListeners(requests: readonly { readonly name: string; readonly host?: '127.0.0.1' }[]): void {
   if (requests.length === 0) return;
-  if (process.platform !== 'darwin') {
-    throw new SandboxUnavailableError('Loopback listener handoff is supported only on macOS');
+  if (process.platform !== 'darwin' && process.platform !== 'linux' && process.platform !== 'win32') {
+    throw new SandboxUnavailableError(
+      `Loopback listener handoff is not supported on platform ${process.platform}`,
+    );
   }
   const names = new Set<string>();
   for (const request of requests) {
@@ -79,6 +87,64 @@ function validateLoopbackListeners(requests: readonly { readonly name: string; r
     }
     names.add(request.name);
   }
+}
+
+/**
+ * Build an inline Node.js bootstrap executed inside Linux bubblewrap's isolated
+ * network namespace so loopback listeners are bound inside that namespace and
+ * inherited as `LISTEN_FDS` (`fd = 3..N`) with `LISTEN_FDNAMES` and
+ * `CADRE_LOOPBACK_PORTS` matching macOS semantics.
+ */
+export function buildLinuxLoopbackBootstrap(
+  listeners: readonly SandboxLoopbackListener[],
+  targetCmd: string,
+  targetArgs: readonly string[],
+): string {
+  const names = JSON.stringify(listeners.map(({ name }) => name));
+  const cmd = JSON.stringify(targetCmd);
+  const args = JSON.stringify(targetArgs);
+  return [
+    `const net = require('node:net');`,
+    `const cp = require('node:child_process');`,
+    `const names = ${names};`,
+    `(async () => {`,
+    `  const servers = [];`,
+    `  const ports = {};`,
+    `  try {`,
+    `    for (const name of names) {`,
+    `      const srv = net.createServer();`,
+    `      await new Promise((res, rej) => { srv.once('error', rej); srv.listen(0, '127.0.0.1', res); });`,
+    `      servers.push(srv);`,
+    `      ports[name] = srv.address().port;`,
+    `    }`,
+    `    const fds = servers.map(s => s._handle.fd);`,
+    `    cp.spawnSync('python3', ['-c', 'import fcntl,os,sys\\nfor i in range(int(sys.argv[1])):\\n fd=3+i; fcntl.fcntl(fd,fcntl.F_SETFL,fcntl.fcntl(fd,fcntl.F_GETFL)&~os.O_NONBLOCK)', String(names.length)], { stdio: ['ignore', 'ignore', 'ignore', ...fds] });`,
+    `    const env = Object.assign({}, process.env, {`,
+    `      LISTEN_FDS: String(names.length),`,
+    `      LISTEN_FDNAMES: names.join(':'),`,
+    `      ${LOOPBACK_LISTENER_PORTS_ENV}: JSON.stringify(ports),`,
+    `    });`,
+    `    const child = cp.spawn(${cmd}, ${args}, {`,
+    `      cwd: process.cwd(),`,
+    `      env,`,
+    `      stdio: ['inherit', 'inherit', 'inherit', ...fds],`,
+    `    });`,
+    `    for (const srv of servers) srv.close();`,
+    `    for (const sig of ['SIGTERM', 'SIGINT']) {`,
+    `      process.on(sig, () => { try { child.kill(sig); } catch {} });`,
+    `    }`,
+    `    child.on('error', err => { process.stderr.write(String(err.message) + '\\n'); process.exit(127); });`,
+    `    child.on('exit', (code, signal) => {`,
+    `      if (signal) process.kill(process.pid, signal);`,
+    `      else process.exit(code == null ? 1 : code);`,
+    `    });`,
+    `  } catch (err) {`,
+    `    for (const srv of servers) { if (srv.listening) srv.close(); }`,
+    `    process.stderr.write(String(err && err.message || err) + '\\n');`,
+    `    process.exit(125);`,
+    `  }`,
+    `})();`,
+  ].join('\n');
 }
 
 async function openLoopbackListeners(
@@ -160,17 +226,23 @@ async function resolveCopilotAuthToken(): Promise<string | undefined> {
 
 async function resolveExecutableRealpath(command: string, pathDirs: readonly string[]): Promise<string | undefined> {
   if (!command || command.includes(' ')) return undefined;
-  const candidates = isAbsolute(command)
+  const exts = process.platform === 'win32' && !extname(command)
+    ? (process.env['PATHEXT'] ?? '.COM;.EXE;.BAT;.CMD').split(';').map((e) => e.trim()).filter(Boolean)
+    : [''];
+  const bases = isAbsolute(command)
     ? [command]
     : pathDirs.filter(isAbsolute).map((d) => join(d, command));
-  for (const candidate of candidates) {
-    try {
-      await access(candidate, constants.X_OK);
-      if ((await stat(candidate)).isFile()) {
-        return await realpath(candidate);
+  for (const base of bases) {
+    for (const ext of exts) {
+      const candidate = `${base}${ext}`;
+      try {
+        await access(candidate, process.platform === 'win32' ? constants.R_OK : constants.X_OK);
+        if ((await stat(candidate)).isFile()) {
+          return await realpath(candidate);
+        }
+      } catch {
+        // Try next candidate
       }
-    } catch {
-      // Try next PATH entry
     }
   }
   return undefined;
@@ -290,14 +362,14 @@ function isInside(root: string, candidate: string): boolean {
 }
 
 function isPathInside(root: string, candidate: string): boolean {
-  if (process.platform === 'darwin') {
+  if (process.platform === 'darwin' || process.platform === 'win32') {
     return isInside(root.toLowerCase(), candidate.toLowerCase());
   }
   return isInside(root, candidate);
 }
 
 function pathsOverlap(left: string, right: string): boolean {
-  if (process.platform === 'darwin') {
+  if (process.platform === 'darwin' || process.platform === 'win32') {
     left = left.toLowerCase();
     right = right.toLowerCase();
   }
@@ -344,7 +416,13 @@ async function resolveCanonicalMaybeMissing(targetPath: string): Promise<string[
 
 async function makeTreeRemovable(root: string): Promise<void> {
   const info = await lstat(root).catch(() => undefined);
-  if (!info || info.isSymbolicLink() || !info.isDirectory()) return;
+  if (!info || info.isSymbolicLink()) return;
+  if (!info.isDirectory()) {
+    if (info.isFile() && (info.mode & 0o200) === 0) {
+      await chmod(root, info.mode | 0o200).catch(() => undefined);
+    }
+    return;
+  }
   await chmod(root, 0o700).catch(() => undefined);
   for (const name of await readdir(root).catch(() => [])) {
     await makeTreeRemovable(join(root, name));
@@ -684,7 +762,9 @@ export class SandboxService implements SandboxExecutor {
           ? 'sandbox-exec'
           : process.platform === 'linux'
             ? 'bwrap'
-            : 'disabled';
+            : process.platform === 'win32'
+              ? 'appcontainer'
+              : 'disabled';
       return {
         ok: false,
         confined: this.confined,
@@ -768,6 +848,15 @@ export class SandboxService implements SandboxExecutor {
       const env = this.buildConfinedEnv(request.env, {
         HOME: homeDir,
         TMPDIR: tmpDir,
+        ...(process.platform === 'win32'
+          ? {
+              USERPROFILE: homeDir,
+              TEMP: tmpDir,
+              TMP: tmpDir,
+              APPDATA: configDir,
+              LOCALAPPDATA: dataDir,
+            }
+          : {}),
         XDG_CACHE_HOME: cacheDir,
         XDG_CONFIG_HOME: configDir,
         XDG_DATA_HOME: dataDir,
@@ -794,7 +883,7 @@ export class SandboxService implements SandboxExecutor {
           !hasExplicitEnv('COPILOT_GITHUB_TOKEN') &&
           !env['COPILOT_GITHUB_TOKEN'] &&
           !request.shell &&
-          /(?:^|\/)copilot$/.test(request.command)
+          /(?:^|[/\\])copilot(?:\.(?:exe|cmd|bat))?$/i.test(request.command)
         ) {
           const token = await resolveCopilotAuthToken();
           if (token) env['COPILOT_GITHUB_TOKEN'] = token;
@@ -836,13 +925,15 @@ export class SandboxService implements SandboxExecutor {
       }
       const defaultDenyParentRoots = [...defaultDenySet];
 
-      const targetCmd = request.shell ? '/bin/sh' : request.command;
-      const targetArgs = request.shell ? ['-c', request.command] : [...(request.args ?? [])];
+      const resolvedShell = request.shell ? resolveDirectShellCommand(request.command) : undefined;
+      const targetCmd = resolvedShell ? resolvedShell.command : request.command;
+      const targetArgs = resolvedShell ? [...resolvedShell.args] : [...(request.args ?? [])];
+      const requestedListeners = request.loopbackListeners ?? [];
 
-      const prepared = await openLoopbackListeners(request.loopbackListeners ?? []);
-      Object.assign(env, prepared.environment);
-      try {
-        if (mechanism === 'sandbox-exec') {
+      if (mechanism === 'sandbox-exec') {
+        const prepared = await openLoopbackListeners(requestedListeners);
+        Object.assign(env, prepared.environment);
+        try {
           const sbpl = buildMacSeatbeltProfile({
             profile: request.profile,
             readRoots,
@@ -862,26 +953,76 @@ export class SandboxService implements SandboxExecutor {
             request,
             prepared.listeners,
           );
+        } finally {
+          closeLoopbackListeners(prepared.listeners);
         }
-
-        // Linux bubblewrap
-        const bwrapArgs = buildLinuxBwrapArgs({
-          profile: request.profile,
-          cwd,
-          readRoots,
-          writableDirs,
-          readOnlyPaths,
-        });
-        return await this.spawnProcess(
-          '/usr/bin/bwrap',
-          [...bwrapArgs, targetCmd, ...targetArgs],
-          cwd,
-          env,
-          request,
-        );
-      } finally {
-        closeLoopbackListeners(prepared.listeners);
       }
+
+      if (mechanism === 'appcontainer') {
+        const launcherExe = await resolveWindowsAppContainerLauncher();
+        const configPath = join(invocationDir, 'launcher.cfg');
+        const writableLower = new Set(writableDirs.map((p) => p.toLowerCase()));
+        const filteredReadRoots = readRoots.filter(
+          (p) => !isWindowsSystemRoot(p) && !writableLower.has(p.toLowerCase()),
+        );
+        const denyWriteRoots = [...new Set([...strictDenyWriteRoots, ...readOnlyPaths])].filter(
+          (p) => !isWindowsSystemRoot(p),
+        );
+        const stringEnv: Record<string, string> = {};
+        for (const [k, v] of Object.entries(env)) {
+          if (v !== undefined) stringEnv[k] = v;
+        }
+        await writeFile(
+          configPath,
+          serializeWindowsLauncherConfig({
+            profileName: `cadre.sandbox.${randomUUID().replace(/-/g, '')}`,
+            executable: targetCmd,
+            args: targetArgs,
+            cwd,
+            env: stringEnv,
+            readRoots: filteredReadRoots,
+            writableRoots: writableDirs,
+            denyWriteRoots,
+            online: request.profile === 'online-agent',
+            loopbackListeners: requestedListeners,
+          }),
+          'utf8',
+        );
+        return await this.spawnProcess(launcherExe, [configPath], cwd, env, request);
+      }
+
+      // Linux bubblewrap: overlay any strict deny root nested inside a writable dir as read-only
+      // so it stays unwritable even when its parent directory is bound writable.
+      const nestedReadOnly = [...new Set([
+        ...readOnlyPaths,
+        ...strictDenyWriteRoots.filter((denied) =>
+          writableDirs.some((w) => denied !== w && isPathInside(w, denied)),
+        ),
+      ])];
+      const existingReadOnly: string[] = [];
+      for (const ro of nestedReadOnly) {
+        if (await lstat(ro).then(() => true, () => false)) {
+          existingReadOnly.push(ro);
+        }
+      }
+      const bwrapCmd = requestedListeners.length > 0 ? process.execPath : targetCmd;
+      const bwrapTargetArgs = requestedListeners.length > 0
+        ? ['-e', buildLinuxLoopbackBootstrap(requestedListeners, targetCmd, targetArgs)]
+        : targetArgs;
+      const bwrapArgs = buildLinuxBwrapArgs({
+        profile: request.profile,
+        cwd,
+        readRoots,
+        writableDirs,
+        readOnlyPaths: existingReadOnly,
+      });
+      return await this.spawnProcess(
+        '/usr/bin/bwrap',
+        [...bwrapArgs, bwrapCmd, ...bwrapTargetArgs],
+        cwd,
+        env,
+        request,
+      );
     } finally {
       await makeTreeRemovable(invocationDir);
       await rm(invocationDir, { recursive: true, force: true }).catch(() => undefined);
@@ -906,7 +1047,7 @@ export class SandboxService implements SandboxExecutor {
     return [...byPath.values()];
   }
 
-  private async verifyBinaryAvailable(): Promise<'sandbox-exec' | 'bwrap'> {
+  private async verifyBinaryAvailable(): Promise<'sandbox-exec' | 'bwrap' | 'appcontainer'> {
     if (process.platform === 'darwin') {
       try {
         await access('/usr/bin/sandbox-exec', constants.X_OK);
@@ -922,6 +1063,10 @@ export class SandboxService implements SandboxExecutor {
       } catch {
         throw new SandboxUnavailableError('Linux confinement requires /usr/bin/bwrap');
       }
+    }
+    if (process.platform === 'win32') {
+      await resolveWindowsAppContainerLauncher();
+      return 'appcontainer';
     }
     throw new SandboxUnavailableError(`OS confinement is not supported on platform ${process.platform}`);
   }
@@ -980,22 +1125,41 @@ export class SandboxService implements SandboxExecutor {
     overrides: Readonly<Record<string, string | undefined>> | undefined,
     scratchEnv: Record<string, string>,
   ): NodeJS.ProcessEnv {
+    const isWin = process.platform === 'win32';
     const pathEntries = [
       ...this.extraPath,
       join(homedir(), '.cargo', 'bin'),
-      '/opt/homebrew/bin',
+      ...(isWin ? [] : ['/opt/homebrew/bin']),
       ...(process.env['PATH'] ?? '').split(delimiter),
-      '/usr/bin',
-      '/bin',
+      ...(isWin ? [] : ['/usr/bin', '/bin']),
     ].filter((p) => isAbsolute(p));
 
     const env: NodeJS.ProcessEnv = {
       PATH: [...new Set(pathEntries)].join(delimiter),
       LANG: process.env['LANG'] ?? 'en_US.UTF-8',
-      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_GLOBAL: isWin ? 'NUL' : devNull,
       GIT_CONFIG_NOSYSTEM: '1',
       GIT_OPTIONAL_LOCKS: '0',
       GIT_TERMINAL_PROMPT: '0',
+      ...(isWin
+        ? Object.fromEntries(
+            [
+              'SystemRoot',
+              'WINDIR',
+              'ComSpec',
+              'COMSPEC',
+              'PATHEXT',
+              'SystemDrive',
+              'ProgramFiles',
+              'ProgramFiles(x86)',
+              'CommonProgramFiles',
+              'CommonProgramFiles(x86)',
+              'ProgramData',
+            ]
+              .filter((k) => process.env[k] !== undefined)
+              .map((k) => [k, process.env[k]]),
+          )
+        : {}),
       ...scratchEnv,
     };
 
@@ -1096,6 +1260,9 @@ export class SandboxService implements SandboxExecutor {
 
       const killChildTree = (): void => {
         sendSig('SIGTERM');
+        if (!useProcessGroup && child.pid !== undefined && child.pid > 0) {
+          execFile('taskkill', ['/T', '/F', '/PID', String(child.pid)], () => undefined);
+        }
         if (hardTimer) clearTimeout(hardTimer);
         hardTimer = setTimeout(() => {
           sendSig('SIGKILL');
