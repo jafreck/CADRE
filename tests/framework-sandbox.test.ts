@@ -10,8 +10,11 @@ import {
   SandboxService,
   SandboxUnavailableError,
   buildLinuxBwrapArgs,
+  buildLinuxLoopbackBootstrap,
   buildMacSeatbeltProfile,
+  isWindowsSystemRoot,
   resolveDirectShellCommand,
+  serializeWindowsLauncherConfig,
 } from '../packages/framework/src/runtime/sandbox/index.js';
 
 const SCRATCH_ROOT = join(process.cwd(), '.cadre', 'sandbox-tests');
@@ -103,7 +106,7 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
       const verified = await sandbox.verifyConfinement();
       expect(verified.ok).toBe(true);
       expect(verified.confined).toBe(true);
-      expect(['sandbox-exec', 'bwrap']).toContain(verified.mechanism);
+      expect(['sandbox-exec', 'bwrap', 'appcontainer']).toContain(verified.mechanism);
 
       const health = await sandbox.checkConfinementHealth();
       expect(health.ok).toBe(true);
@@ -648,7 +651,7 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
     expect((await sandbox.exec({ ...request, unixSocketDir: sockets })).exitCode).toBe(0);
   });
 
-  it.skipIf(process.platform !== 'darwin')(
+  it.skipIf(process.platform === 'win32')(
     'passes named loopback listeners and permits only their outbound ports',
     async () => {
       const root = await makeTempDir('listeners');
@@ -1211,6 +1214,46 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
       command: 'cmd.exe',
       args: ['/d', '/s', '/c', 'echo hi'],
     });
+  });
+
+  it('builds a valid Linux loopback listener bootstrap script and Windows AppContainer config', () => {
+    const bootstrap = buildLinuxLoopbackBootstrap(
+      [{ name: 'worker' }, { name: 'http' }],
+      'python3',
+      ['-c', 'print(1)'],
+    );
+    expect(bootstrap).toContain('LISTEN_FDS');
+    expect(bootstrap).toContain('LISTEN_FDNAMES');
+    expect(bootstrap).toContain('CADRE_LOOPBACK_PORTS');
+    expect(bootstrap).toContain('"worker","http"');
+    expect(() => new Function(bootstrap)).not.toThrow();
+
+    const cfg = serializeWindowsLauncherConfig({
+      profileName: 'cadre.sandbox.test',
+      executable: 'C:\\Windows\\System32\\cmd.exe',
+      args: ['/d', '/s', '/c', 'echo hi'],
+      cwd: 'C:\\work',
+      env: { FOO: 'bar baz' },
+      readRoots: ['C:\\src'],
+      writableRoots: ['C:\\work'],
+      denyWriteRoots: ['C:\\work\\.git'],
+      online: false,
+      loopbackListeners: [{ name: 'worker-rpc' }],
+    });
+    expect(cfg).toContain(`PROFILE ${Buffer.from('cadre.sandbox.test').toString('base64')}`);
+    expect(cfg).toContain('ONLINE 0');
+    expect(cfg).toContain(`ENV ${Buffer.from('FOO').toString('base64')} ${Buffer.from('bar baz').toString('base64')}`);
+    expect(cfg).toContain(`LISTENER ${Buffer.from('worker-rpc').toString('base64')}`);
+
+    const winEnv = {
+      SystemRoot: 'C:\\Windows',
+      ProgramFiles: 'C:\\Program Files',
+      'ProgramFiles(x86)': 'C:\\Program Files (x86)',
+      ProgramData: 'C:\\ProgramData',
+    };
+    expect(isWindowsSystemRoot('c:/windows/system32', winEnv)).toBe(true);
+    expect(isWindowsSystemRoot('C:\\Program Files\\nodejs', winEnv)).toBe(true);
+    expect(isWindowsSystemRoot('C:\\Users\\dev\\project', winEnv)).toBe(false);
   });
 
   it.skipIf(process.platform !== 'darwin')(

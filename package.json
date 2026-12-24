@@ -30,9 +30,9 @@
     "cadre": "dist/index.js"
   },
   "scripts": {
-    "clean": "rm -rf dist packages/*/dist packages/*/tsconfig.tsbuildinfo",
-    "build": "npm run build --workspaces --if-present && rm -rf dist && tsc",
-    "postbuild": "mkdir -p dist/agents && rm -rf dist/agents/templates && cp -r src/agents/templates dist/agents/templates",
+    "clean": "node -e \"const fs=require('node:fs');for(const p of ['dist'])fs.rmSync(p,{recursive:true,force:true});for(const d of fs.readdirSync('packages')){for(const sub of ['dist','tsconfig.tsbuildinfo'])fs.rmSync('packages/'+d+'/'+sub,{recursive:true,force:true}) }\"",
+    "build": "npm run build --workspaces --if-present && node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc",
+    "postbuild": "node -e \"const fs=require('node:fs');fs.mkdirSync('dist/agents',{recursive:true});fs.rmSync('dist/agents/templates',{recursive:true,force:true});fs.cpSync('src/agents/templates','dist/agents/templates',{recursive:true})\"",
     "typecheck": "npm run build --workspaces --if-present && npm run typecheck --workspaces --if-present && tsc --noEmit",
     "dev": "tsx src/index.ts",
     "test": "vitest run",

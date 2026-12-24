@@ -13,21 +13,38 @@ permissions:
 
 jobs:
   build-and-test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-node@v7.2.0
         with:
           node-version: "26"
           cache: "npm"
+      - name: Install bubblewrap on Linux
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - run: npm ci --strict-peer-deps --legacy-peer-deps=false
       - run: npm run typecheck
       - run: npm run build
       - name: Verify built CLI entrypoint
         run: node dist/index.js --version && node dist/index.js --help > /dev/null
-      - run: npx vitest run --coverage --exclude 'tests/e2e-*.test.ts'
+        shell: bash
+      - name: Run sandbox tests
+        if: matrix.os != 'ubuntu-latest'
+        run: npx vitest run tests/framework-sandbox.test.ts tests/framework-cow-fs.test.ts
+      - name: Run full test suite with coverage
+        if: matrix.os == 'ubuntu-latest'
+        run: npx vitest run --coverage --exclude 'tests/e2e-*.test.ts'
       - name: Upload coverage to Codecov
+        if: matrix.os == 'ubuntu-latest'
         uses: codecov/codecov-action@v7.1.1
         with:
           use_oidc: true
