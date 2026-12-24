@@ -581,6 +581,9 @@ export class SandboxService implements SandboxExecutor {
         const unwrapped = !request.shell && /\.(?:cmd|bat)$/i.test(targetCmd)
           ? unwrapWindowsCmdWrapper(targetCmd, targetArgs)
           : undefined;
+        const listRoots = needsNodePrefix
+          ? []
+          : [dirname(realNodeExec)].filter((p) => !isWindowsSystemRoot(p) && !writableLower.has(p.toLowerCase()));
         await writeFile(
           configPath,
           serializeWindowsLauncherConfig({
@@ -590,6 +593,7 @@ export class SandboxService implements SandboxExecutor {
             cwd,
             env: stringEnv,
             readRoots: filteredReadRoots,
+            listRoots,
             writableRoots: writableDirs,
             denyWriteRoots,
             online: request.profile === 'online-agent',

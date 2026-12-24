@@ -71,6 +71,7 @@ mod win {
     const SECURITY_DESCRIPTOR_REVISION_1: u32 = 1;
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     const FILE_TRAVERSE: u32 = 0x0020;
+    const FILE_LIST_DIRECTORY: u32 = 0x0001;
     const SE_GROUP_ENABLED: u32 = 0x0000_0004;
     const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
     const ACCESS_DENIED_ACE_TYPE: u8 = 1;
@@ -84,6 +85,7 @@ mod win {
         args: Vec<String>,
         env: BTreeMap<String, String>,
         read_roots: Vec<String>,
+        list_roots: Vec<String>,
         writable_roots: Vec<String>,
         deny_write_roots: Vec<String>,
         listeners: Vec<String>,
@@ -221,6 +223,7 @@ mod win {
             args: Vec::new(),
             env: BTreeMap::new(),
             read_roots: Vec::new(),
+            list_roots: Vec::new(),
             writable_roots: Vec::new(),
             deny_write_roots: Vec::new(),
             listeners: Vec::new(),
@@ -240,6 +243,7 @@ mod win {
                 "ONLINE" => cfg.online = rest == "1",
                 "ARG" => cfg.args.push(decode_base64(rest)?),
                 "READ" => cfg.read_roots.push(decode_base64(rest)?),
+                "LIST" => cfg.list_roots.push(decode_base64(rest)?),
                 "WRITE" => cfg.writable_roots.push(decode_base64(rest)?),
                 "DENY" => cfg.deny_write_roots.push(decode_base64(rest)?),
                 "LISTENER" => cfg.listeners.push(decode_base64(rest)?),
@@ -847,6 +851,7 @@ mod win {
             }
 
             let traverse_rights = FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE;
+            let list_rights = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE;
             let read_rights = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | SYNCHRONIZE;
             let write_rights =
                 FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE | SYNCHRONIZE;
@@ -858,6 +863,7 @@ mod win {
             for root in cfg
                 .read_roots
                 .iter()
+                .chain(cfg.list_roots.iter())
                 .chain(cfg.writable_roots.iter())
                 .chain(std::iter::once(&cfg.cwd))
             {
@@ -907,6 +913,21 @@ mod win {
                     read_rights,
                     read_rights,
                     true,
+                    false,
+                    false,
+                    false,
+                    &mut guard.touched,
+                )?;
+            }
+            for root in &cfg.list_roots {
+                apply_access(
+                    root,
+                    guard.app_container_sid,
+                    guard.all_app_packages_sid,
+                    GRANT_ACCESS,
+                    list_rights,
+                    list_rights,
+                    false,
                     false,
                     false,
                     false,
