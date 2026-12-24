@@ -35,14 +35,16 @@ mod win {
         DeriveAppContainerSidFromAppContainerName,
     };
     use windows_sys::Win32::Security::{
-        FreeSid, GetSecurityDescriptorControl, ACL, CONTAINER_INHERIT_ACE,
+        FreeSid, GetSecurityDescriptorControl, InitializeSecurityDescriptor,
+        SetKernelObjectSecurity, SetSecurityDescriptorDacl, ACL, CONTAINER_INHERIT_ACE,
         DACL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE, PROTECTED_DACL_SECURITY_INFORMATION,
-        PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES, SE_DACL_PROTECTED, SID_AND_ATTRIBUTES,
-        UNPROTECTED_DACL_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES, SECURITY_DESCRIPTOR,
+        SE_DACL_PROTECTED, SID_AND_ATTRIBUTES, UNPROTECTED_DACL_SECURITY_INFORMATION,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-        SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
+        CreateFileW, DELETE, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_EXECUTE,
+        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
     };
     use windows_sys::Win32::System::Console::{
         GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
@@ -63,6 +65,7 @@ mod win {
 
     const ERROR_ALREADY_EXISTS_HRESULT: i32 = 0x8007_00B7u32 as i32;
     const SDDL_REVISION_1: u32 = 1;
+    const SECURITY_DESCRIPTOR_REVISION_1: u32 = 1;
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     const FILE_TRAVERSE: u32 = 0x0020;
     const SE_GROUP_ENABLED: u32 = 0x0000_0004;
@@ -84,6 +87,7 @@ mod win {
         path: String,
         sddl: Option<String>,
         was_protected: bool,
+        no_propagate: bool,
     }
 
     struct CleanupGuard {
@@ -360,6 +364,48 @@ mod win {
         Ok((sddl, was_protected))
     }
 
+    unsafe fn set_dacl_no_propagate(path_w: &[u16], dacl: *mut ACL) -> Result<(), String> {
+        let handle = CreateFileW(
+            path_w.as_ptr(),
+            READ_CONTROL | WRITE_DAC,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            null_mut(),
+        );
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(format!("CreateFileW failed: {}", GetLastError()));
+        }
+        let mut sd: SECURITY_DESCRIPTOR = zeroed();
+        let ok = if InitializeSecurityDescriptor(
+            &mut sd as *mut _ as PSECURITY_DESCRIPTOR,
+            SECURITY_DESCRIPTOR_REVISION_1,
+        ) == 0
+        {
+            Err(format!("InitializeSecurityDescriptor failed: {}", GetLastError()))
+        } else if SetSecurityDescriptorDacl(
+            &mut sd as *mut _ as PSECURITY_DESCRIPTOR,
+            1,
+            dacl,
+            0,
+        ) == 0
+        {
+            Err(format!("SetSecurityDescriptorDacl failed: {}", GetLastError()))
+        } else if SetKernelObjectSecurity(
+            handle,
+            DACL_SECURITY_INFORMATION,
+            &mut sd as *mut _ as PSECURITY_DESCRIPTOR,
+        ) == 0
+        {
+            Err(format!("SetKernelObjectSecurity failed: {}", GetLastError()))
+        } else {
+            Ok(())
+        };
+        CloseHandle(handle);
+        ok
+    }
+
     unsafe fn apply_access(
         path: &str,
         sid: PSID,
@@ -469,28 +515,36 @@ mod win {
             if acl_status != 0 {
                 return Err(format!("SetEntriesInAclW failed: {}", acl_status));
             }
-            let set_flags = if access_mode == DENY_ACCESS && inside_writable {
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+            let set_status = if !inherit && is_dir {
+                set_dacl_no_propagate(&path_w, new_dacl)
             } else {
-                DACL_SECURITY_INFORMATION
+                let set_flags = if access_mode == DENY_ACCESS && inside_writable {
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+                } else {
+                    DACL_SECURITY_INFORMATION
+                };
+                let st = SetNamedSecurityInfoW(
+                    path_w.as_ptr() as *mut u16,
+                    SE_FILE_OBJECT,
+                    set_flags,
+                    null_mut(),
+                    null_mut(),
+                    new_dacl,
+                    null_mut(),
+                );
+                if st == 0 {
+                    Ok(())
+                } else {
+                    Err(format!("SetNamedSecurityInfoW failed: {}", st))
+                }
             };
-            let set_status = SetNamedSecurityInfoW(
-                path_w.as_ptr() as *mut u16,
-                SE_FILE_OBJECT,
-                set_flags,
-                null_mut(),
-                null_mut(),
-                new_dacl,
-                null_mut(),
-            );
             LocalFree(new_dacl as *mut _);
-            if set_status != 0 {
-                return Err(format!("SetNamedSecurityInfoW failed: {}", set_status));
-            }
+            set_status?;
             touched.push(SavedAcl {
                 path: path.to_string(),
                 sddl: saved_sddl,
                 was_protected,
+                no_propagate: !inherit && is_dir,
             });
             Ok(())
         })();
@@ -570,15 +624,19 @@ mod win {
         let entry = make_ea(sid, REVOKE_ACCESS, 0, 0);
         let mut new_dacl: *mut ACL = null_mut();
         if SetEntriesInAclW(1, &entry, old_dacl, &mut new_dacl) == 0 {
-            SetNamedSecurityInfoW(
-                path_w.as_ptr() as *mut u16,
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                null_mut(),
-                null_mut(),
-                new_dacl,
-                null_mut(),
-            );
+            if saved.no_propagate {
+                let _ = set_dacl_no_propagate(&path_w, new_dacl);
+            } else {
+                SetNamedSecurityInfoW(
+                    path_w.as_ptr() as *mut u16,
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    null_mut(),
+                    null_mut(),
+                    new_dacl,
+                    null_mut(),
+                );
+            }
             LocalFree(new_dacl as *mut _);
         }
         LocalFree(sd);
