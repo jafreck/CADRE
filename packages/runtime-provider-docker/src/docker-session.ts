@@ -1,17 +1,94 @@
-import type {
-  CommandExecRequest,
-  CommandExecResult,
-  CommandExecutor,
-  ExecOptions,
-  ExecResult,
-  IsolationSession,
+import { spawn } from 'node:child_process';
+import {
+  ThreeAxisTimeoutController,
+  type CommandExecRequest,
+  type CommandExecResult,
+  type CommandExecutor,
+  type ExecOptions,
+  type ExecResult,
+  type IsolationSession,
+  type MonotonicTimeoutAxis,
 } from '@cadre-dev/framework/runtime';
 
-export type DockerRunner = (args: string[]) => Promise<ExecResult>;
+export interface DockerRunnerOptions {
+  readonly stdin?: string;
+  readonly onData?: (chunk: string, stream: 'stdout' | 'stderr') => void;
+  readonly signal?: AbortSignal;
+}
+
+export type DockerRunner = (args: string[], options?: DockerRunnerOptions) => Promise<ExecResult>;
 
 export interface DockerSessionOptions {
   containerId: string;
   runner: DockerRunner;
+}
+
+/**
+ * Default streaming `docker` runner supporting `stdin`, chunked `onData`,
+ * and cooperative `AbortSignal` termination.
+ */
+export function createStreamingDockerRunner(): DockerRunner {
+  return (args: string[], options?: DockerRunnerOptions): Promise<ExecResult> =>
+    new Promise((resolve) => {
+      if (options?.signal?.aborted) {
+        resolve({ exitCode: 130, stdout: '', stderr: 'Aborted before start', timedOut: false, cancelled: true });
+        return;
+      }
+      const child = spawn('docker', args, { stdio: ['pipe', 'pipe', 'pipe'] });
+      const stdoutChunks: Buffer[] = [];
+      const stderrChunks: Buffer[] = [];
+      let cancelled = false;
+      let settled = false;
+
+      const onAbort = (): void => {
+        cancelled = true;
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // Process already exited
+        }
+      };
+      options?.signal?.addEventListener('abort', onAbort, { once: true });
+
+      const cleanup = (): void => {
+        options?.signal?.removeEventListener('abort', onAbort);
+      };
+
+      child.stdout?.on('data', (chunk: Buffer) => {
+        stdoutChunks.push(chunk);
+        if (options?.onData) options.onData(chunk.toString('utf8'), 'stdout');
+      });
+      child.stderr?.on('data', (chunk: Buffer) => {
+        stderrChunks.push(chunk);
+        if (options?.onData) options.onData(chunk.toString('utf8'), 'stderr');
+      });
+
+      child.on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve({ exitCode: 1, stdout: '', stderr: err.message, cancelled });
+      });
+
+      child.on('close', (code) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve({
+          exitCode: code ?? (cancelled ? 130 : 1),
+          stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+          stderr: Buffer.concat(stderrChunks).toString('utf8'),
+          ...(cancelled ? { cancelled: true } : {}),
+        });
+      });
+
+      child.stdin?.on('error', () => undefined);
+      if (options?.stdin !== undefined) {
+        child.stdin?.end(options.stdin, 'utf8');
+      } else {
+        child.stdin?.end();
+      }
+    });
 }
 
 export class DockerSession implements IsolationSession, CommandExecutor, AsyncDisposable {
@@ -31,6 +108,7 @@ export class DockerSession implements IsolationSession, CommandExecutor, AsyncDi
       return { exitCode: 130, stdout: '', stderr: 'Aborted before start', timedOut: false, cancelled: true };
     }
     const execArgs = ['exec'];
+    if (options?.stdin !== undefined) execArgs.push('-i');
     if (options?.cwd) execArgs.push('-w', options.cwd);
     if (options?.env) {
       for (const [key, val] of Object.entries(options.env)) {
@@ -45,44 +123,118 @@ export class DockerSession implements IsolationSession, CommandExecutor, AsyncDi
       execArgs.push(this.opts.containerId, command, ...args);
     }
 
-    const racers: Array<Promise<ExecResult>> = [this.opts.runner(execArgs)];
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let onAbort: (() => void) | undefined;
+    const useThreeAxis =
+      options?.inactivityTimeoutMs !== undefined || options?.progressTimeoutMs !== undefined;
 
-    if (options?.timeoutMs != null) {
+    const controller = new AbortController();
+    let timedOut = false;
+    let timeoutAxis: MonotonicTimeoutAxis | undefined;
+    let onParentAbort: (() => void) | undefined;
+
+    if (options?.signal) {
+      onParentAbort = () => controller.abort(options.signal!.reason);
+      options.signal.addEventListener('abort', onParentAbort, { once: true });
+    }
+
+    let timeoutController: ThreeAxisTimeoutController | undefined;
+    if (useThreeAxis) {
+      timeoutController = new ThreeAxisTimeoutController({
+        inactivityTimeoutMs: options?.inactivityTimeoutMs,
+        progressTimeoutMs: options?.progressTimeoutMs,
+        totalTimeoutMs: options?.timeoutMs,
+        onTimeout: (axis) => {
+          timedOut = true;
+          timeoutAxis = axis;
+          controller.abort(new Error(`Docker command timed out on ${axis} axis`));
+        },
+      });
+    }
+
+    const runnerOpts: DockerRunnerOptions | undefined =
+      options?.stdin !== undefined || options?.onData !== undefined || options?.signal !== undefined || useThreeAxis
+        ? {
+            ...(options?.stdin !== undefined ? { stdin: options.stdin } : {}),
+            ...(options?.onData !== undefined || timeoutController !== undefined
+              ? {
+                  onData: (chunk: string, stream: 'stdout' | 'stderr') => {
+                    timeoutController?.noteActivity();
+                    if (options?.isProgressChunk?.(chunk, stream)) {
+                      timeoutController?.noteProgress();
+                    }
+                    options?.onData?.(chunk, stream);
+                  },
+                }
+              : {}),
+            ...(options?.signal !== undefined || useThreeAxis ? { signal: controller.signal } : {}),
+          }
+        : undefined;
+
+    const runnerPromise = runnerOpts
+      ? this.opts.runner(execArgs, runnerOpts)
+      : this.opts.runner(execArgs);
+
+    const racers: Array<Promise<ExecResult>> = [runnerPromise];
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbortRace: (() => void) | undefined;
+
+    if (!useThreeAxis && options?.timeoutMs != null) {
       racers.push(
         new Promise<ExecResult>((resolve) => {
           timer = setTimeout(() => {
+            timedOut = true;
+            controller.abort(new Error('Command timed out'));
             resolve({ exitCode: 124, stdout: '', stderr: 'Command timed out', timedOut: true });
           }, options.timeoutMs!);
         }),
       );
     }
 
-    if (options?.signal) {
+    if (useThreeAxis || options?.signal) {
       racers.push(
         new Promise<ExecResult>((resolve) => {
-          onAbort = () => {
-            resolve({ exitCode: 130, stdout: '', stderr: 'Command cancelled', timedOut: false, cancelled: true });
+          onAbortRace = () => {
+            if (timedOut) {
+              resolve({
+                exitCode: 124,
+                stdout: '',
+                stderr: `Command timed out${timeoutAxis ? ` (${timeoutAxis})` : ''}`,
+                timedOut: true,
+                ...(timeoutAxis !== undefined ? { timeoutAxis } : {}),
+              });
+            } else {
+              resolve({ exitCode: 130, stdout: '', stderr: 'Command cancelled', timedOut: false, cancelled: true });
+            }
           };
-          options.signal!.addEventListener('abort', onAbort, { once: true });
+          controller.signal.addEventListener('abort', onAbortRace, { once: true });
         }),
       );
     }
 
-    if (racers.length > 1) {
-      racers[0].catch(() => {});
-      try {
-        return await Promise.race(racers);
-      } finally {
-        if (timer !== undefined) clearTimeout(timer);
-        if (onAbort && options?.signal) {
-          options.signal.removeEventListener('abort', onAbort);
-        }
+    try {
+      let res: ExecResult;
+      if (racers.length > 1) {
+        runnerPromise.catch(() => {});
+        res = await Promise.race(racers);
+      } else {
+        res = await runnerPromise;
+      }
+      if (timedOut) {
+        return {
+          ...res,
+          exitCode: res.exitCode === 0 ? 124 : res.exitCode,
+          timedOut: true,
+          ...(timeoutAxis !== undefined ? { timeoutAxis } : {}),
+        };
+      }
+      return res;
+    } finally {
+      timeoutController?.dispose();
+      if (timer !== undefined) clearTimeout(timer);
+      if (onAbortRace) controller.signal.removeEventListener('abort', onAbortRace);
+      if (onParentAbort && options?.signal) {
+        options.signal.removeEventListener('abort', onParentAbort);
       }
     }
-
-    return racers[0];
   }
 
   async run(request: CommandExecRequest): Promise<CommandExecResult> {
@@ -93,6 +245,10 @@ export class DockerSession implements IsolationSession, CommandExecutor, AsyncDi
       shell: request.shell,
       stdin: request.stdin,
       timeoutMs: request.timeoutMs,
+      inactivityTimeoutMs: request.inactivityTimeoutMs,
+      progressTimeoutMs: request.progressTimeoutMs,
+      isProgressChunk: request.isProgressChunk,
+      onData: request.onData,
       signal: request.signal,
     });
     return {
@@ -101,6 +257,7 @@ export class DockerSession implements IsolationSession, CommandExecutor, AsyncDi
       stderr: res.stderr,
       durationMs: res.durationMs ?? Math.max(0, Date.now() - startedAt),
       timedOut: res.timedOut ?? false,
+      ...(res.timeoutAxis !== undefined ? { timeoutAxis: res.timeoutAxis } : {}),
       ...(res.cancelled !== undefined ? { cancelled: res.cancelled } : {}),
     };
   }

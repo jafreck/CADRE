@@ -28,10 +28,12 @@ function makeConfig(backend: string): BackendRuntimeConfig {
       backend,
       model: 'generic-model',
       timeout: 30_000,
-      copilot: { cliCommand: 'copilot', agentDir: '.github/agents' },
-      claude: { cliCommand: 'claude', agentDir: '.claude/agents' },
-      deepseek: { cliCommand: 'dsh', model: 'deepseek-chat' },
-      antigravity: { cliCommand: 'agy', model: 'gemini-3' },
+      backends: {
+        copilot: { cliCommand: 'copilot', agentDir: '.github/agents' },
+        claude: { cliCommand: 'claude', agentDir: '.claude/agents' },
+        deepseek: { cliCommand: 'dsh', model: 'deepseek-chat' },
+        antigravity: { cliCommand: 'agy', model: 'gemini-3' },
+      },
     },
     environment: { extraPath: [] },
   };
@@ -91,7 +93,6 @@ describe('unified AgentBackend descriptor interface', () => {
       const customDescriptor: AgentBackendDescriptor = {
         name: 'acme',
         defaultCliCommand: 'acme-cli',
-        usesGenericModel: false,
         resolveConfiguredModel: () => 'acme-model-v2',
         workspace: {
           excludeDirs: ['.acme/'],
@@ -160,7 +161,7 @@ describe('unified AgentBackend descriptor interface', () => {
     const logDir = await mkdtemp(join(tmpdir(), 'cadre-nomodel-backend-'));
     try {
       const config = makeConfig('deepseek');
-      config.agent.deepseek = { cliCommand: 'dsh' };
+      config.agent.backends = { ...config.agent.backends, deepseek: { cliCommand: 'dsh' } };
 
       const launcher = new AgentLauncher(config, makeLogger(), {
         agentLogDir: logDir,

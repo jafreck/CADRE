@@ -76,6 +76,8 @@ export interface CommandExecRequest {
   readonly shell?: boolean;
   readonly cwd?: string;
   readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly writableRoots?: readonly string[];
+  readonly readableRoots?: readonly string[];
   readonly stdin?: string;
   readonly timeoutMs?: number;
   readonly inactivityTimeoutMs?: number;

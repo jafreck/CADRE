@@ -38,8 +38,10 @@ function makeConfig(overrides: Partial<BackendRuntimeConfig> = {}): BackendRunti
     agent: {
       backend: 'copilot',
       timeout: 300_000,
-      copilot: { cliCommand: 'copilot', agentDir: '.github/agents' },
-      claude: { cliCommand: 'claude' },
+      backends: {
+        copilot: { cliCommand: 'copilot', agentDir: '.github/agents' },
+        claude: { cliCommand: 'claude' },
+      },
     },
     environment: { extraPath: [] },
     ...overrides,
@@ -358,11 +360,14 @@ describe('CopilotBackend', () => {
   it('should support inline prompt, systemPrompt, tool restrictions, and Copilot CLI options', async () => {
     mockProcessResult({ stdout: 'ok', exitCode: 0 });
     const config = makeConfig();
-    config.agent.copilot = {
-      ...config.agent.copilot,
-      noCustomInstructions: true,
-      disableBuiltinMcps: true,
-      context: 'long_context',
+    config.agent.backends = {
+      ...config.agent.backends,
+      copilot: {
+        ...config.agent.backends?.copilot,
+        noCustomInstructions: true,
+        disableBuiltinMcps: true,
+        context: 'long_context',
+      },
     };
     backend = new CopilotBackend(config, logger);
 
@@ -519,7 +524,10 @@ describe('ClaudeBackend', () => {
   it('should forward inline prompt, systemPrompt, toolPolicy allow/deny, and strictMcpConfig', async () => {
     mockProcessResult({ stdout: JSON.stringify({ result: 'done' }), exitCode: 0 });
     const config = makeConfig();
-    config.agent.claude = { cliCommand: 'claude', strictMcpConfig: true };
+    config.agent.backends = {
+      ...config.agent.backends,
+      claude: { cliCommand: 'claude', strictMcpConfig: true },
+    };
     backend = new ClaudeBackend(config, logger);
 
     await backend.invoke(
@@ -563,10 +571,13 @@ describe('ClaudeBackend', () => {
   it('supports builtInTools, per-invocation strictMcpConfig, wrapped mcpConfigFormat, and structuredUsageOnly', async () => {
     mockProcessResult({ stdout: JSON.stringify({ result: 'done' }), exitCode: 0 });
     const config = makeConfig();
-    config.agent.claude = {
-      cliCommand: 'claude',
-      mcpConfigFormat: 'wrapped',
-      structuredUsageOnly: true,
+    config.agent.backends = {
+      ...config.agent.backends,
+      claude: {
+        cliCommand: 'claude',
+        mcpConfigFormat: 'wrapped',
+        structuredUsageOnly: true,
+      },
     };
     backend = new ClaudeBackend(config, logger);
 
@@ -635,10 +646,13 @@ describe('CopilotBackend extensions', () => {
     mockProcessResult({ stdout: 'plain response without usage', exitCode: 0 });
     const config = makeConfig();
     config.agent.backend = 'copilot';
-    config.agent.copilot = {
-      cliCommand: 'copilot',
-      excludedToolsFormat: 'csv',
-      structuredUsageOnly: true,
+    config.agent.backends = {
+      ...config.agent.backends,
+      copilot: {
+        cliCommand: 'copilot',
+        excludedToolsFormat: 'csv',
+        structuredUsageOnly: true,
+      },
     };
     const backend = new CopilotBackend(config, makeLogger());
 
@@ -668,7 +682,12 @@ describe('physical invocation lifecycle', () => {
 
   it('awaits each reservation and settlement around the fallback without changing bytes or grants', async () => {
     const launcher = new AgentLauncher(makeConfig({
-      agent: { backend: 'copilot', copilot: { allowAllTools: true, effort: 'high', context: 'default', structuredUsageOnly: true } },
+      agent: {
+        backend: 'copilot',
+        backends: {
+          copilot: { allowAllTools: true, effort: 'high', context: 'default', structuredUsageOnly: true },
+        },
+      },
     }), makeLogger());
     const requests: SandboxExecRequest[] = [];
     const order: string[] = [];

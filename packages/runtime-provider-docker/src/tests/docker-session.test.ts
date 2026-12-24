@@ -154,4 +154,46 @@ describe('DockerSession', () => {
       expect(result.timedOut).toBeUndefined();
     });
   });
+
+  describe('run() CommandExecutor support', () => {
+    it('forwards stdin and streams chunks via onData while adding -i flag', async () => {
+      const chunks: Array<{ chunk: string; stream: string }> = [];
+      const runner: DockerRunner = vi.fn(async (_args, options) => {
+        options?.onData?.('streamed-out', 'stdout');
+        return { exitCode: 0, stdout: `echo:${options?.stdin ?? ''}`, stderr: '' };
+      });
+      const session = new DockerSession({ containerId: CONTAINER_ID, runner });
+      const res = await session.run({
+        command: 'cat',
+        stdin: 'payload',
+        onData: (chunk, stream) => chunks.push({ chunk, stream }),
+      });
+
+      const args = (runner as ReturnType<typeof vi.fn>).mock.calls[0][0] as string[];
+      expect(args).toContain('-i');
+      expect(res.stdout).toBe('echo:payload');
+      expect(chunks).toEqual([{ chunk: 'streamed-out', stream: 'stdout' }]);
+    });
+
+    it('enforces 3-axis inactivityTimeoutMs via run()', async () => {
+      const runner: DockerRunner = vi.fn(
+        (_args, options) =>
+          new Promise((resolve) => {
+            options?.signal?.addEventListener('abort', () => {
+              resolve({ exitCode: 124, stdout: '', stderr: 'aborted' });
+            });
+          }),
+      );
+      const session = new DockerSession({ containerId: CONTAINER_ID, runner });
+      const res = await session.run({
+        command: 'sleep',
+        args: ['10'],
+        inactivityTimeoutMs: 40,
+      });
+
+      expect(res.timedOut).toBe(true);
+      expect(res.timeoutAxis).toBe('inactivity');
+      expect(res.exitCode).toBe(124);
+    });
+  });
 });

@@ -360,7 +360,11 @@ describe('@cadre/flow FlowRunner', () => {
     await expect(new FlowRunner().run(flow, {}, {
       concurrentNodes: true,
       checkpoint,
-      hooks: { onNodeSkip: () => { throw new Error('skip hook failed'); } },
+      hooks: {
+        onEvent: (event) => {
+          if (event.type === 'node-skipped') throw new Error('skip hook failed');
+        },
+      },
     })).rejects.toThrow('skip hook failed');
   });
 
@@ -373,8 +377,10 @@ describe('@cadre/flow FlowRunner', () => {
     const result = await new FlowRunner().run(flow, {}, {
       signal: controller.signal,
       hooks: {
-        onNodeStart: () => { controller.abort(); },
-        onEvent: event => { events.push(event.type); },
+        onEvent: event => {
+          events.push(event.type);
+          if (event.type === 'node-start') controller.abort();
+        },
       },
     });
 
@@ -427,7 +433,7 @@ describe('@cadre/flow FlowRunner', () => {
 
   it('emits the skip lifecycle for a zero-iteration loop', async () => {
     const events: string[] = [];
-    const onNodeSkip = vi.fn();
+    const skippedNodes: string[] = [];
     const flow = defineFlow('zero-loop', [
       loop({
         id: 'repeat', maxIterations: 2, while: () => false,
@@ -437,11 +443,16 @@ describe('@cadre/flow FlowRunner', () => {
     ]);
 
     const result = await new FlowRunner().run(flow, {}, {
-      hooks: { onNodeSkip, onEvent: event => { events.push(event.type); } },
+      hooks: {
+        onEvent: event => {
+          events.push(event.type);
+          if (event.type === 'node-skipped') skippedNodes.push(event.nodeId);
+        },
+      },
     });
 
     expect(result.outputs.repeat).toMatchObject({ skipped: true, termination: 'while' });
-    expect(onNodeSkip).toHaveBeenCalledWith('repeat', expect.objectContaining({ id: 'repeat' }));
+    expect(skippedNodes).toEqual(['repeat']);
     expect(events).toEqual(['node-start', 'node-skipped', 'node-complete']);
   });
 
@@ -615,7 +626,11 @@ describe('@cadre/flow FlowRunner', () => {
     const flow = defineFlow('completion-hook-failure', [step({ id: 'work', run: () => 1 })]);
 
     await expect(new FlowRunner().run(flow, {}, {
-      hooks: { onNodeComplete: () => { throw new Error('completion observer failed'); } },
+      hooks: {
+        onEvent: (event) => {
+          if (event.type === 'node-complete') throw new Error('completion observer failed');
+        },
+      },
       checkpoint: { load: () => null, save: snapshot => { snapshots.push(snapshot); } },
     })).rejects.toThrow('completion observer failed');
 

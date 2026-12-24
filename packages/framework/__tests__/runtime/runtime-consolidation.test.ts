@@ -233,11 +233,13 @@ describe('runtime consolidation extensions', () => {
         {
           agent: {
             backend: 'copilot',
-            copilot: {
-              effort: 'max',
-              context: 'long_context',
-              excludedToolsFormat: 'csv',
-              structuredUsageOnly: true,
+            backends: {
+              copilot: {
+                effort: 'max',
+                context: 'long_context',
+                excludedToolsFormat: 'csv',
+                structuredUsageOnly: true,
+              },
             },
           },
           environment: { extraPath: [] },
@@ -248,10 +250,12 @@ describe('runtime consolidation extensions', () => {
         {
           agent: {
             backend: 'claude',
-            claude: {
-              mcpConfigFormat: 'wrapped',
-              strictMcpConfig: true,
-              structuredUsageOnly: true,
+            backends: {
+              claude: {
+                mcpConfigFormat: 'wrapped',
+                strictMcpConfig: true,
+                structuredUsageOnly: true,
+              },
             },
           },
           environment: { extraPath: [] },

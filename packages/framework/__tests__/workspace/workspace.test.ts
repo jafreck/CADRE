@@ -261,7 +261,17 @@ describe('GitWorktreeProvisioner', () => {
     const sha = await provisioner.snapshotCheckpointCommit(session, 'Default author commit');
     expect(sha).toMatch(/^[0-9a-f]{40}$/);
     expect(await git(session.worktreePath, ['log', '-1', '--format=%an <%ae>'])).toBe(
-      'CADRE <cadre@local>',
+      'Agent <agent@local>',
+    );
+
+    const customProvisioner = new GitWorktreeProvisioner({
+      defaultCommitAuthorName: 'Custom Bot',
+      defaultCommitAuthorEmail: 'bot@example.com',
+    });
+    await writeFile(join(session.worktreePath, 'added2.txt'), 'world\n', 'utf8');
+    await customProvisioner.snapshotCheckpointCommit(session, 'Custom default author commit');
+    expect(await git(session.worktreePath, ['log', '-1', '--format=%an <%ae>'])).toBe(
+      'Custom Bot <bot@example.com>',
     );
 
     await provisioner.removeWorktree(session, true);

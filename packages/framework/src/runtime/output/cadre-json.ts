@@ -13,46 +13,49 @@ import type { ZodType } from 'zod';
  * This prevents false matches against ``` sequences embedded inside JSON string values
  * as escape sequences (e.g. `\n```ts` stored as two chars `\n` + backtick-backtick-backtick).
  */
-export interface ExtractCadreJsonOptions {
+export interface ExtractFencedJsonOptions {
   /** Which matching fenced block to extract when multiple blocks exist. Defaults to `'first'`. */
   select?: 'first' | 'last';
 }
 
-export function extractCadreJson<T>(
+/** Alias for {@link ExtractFencedJsonOptions}. */
+export type ExtractCadreJsonOptions = ExtractFencedJsonOptions;
+
+export function extractFencedJson<T>(
   content: string,
   schema: ZodType<T>,
   marker?: string,
-  options?: ExtractCadreJsonOptions,
+  options?: ExtractFencedJsonOptions,
 ): T | null;
-export function extractCadreJson(
+export function extractFencedJson(
   content: string,
   schema?: undefined,
   marker?: string,
-  options?: ExtractCadreJsonOptions,
+  options?: ExtractFencedJsonOptions,
 ): unknown | null;
-export function extractCadreJson<T>(
+export function extractFencedJson<T>(
   content: string,
   schema?: ZodType<T>,
   marker?: string,
-  options?: ExtractCadreJsonOptions,
+  options?: ExtractFencedJsonOptions,
 ): T | unknown | null {
-  const { parsed } = extractCadreJsonWithError(content, marker, options);
+  const { parsed } = extractFencedJsonWithError(content, marker, options);
   if (parsed === null) return null;
   if (schema) return schema.parse(parsed);
   return parsed;
 }
 
 /**
- * Like extractCadreJson, but also returns the underlying parse error message when
+ * Like extractFencedJson, but also returns the underlying parse error message when
  * both the initial JSON.parse and the recovery attempt fail.
  *
  * Returns `{ parsed: value, parseError: null }` on success, or
  * `{ parsed: null, parseError: "…message…" }` on failure.
  */
-export function extractCadreJsonWithError(
+export function extractFencedJsonWithError(
   content: string,
   marker = 'cadre-json',
-  options?: ExtractCadreJsonOptions,
+  options?: ExtractFencedJsonOptions,
 ): { parsed: unknown | null; parseError: string | null } {
   const escaped = marker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const select = options?.select ?? 'first';
@@ -128,3 +131,9 @@ function recoverUnescapedQuotes(raw: string): string {
   }
   return result;
 }
+
+/** Alias for {@link extractFencedJson}. */
+export {
+  extractFencedJson as extractCadreJson,
+  extractFencedJsonWithError as extractCadreJsonWithError,
+};

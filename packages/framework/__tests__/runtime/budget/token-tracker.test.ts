@@ -257,4 +257,18 @@ describe('TokenTracker (agent-runtime)', () => {
       expect(() => tracker.checkBudget(Number.POSITIVE_INFINITY, { workItemId: '1' })).toThrow(RangeError);
     });
   });
+
+  describe('retainRecords: false', () => {
+    it('tracks aggregates and recordCount without retaining individual records', () => {
+      const tracker = new TokenTracker({ retainRecords: false });
+      tracker.record({ workItemId: '1', agent: 'alpha', phase: 1, tokens: 150, cachedInput: 30 });
+      tracker.record({ workItemId: '1', agent: 'beta', phase: 2, tokens: 250 });
+
+      expect(tracker.getTotal()).toBe(400);
+      expect(tracker.getCachedInput()).toBe(30);
+      expect(tracker.getByAgent()).toEqual({ alpha: 150, beta: 250 });
+      expect(tracker.getSummary().recordCount).toBe(2);
+      expect(tracker.exportRecords()).toEqual([]);
+    });
+  });
 });

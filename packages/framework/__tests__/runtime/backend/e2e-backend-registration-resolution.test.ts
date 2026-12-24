@@ -16,10 +16,11 @@ function makeConfig(backend: string): BackendRuntimeConfig {
     agent: {
       backend,
       timeout: 300_000,
-      copilot: { cliCommand: 'copilot', agentDir: '.github/agents' },
-      claude: { cliCommand: 'claude' },
+      backends: {
+        copilot: { cliCommand: 'copilot', agentDir: '.github/agents' },
+        claude: { cliCommand: 'claude' },
+      },
     },
-    copilot: { timeout: 300_000 },
     environment: { extraPath: [] },
   };
 }

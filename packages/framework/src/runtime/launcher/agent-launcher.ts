@@ -58,9 +58,6 @@ function configuredLogModel(config: BackendRuntimeConfig, backend: AgentBackend)
   if (descriptor?.resolveConfiguredModel) {
     return descriptor.resolveConfiguredModel(config);
   }
-  if (descriptor?.usesGenericModel === false) {
-    return undefined;
-  }
   return config.agent.model;
 }
 

@@ -80,13 +80,15 @@ describe('e2e: MCP config serialization through backend invoke pipeline', () => 
           backend: 'copilot',
           model: 'claude-sonnet-4.6',
           timeout: 300_000,
-          copilot: {
-            cliCommand: 'copilot',
-            agentDir: '.github/agents',
-            allowAllTools: true,
-            allowAllPaths: true,
+          backends: {
+            copilot: {
+              cliCommand: 'copilot',
+              agentDir: '.github/agents',
+              allowAllTools: true,
+              allowAllPaths: true,
+            },
+            claude: { cliCommand: 'claude' },
           },
-          claude: { cliCommand: 'claude' },
         },
         environment: { extraPath: [] },
       };
@@ -176,10 +178,12 @@ describe('e2e: MCP config serialization through backend invoke pipeline', () => 
           backend: 'claude',
           model: 'claude-sonnet-4.6',
           timeout: 300_000,
-          copilot: { cliCommand: 'copilot', agentDir: '.github/agents' },
-          claude: {
-            cliCommand: 'claude',
-            allowedTools: 'Bash,Read,Write,Edit',
+          backends: {
+            copilot: { cliCommand: 'copilot', agentDir: '.github/agents' },
+            claude: {
+              cliCommand: 'claude',
+              allowedTools: 'Bash,Read,Write,Edit',
+            },
           },
         },
         environment: { extraPath: [] },
