@@ -534,6 +534,8 @@ namespace CadreSandbox
                         if (!sec.AreAccessRulesProtected)
                         {
                             sec.SetAccessRuleProtection(true, true);
+                            info.SetAccessControl(sec);
+                            sec = info.GetAccessControl(AccessControlSections.Access);
                         }
                         sec.PurgeAccessRules(sid);
                         if (preserveRead)
@@ -570,6 +572,8 @@ namespace CadreSandbox
                         if (!sec.AreAccessRulesProtected)
                         {
                             sec.SetAccessRuleProtection(true, true);
+                            info.SetAccessControl(sec);
+                            sec = info.GetAccessControl(AccessControlSections.Access);
                         }
                         sec.PurgeAccessRules(sid);
                         if (preserveRead)

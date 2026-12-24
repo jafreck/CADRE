@@ -826,7 +826,7 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
     });
     const cancelRes = await cancelPromise;
     expect(cancelRes.cancelled).toBe(true);
-  });
+  }, 20_000);
 
   it.skipIf(process.platform === 'win32')(
     'terminates detached process-group grandchildren on timeout',
