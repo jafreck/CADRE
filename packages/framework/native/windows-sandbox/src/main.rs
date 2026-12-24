@@ -16,7 +16,8 @@ mod win {
 
     use windows_sys::Win32::Foundation::{
         CloseHandle, DuplicateHandle, GetLastError, LocalFree, SetHandleInformation,
-        DUPLICATE_SAME_ACCESS, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, WAIT_FAILED,
+        DUPLICATE_SAME_ACCESS, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+        WAIT_ABANDONED, WAIT_FAILED, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Networking::WinSock::{
         bind, closesocket, getsockname, listen, socket, WSACleanup, WSAStartup, AF_INET,
@@ -55,10 +56,10 @@ mod win {
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
     use windows_sys::Win32::System::Threading::{
-        CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetExitCodeProcess,
-        InitializeProcThreadAttributeList, ResumeThread, TerminateProcess,
-        UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-        CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
+        CreateMutexW, CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess,
+        GetExitCodeProcess, InitializeProcThreadAttributeList, ReleaseMutex, ResumeThread,
+        TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW,
+        CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
         LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
         PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTF_USESTDHANDLES, STARTUPINFOEXW,
     };
@@ -103,6 +104,36 @@ mod win {
         internet_sid: PSID,
     }
 
+    const ACL_MUTEX_NAME: &str = "Local\\cadre-appcontainer-acl-mutex";
+
+    struct AclMutexGuard(HANDLE);
+
+    impl AclMutexGuard {
+        unsafe fn acquire() -> Result<Self, String> {
+            let name_w = to_wide(ACL_MUTEX_NAME);
+            let handle = CreateMutexW(null(), 0, name_w.as_ptr());
+            if handle.is_null() {
+                return Err(format!("CreateMutexW failed: {}", GetLastError()));
+            }
+            let wait = WaitForSingleObject(handle, INFINITE);
+            if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
+                let err = GetLastError();
+                CloseHandle(handle);
+                return Err(format!("WaitForSingleObject(ACL mutex) failed: {}", err));
+            }
+            Ok(Self(handle))
+        }
+    }
+
+    impl Drop for AclMutexGuard {
+        fn drop(&mut self) {
+            unsafe {
+                ReleaseMutex(self.0);
+                CloseHandle(self.0);
+            }
+        }
+    }
+
     impl Drop for CleanupGuard {
         fn drop(&mut self) {
             unsafe {
@@ -125,7 +156,8 @@ mod win {
                 if !self.internet_sid.is_null() {
                     LocalFree(self.internet_sid);
                 }
-                if !self.app_container_sid.is_null() {
+                if !self.app_container_sid.is_null() && !self.touched.is_empty() {
+                    let _acl_lock = AclMutexGuard::acquire().ok();
                     for entry in self.touched.iter().rev() {
                         revoke_access(&entry.path, self.app_container_sid, entry);
                     }
@@ -735,6 +767,7 @@ mod win {
                     }
                 }
             }
+            let acl_lock = AclMutexGuard::acquire()?;
             for ancestor in &ancestors {
                 apply_access(
                     ancestor,
@@ -795,6 +828,7 @@ mod win {
                     &mut guard.touched,
                 )?;
             }
+            drop(acl_lock);
 
             if !cfg.listeners.is_empty() {
                 let mut wsa: WSADATA = zeroed();
