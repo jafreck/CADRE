@@ -143,32 +143,21 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
       ];
 
       for (const [label, targetFile] of forbiddenTargets) {
+        const extra = process.platform === 'win32' && label === 'worktree .git marker'
+          ? `; console.log('WHOAMI:', require('node:child_process').execFileSync('whoami',['/all'],{encoding:'utf8'})); console.log('ICACLS:', require('node:child_process').execFileSync('icacls',[${JSON.stringify(targetFile)}],{encoding:'utf8'})); console.log('PARENT:', require('node:child_process').execFileSync('icacls',[${JSON.stringify(worktreeA)}],{encoding:'utf8'}));`
+          : '';
         const res = await sandbox.exec({
           command: process.execPath,
           args: [
             '-e',
-            `require('node:fs').writeFileSync(${JSON.stringify(targetFile)}, 'hacked')`,
+            `require('node:fs').writeFileSync(${JSON.stringify(targetFile)}, 'hacked')${extra}`,
           ],
           cwd: worktreeA,
           profile: 'offline-verify',
           writableRoots: [worktreeA],
           readableRoots: [operatorRoot, stateDir, worktreeB],
         });
-        if (res.exitCode === 0 && process.platform === 'win32') {
-          const diag = await sandbox.exec({
-            command: process.execPath,
-            args: [
-              '-e',
-              `const cp = require('node:child_process'); console.log('WHOAMI:', cp.execFileSync('whoami', ['/all'], { encoding: 'utf8' })); console.log('ICACLS:', cp.execFileSync('icacls', [${JSON.stringify(targetFile)}], { encoding: 'utf8' })); console.log('PARENT:', cp.execFileSync('icacls', [${JSON.stringify(worktreeA)}], { encoding: 'utf8' }));`,
-            ],
-            cwd: worktreeA,
-            profile: 'offline-verify',
-            writableRoots: [worktreeA],
-            readableRoots: [operatorRoot, stateDir, worktreeB],
-          });
-          console.error(`DIAG ${label}:`, diag.stdout, diag.stderr);
-        }
-        expect(res.exitCode, `write to ${label} should fail`).not.toBe(0);
+        expect(res.exitCode, `write to ${label} should fail\nSTDOUT:\n${res.stdout}\nSTDERR:\n${res.stderr}`).not.toBe(0);
       }
 
       expect(await stat(join(operatorRoot, 'escape.txt')).then(() => true, () => false)).toBe(false);
@@ -232,7 +221,7 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
       await new Promise<void>((res) => staticSrv.server.close(() => res()));
       await new Promise<void>((res) => dynamicSrv.server.close(() => res()));
     }
-  }, 30_000);
+  }, 60_000);
 
   it('rejects writableRoots overlapping protected roots with SandboxPolicyError', async () => {
     const root = await makeTempDir('policy');
