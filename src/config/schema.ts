@@ -75,6 +75,43 @@ const DeepSeekHarnessConfigSchema = z
   })
   .prefault({});
 
+const AntigravityModeSchema = z.enum(['accept-edits', 'auto', 'plan']);
+
+const AntigravityOutputFormatSchema = z.enum(['json', 'stream-json']);
+
+const AntigravityEffortSchema = z.enum(['none', 'low', 'medium', 'high', 'xhigh', 'max']);
+
+const AntigravityConfigSchema = z
+  .object({
+    /** Antigravity CLI executable. */
+    cliCommand: z.string().default('agy'),
+    /** Directory where plain `{agent}.md` instruction files live. */
+    agentDir: z.string().default('agents'),
+    /** Headless output format forwarded as `--output-format`. */
+    outputFormat: AntigravityOutputFormatSchema.default('json'),
+    /** Agent execution mode forwarded as `--mode`. */
+    mode: AntigravityModeSchema.optional(),
+    /** Antigravity model id. Omit to use the CLI's default model. */
+    model: z.string().optional(),
+    /** Optional reasoning effort level forwarded as `--effort`. */
+    effort: AntigravityEffortSchema.optional(),
+    /** Run inside Antigravity's terminal sandbox (`--sandbox`). */
+    sandbox: z.boolean().default(false),
+    /** Pass `--dangerously-skip-permissions` for unattended execution. */
+    dangerouslySkipPermissions: z.boolean().default(false),
+    /** Pass `--disable-slash-commands` in print mode. */
+    disableSlashCommands: z.boolean().default(false),
+    /** Pass `--no-server` to run with an embedded language server. */
+    noServer: z.boolean().default(false),
+    /** Optional headless timeout duration forwarded as `--print-timeout` (e.g. `10m`, `300s`). */
+    printTimeout: z.string().optional(),
+    /** Extra CLI arguments inserted before CADRE's managed arguments. */
+    extraArgs: z.array(z.string()).default([]),
+    /** Disable plain-text token-usage fallbacks for this backend. */
+    structuredUsageOnly: z.boolean().default(false),
+  })
+  .prefault({});
+
 export const AgentConfigSchema = z.object({
   /** Which AI backend to use for agent invocations. */
   backend: z.string().min(1).default('copilot'),
@@ -113,6 +150,8 @@ export const AgentConfigSchema = z.object({
     .prefault({}),
   /** DeepSeek Harness (`dsh`) backend-specific options. */
   deepseek: DeepSeekHarnessConfigSchema,
+  /** Google Antigravity CLI (`agy`) backend-specific options. */
+  antigravity: AntigravityConfigSchema,
   /** Arbitrary options for registered custom backends, keyed by backend name. */
   backends: z.record(z.string(), z.record(z.string(), z.unknown()).optional()).optional(),
 });

@@ -35,8 +35,16 @@ const makeConfig = (overrides: Partial<{ cliCommand: string; agentDir: string }>
   });
 
 const makeConfigWithAgent = (
-  backend: 'copilot' | 'claude' | 'deepseek',
-  overrides: Partial<{ copilotCli: string; claudeCli: string; deepseekCli: string; agentDir: string; deepseekAgentDir: string }> = {},
+  backend: 'copilot' | 'claude' | 'deepseek' | 'antigravity',
+  overrides: Partial<{
+    copilotCli: string;
+    claudeCli: string;
+    deepseekCli: string;
+    antigravityCli: string;
+    agentDir: string;
+    deepseekAgentDir: string;
+    antigravityAgentDir: string;
+  }> = {},
 ) =>
   makeRuntimeConfig({
     copilot: {
@@ -52,6 +60,10 @@ const makeConfigWithAgent = (
       deepseek: {
         cliCommand: overrides.deepseekCli ?? 'dsh',
         agentDir: overrides.deepseekAgentDir ?? overrides.agentDir ?? '/tmp/agents',
+      },
+      antigravity: {
+        cliCommand: overrides.antigravityCli ?? 'agy',
+        agentDir: overrides.antigravityAgentDir ?? overrides.agentDir ?? '/tmp/agents',
       },
     },
   });
@@ -259,6 +271,28 @@ describe('agentBackendValidator', () => {
       );
 
       expect(exists).toHaveBeenCalledWith('/custom/dsh/agents');
+    });
+  });
+
+  describe('with config.agent.backend = "antigravity"', () => {
+    it('should use agent.antigravity.cliCommand when backend is antigravity', async () => {
+      vi.mocked(exec).mockResolvedValue({ exitCode: 0, stdout: '/usr/bin/agy', stderr: '', signal: null, timedOut: false });
+      vi.mocked(exists).mockResolvedValue(true);
+
+      await agentBackendValidator.validate(makeConfigWithAgent('antigravity', { antigravityCli: 'agy-custom' }));
+
+      expect(exec).toHaveBeenCalledWith('which', ['agy-custom']);
+    });
+
+    it('should check agent.antigravity.agentDir when backend is antigravity', async () => {
+      vi.mocked(exec).mockResolvedValue({ exitCode: 0, stdout: '/usr/bin/agy', stderr: '', signal: null, timedOut: false });
+      vi.mocked(exists).mockResolvedValue(true);
+
+      await agentBackendValidator.validate(
+        makeConfigWithAgent('antigravity', { antigravityAgentDir: '/custom/agy/agents' }),
+      );
+
+      expect(exists).toHaveBeenCalledWith('/custom/agy/agents');
     });
   });
 });

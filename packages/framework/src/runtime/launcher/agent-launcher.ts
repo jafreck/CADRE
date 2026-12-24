@@ -63,6 +63,9 @@ function configuredLogModel(config: BackendRuntimeConfig, backendName: string): 
   if (backendName === 'deepseek') {
     return config.agent.deepseek?.model;
   }
+  if (backendName === 'antigravity') {
+    return config.agent.antigravity?.model;
+  }
   return config.agent.model;
 }
 

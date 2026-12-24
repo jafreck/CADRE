@@ -33,7 +33,7 @@ export class MergeConflictResolver {
    * commits, and pushes.
    */
   buildCompletionQueueConflictResolver(): MergeConflictResolverFn {
-    const cadreArtifactPatterns = ['.cadre/', 'task-', '.github/agents/', '.claude/agents/', '.dsh/'];
+    const cadreArtifactPatterns = ['.cadre/', 'task-', '.github/agents/', '.claude/agents/', '.dsh/', '.agents/'];
     const isCadreArtifact = (f: string) => cadreArtifactPatterns.some((p) => f.includes(p));
 
     return async (item, errorDetails) => {

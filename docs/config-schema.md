@@ -143,7 +143,7 @@ Agent backend configuration.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `backend` | `string` | `"copilot"` | AI backend identifier. Built-ins: `"copilot"`, `"claude"`, `"deepseek"`. Additional backends can be registered via plugin API. |
+| `backend` | `string` | `"copilot"` | AI backend identifier. Built-ins: `"copilot"`, `"claude"`, `"deepseek"`, `"antigravity"`. Additional backends can be registered via plugin API. |
 | `model` | `string` | `"claude-sonnet-4.6"` | Model identifier override (takes precedence over backend-specific default). |
 | `timeout` | `number` | `300000` | Timeout in ms override for all agents. |
 | `copilot.cliCommand` | `string` | `"copilot"` | Copilot CLI executable. |
@@ -165,6 +165,19 @@ Agent backend configuration.
 | `deepseek.reasoningEffort` | `string` | — | DSH reasoning effort used with a model override (for example, `high` with `deepseek-v4.1-flash`). |
 | `deepseek.extraArgs` | `string[]` | `[]` | Extra DSH arguments inserted before CADRE's managed arguments. |
 | `deepseek.structuredUsageOnly` | `boolean` | `false` | Disable plain-text token-usage fallbacks. |
+| `antigravity.cliCommand` | `string` | `"agy"` | Google Antigravity CLI executable. |
+| `antigravity.agentDir` | `string` | `"agents"` | Directory containing plain `{agent}.md` role instructions (resolved with the same rules as `copilot.agentDir`). |
+| `antigravity.outputFormat` | `"json" \| "stream-json"` | `"json"` | Headless output format forwarded as `--output-format`. |
+| `antigravity.mode` | `"accept-edits" \| "auto" \| "plan"` | — | Agent execution mode forwarded as `--mode`. |
+| `antigravity.model` | `string` | — | Antigravity model id. Omit to use the CLI's default model. |
+| `antigravity.effort` | `"none" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` | — | Optional reasoning effort forwarded as `--effort`. |
+| `antigravity.sandbox` | `boolean` | `false` | Pass `--sandbox` to Antigravity CLI. |
+| `antigravity.dangerouslySkipPermissions` | `boolean` | `false` | Pass `--dangerously-skip-permissions` for unattended execution. |
+| `antigravity.disableSlashCommands` | `boolean` | `false` | Pass `--disable-slash-commands` in print mode. |
+| `antigravity.noServer` | `boolean` | `false` | Pass `--no-server` to run with an embedded language server. |
+| `antigravity.printTimeout` | `string` | — | Optional headless timeout duration forwarded as `--print-timeout` (e.g. `"10m"`, `"300s"`). |
+| `antigravity.extraArgs` | `string[]` | `[]` | Extra Antigravity CLI arguments inserted before CADRE's managed arguments. |
+| `antigravity.structuredUsageOnly` | `boolean` | `false` | Disable plain-text token-usage fallbacks. |
 | `backends` | `Record<string, Record<string, unknown>>` | — | Generic option objects for registered custom backends, keyed by normalized backend name. |
 
 ---

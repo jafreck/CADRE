@@ -8,7 +8,7 @@ import {
   listAgentBackendFactories,
   resetAgentBackendFactories,
 } from '../../../src/runtime/backend/factory.js';
-import { CopilotBackend, ClaudeBackend, DeepSeekHarnessBackend } from '../../../src/runtime/backend/backend.js';
+import { AntigravityBackend, CopilotBackend, ClaudeBackend, DeepSeekHarnessBackend } from '../../../src/runtime/backend/backend.js';
 import type { BackendRuntimeConfig, BackendLoggerLike } from '../../../src/runtime/backend/contract.js';
 
 function makeConfig(backend: string = 'copilot'): BackendRuntimeConfig {
@@ -37,6 +37,7 @@ describe('createAgentBackend', () => {
     expect(hasAgentBackendFactory('copilot')).toBe(true);
     expect(hasAgentBackendFactory('claude')).toBe(true);
     expect(hasAgentBackendFactory('deepseek')).toBe(true);
+    expect(hasAgentBackendFactory('antigravity')).toBe(true);
   });
 
   it('keeps built-in backends registered when custom backend is registered first', () => {
@@ -80,6 +81,13 @@ describe('createAgentBackend', () => {
     expect(backend.name).toBe('deepseek');
     expect(hasAgentBackendFactory('deepseek-harness')).toBe(false);
     expect(hasAgentBackendFactory('dsh')).toBe(false);
+  });
+
+  it('should resolve the Antigravity backend only by the antigravity name', () => {
+    const backend = createAgentBackend(makeConfig('antigravity'), makeLogger());
+    expect(backend).toBeInstanceOf(AntigravityBackend);
+    expect(backend.name).toBe('antigravity');
+    expect(hasAgentBackendFactory('agy')).toBe(false);
   });
 
   it('should throw for unknown backend', () => {

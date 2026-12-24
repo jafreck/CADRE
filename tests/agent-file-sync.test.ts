@@ -222,6 +222,19 @@ describe('AgentFileSync', () => {
       expect(fsp.readdir).not.toHaveBeenCalled();
     });
 
+    it('creates symlinks in .agents/agents for antigravity backend', async () => {
+      vi.mocked(fsUtils.exists).mockResolvedValue(true);
+      vi.mocked(fsp.readdir as ReturnType<typeof vi.fn>).mockResolvedValue(['code-writer.md']);
+      vi.mocked(fsp.lstat as ReturnType<typeof vi.fn>).mockRejectedValue(new Error('ENOENT'));
+      mockRaw.mockResolvedValueOnce('');
+
+      const sync = new AgentFileSync('/tmp/agents', 'antigravity', mockLogger, '/tmp/state');
+      const result = await sync.syncAgentFiles('/tmp/worktree', 1);
+
+      expect(result).toHaveLength(1);
+      expect(result[0]).toContain('.agents/agents/code-writer.md');
+    });
+
     it('creates symlinks for copilot backend', async () => {
       vi.mocked(fsUtils.exists).mockResolvedValue(true);
       vi.mocked(fsp.readdir as ReturnType<typeof vi.fn>).mockResolvedValue(['code-writer.agent.md']);
@@ -343,6 +356,17 @@ describe('AgentFileSync', () => {
       const writeCall = vi.mocked(fsp.writeFile as ReturnType<typeof vi.fn>).mock.calls[0];
       expect(writeCall[1]).toContain('.cadre/');
       expect(writeCall[1]).toContain('.dsh/');
+      expect(writeCall[1]).not.toContain('.github/agents/');
+    });
+
+    it('writes the Antigravity workspace config exclusion', async () => {
+      vi.mocked(fsp.readFile as ReturnType<typeof vi.fn>).mockResolvedValue('');
+      const sync = new AgentFileSync(undefined, 'antigravity', mockLogger);
+      await sync.initCadreDir('/tmp/worktree', 1);
+
+      const writeCall = vi.mocked(fsp.writeFile as ReturnType<typeof vi.fn>).mock.calls[0];
+      expect(writeCall[1]).toContain('.cadre/');
+      expect(writeCall[1]).toContain('.agents/');
       expect(writeCall[1]).not.toContain('.github/agents/');
     });
 

@@ -81,7 +81,7 @@ The exact files present depend on how far a run has progressed, but this is the 
 - Git
 - A local clone of the repository you want CADRE to work on
 - A GitHub token in `GITHUB_TOKEN` when `platform` is `github`, or an Azure DevOps PAT when `platform` is `azure-devops`
-- An agent backend CLI on `PATH`. CADRE defaults to `copilot`; `claude` and `dsh` (DeepSeek Harness) are also built in. If your install exposes a different command such as `gh copilot`, set the backend's `cliCommand` accordingly.
+- An agent backend CLI on `PATH`. CADRE defaults to `copilot`; `claude`, `deepseek` (`dsh`), and `antigravity` (`agy`) are also built in. If your install exposes a different command such as `gh copilot`, set the backend's `cliCommand` accordingly.
 - A GitHub MCP server command when `platform` is `github`. The default is `github-mcp-server stdio`, but a Docker-backed local server also works well on every OS.
 
 ### macOS
@@ -249,7 +249,7 @@ Common agent fields:
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `agent.backend` | `"copilot" \| "claude" \| "deepseek"` | `"copilot"` | Which AI backend CADRE uses for agent invocations |
+| `agent.backend` | `"copilot" \| "claude" \| "deepseek" \| "antigravity"` | `"copilot"` | Which AI backend CADRE uses for agent invocations |
 | `agent.model` | `string` | backend default | Model override |
 | `agent.timeout` | `number` | backend default | Timeout in milliseconds |
 | `agent.copilot.cliCommand` | `string` | `"copilot"` | Copilot CLI executable |
@@ -306,6 +306,46 @@ Relevant `deepseek` options:
 | `agent.deepseek.reasoningEffort` | `string` | — | DSH reasoning effort used with a model override (for example, `high` with `deepseek-v4.1-flash`) |
 | `agent.deepseek.extraArgs` | `string[]` | `[]` | Extra DSH arguments inserted before CADRE-managed arguments |
 | `agent.deepseek.structuredUsageOnly` | `boolean` | `false` | Disable plain-text token-usage fallback output |
+
+## Using Google Antigravity CLI
+
+Google Antigravity CLI is available through `agy`. Install and authenticate `agy`, then select the `antigravity` backend:
+
+```json
+{
+  "agent": {
+    "backend": "antigravity",
+    "timeout": 600000,
+    "antigravity": {
+      "cliCommand": "agy",
+      "outputFormat": "json",
+      "mode": "auto",
+      "dangerouslySkipPermissions": true
+    }
+  }
+}
+```
+
+The backend runs `agy -p <prompt> --output-format json` (or `stream-json`), prepends the active CADRE role instructions from `agent.antigravity.agentDir` (`{name}.md`), syncs custom agents into `.agents/agents/{name}.md`, and writes Lore MCP configuration to `.agents/mcp_config.json`.
+
+Relevant `antigravity` options:
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `agent.backend` | `"copilot" \| "claude" \| "deepseek" \| "antigravity"` | `"copilot"` | Agent backend identifier |
+| `agent.antigravity.cliCommand` | `string` | `"agy"` | Antigravity CLI executable |
+| `agent.antigravity.agentDir` | `string` | `"agents"` | Directory containing plain `{agent}.md` role instructions |
+| `agent.antigravity.outputFormat` | `"json" \| "stream-json"` | `"json"` | Headless output format forwarded as `--output-format` |
+| `agent.antigravity.mode` | `"accept-edits" \| "auto" \| "plan"` | — | Agent execution mode passed as `--mode` |
+| `agent.antigravity.model` | `string` | — | Antigravity model id; omitted means use the CLI default |
+| `agent.antigravity.effort` | `"none" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` | — | Optional reasoning effort passed as `--effort` |
+| `agent.antigravity.sandbox` | `boolean` | `false` | Pass `--sandbox` to `agy` |
+| `agent.antigravity.dangerouslySkipPermissions` | `boolean` | `false` | Pass `--dangerously-skip-permissions` for unattended runs |
+| `agent.antigravity.disableSlashCommands` | `boolean` | `false` | Pass `--disable-slash-commands` in print mode |
+| `agent.antigravity.noServer` | `boolean` | `false` | Pass `--no-server` to use an embedded language server |
+| `agent.antigravity.printTimeout` | `string` | — | Optional headless timeout passed as `--print-timeout` (e.g. `"10m"`) |
+| `agent.antigravity.extraArgs` | `string[]` | `[]` | Extra arguments inserted before CADRE-managed arguments |
+| `agent.antigravity.structuredUsageOnly` | `boolean` | `false` | Disable plain-text token-usage fallback output |
 
 ## How The Application Works
 

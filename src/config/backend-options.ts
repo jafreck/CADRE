@@ -10,6 +10,10 @@ export function isDeepSeekHarnessBackend(name: string): boolean {
   return normalizeBackendName(name) === 'deepseek';
 }
 
+export function isAntigravityBackend(name: string): boolean {
+  return normalizeBackendName(name) === 'antigravity';
+}
+
 function genericOption(agent: AgentConfiguration, backend: string, key: string): string | undefined {
   const options = agent.backends?.[normalizeBackendName(backend)];
   if (options === null || options === undefined || Array.isArray(options) || typeof options !== 'object') {
@@ -33,6 +37,7 @@ export function resolveBackendAgentDir(
   if (generic !== undefined) return generic;
   if (normalized === 'claude') return agent.claude?.agentDir ?? agent.copilot.agentDir;
   if (isDeepSeekHarnessBackend(normalized)) return agent.deepseek?.agentDir ?? agent.copilot.agentDir;
+  if (isAntigravityBackend(normalized)) return agent.antigravity?.agentDir ?? agent.copilot.agentDir;
   return agent.copilot.agentDir;
 }
 
@@ -48,5 +53,6 @@ export function resolveBackendCliCommand(
   if (generic !== undefined) return generic;
   if (normalized === 'claude') return agent.claude?.cliCommand || 'claude';
   if (isDeepSeekHarnessBackend(normalized)) return agent.deepseek?.cliCommand || 'dsh';
+  if (isAntigravityBackend(normalized)) return agent.antigravity?.cliCommand || 'agy';
   return agent.copilot?.cliCommand || 'copilot';
 }
