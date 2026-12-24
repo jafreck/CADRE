@@ -499,7 +499,7 @@ mod win {
         {
             return false;
         }
-        let inherit_flags = CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE;
+        let inherit_flags = (CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE) as u8;
         let mut self_mask: u32 = 0;
         let mut inherit_mask: u32 = 0;
         for i in 0..info.AceCount {
