@@ -90,6 +90,45 @@ async function resolveCopilotAuthToken(): Promise<string | undefined> {
  * Resolve the platform shell executable and arguments for direct (`confinementEnabled: false`)
  * shell execution.
  */
+function quoteWindowsCmdArg(arg: string): string {
+  const escaped = arg.replaceAll('"', '""');
+  return arg.length === 0 || /[\s&()<>^|"%!]/.test(escaped) ? `"${escaped}"` : escaped;
+}
+
+function resolveSpawnInvocation(
+  executable: string,
+  args: readonly string[],
+  platform: NodeJS.Platform,
+  comSpec: string | undefined,
+): { readonly executable: string; readonly args: string[]; readonly windowsVerbatimArguments: boolean } {
+  if (platform !== 'win32') {
+    return { executable, args: [...args], windowsVerbatimArguments: false };
+  }
+  const base = executable.toLowerCase();
+  if (
+    (base === 'cmd.exe' || base.endsWith('\\cmd.exe') || base.endsWith('/cmd.exe'))
+    && args.length === 4
+    && args[0]?.toLowerCase() === '/d'
+    && args[1]?.toLowerCase() === '/s'
+    && args[2]?.toLowerCase() === '/c'
+  ) {
+    return {
+      executable,
+      args: ['/d', '/s', '/c', `"${args[3]}"`],
+      windowsVerbatimArguments: true,
+    };
+  }
+  if (/\.(?:cmd|bat)$/i.test(executable)) {
+    const inner = [executable, ...args].map(quoteWindowsCmdArg).join(' ');
+    return {
+      executable: comSpec || 'cmd.exe',
+      args: ['/d', '/s', '/c', `"${inner}"`],
+      windowsVerbatimArguments: true,
+    };
+  }
+  return { executable, args: [...args], windowsVerbatimArguments: false };
+}
+
 export function resolveDirectShellCommand(
   command: string,
   platform: NodeJS.Platform = process.platform,
@@ -746,10 +785,21 @@ export class SandboxService implements SandboxExecutor {
     const startedAt = performance.now();
     return new Promise<SandboxExecResult>((resolvePromise, rejectPromise) => {
       const useProcessGroup = process.platform !== 'win32';
-      const options = { cwd, env, detached: useProcessGroup };
+      const invocation = resolveSpawnInvocation(
+        executable,
+        args,
+        process.platform,
+        env['ComSpec'] ?? env['COMSPEC'],
+      );
+      const options = {
+        cwd,
+        env,
+        detached: useProcessGroup,
+        ...(invocation.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+      };
       const child = loopbackListeners.length === 0
-        ? spawn(executable, [...args], { ...options, stdio: ['pipe', 'pipe', 'pipe'] })
-        : spawn(executable, [...args], {
+        ? spawn(invocation.executable, invocation.args, { ...options, stdio: ['pipe', 'pipe', 'pipe'] })
+        : spawn(invocation.executable, invocation.args, {
             ...options,
             stdio: ['pipe', 'pipe', 'pipe', ...loopbackListeners.map(({ fd }) => fd)],
           });

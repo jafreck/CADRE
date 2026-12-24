@@ -963,12 +963,42 @@ mod win {
             }
 
             let resolved_exe = resolve_executable(&cfg.executable, &cfg.env);
-            let mut cmd_line_str = quote_arg(&resolved_exe);
-            for arg in &cfg.args {
-                cmd_line_str.push(' ');
-                cmd_line_str.push_str(&quote_arg(arg));
-            }
-            let exe_w = to_wide(&resolved_exe);
+            let exe_lower = Path::new(&resolved_exe)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            let (launch_exe, cmd_line_str) = if exe_lower == "cmd.exe"
+                && cfg.args.len() == 4
+                && cfg.args[0].eq_ignore_ascii_case("/d")
+                && cfg.args[1].eq_ignore_ascii_case("/s")
+                && cfg.args[2].eq_ignore_ascii_case("/c")
+            {
+                (
+                    resolved_exe.clone(),
+                    format!("{} /d /s /c \"{}\"", quote_arg(&resolved_exe), cfg.args[3]),
+                )
+            } else if exe_lower.ends_with(".cmd") || exe_lower.ends_with(".bat") {
+                let comspec = env_get_ci(&cfg.env, "ComSpec")
+                    .or_else(|| std::env::var("ComSpec").ok())
+                    .unwrap_or_else(|| "C:\\Windows\\System32\\cmd.exe".to_string());
+                let mut inner = quote_arg(&resolved_exe);
+                for arg in &cfg.args {
+                    inner.push(' ');
+                    inner.push_str(&quote_arg(arg));
+                }
+                (
+                    comspec.clone(),
+                    format!("{} /d /s /c \"{}\"", quote_arg(&comspec), inner),
+                )
+            } else {
+                let mut line = quote_arg(&resolved_exe);
+                for arg in &cfg.args {
+                    line.push(' ');
+                    line.push_str(&quote_arg(arg));
+                }
+                (resolved_exe.clone(), line)
+            };
+            let exe_w = to_wide(&launch_exe);
             let mut cmd_line_w = to_wide(&cmd_line_str);
             let cwd_w = to_wide(&cfg.cwd);
             let env_block = build_env_block(&cfg.env);
