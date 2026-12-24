@@ -16,6 +16,7 @@ export {
   type ParsedCliInvocationResult,
   type TransientFailureDetail,
 } from './backend/cli-runner.js';
+export { createJsonlProgressTracker } from './backend/progress-tracker.js';
 // Retained for AAMF `origin/main` compatibility (`src/agents/provider.ts`).
 export { createCopilotProgressTracker } from './backend/copilot-jsonl.js';
 export { reconcileTokenUsage } from './backend/reconcile-usage.js';

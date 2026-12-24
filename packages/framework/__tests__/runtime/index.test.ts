@@ -50,7 +50,9 @@ describe('agent-runtime barrel exports', () => {
     expect(barrel['parseAntigravityStreamJson']).toBeUndefined();
   });
 
-  it('should export createCopilotProgressTracker for AAMF compatibility', () => {
+  it('should export createJsonlProgressTracker and keep createCopilotProgressTracker for AAMF compatibility', () => {
+    expect(agentRuntime.createJsonlProgressTracker).toBeDefined();
+    expect(typeof agentRuntime.createJsonlProgressTracker).toBe('function');
     expect(agentRuntime.createCopilotProgressTracker).toBeDefined();
     expect(typeof agentRuntime.createCopilotProgressTracker).toBe('function');
   });

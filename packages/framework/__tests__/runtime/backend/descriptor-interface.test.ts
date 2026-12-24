@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import {
   AgentLauncher,
   createAgentBackend,
+  createJsonlProgressTracker,
   formatAgentOutputStream,
   getAgentBackendDescriptor,
   listAgentBackendDescriptors,
@@ -12,6 +13,7 @@ import {
   resetAgentBackendFactories,
   unregisterAgentBackendFactory,
   type AgentBackendDescriptor,
+  type AgentInvocationOptions,
   type BackendLoggerLike,
   type BackendRuntimeConfig,
 } from '../../../src/runtime/index.js';
@@ -199,5 +201,83 @@ describe('unified AgentBackend descriptor interface', () => {
     } finally {
       await rm(logDir, { recursive: true, force: true });
     }
+  });
+
+  it('tracks JSONL progress generically via createJsonlProgressTracker and built-in descriptors', () => {
+    const copilot = getAgentBackendDescriptor('copilot')!.isProgressEvent!;
+    const deepseek = getAgentBackendDescriptor('deepseek')!.isProgressEvent!;
+    const antigravity = getAgentBackendDescriptor('antigravity')!.isProgressEvent!;
+    expect(getAgentBackendDescriptor('claude')!.isProgressEvent).toBeUndefined();
+
+    const tracker = createJsonlProgressTracker(copilot);
+    expect(tracker('{"type":"assistant.message","data":{}}\n', 'stderr')).toBe(false);
+    expect(tracker('{"type":"session.heartbeat"}\n', 'stdout')).toBe(false);
+    expect(tracker('not json\n', 'stdout')).toBe(false);
+    expect(tracker('{"type":"assistant.', 'stdout')).toBe(false);
+    expect(tracker('message_delta"}\n', 'stdout')).toBe(true);
+
+    expect(deepseek({ type: 'tool_call' })).toBe(true);
+    expect(deepseek({ type: 'status' })).toBe(false);
+
+    expect(antigravity({ event: 'step_update', step_update: { step_type: 'agent_response' } })).toBe(true);
+    expect(antigravity({ event: 'step_update', step_update: { step_type: 'tool' } })).toBe(true);
+    expect(antigravity({ event: 'init' })).toBe(false);
+    expect(antigravity({ event: 'result' })).toBe(false);
+  });
+
+  it('automatically derives isProgressChunk from backend descriptor when progressTimeoutMs is set', async () => {
+    let seenOptions: AgentInvocationOptions | undefined;
+    const launcher = new AgentLauncher(makeConfig('deepseek'), makeLogger(), {
+      backend: {
+        name: 'deepseek',
+        descriptor: getAgentBackendDescriptor('deepseek'),
+        init: async () => {},
+        invoke: async (_inv, _wt, opts) => {
+          seenOptions = opts;
+          return {
+            agent: 'code-writer',
+            success: true,
+            exitCode: 0,
+            timedOut: false,
+            duration: 1,
+            stdout: '',
+            stderr: '',
+            tokenUsage: null,
+            outputPath: '',
+            outputExists: true,
+          };
+        },
+      },
+    });
+
+    await launcher.launchAgent(
+      {
+        agent: 'code-writer',
+        workItemId: '1',
+        phase: 1,
+        contextPath: '/tmp/ctx.json',
+        outputPath: '/tmp/out.md',
+      },
+      '/tmp',
+      { progressTimeoutMs: 5_000 },
+    );
+
+    expect(seenOptions?.isProgressChunk).toBeTypeOf('function');
+    expect(seenOptions?.isProgressChunk?.('{"type":"status"}\n', 'stdout')).toBe(false);
+    expect(seenOptions?.isProgressChunk?.('{"type":"text","text":"hi"}\n', 'stdout')).toBe(true);
+
+    const customTracker = vi.fn(() => false);
+    await launcher.launchAgent(
+      {
+        agent: 'code-writer',
+        workItemId: '1',
+        phase: 1,
+        contextPath: '/tmp/ctx.json',
+        outputPath: '/tmp/out.md',
+      },
+      '/tmp',
+      { progressTimeoutMs: 5_000, isProgressChunk: customTracker },
+    );
+    expect(seenOptions?.isProgressChunk).toBe(customTracker);
   });
 });

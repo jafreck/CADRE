@@ -25,6 +25,14 @@ import {
 } from './cli-runner.js';
 import { extractErrorMessage, summarizeToolArgs } from './log-formatter.js';
 
+const ANTIGRAVITY_PROGRESS_STEP_TYPES = new Set(['agent_response', 'tool']);
+
+export function isAntigravityProgressEvent(parsed: Record<string, unknown>): boolean {
+  if (parsed['event'] !== 'step_update') return false;
+  const update = isRecord(parsed['step_update']) ? parsed['step_update'] : undefined;
+  return typeof update?.['step_type'] === 'string' && ANTIGRAVITY_PROGRESS_STEP_TYPES.has(update['step_type']);
+}
+
 /**
  * Format Google Antigravity CLI (`agy --output-format stream-json`) events
  * into human-readable log segments.
@@ -125,6 +133,7 @@ export const antigravityBackendDescriptor: AgentBackendDescriptor = {
     },
   },
   formatOutputEvent: formatAntigravityOutputEvent,
+  isProgressEvent: isAntigravityProgressEvent,
 };
 
 /**

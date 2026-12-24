@@ -2,6 +2,7 @@ import type { AgentTerminal, TokenUsageDetail } from '../context/types.js';
 import { accumulate, complete, hasCounters, isRecord, readCounters, readFreshAggregate, usageDetail, type Evidence } from './usage-counters.js';
 import { callAliases, CopilotCallUsage } from './copilot-call-usage.js';
 import { reconcileTokenUsage } from './reconcile-usage.js';
+import { createJsonlProgressTracker } from './progress-tracker.js';
 
 /** A single JSONL event emitted by `copilot --output-format json`. */
 export interface CopilotJsonlEvent {
@@ -182,14 +183,17 @@ function parseEvent(line: string): CopilotJsonlEvent | undefined {
   return { ...parsed, type: parsed.type };
 }
 
+export function isCopilotProgressEvent(parsed: Record<string, unknown>): boolean {
+  return typeof parsed['type'] === 'string' && progressEvents.has(parsed['type']);
+}
+
+/**
+ * @deprecated Prefer `createJsonlProgressTracker` with the backend descriptor's
+ * `isProgressEvent` (or omit `isProgressChunk` when using `AgentLauncher`).
+ * Retained for AAMF `origin/main` compatibility.
+ */
 export function createCopilotProgressTracker() {
-  let partial = '';
-  return (chunk: string, stream: 'stdout' | 'stderr'): boolean => {
-    if (stream !== 'stdout') return false;
-    const lines = (partial + chunk).split('\n');
-    partial = (lines.pop() ?? '').slice(-128 * 1024);
-    return lines.some(line => progressEvents.has(parseEvent(line)?.type ?? ''));
-  };
+  return createJsonlProgressTracker(isCopilotProgressEvent);
 }
 
 /**

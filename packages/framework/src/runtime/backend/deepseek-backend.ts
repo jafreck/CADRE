@@ -25,6 +25,11 @@ import {
 import { extractErrorMessage, summarizeToolArgs } from './log-formatter.js';
 
 const DSH_TEXT_SEEN_KEY = 'dshTextSeen';
+const DSH_PROGRESS_EVENTS = new Set(['text', 'thinking', 'tool_call', 'tool_result']);
+
+export function isDshProgressEvent(parsed: Record<string, unknown>): boolean {
+  return typeof parsed['type'] === 'string' && DSH_PROGRESS_EVENTS.has(parsed['type']);
+}
 
 function normalizeDshServerName(name: string): string {
   if (/^[A-Za-z0-9_-]{1,32}$/.test(name)) return name;
@@ -137,6 +142,7 @@ export const deepseekBackendDescriptor: AgentBackendDescriptor = {
     },
   },
   formatOutputEvent: formatDshOutputEvent,
+  isProgressEvent: isDshProgressEvent,
 };
 
 /**

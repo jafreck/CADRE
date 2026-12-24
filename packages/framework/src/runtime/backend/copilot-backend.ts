@@ -19,6 +19,7 @@ import {
   type LoggerLike,
 } from './contract.js';
 import {
+  isCopilotProgressEvent,
   parseCopilotJsonl,
   parseCopilotUsageFile,
   type ParsedCopilotUsageFile,
@@ -226,6 +227,7 @@ export const copilotBackendDescriptor: AgentBackendDescriptor = {
     },
   },
   formatOutputEvent: formatCopilotOutputEvent,
+  isProgressEvent: isCopilotProgressEvent,
 };
 
 /**

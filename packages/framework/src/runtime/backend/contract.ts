@@ -264,6 +264,9 @@ export type AgentOutputEventFormatter = (
   context: AgentOutputFormatContext,
 ) => boolean;
 
+/** Predicate determining whether one parsed JSON stdout event represents meaningful progress. */
+export type AgentProgressEventPredicate = (parsed: Record<string, unknown>) => boolean;
+
 /**
  * Static descriptor capturing a backend's capabilities, defaults, worktree
  * conventions, and log event formatter so the rest of the runtime never
@@ -291,6 +294,8 @@ export interface AgentBackendDescriptor {
   readonly workspace?: AgentBackendWorkspaceSpec;
   /** Optional formatter converting this backend's structured JSON events into human-readable log lines. */
   readonly formatOutputEvent?: AgentOutputEventFormatter;
+  /** Optional predicate identifying structured JSON stdout events that count as progress for `progressTimeoutMs`. */
+  readonly isProgressEvent?: AgentProgressEventPredicate;
 }
 
 export interface AgentBackend {
