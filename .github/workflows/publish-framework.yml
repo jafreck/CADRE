@@ -1,12 +1,9 @@
 name: Publish @cadre-dev/framework
 
-# Triggered by:
-# - Framework-specific tags (framework-v0.1.0, framework-v1.2.3)
-# - Unified GitHub Releases (publishes @cadre-dev/framework automatically when its version is unpublished)
+# Triggered by GitHub Releases (e.g. framework-v0.19.7).
+# Keep a single event trigger: also listening to push.tags fired a duplicate run
+# alongside release.published, causing E409 conflicts during npm propagation lag.
 on:
-  push:
-    tags:
-      - "framework-v*"
   release:
     types: [published]
 
@@ -18,7 +15,7 @@ jobs:
   build-windows-sandbox:
     runs-on: windows-latest
     timeout-minutes: 10
-    if: ${{ github.event_name == 'push' || !startsWith(github.event.release.tag_name, 'provider-') }}
+    if: ${{ !startsWith(github.event.release.tag_name, 'provider-') }}
     steps:
       - uses: actions/checkout@v7.0.1
 
@@ -48,7 +45,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: npm
-    if: ${{ github.event_name == 'push' || !startsWith(github.event.release.tag_name, 'provider-') }}
+    if: ${{ !startsWith(github.event.release.tag_name, 'provider-') }}
     permissions:
       contents: read
       id-token: write # Required for OIDC trusted publishing
@@ -67,9 +64,9 @@ jobs:
           registry-url: "https://registry.npmjs.org"
 
       - name: Verify framework tag matches package.json version
-        if: ${{ github.event_name == 'push' || startsWith(github.event.release.tag_name, 'framework-v') }}
+        if: ${{ startsWith(github.event.release.tag_name, 'framework-v') }}
         env:
-          TAG_NAME: ${{ github.event_name == 'push' && github.ref_name || github.event.release.tag_name }}
+          TAG_NAME: ${{ github.event.release.tag_name }}
         run: |
           PKG_VERSION=$(node -p "require('./packages/framework/package.json').version")
           EXPECTED_TAG="framework-v${PKG_VERSION}"
