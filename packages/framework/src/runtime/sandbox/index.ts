@@ -1,3 +1,8 @@
 export * from './types.js';
-export * from './sandbox-service.js';
-export * from './windows-appcontainer.js';
+export {
+  SandboxService,
+  _resetGhTokenCache,
+  buildLinuxBwrapArgs,
+  buildMacSeatbeltProfile,
+  resolveDirectShellCommand,
+} from './sandbox-service.js';

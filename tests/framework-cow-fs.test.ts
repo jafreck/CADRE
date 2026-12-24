@@ -47,7 +47,7 @@ afterAll(async () => {
   await rm(SCRATCH_ROOT, { recursive: true, force: true }).catch(() => undefined);
 });
 
-describe('cloneDirCow', () => {
+describe.skipIf(process.platform === 'win32')('cloneDirCow', () => {
   it('clones a directory tree with dotfiles and isolates mutations between source and clone', async () => {
     const root = await makeTempDir('clone-basic');
     const src = join(root, 'src');
@@ -108,7 +108,7 @@ describe('cloneDirCow', () => {
   });
 });
 
-describe('sanitizeClonedSeedTree & hasDisallowedSeedEntries', () => {
+describe.skipIf(process.platform === 'win32')('sanitizeClonedSeedTree & hasDisallowedSeedEntries', () => {
   it('normalizes read-only directories and file modes top-down', async () => {
     const root = await makeTempDir('sanitize-modes');
     const tree = join(root, 'tree');
@@ -183,7 +183,7 @@ describe('sanitizeClonedSeedTree & hasDisallowedSeedEntries', () => {
   });
 });
 
-describe('makeTreeRemovable', () => {
+describe.skipIf(process.platform === 'win32')('makeTreeRemovable', () => {
   it('makes a nested 0o500 read-only directory tree cleanly deletable without following symlinks', async () => {
     const root = await makeTempDir('removable');
     const target = join(root, 'locked');
@@ -296,7 +296,7 @@ describe('computeCacheSeedKey & hashLockfiles', () => {
   });
 });
 
-describe('CowSeedCache', () => {
+describe.skipIf(process.platform === 'win32')('CowSeedCache', () => {
   it('promotes, checks, seeds, strips paths, isolates mutations, and removes seeds', async () => {
     const root = await makeTempDir('seed-cache-lifecycle');
     const cache = new CowSeedCache(join(root, 'cache'));

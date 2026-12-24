@@ -8,15 +8,12 @@
  * @module runtime/sandbox/windows-appcontainer
  */
 
-import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { access, mkdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { SandboxUnavailableError, type SandboxLoopbackListener } from './types.js';
-
-const execFileAsync = promisify(execFile);
 
 export const WINDOWS_LOOPBACK_HANDLES_ENV = 'CADRE_LOOPBACK_HANDLES';
 export const WINDOWS_LOOPBACK_PORTS_ENV = 'CADRE_LOOPBACK_PORTS';
@@ -945,6 +942,8 @@ export async function ensureWindowsAppContainerLauncher(cacheDir: string): Promi
   if (!pending) {
     pending = (async () => {
       const csc = await findWindowsCscCompiler();
+      const { execFile } = await import('node:child_process');
+      const execFileAsync = promisify(execFile);
       await mkdir(dir, { recursive: true });
       const nonce = randomUUID();
       const srcPath = join(dir, `cadre-appcontainer-${launcherSourceHash}-${nonce}.cs`);
