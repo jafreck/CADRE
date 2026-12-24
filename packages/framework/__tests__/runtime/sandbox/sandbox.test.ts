@@ -1324,4 +1324,46 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
     });
     expect(result.exitCode, result.stderr).toBe(0);
   });
+
+  it('preserves inner double quotes when running shell commands inside the sandbox', async () => {
+    const root = await makeTempDir('shell-quotes');
+    const work = join(root, 'work');
+    await mkdir(work, { recursive: true });
+
+    const sandbox = new SandboxService({
+      confinementEnabled: true,
+      protectedRoots: {},
+      scratchBaseDir: join(root, 'scratch'),
+    });
+    const result = await sandbox.exec({
+      command: `node -e "const fs=require('fs');console.log(fs.existsSync('.')?'quoted-ok':'bad')"`,
+      cwd: work,
+      shell: true,
+      profile: 'offline-verify',
+      writableRoots: [work],
+      timeoutMs: 20_000,
+    });
+    expect(result.exitCode, result.stderr).toBe(0);
+    expect(result.stdout.trim()).toBe('quoted-ok');
+  });
+
+  it.skipIf(process.platform !== 'win32')('spawns .cmd wrappers directly without EINVAL on Windows', async () => {
+    const root = await makeTempDir('cmd-wrap');
+    const wrapper = join(root, 'echo-arg.cmd');
+    await writeFile(wrapper, '@echo off\r\necho %1\r\n');
+    const sandbox = new SandboxService({
+      confinementEnabled: false,
+      protectedRoots: {},
+      scratchBaseDir: join(root, 'scratch'),
+    });
+    const result = await sandbox.exec({
+      command: wrapper,
+      args: ['hello-cmd'],
+      cwd: root,
+      profile: 'online-agent',
+      timeoutMs: 20_000,
+    });
+    expect(result.exitCode, result.stderr).toBe(0);
+    expect(result.stdout.trim()).toBe('hello-cmd');
+  });
 });
