@@ -8,7 +8,7 @@ vi.mock('../../../src/runtime/backend/factory.js', () => ({
 }));
 
 import { AgentLauncher } from '../../../src/runtime/launcher/agent-launcher.js';
-import type { BackendRuntimeConfig, BackendLoggerLike, AgentBackend } from '../../../src/runtime/backend/backend.js';
+import type { BackendRuntimeConfig, BackendLoggerLike, AgentBackend } from '../../../src/runtime/backend/contract.js';
 import type { AgentInvocation, AgentResult } from '../../../src/runtime/context/types.js';
 import { createAgentBackend } from '../../../src/runtime/backend/factory.js';
 

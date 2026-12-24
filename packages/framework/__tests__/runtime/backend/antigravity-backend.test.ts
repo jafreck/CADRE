@@ -13,7 +13,7 @@ vi.mock('../../../src/runtime/commands/exec.js', () => ({
   execShell: vi.fn(),
 }));
 
-import { AntigravityBackend } from '../../../src/runtime/backend/backend.js';
+import { AntigravityBackend } from '../../../src/runtime/backend/antigravity-backend.js';
 import type {
   AntigravityBackendOptions,
   BackendLoggerLike,

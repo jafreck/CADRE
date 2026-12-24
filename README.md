@@ -62,8 +62,6 @@ import {
   FlowRunner,
   conditional,
   defineFlow,
-  fromContext,
-  fromStep,
   gate,
   parallel,
   step,
@@ -80,14 +78,12 @@ type Ticket = {
 const flow = defineFlow<{ ticket: Ticket }>('support-escalation', [
   step({
     id: 'intake',
-    input: fromContext('ticket'),
-    run: (_ctx, ticket) => ticket as Ticket,
+    run: (ctx) => ctx.context.ticket,
   }),
   gate({
     id: 'urgent-only',
-    input: fromStep('intake'),
-    evaluate: (_ctx, ticket) => {
-      const current = ticket as Ticket;
+    evaluate: (ctx) => {
+      const current = ctx.getStepOutput<Ticket>('intake')!;
       return current.severity === 'high' || current.severity === 'urgent';
     },
   }),
@@ -98,14 +94,12 @@ const flow = defineFlow<{ ticket: Ticket }>('support-escalation', [
       customer: [
         step({
           id: 'load-customer',
-          input: fromStep('intake'),
-          run: async (_ctx, ticket) => ({ id: (ticket as Ticket).customerId }),
+          run: async (ctx) => ({ id: ctx.getStepOutput<Ticket>('intake')!.customerId }),
         }),
       ],
       history: [
         step({
           id: 'load-history',
-          input: fromStep('intake'),
           run: async () => [],
         }),
       ],
@@ -113,25 +107,29 @@ const flow = defineFlow<{ ticket: Ticket }>('support-escalation', [
   }),
   conditional({
     id: 'route-ticket',
-    when: (ctx) => (ctx.getStepOutput('intake') as Ticket).plan === 'enterprise',
+    when: (ctx) => ctx.getStepOutput<Ticket>('intake')!.plan === 'enterprise',
     then: [
       step({
         id: 'page-on-call',
-        input: fromStep('collect-context'),
-        run: async (_ctx, context) => ({ routedTo: 'pager', context }),
+        run: async (ctx) => ({
+          routedTo: 'pager',
+          context: ctx.getStepOutput('collect-context'),
+        }),
       }),
     ],
     else: [
       step({
         id: 'enqueue',
-        input: fromStep('collect-context'),
-        run: async (_ctx, context) => ({ routedTo: 'queue', context }),
+        run: async (ctx) => ({
+          routedTo: 'queue',
+          context: ctx.getStepOutput('collect-context'),
+        }),
       }),
     ],
   }),
 ]);
 
-const runner = new FlowRunner({ concurrency: 2 });
+const runner = new FlowRunner<{ ticket: Ticket }>({ concurrency: 2 });
 await runner.run(flow, {
   ticket: {
     id: 'SUP-1042',

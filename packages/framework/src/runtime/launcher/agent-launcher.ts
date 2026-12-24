@@ -14,6 +14,7 @@ import { createJsonlProgressTracker } from '../backend/progress-tracker.js';
 import type { RateLimitGate } from './rate-limit-gate.js';
 import type { SandboxExecutor } from '../sandbox/types.js';
 import { AgentLogStreamWriter, type AgentLogStatus } from '../logs/agent-log-stream.js';
+import { abortableSleep } from '../../internal/async.js';
 
 /** Metadata describing a single agent (for validateAgentFiles). */
 export interface AgentDefinitionLike {
@@ -43,21 +44,7 @@ export interface AgentLauncherOptions {
 }
 
 function defaultPacingSleep(ms: number, signal?: AbortSignal): Promise<void> {
-  if (ms <= 0) return Promise.resolve();
-  if (signal?.aborted) {
-    return Promise.reject(signal.reason ?? new Error('AgentLauncher pacing aborted'));
-  }
-  return new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    const onAbort = (): void => {
-      clearTimeout(timer);
-      reject(signal?.reason ?? new Error('AgentLauncher pacing aborted'));
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
+  return abortableSleep(ms, signal, 'AgentLauncher pacing aborted');
 }
 
 function configuredLogModel(config: BackendRuntimeConfig, backend: AgentBackend): string | undefined {

@@ -5,7 +5,9 @@ import {
   execOrThrow,
   type ProcessResult,
 } from '../../src/runtime/commands/exec.js';
-import { parseRetryAfterMs, classifyTransientFailure, CopilotBackend, ClaudeBackend } from '../../src/runtime/backend/backend.js';
+import { parseRetryAfterMs, classifyTransientFailure } from '../../src/runtime/backend/cli-runner.js';
+import { CopilotBackend } from '../../src/runtime/backend/copilot-backend.js';
+import { ClaudeBackend } from '../../src/runtime/backend/claude-backend.js';
 import { RateLimitGate } from '../../src/runtime/launcher/rate-limit-gate.js';
 import { AgentLauncher } from '../../src/runtime/launcher/agent-launcher.js';
 import { RetryExecutor } from '../../src/runtime/retry/retry.js';

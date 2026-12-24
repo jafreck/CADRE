@@ -8,7 +8,10 @@ import {
   listAgentBackendFactories,
   resetAgentBackendFactories,
 } from '../../../src/runtime/backend/factory.js';
-import { AntigravityBackend, CopilotBackend, ClaudeBackend, DeepSeekHarnessBackend } from '../../../src/runtime/backend/backend.js';
+import { AntigravityBackend } from '../../../src/runtime/backend/antigravity-backend.js';
+import { CopilotBackend } from '../../../src/runtime/backend/copilot-backend.js';
+import { ClaudeBackend } from '../../../src/runtime/backend/claude-backend.js';
+import { DeepSeekHarnessBackend } from '../../../src/runtime/backend/deepseek-backend.js';
 import type { BackendRuntimeConfig, BackendLoggerLike } from '../../../src/runtime/backend/contract.js';
 
 function makeConfig(backend: string = 'copilot'): BackendRuntimeConfig {

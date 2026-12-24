@@ -17,7 +17,7 @@ vi.mock('../../../src/runtime/commands/exec.js', () => ({
 
 import {
   DeepSeekHarnessBackend,
-} from '../../../src/runtime/backend/backend.js';
+} from '../../../src/runtime/backend/deepseek-backend.js';
 import type {
   BackendLoggerLike,
   BackendRuntimeConfig,

@@ -8,14 +8,13 @@
  * @module workspace/worktree-pool
  */
 
-import * as childProcess from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, readdir, readFile, realpath, rm } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { promisify } from 'node:util';
 import pLimit from 'p-limit';
 import { CowSeedCache, makeTreeRemovable } from '../util/cow.js';
-import { checkoutDetachedTree, checkoutWorktreeWithCowSeed } from './git-worktree-provisioner.js';
+import { checkoutDetachedTree, checkoutWorktreeWithCowSeed } from './cow-checkout.js';
+import { runGitWithGitDir } from './git-exec.js';
 import type {
   AcquireWorktreeOptions,
   WorkspaceCacheSeedSpec,
@@ -23,14 +22,6 @@ import type {
   WorktreeLease,
   WorktreePoolOptions,
 } from './types.js';
-
-function execFileAsync(
-  file: string,
-  args: readonly string[],
-  options: childProcess.ExecFileOptionsWithStringEncoding,
-): Promise<{ stdout: string; stderr: string }> {
-  return promisify(childProcess.execFile)(file, args, options);
-}
 const ignore = (): undefined => undefined;
 const emptyList = (): string[] => [];
 
@@ -275,17 +266,7 @@ export class WorktreePool {
   }
 
   private async runGit(args: readonly string[]): Promise<string> {
-    const env: NodeJS.ProcessEnv = {
-      ...process.env,
-      GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
-      GIT_CONFIG_NOSYSTEM: '1',
-      GIT_OPTIONAL_LOCKS: '0',
-      GIT_TERMINAL_PROMPT: '0',
-    };
-    const { stdout } = await execFileAsync('git', [`--git-dir=${this.gitDir}`, ...args], {
-      env,
-      encoding: 'utf-8',
-    });
+    const { stdout } = await runGitWithGitDir(this.gitDir, args);
     return stdout;
   }
 }

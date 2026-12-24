@@ -1,4 +1,5 @@
 import type { LoggerLike } from '../../core/logger.js';
+import { abortableSleep } from '../../internal/async.js';
 
 export interface RateLimitGateOptions {
   /** Initial backoff delay in ms when no server `retryAfterMs` is provided. Defaults to 5,000ms. */
@@ -26,21 +27,7 @@ export interface RateLimitGateState {
 }
 
 function defaultAbortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
-  if (ms <= 0) return Promise.resolve();
-  if (signal?.aborted) {
-    return Promise.reject(signal.reason ?? new Error('RateLimitGate wait aborted'));
-  }
-  return new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    const onAbort = (): void => {
-      clearTimeout(timer);
-      reject(signal?.reason ?? new Error('RateLimitGate wait aborted'));
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
+  return abortableSleep(ms, signal, 'RateLimitGate wait aborted');
 }
 
 /**
