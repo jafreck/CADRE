@@ -1,14 +1,12 @@
 name: Publish Runtime Providers
 
 # Automatically publishes @cadre-dev/runtime-provider-docker whenever a GitHub
-# Release is published (or on provider-v* tags / manual dispatch) if its
-# package.json version is not yet published on npm.
+# Release is published (or on manual dispatch) if its package.json version is
+# not yet published on npm. Keep a single release trigger to avoid duplicate
+# runs with push.tags and E409 conflicts during npm propagation lag.
 on:
   release:
     types: [published]
-  push:
-    tags:
-      - "provider-v*"
   workflow_dispatch:
 
 concurrency:
