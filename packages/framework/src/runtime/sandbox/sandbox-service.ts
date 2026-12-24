@@ -488,12 +488,24 @@ export class SandboxService implements SandboxExecutor {
         ? await resolveExecutableRealpath(request.command, (env['PATH'] ?? '').split(delimiter))
         : undefined;
 
-      const nodePrefix = dirname(dirname(await realpath(process.execPath)));
+      const realNodeExec = await realpath(process.execPath);
+      const nodePrefix = dirname(dirname(realNodeExec));
+      const commandText = request.shell
+        ? request.command
+        : [request.command, ...(request.args ?? [])].join(' ');
+      const needsNodePrefix =
+        mechanism !== 'appcontainer' || /\b(?:npm|npx|corepack)(?:\.(?:cmd|bat|exe))?\b/i.test(commandText);
+      const resolvedCmdIsNode =
+        resolvedCmd !== undefined &&
+        mechanism === 'appcontainer' &&
+        !needsNodePrefix &&
+        resolvedCmd.toLowerCase() === realNodeExec.toLowerCase();
       const readCandidates: string[] = [
         ...SYSTEM_READ_ROOTS,
-        nodePrefix,
+        ...(needsNodePrefix ? [nodePrefix] : []),
         process.execPath,
-        ...(resolvedCmd ? [resolvedCmd, dirname(resolvedCmd)] : []),
+        realNodeExec,
+        ...(resolvedCmd ? (resolvedCmdIsNode ? [resolvedCmd] : [resolvedCmd, dirname(resolvedCmd)]) : []),
         ...toolchainReadRoots,
         ...this.readOnlyRoots,
         ...this.extraReadRoots,
