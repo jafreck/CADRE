@@ -14,7 +14,10 @@ import {
   buildMacSeatbeltProfile,
   resolveDirectShellCommand,
 } from '../../../src/runtime/sandbox/index.js';
-import { buildLinuxLoopbackBootstrap } from '../../../src/runtime/sandbox/sandbox-service.js';
+import {
+  buildLinuxLoopbackBootstrap,
+  tryParseDirectWindowsCommand,
+} from '../../../src/runtime/sandbox/sandbox-service.js';
 import {
   isWindowsSystemRoot,
   serializeWindowsLauncherConfig,
@@ -1220,6 +1223,23 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
       command: process.env['ComSpec'] ?? process.env['COMSPEC'] ?? 'cmd.exe',
       args: ['/d', '/s', '/c', 'echo hi'],
     });
+    expect(tryParseDirectWindowsCommand('node --check src/index.js')).toEqual({
+      command: 'node',
+      args: ['--check', 'src/index.js'],
+    });
+    expect(
+      tryParseDirectWindowsCommand(
+        'node --input-type=module -e "if (a !== b) process.exit(1)"',
+      ),
+    ).toEqual({
+      command: 'node',
+      args: ['--input-type=module', '-e', 'if (a !== b) process.exit(1)'],
+    });
+    expect(tryParseDirectWindowsCommand('node --test --test-reporter="%R%"')).toBeUndefined();
+    expect(tryParseDirectWindowsCommand('echo hi')).toBeUndefined();
+    expect(tryParseDirectWindowsCommand('node -e "1" && node -e "2"')).toBeUndefined();
+    expect(tryParseDirectWindowsCommand('tool.cmd --flag')).toBeUndefined();
+    expect(tryParseDirectWindowsCommand('node -e "a\\"b"')).toBeUndefined();
   });
 
   it('builds a valid Linux loopback listener bootstrap script and Windows AppContainer config', () => {
