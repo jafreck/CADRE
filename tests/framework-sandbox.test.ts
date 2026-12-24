@@ -154,6 +154,20 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
           writableRoots: [worktreeA],
           readableRoots: [operatorRoot, stateDir, worktreeB],
         });
+        if (res.exitCode === 0 && process.platform === 'win32') {
+          const diag = await sandbox.exec({
+            command: process.execPath,
+            args: [
+              '-e',
+              `const cp = require('node:child_process'); console.log('WHOAMI:', cp.execFileSync('whoami', ['/all'], { encoding: 'utf8' })); console.log('ICACLS:', cp.execFileSync('icacls', [${JSON.stringify(targetFile)}], { encoding: 'utf8' })); console.log('PARENT:', cp.execFileSync('icacls', [${JSON.stringify(worktreeA)}], { encoding: 'utf8' }));`,
+            ],
+            cwd: worktreeA,
+            profile: 'offline-verify',
+            writableRoots: [worktreeA],
+            readableRoots: [operatorRoot, stateDir, worktreeB],
+          });
+          console.error(`DIAG ${label}:`, diag.stdout, diag.stderr);
+        }
         expect(res.exitCode, `write to ${label} should fail`).not.toBe(0);
       }
 
