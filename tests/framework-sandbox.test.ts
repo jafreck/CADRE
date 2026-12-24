@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { chmod, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { delimiter, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { getTrackedProcessCount } from '../packages/framework/src/runtime/commands/exec.js';
 import {
@@ -1259,7 +1260,10 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
     expect(isWindowsSystemRoot('c:/windows/system32', winEnv)).toBe(true);
     expect(isWindowsSystemRoot('C:\\Program Files\\nodejs', winEnv)).toBe(true);
     expect(isWindowsSystemRoot('C:\\Users\\dev\\project', winEnv)).toBe(false);
-    expect(windowsAppContainerLauncherPath('file:///pkg/packages/framework/dist/runtime/sandbox/windows-appcontainer.js', 'x64'))
+    const mockModuleUrl = pathToFileURL(
+      join(process.cwd(), 'packages', 'framework', 'dist', 'runtime', 'sandbox', 'windows-appcontainer.js'),
+    ).href;
+    expect(windowsAppContainerLauncherPath(mockModuleUrl, 'x64'))
       .toContain(join('framework', 'bin', 'win32-x64', 'cadre-appcontainer.exe'));
   });
 
