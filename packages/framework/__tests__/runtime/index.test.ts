@@ -34,19 +34,30 @@ describe('agent-runtime barrel exports', () => {
     expect(typeof agentRuntime.RetryExecutor).toBe('function');
   });
 
-  it('should export CopilotBackend class', () => {
-    expect(agentRuntime.CopilotBackend).toBeDefined();
-    expect(typeof agentRuntime.CopilotBackend).toBe('function');
+  it('should not export concrete backend implementations or backend-specific helpers', () => {
+    const barrel = agentRuntime as Record<string, unknown>;
+    expect(barrel['CopilotBackend']).toBeUndefined();
+    expect(barrel['ClaudeBackend']).toBeUndefined();
+    expect(barrel['DeepSeekHarnessBackend']).toBeUndefined();
+    expect(barrel['AntigravityBackend']).toBeUndefined();
+    expect(barrel['isCopilotCliInvocationError']).toBeUndefined();
+    expect(barrel['withCopilotUsageReceipt']).toBeUndefined();
+    expect(barrel['parseCopilotJsonl']).toBeUndefined();
+    expect(barrel['parseCopilotUsageFile']).toBeUndefined();
+    expect(barrel['parseClaudeJsonEnvelope']).toBeUndefined();
+    expect(barrel['parseDshJsonl']).toBeUndefined();
+    expect(barrel['parseAntigravityJsonEnvelope']).toBeUndefined();
+    expect(barrel['parseAntigravityStreamJson']).toBeUndefined();
   });
 
-  it('should export ClaudeBackend class', () => {
-    expect(agentRuntime.ClaudeBackend).toBeDefined();
-    expect(typeof agentRuntime.ClaudeBackend).toBe('function');
+  it('should export createCopilotProgressTracker for AAMF compatibility', () => {
+    expect(agentRuntime.createCopilotProgressTracker).toBeDefined();
+    expect(typeof agentRuntime.createCopilotProgressTracker).toBe('function');
   });
 
-  it('should export isCopilotCliInvocationError function', () => {
-    expect(agentRuntime.isCopilotCliInvocationError).toBeDefined();
-    expect(typeof agentRuntime.isCopilotCliInvocationError).toBe('function');
+  it('should export backend descriptor lookup helpers', () => {
+    expect(typeof agentRuntime.getAgentBackendDescriptor).toBe('function');
+    expect(typeof agentRuntime.listAgentBackendDescriptors).toBe('function');
   });
 
   it('should export createAgentBackend function', () => {

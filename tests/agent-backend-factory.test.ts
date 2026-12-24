@@ -11,11 +11,8 @@ vi.mock('node:fs/promises', () => ({
 }));
 
 import {
-  AntigravityBackend,
-  CopilotBackend,
-  ClaudeBackend,
-  DeepSeekHarnessBackend,
   createAgentBackend,
+  getAgentBackendDescriptor,
   registerAgentBackendFactory,
   unregisterAgentBackendFactory,
   hasAgentBackendFactory,
@@ -48,38 +45,40 @@ describe('createAgentBackend', () => {
     resetAgentBackendFactories();
   });
 
-  it('returns a CopilotBackend when config.agent.backend is "copilot"', () => {
+  it('returns the copilot backend when config.agent.backend is "copilot"', () => {
     const config = makeConfig('copilot');
     const backend = createAgentBackend(config, makeLogger());
-    expect(backend).toBeInstanceOf(CopilotBackend);
+    expect(backend.name).toBe('copilot');
+    expect(backend.descriptor).toBe(getAgentBackendDescriptor('copilot'));
   });
 
-  it('returns a ClaudeBackend when config.agent.backend is "claude"', () => {
+  it('returns the claude backend when config.agent.backend is "claude"', () => {
     const config = makeConfig('claude');
     const backend = createAgentBackend(config, makeLogger());
-    expect(backend).toBeInstanceOf(ClaudeBackend);
+    expect(backend.name).toBe('claude');
+    expect(backend.descriptor).toBe(getAgentBackendDescriptor('claude'));
   });
 
-  it('returns a DeepSeekHarnessBackend only for "deepseek"', () => {
+  it('returns the DeepSeek Harness backend only for "deepseek"', () => {
     const backend = createAgentBackend(makeConfig('deepseek'), makeLogger());
-    expect(backend).toBeInstanceOf(DeepSeekHarnessBackend);
     expect(backend.name).toBe('deepseek');
+    expect(backend.descriptor).toBe(getAgentBackendDescriptor('deepseek'));
     for (const name of ['deepseek-harness', 'dsh']) {
       expect(() => createAgentBackend(makeConfig(name), makeLogger())).toThrow(/Unknown agent backend/);
     }
   });
 
-  it('returns an AntigravityBackend only for "antigravity"', () => {
+  it('returns the Antigravity backend only for "antigravity"', () => {
     const backend = createAgentBackend(makeConfig('antigravity'), makeLogger());
-    expect(backend).toBeInstanceOf(AntigravityBackend);
     expect(backend.name).toBe('antigravity');
+    expect(backend.descriptor).toBe(getAgentBackendDescriptor('antigravity'));
     expect(() => createAgentBackend(makeConfig('agy'), makeLogger())).toThrow(/Unknown agent backend/);
   });
 
-  it('returns a CopilotBackend when config.agent.backend is omitted (defaults to "copilot")', () => {
+  it('returns the copilot backend when config.agent.backend is omitted (defaults to "copilot")', () => {
     const config = makeConfig('copilot');
     const backend = createAgentBackend(config, makeLogger());
-    expect(backend).toBeInstanceOf(CopilotBackend);
+    expect(backend.name).toBe('copilot');
   });
 
   it('throws a descriptive error for an unknown backend value', () => {
@@ -94,13 +93,13 @@ describe('createAgentBackend', () => {
     expect(() => createAgentBackend(config, makeLogger())).toThrow(/Registered backends: .*copilot.*claude|Registered backends: .*claude.*copilot/i);
   });
 
-  it('returned CopilotBackend has name "copilot"', () => {
+  it('returned copilot backend has name "copilot"', () => {
     const config = makeConfig('copilot');
     const backend = createAgentBackend(config, makeLogger());
     expect(backend.name).toBe('copilot');
   });
 
-  it('returned ClaudeBackend has name "claude"', () => {
+  it('returned claude backend has name "claude"', () => {
     const config = makeConfig('claude');
     const backend = createAgentBackend(config, makeLogger());
     expect(backend.name).toBe('claude');

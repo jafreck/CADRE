@@ -10,7 +10,7 @@ vi.mock('node:fs/promises', () => ({
   writeFile: vi.fn(),
 }));
 
-import { CopilotBackend, ClaudeBackend, createAgentBackend } from '@cadre-dev/framework/runtime';
+import { createAgentBackend, getAgentBackendDescriptor } from '@cadre-dev/framework/runtime';
 
 function makeConfig(backend: string = 'copilot') {
   return makeRuntimeConfig({
@@ -29,14 +29,14 @@ function makeLogger() {
 describe('createAgentBackend', () => {
   it('returns an instance with name "copilot" for backend: "copilot"', () => {
     const backend = createAgentBackend(makeConfig('copilot'), makeLogger());
-    expect(backend).toBeInstanceOf(CopilotBackend);
     expect(backend.name).toBe('copilot');
+    expect(backend.descriptor).toBe(getAgentBackendDescriptor('copilot'));
   });
 
   it('returns an instance with name "claude" for backend: "claude"', () => {
     const backend = createAgentBackend(makeConfig('claude'), makeLogger());
-    expect(backend).toBeInstanceOf(ClaudeBackend);
     expect(backend.name).toBe('claude');
+    expect(backend.descriptor).toBe(getAgentBackendDescriptor('claude'));
   });
 
   it('throws a descriptive Error for an unknown backend string', () => {
