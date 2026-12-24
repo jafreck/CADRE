@@ -93,6 +93,44 @@ export interface DeepSeekHarnessBackendOptions extends BackendOptions {
 /** Short alias for {@link DeepSeekHarnessBackendOptions}. */
 export type DshBackendOptions = DeepSeekHarnessBackendOptions;
 
+export type AntigravityMode = 'accept-edits' | 'auto' | 'plan';
+
+export type AntigravityOutputFormat = 'json' | 'stream-json';
+
+export type AntigravityEffortLevel = 'none' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
+export interface AntigravityBackendOptions extends BackendOptions {
+  /** Antigravity CLI executable. Defaults to `agy`. */
+  cliCommand?: string;
+  /** Directory containing plain `{agent}.md` CADRE role instructions. Defaults to `agents`. */
+  agentDir?: string;
+  /** Headless output format forwarded as `--output-format`. Defaults to `json`. */
+  outputFormat?: AntigravityOutputFormat;
+  /** Agent execution mode forwarded as `--mode`. When omitted, CLI default is used. */
+  mode?: AntigravityMode;
+  /** Antigravity model id. When omitted, the CLI's default model is used. */
+  model?: string;
+  /** Reasoning effort forwarded as `--effort`. */
+  effort?: AntigravityEffortLevel;
+  /** Run inside Antigravity's terminal sandbox (`--sandbox`). */
+  sandbox?: boolean;
+  /** Pass `--dangerously-skip-permissions` for unattended execution. */
+  dangerouslySkipPermissions?: boolean;
+  /** Pass `--disable-slash-commands` to disable slash command/skill expansion in print mode. */
+  disableSlashCommands?: boolean;
+  /** Pass `--no-server` to run with an embedded language server instead of a shared CLI server. */
+  noServer?: boolean;
+  /** Optional headless timeout duration forwarded as `--print-timeout` (e.g. `10m`, `300s`). */
+  printTimeout?: string;
+  /** Extra CLI arguments inserted before CADRE's managed arguments. */
+  extraArgs?: string[];
+  /**
+   * When true, disable plain-text token-usage fallbacks and return
+   * `tokenUsage: null` with `tokenUsageSource: 'none'` when structured usage is absent.
+   */
+  structuredUsageOnly?: boolean;
+}
+
 export interface BackendAgentConfig {
   backend: string;
   model?: string;
@@ -101,6 +139,7 @@ export interface BackendAgentConfig {
   copilot?: CopilotBackendOptions;
   claude?: ClaudeBackendOptions;
   deepseek?: DeepSeekHarnessBackendOptions;
+  antigravity?: AntigravityBackendOptions;
 }
 
 export interface BackendRuntimeConfig {
@@ -193,7 +232,9 @@ export function getAgentBackendOptions<TOptions extends object = BackendOptions>
       ? config.agent.claude
       : normalizedName === 'deepseek'
         ? config.agent.deepseek
-        : undefined;
+        : normalizedName === 'antigravity'
+          ? config.agent.antigravity
+          : undefined;
 
   assertBackendOptionsShape(normalizedName, 'generic', explicit);
   assertBackendOptionsShape(normalizedName, 'built-in', builtin);

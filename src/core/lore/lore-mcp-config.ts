@@ -3,7 +3,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import type { Logger } from '@cadre-dev/framework/core';
 import { ensureDir, exists } from '../../util/fs.js';
 import { type LoreConfig, LORE_DB_REL_PATH } from './lore-index-builder.js';
-import { isDeepSeekHarnessBackend } from '../../config/backend-options.js';
+import { isAntigravityBackend, isDeepSeekHarnessBackend } from '../../config/backend-options.js';
 
 /**
  * Writes MCP server configuration for the Lore knowledge-base tool into
@@ -14,6 +14,7 @@ import { isDeepSeekHarnessBackend } from '../../config/backend-options.js';
  * - **Copilot backend**: writes to `{worktree}/.github/copilot/mcp.json`
  * - **DeepSeek Harness backend**: writes to `{worktree}/.dsh/mcp.json`, which
  *   that backend turns into a per-invocation DSH mcp-client patch.
+ * - **Antigravity backend**: writes to `{worktree}/.agents/mcp_config.json`
  *
  * The config files point at the worktree-specific Lore index so each issue
  * pipeline queries its own snapshot of the codebase.
@@ -42,9 +43,51 @@ export class LoreMcpConfigWriter {
       await this.writeClaudeConfig(worktreePath, issueNumber);
     } else if (isDeepSeekHarnessBackend(this.backend)) {
       await this.writeDeepSeekHarnessConfig(worktreePath, issueNumber);
+    } else if (isAntigravityBackend(this.backend)) {
+      await this.writeAntigravityConfig(worktreePath, issueNumber);
     } else {
       await this.writeCopilotConfig(worktreePath, issueNumber);
     }
+  }
+
+  // ── Antigravity ──
+
+  /**
+   * Write `{worktree}/.agents/mcp_config.json` with Lore MCP server.
+   *
+   * Google Antigravity CLI discovers workspace MCP servers from this file.
+   */
+  private async writeAntigravityConfig(worktreePath: string, issueNumber: number): Promise<void> {
+    const configDir = join(worktreePath, '.agents');
+    await ensureDir(configDir);
+    const configPath = join(configDir, 'mcp_config.json');
+
+    const dbPath = join(worktreePath, LORE_DB_REL_PATH);
+    const loreMcpEntry = {
+      command: this.loreConfig.command,
+      args: [...this.loreConfig.serveArgs, '--db', dbPath],
+    };
+
+    let config: Record<string, unknown> = {};
+    if (await exists(configPath)) {
+      try {
+        const raw = await readFile(configPath, 'utf-8');
+        config = JSON.parse(raw) as Record<string, unknown>;
+      } catch {
+        // Malformed JSON — start fresh.
+      }
+    }
+
+    const mcpServers = (config['mcpServers'] ?? {}) as Record<string, unknown>;
+    mcpServers['lore'] = loreMcpEntry;
+    config['mcpServers'] = mcpServers;
+
+    await writeFile(configPath, JSON.stringify(config, null, 2) + '\n', 'utf-8');
+
+    this.logger.debug('Wrote Lore MCP config for Antigravity backend', {
+      workItemId: String(issueNumber),
+      data: { configPath },
+    });
   }
 
   // ── DeepSeek Harness ──

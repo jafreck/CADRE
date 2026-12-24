@@ -54,6 +54,14 @@ describe('backend contract helpers', () => {
     expect(getAgentBackendOptions(config, 'dsh')).toBeUndefined();
   });
 
+  it('reads Antigravity options for the antigravity name', () => {
+    const config = makeConfig();
+    config.agent.antigravity = { cliCommand: 'agy-alt', outputFormat: 'stream-json', mode: 'auto' };
+
+    expect(getAgentBackendOptions(config, 'antigravity')).toEqual(config.agent.antigravity);
+    expect(getAgentBackendOptions(config, 'agy')).toBeUndefined();
+  });
+
   it('throws when generic backend options are not objects', () => {
     const config = makeConfig();
     config.agent.backends = {

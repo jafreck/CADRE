@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { CadreConfigSchema } from '../src/config/schema.js';
 import {
+  isAntigravityBackend,
   isDeepSeekHarnessBackend,
   resolveBackendAgentDir,
   resolveBackendCliCommand,
@@ -34,6 +35,26 @@ describe('CADRE backend option resolution', () => {
 
     expect(resolveBackendAgentDir(agent)).toBe('/tmp/dsh-agents');
     expect(resolveBackendCliCommand(agent)).toBe('/opt/dsh');
+  });
+
+  it('recognizes only antigravity as the Antigravity backend name', () => {
+    expect(isAntigravityBackend('antigravity')).toBe(true);
+    expect(isAntigravityBackend('  ANTIGRAVITY ')).toBe(true);
+    expect(isAntigravityBackend('agy')).toBe(false);
+    expect(isAntigravityBackend('claude')).toBe(false);
+  });
+
+  it('resolves the Antigravity agent directory and CLI command', () => {
+    const agent = CadreConfigSchema.parse({
+      ...base,
+      agent: {
+        backend: 'antigravity',
+        antigravity: { cliCommand: '/opt/agy', agentDir: '/tmp/agy-agents' },
+      },
+    }).agent;
+
+    expect(resolveBackendAgentDir(agent)).toBe('/tmp/agy-agents');
+    expect(resolveBackendCliCommand(agent)).toBe('/opt/agy');
   });
 
   it('prefers generic options for custom backends and falls back for unknown ones', () => {
