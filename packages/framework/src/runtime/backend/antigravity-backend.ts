@@ -1,0 +1,307 @@
+import type { AgentInvocation, AgentResult, TokenUsageDetail } from '../context/types.js';
+import {
+  getAgentBackendOptions,
+  type AgentBackend,
+  type AgentBackendDescriptor,
+  type AgentInvocationOptions,
+  type AgentOutputEventFormatter,
+  type AntigravityBackendOptions,
+  type AntigravityEffortLevel,
+  type AntigravityMode,
+  type AntigravityOutputFormat,
+  type BackendRuntimeConfig,
+  type LoggerLike,
+} from './contract.js';
+import {
+  parseAntigravityJsonEnvelope,
+  parseAntigravityStreamJson,
+} from './antigravity-json.js';
+import {
+  classifyTransientFailure,
+  isRecord,
+  parsePlainTextTokenUsage,
+  readInlineAgentPrompt,
+  runCliInvocation,
+} from './cli-runner.js';
+import { extractErrorMessage, summarizeToolArgs } from './log-formatter.js';
+
+/**
+ * Format Google Antigravity CLI (`agy --output-format stream-json`) events
+ * into human-readable log segments.
+ */
+export const formatAntigravityOutputEvent: AgentOutputEventFormatter = (parsed, _rawLine, context) => {
+  const eventName = typeof parsed['event'] === 'string' ? parsed['event'] : '';
+  if (eventName === 'init') return true;
+
+  if (eventName === 'step_update') {
+    const update = isRecord(parsed['step_update']) ? parsed['step_update'] : undefined;
+    if (!update) return true;
+    const stepType = typeof update['step_type'] === 'string' ? update['step_type'] : '';
+    const state = typeof update['state'] === 'string' ? update['state'].trim().toUpperCase() : '';
+    if (stepType === 'agent_response') {
+      const delta = typeof update['text_delta'] === 'string' ? update['text_delta'] : '';
+      if (delta) {
+        const last = context.segments.at(-1);
+        if (last && last.kind === 'message' && !last.messageId && last.finalText === undefined) {
+          last.deltaText += delta;
+        } else {
+          context.segments.push({ kind: 'message', deltaText: delta });
+        }
+      }
+    } else if (stepType === 'tool') {
+      const toolInfo = isRecord(update['tool_info']) ? update['tool_info'] : undefined;
+      const toolName =
+        typeof update['tool_name'] === 'string' && update['tool_name'].length > 0
+          ? update['tool_name']
+          : toolInfo && typeof toolInfo['name'] === 'string' && toolInfo['name'].length > 0
+            ? toolInfo['name']
+            : 'tool';
+      if (state === 'ACTIVE') {
+        const detail = summarizeToolArgs(toolInfo?.['parameters']);
+        context.segments.push({
+          kind: 'line',
+          text: `[tool → ${toolName}]${detail ? ` ${detail}` : ''}`,
+        });
+      } else if (state === 'DONE' || state === 'ERROR' || state === 'FAILED') {
+        const ok = state === 'DONE';
+        const errMsg = !ok ? extractErrorMessage(toolInfo?.['output']) : undefined;
+        context.segments.push({
+          kind: 'line',
+          text: `[tool ${ok ? '✓' : '✕'} ${toolName}]${errMsg ? `: ${errMsg}` : ''}`,
+        });
+      }
+    }
+    return true;
+  }
+
+  if (eventName === 'result') {
+    const res = isRecord(parsed['result']) ? parsed['result'] : parsed;
+    const status = typeof res['status'] === 'string' ? res['status'].trim().toLowerCase() : '';
+    const ok = !status || ['success', 'ok', 'completed', 'complete'].includes(status);
+    if (!ok) {
+      const errMsg = extractErrorMessage(res['error']) ?? `status: ${res['status']}`;
+      context.segments.push({ kind: 'line', text: `[error] ${errMsg}` });
+    }
+    return true;
+  }
+
+  return false;
+};
+
+/** Descriptor encapsulating Google Antigravity CLI (`agy`) conventions and log formatting. */
+export const antigravityBackendDescriptor: AgentBackendDescriptor = {
+  name: 'antigravity',
+  defaultCliCommand: 'agy',
+  defaultAgentDir: 'agents',
+  usesGenericModel: false,
+  resolveConfiguredModel: (config) =>
+    getAgentBackendOptions<AntigravityBackendOptions>(config, 'antigravity')?.model?.trim() || undefined,
+  resolveCliCommand: (config) =>
+    getAgentBackendOptions<AntigravityBackendOptions>(config, 'antigravity')?.cliCommand?.trim() || 'agy',
+  resolveAgentDir: (config) =>
+    getAgentBackendOptions<AntigravityBackendOptions>(config, 'antigravity')?.agentDir,
+  workspace: {
+    excludeDirs: ['.agents/'],
+    agentFiles: {
+      destRelDir: '.agents/agents',
+      formatFile: ({ agentName, description, body }) => {
+        const frontmatter = [
+          '---',
+          `name: ${agentName}`,
+          `description: "${description.replace(/"/g, '\\"')}"`,
+          'mainAgent: true',
+          'subagent: true',
+          '---',
+          '',
+        ].join('\n');
+        return {
+          fileName: `${agentName}.md`,
+          content: frontmatter + body,
+        };
+      },
+    },
+    mcpConfig: {
+      relPath: '.agents/mcp_config.json',
+    },
+  },
+  formatOutputEvent: formatAntigravityOutputEvent,
+};
+
+/**
+ * Backend that invokes CADRE agents via Google's Antigravity CLI (`agy`).
+ */
+export class AntigravityBackend implements AgentBackend {
+  readonly name = 'antigravity';
+  readonly descriptor = antigravityBackendDescriptor;
+
+  private readonly cliCommand: string;
+  private readonly agentDir: string;
+  private readonly outputFormat: AntigravityOutputFormat;
+  private readonly mode: AntigravityMode | undefined;
+  private readonly model: string | undefined;
+  private readonly effort: AntigravityEffortLevel | undefined;
+  private readonly useSandbox: boolean;
+  private readonly dangerouslySkipPermissions: boolean;
+  private readonly disableSlashCommands: boolean;
+  private readonly noServer: boolean;
+  private readonly printTimeout: string | undefined;
+  private readonly extraArgs: readonly string[];
+  private readonly defaultTimeout: number;
+  private readonly structuredUsageOnly: boolean;
+
+  constructor(
+    private readonly config: BackendRuntimeConfig,
+    private readonly logger: LoggerLike,
+  ) {
+    const options = getAgentBackendOptions<AntigravityBackendOptions>(config, this.name);
+    this.cliCommand = options?.cliCommand?.trim() || 'agy';
+    this.agentDir = options?.agentDir?.trim() || 'agents';
+    this.outputFormat = options?.outputFormat ?? 'json';
+    this.mode = options?.mode;
+    this.model = options?.model?.trim() || undefined;
+    this.effort = options?.effort;
+    this.useSandbox = options?.sandbox ?? false;
+    this.dangerouslySkipPermissions = options?.dangerouslySkipPermissions ?? false;
+    this.disableSlashCommands = options?.disableSlashCommands ?? false;
+    this.noServer = options?.noServer ?? false;
+    this.printTimeout = options?.printTimeout?.trim() || undefined;
+    this.extraArgs = options?.extraArgs ?? [];
+    this.defaultTimeout = config.agent.timeout ?? 120_000;
+    this.structuredUsageOnly = options?.structuredUsageOnly ?? false;
+  }
+
+  getDefaultModel(): string | undefined {
+    return this.model;
+  }
+
+  async init(): Promise<void> {
+    this.logger.debug(`AntigravityBackend initialized (cli: ${this.cliCommand}, outputFormat: ${this.outputFormat})`);
+  }
+
+  private buildArgs(prompt: string, invocation: AgentInvocation, model: string | undefined): string[] {
+    const args: string[] = [...this.extraArgs, '-p', prompt, '--output-format', this.outputFormat];
+
+    if (this.mode) {
+      args.push('--mode', this.mode);
+    }
+    if (model) {
+      args.push('--model', model);
+    }
+    const effort = invocation.effort ?? this.effort;
+    if (effort) {
+      args.push('--effort', effort);
+    }
+    if (this.useSandbox) {
+      args.push('--sandbox');
+    }
+    if (this.dangerouslySkipPermissions) {
+      args.push('--dangerously-skip-permissions');
+    }
+    if (this.disableSlashCommands) {
+      args.push('--disable-slash-commands');
+    }
+    if (this.noServer) {
+      args.push('--no-server');
+    }
+    if (this.printTimeout) {
+      args.push('--print-timeout', this.printTimeout);
+    }
+    for (const dir of invocation.addDirs ?? []) {
+      args.push('--add-dir', dir);
+    }
+    return args;
+  }
+
+  async invoke(
+    invocation: AgentInvocation,
+    worktreePath: string,
+    options?: AgentInvocationOptions,
+  ): Promise<AgentResult> {
+    const prompt = await readInlineAgentPrompt(this.agentDir, invocation, worktreePath);
+    const model = invocation.modelOverride ?? this.model;
+    const timeout = invocation.timeout ?? this.defaultTimeout;
+    const args = this.buildArgs(prompt, invocation, model);
+
+    return runCliInvocation({
+      cliCommand: this.cliCommand,
+      args,
+      invocation,
+      worktreePath,
+      config: this.config,
+      logger: this.logger,
+      backendName: this.name,
+      timeout,
+      options,
+      effectiveModel: model,
+      parseResult: (r) => {
+        if (this.outputFormat === 'stream-json') {
+          const parsed = parseAntigravityStreamJson(r.stdout, model);
+          if (parsed.isStreamJson) {
+            const success = r.exitCode === 0
+              && !r.timedOut
+              && parsed.terminal.status === 'complete'
+              && parsed.errorEvents.length === 0;
+            const extraErrorText = [parsed.errorMessage, ...parsed.errorEvents].filter(Boolean).join('\n');
+            const transient = success
+              ? {}
+              : classifyTransientFailure(r.stderr, undefined, extraErrorText);
+            return {
+              success,
+              terminal: parsed.terminal,
+              ...(parsed.observedModel ? { observedModel: parsed.observedModel } : {}),
+              ...(parsed.providerCostUsd !== undefined ? { providerCostUsd: parsed.providerCostUsd } : {}),
+              stdout: parsed.textContent,
+              rawStdout: r.stdout,
+              tokenUsage: parsed.tokenUsage,
+              tokenUsageSource: parsed.tokenUsage ? 'jsonl' as const : 'none' as const,
+              toolCalls: parsed.toolCalls.map((tc) => ({ name: tc.name, status: tc.status })),
+              events: parsed.events,
+              error: success
+                ? undefined
+                : (parsed.errorMessage || r.stderr.trim() || `Exit code: ${r.exitCode}`),
+              ...transient,
+            };
+          }
+        } else {
+          const envelope = parseAntigravityJsonEnvelope(r.stdout, model);
+          if (envelope) {
+            const success = r.exitCode === 0 && !r.timedOut && !envelope.isError;
+            const error = success
+              ? undefined
+              : (envelope.errorMessage || r.stderr.trim() || `Exit code: ${r.exitCode}`);
+            const transient = success
+              ? {}
+              : classifyTransientFailure(r.stderr, undefined, envelope.errorMessage);
+            const usageParsed = envelope.tokenUsage
+              ? { tokenUsage: envelope.tokenUsage as TokenUsageDetail | number | null, source: 'json-envelope' as const }
+              : parsePlainTextTokenUsage(r, this.structuredUsageOnly);
+            return {
+              success,
+              terminal: envelope.terminal,
+              ...(envelope.providerCostUsd !== undefined ? { providerCostUsd: envelope.providerCostUsd } : {}),
+              stdout: envelope.response ?? r.stdout,
+              rawStdout: r.stdout,
+              tokenUsage: usageParsed.tokenUsage,
+              tokenUsageSource: usageParsed.source,
+              error,
+              ...transient,
+            };
+          }
+        }
+
+        const success = r.exitCode === 0 && !r.timedOut;
+        const transient = success ? {} : classifyTransientFailure(r.stderr);
+        const usageParsed = parsePlainTextTokenUsage(r, this.structuredUsageOnly);
+        return {
+          success,
+          terminal: { status: 'incomplete' as const },
+          stdout: r.stdout,
+          tokenUsage: usageParsed.tokenUsage,
+          tokenUsageSource: usageParsed.source,
+          error: success ? undefined : (r.stderr.trim() || `Exit code: ${r.exitCode}`),
+          ...transient,
+        };
+      },
+    });
+  }
+}

@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { resolve, isAbsolute, join, dirname } from 'node:path';
 import { homedir } from 'node:os';
+import { listAgentBackendDescriptors } from '@cadre-dev/framework/runtime';
 import { CadreConfigSchema, type CadreConfig } from './schema.js';
 import { exists } from '../util/fs.js';
 
@@ -140,26 +141,35 @@ export async function loadConfig(configPath: string): Promise<RuntimeConfig> {
         }),
       )
     : undefined;
+  const resolvedBuiltinOptions = Object.fromEntries(
+    listAgentBackendDescriptors()
+      .map((descriptor) => descriptor.name)
+      .filter((name) => name in config.agent)
+      .map((name) => {
+        const current = (config.agent as Record<string, unknown>)[name];
+        if (
+          current !== null
+          && current !== undefined
+          && !Array.isArray(current)
+          && typeof current === 'object'
+          && typeof (current as Record<string, unknown>).agentDir === 'string'
+        ) {
+          return [
+            name,
+            {
+              ...(current as Record<string, unknown>),
+              agentDir: resolveAgentDir((current as Record<string, unknown>).agentDir as string),
+            },
+          ];
+        }
+        return [name, current];
+      }),
+  );
   const agent = {
     ...config.agent,
     ...(resolvedBackends !== undefined ? { backends: resolvedBackends } : {}),
-    copilot: {
-      ...config.agent.copilot,
-      agentDir: resolveAgentDir(config.agent.copilot.agentDir),
-    },
-    claude: {
-      ...config.agent.claude,
-      agentDir: resolveAgentDir(config.agent.claude.agentDir),
-    },
-    deepseek: {
-      ...config.agent.deepseek,
-      agentDir: resolveAgentDir(config.agent.deepseek.agentDir),
-    },
-    antigravity: {
-      ...config.agent.antigravity,
-      agentDir: resolveAgentDir(config.agent.antigravity.agentDir),
-    },
-  };
+    ...resolvedBuiltinOptions,
+  } as typeof config.agent;
 
   // Validate repoPath is a git repository
   const gitDir = resolve(resolvedRepoPath, '.git');

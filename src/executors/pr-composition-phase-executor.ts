@@ -17,9 +17,6 @@ const MAX_MERGE_RESOLUTION_ATTEMPTS = 3;
 /** Base delay (ms) after pushing conflict resolution before retrying merge. Increases exponentially per attempt. */
 const BASE_POST_RESOLVE_DELAY_MS = 15_000;
 
-/** Cadre artifact path patterns used to detect cadre-only conflicts. */
-const CADRE_ARTIFACT_PATTERNS = ['.cadre/', 'task-', '.github/agents/', '.claude/agents/', '.dsh/', '.agents/'];
-
 type MergeBlockReason = 'dirty' | 'checks-failed' | 'blocked';
 
 export class PRCompositionPhaseExecutor implements PhaseExecutor {

@@ -2,6 +2,7 @@ import { join } from 'node:path';
 import { writeFile } from 'node:fs/promises';
 import { simpleGit } from 'simple-git';
 import { issueStateDir, type RuntimeConfig } from '../../config/loader.js';
+import { getCadreArtifactPatterns } from '../../config/backend-options.js';
 import type { IssueDetail } from '../../platform/provider.js';
 import type { WorktreeManager } from '../../git/worktree.js';
 import type { AgentLauncher } from '../agent-launcher.js';
@@ -33,7 +34,7 @@ export class MergeConflictResolver {
    * commits, and pushes.
    */
   buildCompletionQueueConflictResolver(): MergeConflictResolverFn {
-    const cadreArtifactPatterns = ['.cadre/', 'task-', '.github/agents/', '.claude/agents/', '.dsh/', '.agents/'];
+    const cadreArtifactPatterns = getCadreArtifactPatterns();
     const isCadreArtifact = (f: string) => cadreArtifactPatterns.some((p) => f.includes(p));
 
     return async (item, errorDetails) => {
