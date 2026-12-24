@@ -101,7 +101,6 @@ export const antigravityBackendDescriptor: AgentBackendDescriptor = {
   name: 'antigravity',
   defaultCliCommand: 'agy',
   defaultAgentDir: 'agents',
-  usesGenericModel: false,
   resolveConfiguredModel: (config) =>
     getAgentBackendOptions<AntigravityBackendOptions>(config, 'antigravity')?.model?.trim() || undefined,
   resolveCliCommand: (config) =>

@@ -1,4 +1,3 @@
-import { execFile } from 'node:child_process';
 import type {
   ExecResult,
   IsolationCapabilities,
@@ -7,7 +6,7 @@ import type {
   IsolationProviderHealthCheckResult,
   IsolationSession,
 } from '@cadre-dev/framework/runtime';
-import { DockerSession, type DockerRunner } from './docker-session.js';
+import { DockerSession, createStreamingDockerRunner, type DockerRunner } from './docker-session.js';
 
 export interface DockerProviderOptions {
   /** Docker image to use for sessions */
@@ -21,18 +20,7 @@ export interface DockerProviderOptions {
 }
 
 function createDefaultRunner(): DockerRunner {
-  return (args: string[]): Promise<ExecResult> =>
-    new Promise((resolve) => {
-      execFile('docker', args, (error, stdout, stderr) => {
-        const exitCode =
-          error != null
-            ? typeof (error as NodeJS.ErrnoException).code === 'number'
-              ? Number((error as NodeJS.ErrnoException).code)
-              : 1
-            : 0;
-        resolve({ exitCode, stdout, stderr });
-      });
-    });
+  return createStreamingDockerRunner();
 }
 
 export class DockerProvider implements IsolationProvider {

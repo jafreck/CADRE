@@ -51,6 +51,13 @@ export interface GitWorktreeSession {
   readonly usedCowCheckout: boolean;
 }
 
+export interface GitWorktreeProvisionerOptions {
+  /** Default git author name for checkpoint commits when not specified per session or call. Defaults to `'Agent'`. */
+  readonly defaultCommitAuthorName?: string;
+  /** Default git author email for checkpoint commits when not specified per session or call. Defaults to `'agent@local'`. */
+  readonly defaultCommitAuthorEmail?: string;
+}
+
 export interface PrepareGitWorktreeOptions {
   readonly repoRoot: string;
   readonly runId: string;

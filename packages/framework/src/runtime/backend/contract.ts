@@ -134,11 +134,8 @@ export interface BackendAgentConfig {
   backend: string;
   model?: string;
   timeout?: number;
+  /** Per-backend configuration keyed by canonical lowercase backend name (e.g. `'copilot'`, `'claude'`, `'deepseek'`, `'antigravity'`). */
   backends?: Record<string, BackendOptions | undefined>;
-  copilot?: CopilotBackendOptions;
-  claude?: ClaudeBackendOptions;
-  deepseek?: DeepSeekHarnessBackendOptions;
-  antigravity?: AntigravityBackendOptions;
 }
 
 export interface BackendRuntimeConfig {
@@ -277,11 +274,6 @@ export interface AgentBackendDescriptor {
   readonly defaultCliCommand?: string;
   /** Default agent instruction directory when none is explicitly configured. */
   readonly defaultAgentDir?: string;
-  /**
-   * Whether the backend uses the top-level `config.agent.model` fallback when no
-   * backend-specific model is configured. Defaults to `true`.
-   */
-  readonly usesGenericModel?: boolean;
   /** Resolve the backend's configured model for logging/metadata from runtime config. */
   resolveConfiguredModel?(config: BackendRuntimeConfig): string | undefined;
   /** Resolve the backend's configured CLI command from runtime config. */
@@ -312,15 +304,6 @@ export interface AgentBackend {
 
 export type BackendFactory = (config: BackendRuntimeConfig, logger: LoggerLike) => AgentBackend;
 
-const BUILTIN_OPTION_KEYS: Readonly<
-  Record<string, keyof Pick<BackendAgentConfig, 'copilot' | 'claude' | 'deepseek' | 'antigravity'>>
-> = {
-  copilot: 'copilot',
-  claude: 'claude',
-  deepseek: 'deepseek',
-  antigravity: 'antigravity',
-};
-
 export function normalizeAgentBackendName(name: string): string {
   return name.trim().toLowerCase();
 }
@@ -333,7 +316,11 @@ export function ensureValidAgentBackendName(name: string, context: string): stri
   return normalized;
 }
 
-function assertBackendOptionsShape(backendName: string, source: string, options: unknown): asserts options is BackendOptions {
+function assertBackendOptionsShape(
+  backendName: string,
+  source: string,
+  options: unknown,
+): asserts options is BackendOptions {
   if (options === undefined) {
     return;
   }
@@ -347,18 +334,7 @@ export function getAgentBackendOptions<TOptions extends object = BackendOptions>
   backendName: string,
 ): TOptions | undefined {
   const normalizedName = ensureValidAgentBackendName(backendName, 'name');
-  const explicit = config.agent.backends?.[normalizedName];
-  const builtinKey = Object.prototype.hasOwnProperty.call(BUILTIN_OPTION_KEYS, normalizedName)
-    ? BUILTIN_OPTION_KEYS[normalizedName]
-    : undefined;
-  const builtin = builtinKey ? config.agent[builtinKey] : undefined;
-
-  assertBackendOptionsShape(normalizedName, 'generic', explicit);
-  assertBackendOptionsShape(normalizedName, 'built-in', builtin);
-
-  if (explicit && builtin) {
-    return { ...builtin, ...explicit } as TOptions;
-  }
-
-  return (explicit ?? builtin) as TOptions | undefined;
+  const options = config.agent.backends?.[normalizedName];
+  assertBackendOptionsShape(normalizedName, 'configured', options);
+  return options as TOptions | undefined;
 }

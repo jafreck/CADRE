@@ -142,7 +142,6 @@ export const claudeBackendDescriptor: AgentBackendDescriptor = {
   name: 'claude',
   defaultCliCommand: 'claude',
   defaultAgentDir: 'agents',
-  usesGenericModel: true,
   resolveConfiguredModel: (config) => config.agent.model,
   resolveCliCommand: (config) =>
     getAgentBackendOptions<ClaudeBackendOptions>(config, 'claude')?.cliCommand?.trim() || 'claude',

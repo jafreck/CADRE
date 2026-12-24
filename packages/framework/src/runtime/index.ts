@@ -5,14 +5,18 @@ export {
   TokenTracker,
   type BudgetStatus,
   type CheckBudgetOptions,
+  type TokenTrackerOptions,
   type TokenUsageEntry,
   type TokenAggregateData,
   type TokenRecord,
   type TokenSummary,
 } from './budget/token-tracker.js';
 export {
+  extractFencedJson,
+  extractFencedJsonWithError,
   extractCadreJson,
   extractCadreJsonWithError,
+  type ExtractFencedJsonOptions,
   type ExtractCadreJsonOptions,
 } from './output/cadre-json.js';
 export type {
@@ -73,10 +77,12 @@ export {
 export {
   classifyTransientFailure,
   parseRetryAfterMs,
+  type TransientFailureDetail,
+} from './backend/transient-errors.js';
+export {
   runCliInvocation,
   type CliInvocationParams,
   type ParsedCliInvocationResult,
-  type TransientFailureDetail,
 } from './backend/cli-runner.js';
 export { createJsonlProgressTracker } from './backend/progress-tracker.js';
 export { reconcileTokenUsage } from './backend/reconcile-usage.js';

@@ -24,18 +24,33 @@ export interface CheckBudgetOptions {
   readonly warnRatio?: number;
 }
 
+export interface TokenTrackerOptions {
+  /**
+   * Whether to retain individual {@link TokenRecord} entries in memory for `exportRecords()`.
+   * Set to `false` in long-running fleets to bound memory to O(unique keys) while keeping
+   * all aggregate counters and `recordCount` accurate. Defaults to `true`.
+   */
+  readonly retainRecords?: boolean;
+}
+
 /**
  * Tracks token usage across work items, tasks, agents, and phases with O(1)
  * incremental aggregate queries and unified budget threshold checks.
  */
 export class TokenTracker {
+  private readonly retainRecords: boolean;
   private records: TokenRecord[] = [];
+  private recordCount = 0;
   private total = 0;
   private cachedInputTotal = 0;
   private byPhase: Record<number, number> = {};
   private byAgent: Record<string, number> = {};
   private byWorkItem: Record<string, number> = {};
   private byTask: Record<string, number> = {};
+
+  constructor(options?: TokenTrackerOptions) {
+    this.retainRecords = options?.retainRecords ?? true;
+  }
 
   /**
    * Record token usage for an invocation.
@@ -58,7 +73,10 @@ export class TokenTracker {
       cachedInput,
       ...(taskId !== undefined ? { taskId } : {}),
     };
-    this.records.push(rec);
+    this.recordCount += 1;
+    if (this.retainRecords) {
+      this.records.push(rec);
+    }
     this.accumulateRecord(rec);
   }
 
@@ -145,7 +163,7 @@ export class TokenTracker {
       byTask: { ...this.byTask },
       byAgent: { ...this.byAgent },
       byPhase: { ...this.byPhase },
-      recordCount: this.records.length,
+      recordCount: this.recordCount,
     };
   }
 
@@ -168,14 +186,15 @@ export class TokenTracker {
 
   /** Replace records and recompute running aggregates from them. */
   importRecords(records: TokenRecord[]): void {
-    this.records = [...records];
+    this.records = this.retainRecords ? [...records] : [];
+    this.recordCount = records.length;
     this.total = 0;
     this.cachedInputTotal = 0;
     this.byPhase = {};
     this.byAgent = {};
     this.byWorkItem = {};
     this.byTask = {};
-    for (const rec of this.records) {
+    for (const rec of records) {
       this.accumulateRecord(rec);
     }
   }

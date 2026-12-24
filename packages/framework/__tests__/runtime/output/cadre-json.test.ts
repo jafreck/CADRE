@@ -1,5 +1,10 @@
 import { describe, it, expect } from 'vitest';
-import { extractCadreJson, extractCadreJsonWithError } from '../../../src/runtime/output/cadre-json.js';
+import {
+  extractCadreJson,
+  extractCadreJsonWithError,
+  extractFencedJson,
+  extractFencedJsonWithError,
+} from '../../../src/runtime/output/cadre-json.js';
 
 function wrap(json: string): string {
   return `\`\`\`cadre-json\n${json}\n\`\`\``;
@@ -163,5 +168,13 @@ describe('custom marker support', () => {
       status: 'completed',
       notes: 'Fixed "foo" bug',
     });
+  });
+
+  it('exposes extractFencedJson and extractFencedJsonWithError as primary generic exports', () => {
+    expect(extractCadreJson).toBe(extractFencedJson);
+    expect(extractCadreJsonWithError).toBe(extractFencedJsonWithError);
+    const content = wrapCustom('{"ok": true}', 'result-json');
+    expect(extractFencedJson(content, undefined, 'result-json')).toEqual({ ok: true });
+    expect(extractFencedJsonWithError(content, 'result-json')).toEqual({ parsed: { ok: true }, parseError: null });
   });
 });

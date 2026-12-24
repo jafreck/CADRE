@@ -197,7 +197,6 @@ export const copilotBackendDescriptor: AgentBackendDescriptor = {
   name: 'copilot',
   defaultCliCommand: 'copilot',
   defaultAgentDir: '.github/agents',
-  usesGenericModel: true,
   resolveConfiguredModel: (config) => config.agent.model,
   resolveCliCommand: (config) =>
     getAgentBackendOptions<CopilotBackendOptions>(config, 'copilot')?.cliCommand?.trim() || 'copilot',

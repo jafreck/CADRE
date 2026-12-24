@@ -127,7 +127,6 @@ export const deepseekBackendDescriptor: AgentBackendDescriptor = {
   name: 'deepseek',
   defaultCliCommand: 'dsh',
   defaultAgentDir: 'agents',
-  usesGenericModel: false,
   resolveConfiguredModel: (config) =>
     getAgentBackendOptions<DeepSeekHarnessBackendOptions>(config, 'deepseek')?.model?.trim() || undefined,
   resolveCliCommand: (config) =>

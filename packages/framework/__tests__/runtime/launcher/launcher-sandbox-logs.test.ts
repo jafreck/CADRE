@@ -64,8 +64,10 @@ function makeRuntimeConfig(backend: 'copilot' | 'claude', model = 'gpt-5'): Back
       backend,
       model,
       timeout: 30_000,
-      copilot: { cliCommand: 'copilot' },
-      claude: { cliCommand: 'claude' },
+      backends: {
+        copilot: { cliCommand: 'copilot' },
+        claude: { cliCommand: 'claude' },
+      },
     },
     environment: {
       extraPath: [],
@@ -495,7 +497,7 @@ describe('AgentLauncher + agentLogDir live streaming integration', () => {
         ...baseConfig.agent,
         backend: 'deepseek',
         model: 'claude-sonnet-4.6',
-        deepseek: { model: 'deepseek-chat' },
+        backends: { ...baseConfig.agent.backends, deepseek: { model: 'deepseek-chat' } },
       },
     };
     const backend = {
@@ -536,7 +538,7 @@ describe('AgentLauncher + agentLogDir live streaming integration', () => {
         ...baseConfig.agent,
         backend: 'antigravity',
         model: 'claude-sonnet-4.6',
-        antigravity: { model: 'gemini-2.5-pro' },
+        backends: { ...baseConfig.agent.backends, antigravity: { model: 'gemini-2.5-pro' } },
       },
     };
     const backend = {

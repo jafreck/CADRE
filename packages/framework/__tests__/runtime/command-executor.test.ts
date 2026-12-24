@@ -144,4 +144,55 @@ describe('Unified CommandExecutor & SandboxProvider', () => {
     const line = JSON.stringify({ type: 'assistant.message', data: { content: 'hello copilot' } });
     expect(formatAgentOutputStream(line, 'copilot')).toBe('hello copilot');
   });
+
+  it('enforces 3-axis inactivityTimeoutMs in HostSession.run()', async () => {
+    const provider = new HostProvider();
+    await using session = await provider.createSession({});
+    const res = await session.run({
+      command: process.execPath,
+      args: ['-e', 'setTimeout(() => {}, 5000)'],
+      inactivityTimeoutMs: 60,
+    });
+    expect(res.timedOut).toBe(true);
+    expect(res.timeoutAxis).toBe('inactivity');
+  });
+
+  it('supports configurable envPrefix in runCliInvocation (custom prefix and disabled)', async () => {
+    const capturedEnvs: Array<Record<string, string | undefined> | undefined> = [];
+    const executor: CommandExecutor = {
+      confined: false,
+      async run(req) {
+        capturedEnvs.push(req.env);
+        return { exitCode: 0, stdout: '', stderr: '', durationMs: 1, timedOut: false };
+      },
+    };
+    const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const base = {
+      cliCommand: 'my-agent',
+      args: [],
+      invocation: {
+        agent: 'coder',
+        workItemId: '42',
+        phase: 2,
+        contextPath: '/tmp/ctx.json',
+        outputPath: '/tmp/out.md',
+      },
+      worktreePath: '/tmp/wt',
+      config: { agent: { backend: 'custom' }, environment: { extraPath: [] } },
+      logger,
+      backendName: 'custom',
+      timeout: 5000,
+      options: { executor },
+    };
+
+    await runCliInvocation({ ...base, envPrefix: 'MYAPP' });
+    await runCliInvocation({ ...base, envPrefix: '' });
+
+    expect(capturedEnvs[0]?.MYAPP_WORK_ITEM_ID).toBe('42');
+    expect(capturedEnvs[0]?.MYAPP_PHASE).toBe('2');
+    expect(capturedEnvs[0]?.MYAPP_WORKTREE_PATH).toBe('/tmp/wt');
+    expect(capturedEnvs[0]?.CADRE_WORK_ITEM_ID).toBeUndefined();
+    expect(capturedEnvs[1]?.CADRE_WORK_ITEM_ID).toBeUndefined();
+    expect(capturedEnvs[1]?.MYAPP_WORK_ITEM_ID).toBeUndefined();
+  });
 });

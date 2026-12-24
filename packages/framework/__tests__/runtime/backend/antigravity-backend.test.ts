@@ -41,11 +41,13 @@ function makeConfig(antigravity: AntigravityBackendOptions = {}): BackendRuntime
       backend: 'antigravity',
       model: 'claude-sonnet-4.6',
       timeout: 300_000,
-      antigravity: {
-        cliCommand: 'agy',
-        agentDir: '/nonexistent-agent-dir',
-        outputFormat: 'json',
-        ...antigravity,
+      backends: {
+        antigravity: {
+          cliCommand: 'agy',
+          agentDir: '/nonexistent-agent-dir',
+          outputFormat: 'json',
+          ...antigravity,
+        },
       },
     },
     environment: { extraPath: [] },

@@ -48,8 +48,8 @@ function compareNumbers(a: unknown, b: unknown): number {
   return a === b ? 0 : a < b ? -1 : 1;
 }
 
-// Internal: publish a dependency frontier before granting any of its requests.
-export const batchAdmission = Symbol('batchAdmission');
+// Public method `batchAdmission` lets flow schedulers publish a dependency
+// frontier before granting slots back to existing waiters.
 
 /**
  * Bounded, abortable worker slots with stable priority admission and cooperative
@@ -184,7 +184,11 @@ export class PriorityWorkerPool<TPriority = number> {
     }
   }
 
-  [batchAdmission](submit: () => void): void {
+  /**
+   * Defer slot draining while submitting a batch of ready requests so newly
+   * ready higher-priority work competes fairly with existing waiters.
+   */
+  batchAdmission(submit: () => void): void {
     this.batchDepth += 1;
     try {
       submit();

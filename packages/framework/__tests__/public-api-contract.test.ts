@@ -149,6 +149,8 @@ describe('framework package contract', () => {
       'execShell',
       'extractCadreJson',
       'extractCadreJsonWithError',
+      'extractFencedJson',
+      'extractFencedJsonWithError',
       'formatAgentOutputStream',
       'getAgentBackendDescriptor',
       'getAgentBackendOptions',
