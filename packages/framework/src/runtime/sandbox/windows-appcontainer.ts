@@ -495,9 +495,11 @@ namespace CadreSandbox
         private static void ApplyAccessRule(
             string path,
             SecurityIdentifier sid,
-            FileSystemRights rights,
+            FileSystemRights dirRights,
+            FileSystemRights fileRights,
             AccessControlType controlType,
-            List<string> touched)
+            List<string> touched,
+            bool required)
         {
             try
             {
@@ -507,7 +509,7 @@ namespace CadreSandbox
                     DirectorySecurity sec = info.GetAccessControl(AccessControlSections.Access);
                     FileSystemAccessRule rule = new FileSystemAccessRule(
                         sid,
-                        rights,
+                        dirRights,
                         InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
                         PropagationFlags.None,
                         controlType);
@@ -519,15 +521,18 @@ namespace CadreSandbox
                 {
                     FileInfo info = new FileInfo(path);
                     FileSecurity sec = info.GetAccessControl(AccessControlSections.Access);
-                    FileSystemAccessRule rule = new FileSystemAccessRule(sid, rights, controlType);
+                    FileSystemAccessRule rule = new FileSystemAccessRule(sid, fileRights, controlType);
                     sec.AddAccessRule(rule);
                     info.SetAccessControl(sec);
                     touched.Add(path);
                 }
             }
-            catch
+            catch (Exception ex)
             {
-                // Skip paths whose ACLs cannot be modified by the current user.
+                if (required)
+                {
+                    throw new InvalidOperationException("Failed to apply " + controlType + " ACL on " + path + ": " + ex.Message, ex);
+                }
             }
         }
 
@@ -662,24 +667,23 @@ namespace CadreSandbox
                 managedSid = new SecurityIdentifier(appContainerSid);
                 FileSystemRights readRights = FileSystemRights.ReadAndExecute | FileSystemRights.Synchronize;
                 FileSystemRights writeRights = FileSystemRights.Modify | FileSystemRights.ReadAndExecute | FileSystemRights.Synchronize;
-                FileSystemRights denyRights = FileSystemRights.WriteData
-                    | FileSystemRights.AppendData
-                    | FileSystemRights.WriteAttributes
-                    | FileSystemRights.WriteExtendedAttributes
+                FileSystemRights denyFileRights = FileSystemRights.Write
                     | FileSystemRights.Delete
-                    | FileSystemRights.DeleteSubdirectoriesAndFiles;
+                    | FileSystemRights.ChangePermissions
+                    | FileSystemRights.TakeOwnership;
+                FileSystemRights denyDirRights = denyFileRights | FileSystemRights.DeleteSubdirectoriesAndFiles;
 
                 foreach (string root in config.ReadRoots)
                 {
-                    ApplyAccessRule(root, managedSid, readRights, AccessControlType.Allow, touchedPaths);
+                    ApplyAccessRule(root, managedSid, readRights, readRights, AccessControlType.Allow, touchedPaths, false);
                 }
                 foreach (string root in config.WritableRoots)
                 {
-                    ApplyAccessRule(root, managedSid, writeRights, AccessControlType.Allow, touchedPaths);
+                    ApplyAccessRule(root, managedSid, writeRights, writeRights, AccessControlType.Allow, touchedPaths, true);
                 }
                 foreach (string root in config.DenyWriteRoots)
                 {
-                    ApplyAccessRule(root, managedSid, denyRights, AccessControlType.Deny, touchedPaths);
+                    ApplyAccessRule(root, managedSid, denyDirRights, denyFileRights, AccessControlType.Deny, touchedPaths, true);
                 }
 
                 if (config.Listeners.Count > 0)

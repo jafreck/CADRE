@@ -119,6 +119,7 @@ export function buildLinuxLoopbackBootstrap(
     `      ports[name] = srv.address().port;`,
     `    }`,
     `    const fds = servers.map(s => s._handle.fd);`,
+    `    cp.spawnSync('python3', ['-c', 'import fcntl,os,sys\\nfor i in range(int(sys.argv[1])):\\n fd=3+i; fcntl.fcntl(fd,fcntl.F_SETFL,fcntl.fcntl(fd,fcntl.F_GETFL)&~os.O_NONBLOCK)', String(names.length)], { stdio: ['ignore', 'ignore', 'ignore', ...fds] });`,
     `    const env = Object.assign({}, process.env, {`,
     `      LISTEN_FDS: String(names.length),`,
     `      LISTEN_FDNAMES: names.join(':'),`,
