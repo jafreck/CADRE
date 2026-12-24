@@ -13,12 +13,13 @@
 
 This repository houses the reusable packages behind **CADRE** (Coordinated Agent Development Runtime Engine):
 
-- **`@cadre-dev/framework`** (`packages/framework/`): generic agent orchestration primitives published under five subpaths:
-  - `@cadre-dev/framework/core`: logging (`Logger`, `LoggerLike`, `RuntimeEvent`) and token cost estimation (`CostEstimator`)
-  - `@cadre-dev/framework/runtime`: agent backends (`CopilotBackend`, `ClaudeBackend`, `DeepSeekHarnessBackend`, `AntigravityBackend`), unified backend descriptor interface, backend factory registry, launcher, retry logic, process utilities, cross-platform sandboxing (macOS Seatbelt, Linux bubblewrap, Windows AppContainer), isolation providers (`HostProvider`, `ProviderRegistry`), command diagnostics, and token tracking
+- **`@cadre-dev/framework`** (`packages/framework/`): generic agent orchestration primitives published under six subpaths:
+  - `@cadre-dev/framework/core`: logging (`Logger`, `LoggerLike`, `RuntimeEvent`), token cost estimation (`CostEstimator`), and generic `Registry`
+  - `@cadre-dev/framework/runtime`: unified backend descriptor interface & `BackendRegistry`, `AgentLauncher`, `RetryExecutor`, `RateLimitGate`, process utilities, cross-platform sandboxing (`SandboxService`, `SandboxProvider` for macOS Seatbelt, Linux bubblewrap, Windows AppContainer), unified `CommandExecutor` / isolation providers (`HostProvider`, `ProviderRegistry`), live agent log streaming, and `TokenTracker`
+  - `@cadre-dev/framework/diagnostics`: command failure extraction (`extractFailures`), regression diffing (`computeRegressions`), error classification (`classifyCommandError`), and verification loops (`verifyCommand`, `captureBaseline`)
   - `@cadre-dev/framework/flow`: declarative flow DSL and `FlowRunner` execution engine (`defineFlow`, `step`, `parallel`, `loop`, `conditional`, `gate`, `map`, `fanOut`, `catchError`, `sequence`, `subflow`, `gatedStep`, `planDag`, `PriorityWorkerPool`)
-  - `@cadre-dev/framework/util/fs`: atomic file/JSON write, filesystem helpers, and CoW seed utilities
-  - `@cadre-dev/framework/workspace`: Git worktree pools (`WorktreePool`, `PrivateWorktreePool`, `GitWorktreeProvisioner`) and CoW seed management
+  - `@cadre-dev/framework/util/fs`: atomic file/JSON write and generic filesystem helpers
+  - `@cadre-dev/framework/workspace`: Git worktree pools (`WorktreePool`, `PrivateWorktreePool`, `GitWorktreeProvisioner`) and CoW seed management (`CowSeedCache`, `cloneDirCow`, `hashLockfiles`)
 - **`@cadre-dev/runtime-provider-docker`** (`packages/runtime-provider-docker/`): Docker container isolation provider plugin (`DockerProvider`) for `ProviderRegistry`
 
 The issue-to-PR software factory application (`@cadre-dev/cadre`) built on top of these packages lives in [`jafreck/cadre-factory`](https://github.com/jafreck/cadre-factory).

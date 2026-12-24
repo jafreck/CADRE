@@ -1,5 +1,7 @@
 /**
- * Minimal filesystem utilities for the pipeline engine.
+ * Minimal atomic filesystem utilities for `@cadre-dev/framework/util/fs`.
+ *
+ * Copy-on-Write (CoW) seeding utilities live in `@cadre-dev/framework/workspace`.
  */
 
 import { writeFile, rename, mkdir, readFile, access, copyFile, unlink } from 'node:fs/promises';
@@ -59,18 +61,3 @@ export async function ensureDir(dirPath: string): Promise<void> {
 }
 
 export { copyFile };
-
-export {
-  cloneDirCow,
-  sanitizeClonedSeedTree,
-  hasDisallowedSeedEntries,
-  makeTreeRemovable,
-  assertCanonicalRealDir,
-  computeCacheSeedKey,
-  hashLockfiles,
-  CowSeedCache,
-  type CloneDirCowOptions,
-  type CacheKeyInput,
-  type CowSeedPromoteOptions,
-  type CowSeedApplyOptions,
-} from './cow.js';

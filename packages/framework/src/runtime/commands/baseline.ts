@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { execShell } from './exec.js';
 import { extractFailures } from './parse-failures.js';
+import type { CommandExecutor } from '../types.js';
 
 export const baselineResultsSchema = z.object({
   buildExitCode: z.number(),
@@ -16,6 +17,20 @@ export interface CaptureBaselineConfig {
   buildCommand?: string;
   testCommand?: string;
   timeout?: number;
+  /** Optional executor (e.g. an offline-verify SandboxSession or DockerSession). Defaults to host shell execution. */
+  executor?: CommandExecutor;
+}
+
+async function runShell(
+  command: string,
+  cwd: string,
+  timeout: number,
+  executor?: CommandExecutor,
+): Promise<{ exitCode: number | null; stdout: string; stderr: string }> {
+  if (executor) {
+    return executor.run({ command, shell: true, cwd, timeoutMs: timeout });
+  }
+  return execShell(command, { cwd, timeout });
 }
 
 /**
@@ -23,7 +38,7 @@ export interface CaptureBaselineConfig {
  * Pure command-running logic — no file I/O.
  */
 export async function captureBaseline(config: CaptureBaselineConfig): Promise<BaselineResults> {
-  const { cwd, buildCommand, testCommand, timeout = 300_000 } = config;
+  const { cwd, buildCommand, testCommand, timeout = 300_000, executor } = config;
 
   let buildExitCode = 0;
   let testExitCode = 0;
@@ -31,7 +46,7 @@ export async function captureBaseline(config: CaptureBaselineConfig): Promise<Ba
   let testFailures: string[] = [];
 
   if (buildCommand) {
-    const result = await execShell(buildCommand, { cwd, timeout });
+    const result = await runShell(buildCommand, cwd, timeout, executor);
     buildExitCode = result.exitCode ?? 1;
     if (buildExitCode !== 0) {
       buildFailures = extractFailures(result.stderr + result.stdout);
@@ -39,7 +54,7 @@ export async function captureBaseline(config: CaptureBaselineConfig): Promise<Ba
   }
 
   if (testCommand) {
-    const result = await execShell(testCommand, { cwd, timeout });
+    const result = await runShell(testCommand, cwd, timeout, executor);
     testExitCode = result.exitCode ?? 1;
     if (testExitCode !== 0) {
       testFailures = extractFailures(result.stderr + result.stdout);

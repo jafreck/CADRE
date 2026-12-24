@@ -1,9 +1,9 @@
+import { Registry } from '../../core/registry.js';
 import {
   ensureValidAgentBackendName,
   type AgentBackend,
   type AgentBackendDescriptor,
   type BackendFactory,
-  type BackendLoggerLike,
   type BackendRuntimeConfig,
   type LoggerLike,
 } from './contract.js';
@@ -16,7 +16,6 @@ export type {
   AgentBackend,
   AgentBackendDescriptor,
   BackendFactory,
-  BackendLoggerLike,
   BackendRuntimeConfig,
   LoggerLike,
 } from './contract.js';
@@ -50,85 +49,138 @@ const BUILTIN_BACKENDS: readonly AgentBackendRegistration[] = [
   },
 ];
 
-const backendFactories = new Map<string, BackendFactory>();
-const backendDescriptors = new Map<string, AgentBackendDescriptor>();
+/**
+ * Instance-scoped registry for agent backend factories and static descriptors.
+ * Use a dedicated instance for isolated testing or multi-tenant runtimes, or
+ * use the default module-level helpers backed by the built-in registry.
+ */
+export class BackendRegistry {
+  private readonly factories = new Registry<AgentBackend, [BackendRuntimeConfig, LoggerLike]>({
+    label: 'agent backend',
+    cacheInstances: false,
+  });
+  private readonly descriptors = new Map<string, AgentBackendDescriptor>();
+  private builtinsSeeded = false;
 
-function ensureBuiltInBackendsRegistered(): void {
-  for (const builtin of BUILTIN_BACKENDS) {
-    if (!backendFactories.has(builtin.name)) {
-      registerAgentBackendFactory(builtin.name, builtin.factory, builtin.descriptor);
-    } else if (builtin.descriptor && !backendDescriptors.has(builtin.name)) {
-      backendDescriptors.set(builtin.name, builtin.descriptor);
+  constructor(private readonly includeBuiltins = true) {}
+
+  private ensureBuiltins(): void {
+    if (!this.includeBuiltins || this.builtinsSeeded) return;
+    this.builtinsSeeded = true;
+    for (const builtin of BUILTIN_BACKENDS) {
+      if (!this.factories.has(builtin.name)) {
+        this.factories.registerFactory(builtin.name, builtin.factory);
+      }
+      if (builtin.descriptor && !this.descriptors.has(builtin.name)) {
+        this.descriptors.set(builtin.name, builtin.descriptor);
+      }
     }
   }
+
+  register(name: string, factory: BackendFactory, descriptor?: AgentBackendDescriptor): void {
+    const normalized = ensureValidAgentBackendName(name, 'registration name');
+    if (typeof factory !== 'function') {
+      throw new Error(`Agent backend factory for "${normalized}" must be a function.`);
+    }
+    this.factories.registerFactory(normalized, factory);
+    if (descriptor !== undefined) {
+      this.descriptors.set(normalized, descriptor);
+    }
+  }
+
+  registerAll(registrations: readonly AgentBackendRegistration[]): void {
+    for (const registration of registrations) {
+      this.register(registration.name, registration.factory, registration.descriptor);
+    }
+  }
+
+  unregister(name: string): void {
+    const normalized = ensureValidAgentBackendName(name, 'unregistration name');
+    this.factories.unregister(normalized);
+    this.descriptors.delete(normalized);
+  }
+
+  has(name: string): boolean {
+    this.ensureBuiltins();
+    return this.factories.has(ensureValidAgentBackendName(name, 'lookup name'));
+  }
+
+  list(): string[] {
+    this.ensureBuiltins();
+    return this.factories.list();
+  }
+
+  getDescriptor(name: string): AgentBackendDescriptor | undefined {
+    this.ensureBuiltins();
+    return this.descriptors.get(ensureValidAgentBackendName(name, 'lookup name'));
+  }
+
+  listDescriptors(): AgentBackendDescriptor[] {
+    this.ensureBuiltins();
+    return [...this.descriptors.values()].sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  reset(): void {
+    this.factories.clear();
+    this.descriptors.clear();
+    this.builtinsSeeded = false;
+    this.ensureBuiltins();
+  }
+
+  create(config: BackendRuntimeConfig, logger: LoggerLike): AgentBackend {
+    this.ensureBuiltins();
+    const backend = ensureValidAgentBackendName(config.agent.backend, 'selection');
+    if (!this.factories.has(backend)) {
+      const available = this.factories.list();
+      throw new Error(
+        `Unknown agent backend: "${config.agent.backend}". Registered backends: ${available.join(', ') || '(none)'}.`,
+      );
+    }
+    return this.factories.resolve(backend, config, logger);
+  }
 }
+
+const defaultBackendRegistry = new BackendRegistry(true);
 
 export function registerAgentBackendFactory(
   name: string,
   factory: BackendFactory,
   descriptor?: AgentBackendDescriptor,
 ): void {
-  const normalized = ensureValidAgentBackendName(name, 'registration name');
-  if (typeof factory !== 'function') {
-    throw new Error(`Agent backend factory for "${normalized}" must be a function.`);
-  }
-  backendFactories.set(normalized, factory);
-  if (descriptor !== undefined) {
-    backendDescriptors.set(normalized, descriptor);
-  }
+  defaultBackendRegistry.register(name, factory, descriptor);
 }
 
 export function registerAgentBackends(registrations: readonly AgentBackendRegistration[]): void {
-  for (const registration of registrations) {
-    registerAgentBackendFactory(registration.name, registration.factory, registration.descriptor);
-  }
+  defaultBackendRegistry.registerAll(registrations);
 }
 
 export function unregisterAgentBackendFactory(name: string): void {
-  const normalized = ensureValidAgentBackendName(name, 'unregistration name');
-  backendFactories.delete(normalized);
-  backendDescriptors.delete(normalized);
+  defaultBackendRegistry.unregister(name);
 }
 
 export function hasAgentBackendFactory(name: string): boolean {
-  ensureBuiltInBackendsRegistered();
-  return backendFactories.has(ensureValidAgentBackendName(name, 'lookup name'));
+  return defaultBackendRegistry.has(name);
 }
 
 export function listAgentBackendFactories(): string[] {
-  ensureBuiltInBackendsRegistered();
-  return [...backendFactories.keys()].sort();
+  return defaultBackendRegistry.list();
 }
 
 export function getAgentBackendDescriptor(name: string): AgentBackendDescriptor | undefined {
-  ensureBuiltInBackendsRegistered();
-  return backendDescriptors.get(ensureValidAgentBackendName(name, 'lookup name'));
+  return defaultBackendRegistry.getDescriptor(name);
 }
 
 export function listAgentBackendDescriptors(): AgentBackendDescriptor[] {
-  ensureBuiltInBackendsRegistered();
-  return [...backendDescriptors.values()].sort((a, b) => a.name.localeCompare(b.name));
+  return defaultBackendRegistry.listDescriptors();
 }
 
 export function resetAgentBackendFactories(): void {
-  backendFactories.clear();
-  backendDescriptors.clear();
-  ensureBuiltInBackendsRegistered();
+  defaultBackendRegistry.reset();
 }
 
 /**
  * Creates and returns the appropriate agent backend based on `config.agent.backend`.
  */
 export function createAgentBackend(config: BackendRuntimeConfig, logger: LoggerLike): AgentBackend {
-  ensureBuiltInBackendsRegistered();
-
-  const backend = ensureValidAgentBackendName(config.agent.backend, 'selection');
-  const factory = backendFactories.get(backend);
-  if (!factory) {
-    const available = listAgentBackendFactories();
-    throw new Error(
-      `Unknown agent backend: "${config.agent.backend}". Registered backends: ${available.join(', ') || '(none)'}.`,
-    );
-  }
-  return factory(config, logger);
+  return defaultBackendRegistry.create(config, logger);
 }

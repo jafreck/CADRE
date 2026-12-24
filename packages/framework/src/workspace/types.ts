@@ -28,7 +28,7 @@ export interface AcquireWorktreeOptions {
   readonly cacheKey?: string;
 }
 
-export interface WorktreeLease {
+export interface WorktreeLease extends AsyncDisposable {
   readonly leaseId: string;
   /** Path to the detached Git checkout directory. */
   readonly path: string;
@@ -39,6 +39,7 @@ export interface WorktreeLease {
   readonly env: Record<string, string>;
   readonly usedCowCheckout: boolean;
   release(): Promise<void>;
+  [Symbol.asyncDispose](): Promise<void>;
 }
 
 export interface GitWorktreeSession {

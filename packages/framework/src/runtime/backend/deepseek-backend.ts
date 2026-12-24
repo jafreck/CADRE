@@ -298,11 +298,11 @@ export class DeepSeekHarnessBackend implements AgentBackend {
     }
   }
 
-  async invoke(
-    invocation: AgentInvocation,
+  async invoke<TAgent extends string = string>(
+    invocation: AgentInvocation<TAgent>,
     worktreePath: string,
     options?: AgentInvocationOptions,
-  ): Promise<AgentResult> {
+  ): Promise<AgentResult<TAgent>> {
     const patchEntries = await this.buildPatchEntries(invocation, worktreePath);
     const stdin = await readInlineAgentPrompt(this.agentDir, invocation, worktreePath);
     const timeout = invocation.timeout ?? this.config.agent.timeout ?? 120_000;
@@ -318,7 +318,7 @@ export class DeepSeekHarnessBackend implements AgentBackend {
       for (const dir of invocation.addDirs ?? []) args.push('--add-dir', dir);
       args.push('-');
 
-      return runCliInvocation({
+      return runCliInvocation<unknown, TAgent>({
         cliCommand: this.cliCommand,
         args,
         stdin,
@@ -334,7 +334,7 @@ export class DeepSeekHarnessBackend implements AgentBackend {
           const parsed = parseDshJsonl(r.stdout, effectiveModel);
           if (!parsed.isJsonl) {
             const success = r.exitCode === 0 && !r.timedOut;
-            const usage = parsePlainTextTokenUsage(r, this.structuredUsageOnly);
+            const usage = parsePlainTextTokenUsage(r, this.structuredUsageOnly, effectiveModel);
             const transient = success ? {} : classifyTransientFailure(r.stderr);
             return {
               success,

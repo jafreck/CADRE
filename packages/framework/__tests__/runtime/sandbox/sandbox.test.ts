@@ -10,11 +10,13 @@ import {
   SandboxProfileSchema,
   SandboxService,
   SandboxUnavailableError,
+} from '../../../src/runtime/sandbox/index.js';
+import {
   buildLinuxBwrapArgs,
+  buildLinuxLoopbackBootstrap,
   buildMacSeatbeltProfile,
   resolveDirectShellCommand,
-} from '../../../src/runtime/sandbox/index.js';
-import { buildLinuxLoopbackBootstrap } from '../../../src/runtime/sandbox/sandbox-service.js';
+} from '../../../src/runtime/sandbox/sandbox-service.js';
 import {
   isWindowsSystemRoot,
   serializeWindowsLauncherConfig,

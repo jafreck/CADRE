@@ -4,41 +4,50 @@ function assertFiniteNonNegative(name: string, value: number): void {
   }
 }
 
+export type BudgetStatus = 'ok' | 'warning' | 'exceeded';
+
+export interface TokenUsageEntry {
+  readonly workItemId?: string;
+  readonly taskId?: string;
+  readonly agent: string;
+  readonly phase: number;
+  readonly tokens: number;
+  readonly input?: number;
+  readonly output?: number;
+  readonly cachedInput?: number;
+}
+
+export interface CheckBudgetOptions {
+  /** Scope check to a specific work item instead of the overall total. */
+  readonly workItemId?: string;
+  /** Fraction of `limit` at which `'warning'` is returned (0-1). Defaults to `0.8`. */
+  readonly warnRatio?: number;
+}
+
 /**
- * Tracks token usage across all issues, agents, and phases.
+ * Tracks token usage across work items, tasks, agents, and phases with O(1)
+ * incremental aggregate queries and unified budget threshold checks.
  */
 export class TokenTracker {
   private records: TokenRecord[] = [];
-
-  /** Baseline accumulators loaded via loadFromAggregates(). */
-  private baseline = {
-    total: 0,
-    cachedInput: 0,
-    byPhase: {} as Record<number, number>,
-    byAgent: {} as Record<string, number>,
-    byWorkItem: {} as Record<string, number>,
-    byTask: {} as Record<string, number>,
-  };
+  private total = 0;
+  private cachedInputTotal = 0;
+  private byPhase: Record<number, number> = {};
+  private byAgent: Record<string, number> = {};
+  private byWorkItem: Record<string, number> = {};
+  private byTask: Record<string, number> = {};
 
   /**
-   * Record usage for an agent + phase, optionally scoped to a work item and/or task.
+   * Record token usage for an invocation.
    */
-  record(
-    workItemId: string | undefined,
-    agent: string,
-    phase: number,
-    tokens: number,
-    input?: number,
-    output?: number,
-    cachedInput?: number,
-    taskId?: string,
-  ): void {
+  record(entry: TokenUsageEntry): void {
+    const { workItemId, taskId, agent, phase, tokens, input, output, cachedInput } = entry;
     assertFiniteNonNegative('tokens', tokens);
     if (input !== undefined) assertFiniteNonNegative('input', input);
     if (output !== undefined) assertFiniteNonNegative('output', output);
     if (cachedInput !== undefined) assertFiniteNonNegative('cachedInput', cachedInput);
 
-    this.records.push({
+    const rec: TokenRecord = {
       workItemId,
       agent,
       phase,
@@ -48,199 +57,159 @@ export class TokenTracker {
       output,
       cachedInput,
       ...(taskId !== undefined ? { taskId } : {}),
-    });
+    };
+    this.records.push(rec);
+    this.accumulateRecord(rec);
   }
 
-  /**
-   * Get total usage across all issues.
-   */
+  private accumulateRecord(rec: TokenRecord): void {
+    this.total += rec.tokens;
+    if (rec.cachedInput !== undefined) {
+      this.cachedInputTotal += rec.cachedInput;
+    }
+    this.byPhase[rec.phase] = (this.byPhase[rec.phase] ?? 0) + rec.tokens;
+    this.byAgent[rec.agent] = (this.byAgent[rec.agent] ?? 0) + rec.tokens;
+    if (rec.workItemId != null) {
+      this.byWorkItem[rec.workItemId] = (this.byWorkItem[rec.workItemId] ?? 0) + rec.tokens;
+    }
+    if (rec.taskId != null) {
+      this.byTask[rec.taskId] = (this.byTask[rec.taskId] ?? 0) + rec.tokens;
+    }
+  }
+
+  /** Get total usage across all work items. */
   getTotal(): number {
-    return this.baseline.total + this.records.reduce((sum, r) => sum + r.tokens, 0);
+    return this.total;
   }
 
-  /**
-   * Get total cached input tokens across all recorded invocations and loaded aggregates.
-   */
+  /** Get total cached input tokens across all recorded invocations and loaded aggregates. */
   getCachedInput(): number {
-    return this.baseline.cachedInput + this.records.reduce((sum, r) => sum + (r.cachedInput ?? 0), 0);
+    return this.cachedInputTotal;
   }
 
-  /**
-   * Get usage for a specific work item.
-   */
+  /** Get usage for a specific work item. */
   getWorkItemTotal(workItemId: string): number {
-    const baselineTotal = this.baseline.byWorkItem[workItemId] ?? 0;
-    return baselineTotal + this.records
-      .filter((r) => r.workItemId === workItemId)
-      .reduce((sum, r) => sum + r.tokens, 0);
+    return this.byWorkItem[workItemId] ?? 0;
   }
 
-  /**
-   * Get usage broken down by agent.
-   */
+  /** Get usage broken down by agent. */
   getByAgent(): Record<string, number> {
-    const byAgent: Record<string, number> = { ...this.baseline.byAgent };
-    for (const r of this.records) {
-      byAgent[r.agent] = (byAgent[r.agent] ?? 0) + r.tokens;
-    }
-    return byAgent;
+    return { ...this.byAgent };
   }
 
-  /**
-   * Get usage broken down by work item.
-   */
+  /** Get usage broken down by work item. */
   getByWorkItem(): Record<string, number> {
-    const byWorkItem: Record<string, number> = { ...this.baseline.byWorkItem };
-    for (const r of this.records) {
-      if (r.workItemId != null) {
-        byWorkItem[r.workItemId] = (byWorkItem[r.workItemId] ?? 0) + r.tokens;
-      }
-    }
-    return byWorkItem;
+    return { ...this.byWorkItem };
   }
 
-  /**
-   * Get usage broken down by task ID.
-   */
+  /** Get usage broken down by task ID. */
   getByTask(): Record<string, number> {
-    const byTask: Record<string, number> = { ...this.baseline.byTask };
-    for (const r of this.records) {
-      if (r.taskId != null) {
-        byTask[r.taskId] = (byTask[r.taskId] ?? 0) + r.tokens;
-      }
-    }
-    return byTask;
+    return { ...this.byTask };
   }
 
-  /**
-   * Get usage broken down by phase.
-   */
+  /** Get usage broken down by phase. */
   getByPhase(): Record<number, number> {
-    const byPhase: Record<number, number> = { ...this.baseline.byPhase };
-    for (const r of this.records) {
-      byPhase[r.phase] = (byPhase[r.phase] ?? 0) + r.tokens;
-    }
-    return byPhase;
+    return { ...this.byPhase };
   }
 
   /**
-   * Check whether total usage is within a budget threshold (`'ok' | 'warning' | 'exceeded'`).
+   * Check whether usage (overall or scoped to `options.workItemId`) is `'ok'`,
+   * `'warning'`, or `'exceeded'` relative to `limit`. An unset or zero limit is unlimited.
    */
-  checkThreshold(budget?: number): 'ok' | 'warning' | 'exceeded' {
-    return this.checkFleetBudget(budget);
-  }
-
-  /**
-   * Check whether total fleet usage is at or below budget (returns true when budget is unset or 0).
-   */
-  isWithinBudget(budget?: number): boolean {
-    return this.checkFleetBudget(budget) !== 'exceeded';
-  }
-
-  /**
-   * Check fleet-wide budget threshold.
-   */
-  checkFleetBudget(budget?: number): 'ok' | 'warning' | 'exceeded' {
-    if (budget === undefined) return 'ok';
-    assertFiniteNonNegative('budget', budget);
-    if (budget === 0) return 'ok';
-    const total = this.getTotal();
-    if (total > budget) return 'exceeded';
-    if (total >= budget * 0.8) return 'warning';
+  checkBudget(limit?: number, options?: CheckBudgetOptions): BudgetStatus {
+    if (limit === undefined) return 'ok';
+    assertFiniteNonNegative('budget', limit);
+    if (limit === 0) return 'ok';
+    const warnRatio = options?.warnRatio ?? 0.8;
+    const used = options?.workItemId !== undefined
+      ? this.getWorkItemTotal(options.workItemId)
+      : this.total;
+    if (used > limit) return 'exceeded';
+    if (used >= limit * warnRatio) return 'warning';
     return 'ok';
   }
 
   /**
-   * Check per-work-item budget threshold.
+   * Check whether usage is at or below `limit` (returns `true` when `limit` is unset or 0).
    */
-  checkWorkItemBudget(workItemId: string, budget?: number): 'ok' | 'warning' | 'exceeded' {
-    if (budget === undefined) return 'ok';
-    assertFiniteNonNegative('budget', budget);
-    if (budget === 0) return 'ok';
-    const total = this.getWorkItemTotal(workItemId);
-    if (total > budget) return 'exceeded';
-    if (total >= budget * 0.8) return 'warning';
-    return 'ok';
+  isWithinBudget(limit?: number, options?: CheckBudgetOptions): boolean {
+    return this.checkBudget(limit, options) !== 'exceeded';
   }
 
-  /**
-   * Get a summary of token usage.
-   */
+  /** Get a summary of token usage. */
   getSummary(): TokenSummary {
     return {
-      total: this.getTotal(),
-      cachedInput: this.getCachedInput(),
-      byWorkItem: this.getByWorkItem(),
-      byTask: this.getByTask(),
-      byAgent: this.getByAgent(),
-      byPhase: this.getByPhase(),
+      total: this.total,
+      cachedInput: this.cachedInputTotal,
+      byWorkItem: { ...this.byWorkItem },
+      byTask: { ...this.byTask },
+      byAgent: { ...this.byAgent },
+      byPhase: { ...this.byPhase },
       recordCount: this.records.length,
     };
   }
 
-  /**
-   * Export aggregated counters for compact checkpoint persistence.
-   */
+  /** Export aggregated counters for compact checkpoint persistence. */
   toCheckpointData(): TokenAggregateData {
-    const byTask = this.getByTask();
     return {
-      total: this.getTotal(),
-      cachedInput: this.getCachedInput(),
-      byPhase: this.getByPhase(),
-      byAgent: this.getByAgent(),
-      byWorkItem: this.getByWorkItem(),
-      ...(Object.keys(byTask).length > 0 ? { byTask } : {}),
+      total: this.total,
+      cachedInput: this.cachedInputTotal,
+      byPhase: { ...this.byPhase },
+      byAgent: { ...this.byAgent },
+      byWorkItem: { ...this.byWorkItem },
+      ...(Object.keys(this.byTask).length > 0 ? { byTask: { ...this.byTask } } : {}),
     };
   }
 
-  /**
-   * Export all records (for checkpoint persistence).
-   */
+  /** Export all records (for checkpoint persistence). */
   exportRecords(): TokenRecord[] {
     return [...this.records];
   }
 
-  /**
-   * Import records (for checkpoint resume).
-   */
+  /** Replace records and recompute running aggregates from them. */
   importRecords(records: TokenRecord[]): void {
     this.records = [...records];
+    this.total = 0;
+    this.cachedInputTotal = 0;
+    this.byPhase = {};
+    this.byAgent = {};
+    this.byWorkItem = {};
+    this.byTask = {};
+    for (const rec of this.records) {
+      this.accumulateRecord(rec);
+    }
   }
 
   /**
    * Restore state from pre-aggregated totals (e.g. from a checkpoint that
-   * only persisted summaries, not individual records).
-   *
-   * Adds to the internal baseline so that getTotal(), getCachedInput(),
-   * getByPhase(), getByAgent(), and getByWorkItem() reflect the provided
-   * aggregates. Can be called multiple times; values accumulate.
+   * only persisted summaries, not individual records). Values accumulate.
    */
   loadFromAggregates(data: TokenAggregateData): void {
     assertFiniteNonNegative('total', data.total);
-    this.baseline.total += data.total;
+    this.total += data.total;
     if (data.cachedInput !== undefined) {
       assertFiniteNonNegative('cachedInput', data.cachedInput);
-      this.baseline.cachedInput += data.cachedInput;
+      this.cachedInputTotal += data.cachedInput;
     }
     if (data.byPhase) {
       for (const [phase, tokens] of Object.entries(data.byPhase)) {
         const key = Number(phase);
-        this.baseline.byPhase[key] = (this.baseline.byPhase[key] ?? 0) + tokens;
+        this.byPhase[key] = (this.byPhase[key] ?? 0) + tokens;
       }
     }
     if (data.byAgent) {
       for (const [agent, tokens] of Object.entries(data.byAgent)) {
-        this.baseline.byAgent[agent] = (this.baseline.byAgent[agent] ?? 0) + tokens;
+        this.byAgent[agent] = (this.byAgent[agent] ?? 0) + tokens;
       }
     }
     if (data.byWorkItem) {
       for (const [workItemId, tokens] of Object.entries(data.byWorkItem)) {
-        this.baseline.byWorkItem[workItemId] = (this.baseline.byWorkItem[workItemId] ?? 0) + tokens;
+        this.byWorkItem[workItemId] = (this.byWorkItem[workItemId] ?? 0) + tokens;
       }
     }
     if (data.byTask) {
       for (const [taskId, tokens] of Object.entries(data.byTask)) {
-        this.baseline.byTask[taskId] = (this.baseline.byTask[taskId] ?? 0) + tokens;
+        this.byTask[taskId] = (this.byTask[taskId] ?? 0) + tokens;
       }
     }
   }

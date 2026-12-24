@@ -17,7 +17,7 @@ vi.mock('../../../src/runtime/commands/parse-failures.js', () => ({
 
 const { execShell } = await import('../../../src/runtime/commands/exec.js');
 const { extractFailures } = await import('../../../src/runtime/commands/parse-failures.js');
-import { verifyCommand, type VerifyCommandConfig } from '../../../src/runtime/index.js';
+import { verifyCommand, type VerifyCommandConfig } from '../../../src/diagnostics/index.js';
 
 const mockExecShell = execShell as unknown as ReturnType<typeof vi.fn>;
 const mockExtractFailures = extractFailures as unknown as ReturnType<typeof vi.fn>;

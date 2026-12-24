@@ -31,29 +31,14 @@ describe('ProviderRegistry', () => {
     registry = new ProviderRegistry();
   });
 
-  it('resolves a registered provider by name', () => {
+  it('resolves a registered provider by name (case-insensitive)', () => {
     const provider = makeProvider('docker');
     registry.register(provider);
     expect(registry.resolve('docker')).toBe(provider);
+    expect(registry.resolve('DOCKER')).toBe(provider);
   });
 
-  it('CLI override takes precedence over config provider', () => {
-    const cli = makeProvider('docker');
-    const config = makeProvider('host');
-    registry.register(cli);
-    registry.register(config);
-    expect(registry.resolve('docker', 'host')).toBe(cli);
-  });
-
-  it('config provider is used when no CLI override is given', () => {
-    const host = makeProvider('host');
-    const docker = makeProvider('docker');
-    registry.register(host);
-    registry.register(docker);
-    expect(registry.resolve(undefined, 'docker')).toBe(docker);
-  });
-
-  it('defaults to host provider when neither CLI override nor config provider is given', () => {
+  it('defaults to host provider when no name is given', () => {
     const host = makeProvider('host');
     registry.register(host);
     expect(registry.resolve()).toBe(host);
@@ -78,14 +63,6 @@ describe('ProviderRegistry', () => {
     registry.register(first);
     registry.register(second);
     expect(registry.resolve('docker')).toBe(second);
-  });
-
-  it('config provider is ignored when CLI override is provided', () => {
-    const cli = makeProvider('sandbox');
-    const config = makeProvider('docker');
-    registry.register(cli);
-    registry.register(config);
-    expect(registry.resolve('sandbox', 'docker')).toBe(cli);
   });
 
   it('has() returns true for registered providers', () => {

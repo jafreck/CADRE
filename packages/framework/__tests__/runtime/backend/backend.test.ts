@@ -370,8 +370,10 @@ describe('CopilotBackend', () => {
       makeInvocation({
         prompt: 'Analyze the diff',
         systemPrompt: 'You are concise.',
-        excludedTools: ['web_search', 'fetch'],
-        denyTools: ['shell(git push)'],
+        toolPolicy: {
+          exclude: ['web_search', 'fetch'],
+          deny: ['shell(git push)'],
+        },
       }),
       '/tmp/worktree',
     );
@@ -514,7 +516,7 @@ describe('ClaudeBackend', () => {
     expect(spawnOpts).toMatchObject({ onData });
   });
 
-  it('should forward inline prompt, systemPrompt, allowedTools, disallowedTools, and strictMcpConfig', async () => {
+  it('should forward inline prompt, systemPrompt, toolPolicy allow/deny, and strictMcpConfig', async () => {
     mockProcessResult({ stdout: JSON.stringify({ result: 'done' }), exitCode: 0 });
     const config = makeConfig();
     config.agent.claude = { cliCommand: 'claude', strictMcpConfig: true };
@@ -524,8 +526,10 @@ describe('ClaudeBackend', () => {
       makeInvocation({
         prompt: 'Summarize changes',
         systemPrompt: 'Be terse.',
-        allowedTools: ['Read', 'Grep'],
-        disallowedTools: ['Bash'],
+        toolPolicy: {
+          allow: ['Read', 'Grep'],
+          deny: ['Bash'],
+        },
       }),
       '/tmp/worktree',
     );
@@ -570,8 +574,8 @@ describe('ClaudeBackend', () => {
       makeInvocation({
         prompt: 'Analyze',
         systemPrompt: 'System',
-        builtInTools: ['Read', 'Grep'],
-        strictMcpConfig: true,
+        toolPolicy: { builtIn: ['Read', 'Grep'] },
+        backendOptions: { claude: { strictMcpConfig: true } },
         mcpServers: { lore: { command: 'lore', args: ['mcp'] } },
       }),
       '/tmp/worktree',
@@ -611,7 +615,8 @@ describe('CopilotBackend extensions', () => {
     const backend = new CopilotBackend(makeConfig(), makeLogger());
     const prompt = '例\n'.repeat(50_000);
     await backend.invoke(makeInvocation({
-      prompt, systemPrompt: 'prefix', promptSeparator: '\r\n', copilot: { promptTransport: 'stdin' },
+      prompt, systemPrompt: 'prefix', promptSeparator: '\r\n',
+      backendOptions: { copilot: { promptTransport: 'stdin' } },
     }), '/work', { env: { INPUT_FOLDER: '/input' } });
     expect(input.writableEnded).toBe(true);
     expect(input.read()).toEqual(Buffer.from(`prefix\r\n${prompt}`));
@@ -642,7 +647,7 @@ describe('CopilotBackend extensions', () => {
         systemPrompt: 'STABLE',
         prompt: 'DYNAMIC',
         promptSeparator: '\n\n---\n\n',
-        excludedTools: ['write', 'shell'],
+        toolPolicy: { exclude: ['write', 'shell'] },
       }),
       '/tmp/worktree',
     );
@@ -677,8 +682,9 @@ describe('physical invocation lifecycle', () => {
     const roots = ['/source', '/input dir'];
     const result = await launcher.launchAgent(makeInvocation({
       systemPrompt: '前\n', prompt: '\n後 ', promptSeparator: '', effort: 'medium', modelOverride: 'requested',
-      copilot: { promptTransport: 'stdin', context: 'long_context', availableTools: ['view', 'grep'], allowTools: ['read'] },
-      addDirs: roots, denyTools: ['shell', 'write'], excludedTools: ['task'],
+      backendOptions: { copilot: { promptTransport: 'stdin', context: 'long_context' } },
+      toolPolicy: { builtIn: ['view', 'grep'], allow: ['read'], deny: ['shell', 'write'], exclude: ['task'] },
+      addDirs: roots,
     }), '/work', {
       writableRoots: [], readableRoots: roots, env: { SOURCE_FOLDER: roots[0], INPUT_FOLDER: undefined },
       progressTimeoutMs: 1200, isProgressChunk,
@@ -773,7 +779,9 @@ describe('physical invocation lifecycle', () => {
     }));
     const result = await new ClaudeBackend(makeConfig(), makeLogger()).invoke(makeInvocation({
       systemPrompt: 'prefix', prompt: 'suffix', promptSeparator: '', effort: 'low', modelOverride: 'chosen',
-      builtInTools: ['Read'], allowedTools: ['Read'], addDirs: ['/source'], copilot: { promptTransport: 'stdin' },
+      toolPolicy: { builtIn: ['Read'], allow: ['Read'] },
+      addDirs: ['/source'],
+      backendOptions: { copilot: { promptTransport: 'stdin' } },
     }), '/work', { sandbox: { confined: false, exec }, env: { SOURCE_FOLDER: '/source' } });
     const request = exec.mock.calls[0][0];
     expect(request.env?.SOURCE_FOLDER).toBe('/source');

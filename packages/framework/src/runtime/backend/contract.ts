@@ -1,6 +1,7 @@
 import type { AgentInvocation, AgentResult } from '../context/types.js';
 import type { LoggerLike } from '../../core/logger.js';
 import type { SandboxExecutor } from '../sandbox/types.js';
+import type { CommandExecutor } from '../types.js';
 import type { AgentLogMetadata } from '../logs/agent-log-stream.js';
 
 export type { LoggerLike };
@@ -10,8 +11,6 @@ export type BackendOptions = Record<string, unknown>;
 export type CopilotEffortLevel = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
 export type CopilotContextTier = 'default' | 'long_context' | (string & {});
-
-export type BackendLoggerLike = LoggerLike;
 
 export interface CopilotBackendOptions extends BackendOptions {
   cliCommand?: string;
@@ -144,9 +143,6 @@ export interface BackendAgentConfig {
 
 export interface BackendRuntimeConfig {
   agent: BackendAgentConfig;
-  copilot?: {
-    timeout: number;
-  };
   environment: {
     extraPath: string[];
   };
@@ -173,6 +169,8 @@ export interface AgentInvocationOptions {
   onData?: (chunk: string, stream: 'stdout' | 'stderr') => void;
   /** Optional AbortSignal to cancel the running agent subprocess. */
   signal?: AbortSignal;
+  /** Optional unified command executor (e.g. HostSession, SandboxSession, DockerSession). */
+  executor?: CommandExecutor;
   /** Optional OS-confinement executor; when provided, CLI backends run via `sandbox.exec()` with `profile: 'online-agent'`. */
   sandbox?: SandboxExecutor;
   /** Explicit writable directory roots passed to `sandbox.exec()` (pass `[]` for read-only roles). */
@@ -305,7 +303,11 @@ export interface AgentBackend {
   /** Optional configured default model used for log metadata (distinguishes explicit `undefined` from absent). */
   getDefaultModel?(): string | undefined;
   init(): Promise<void>;
-  invoke(invocation: AgentInvocation, worktreePath: string, options?: AgentInvocationOptions): Promise<AgentResult>;
+  invoke<TAgent extends string = string>(
+    invocation: AgentInvocation<TAgent>,
+    worktreePath: string,
+    options?: AgentInvocationOptions,
+  ): Promise<AgentResult<TAgent>>;
 }
 
 export type BackendFactory = (config: BackendRuntimeConfig, logger: LoggerLike) => AgentBackend;
