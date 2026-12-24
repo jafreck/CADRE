@@ -24,9 +24,7 @@ jobs:
       - run: npm ci --strict-peer-deps --legacy-peer-deps=false
       - run: npm run typecheck
       - run: npm run build
-      - name: Verify built CLI entrypoint
-        run: node dist/index.js --version && node dist/index.js --help > /dev/null
-      - run: npx vitest run --coverage --exclude 'tests/e2e-*.test.ts'
+      - run: npx vitest run --coverage
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7.1.1
         with:

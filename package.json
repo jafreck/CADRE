@@ -1,7 +1,7 @@
 {
-  "name": "@cadre-dev/cadre",
-  "version": "0.5.1",
-  "description": "Coordinated Agent Development Runtime Engine",
+  "name": "@cadre-dev/cadre-workspace",
+  "private": true,
+  "description": "CADRE agent orchestration framework and runtime isolation providers",
   "license": "MIT",
   "author": "Jacob Freck",
   "repository": {
@@ -12,63 +12,21 @@
   "workspaces": [
     "packages/*"
   ],
-  "publishConfig": {
-    "access": "public"
-  },
-  "files": [
-    "dist/",
-    "src/agents/templates/"
-  ],
-  "bundledDependencies": [
-    "@cadre-dev/framework",
-    "@cadre-dev/runtime-provider-docker"
-  ],
   "engines": {
     "node": ">=26.0.0"
   },
-  "bin": {
-    "cadre": "dist/index.js"
-  },
   "scripts": {
-    "clean": "rm -rf dist packages/*/dist packages/*/tsconfig.tsbuildinfo",
-    "build": "npm run build --workspaces --if-present && rm -rf dist && tsc",
-    "postbuild": "mkdir -p dist/agents && rm -rf dist/agents/templates && cp -r src/agents/templates dist/agents/templates",
-    "typecheck": "npm run build --workspaces --if-present && npm run typecheck --workspaces --if-present && tsc --noEmit",
-    "dev": "tsx src/index.ts",
+    "clean": "rm -rf packages/*/dist packages/*/tsconfig.tsbuildinfo",
+    "build": "npm run build --workspaces --if-present",
+    "typecheck": "npm run build --workspaces --if-present && npm run typecheck --workspaces --if-present",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:run": "vitest run",
-    "test:e2e": "CADRE_E2E=1 vitest run tests/e2e-*.test.ts"
-  },
-  "dependencies": {
-    "@cadre-dev/framework": "*",
-    "@cadre-dev/runtime-provider-docker": "*",
-    "@inquirer/prompts": "^9.0.0",
-    "@jafreck/lore": "^0.8.1",
-    "@modelcontextprotocol/sdk": "^1.32.2",
-    "@octokit/rest": "^22.0.1",
-    "chalk": "^6.0.1",
-    "commander": "^15.1.0",
-    "date-fns": "^4.4.0",
-    "ora": "^10.0.0",
-    "p-limit": "^7.3.3",
-    "p-queue": "^10.0.0",
-    "simple-git": "^4.3.0",
-    "zod": "^4.6.7"
+    "test:run": "vitest run"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
     "@vitest/coverage-v8": "^5.1.2",
-    "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
-  },
-  "overrides": {
-    "@huggingface/transformers": {
-      "onnxruntime-web": "1.31.1"
-    },
-    "@sourcegraph/scip-python": {
-      "glob": "^14.0.6"
-    }
   }
 }
