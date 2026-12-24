@@ -24,6 +24,7 @@ export interface WindowsAppContainerConfig {
   readonly cwd: string;
   readonly env: Readonly<Record<string, string>>;
   readonly readRoots: readonly string[];
+  readonly listRoots?: readonly string[];
   readonly writableRoots: readonly string[];
   readonly denyWriteRoots: readonly string[];
   readonly online: boolean;
@@ -53,6 +54,9 @@ export function serializeWindowsLauncherConfig(config: WindowsAppContainerConfig
   }
   for (const root of config.readRoots) {
     lines.push(`READ ${b64(root)}`);
+  }
+  for (const root of config.listRoots ?? []) {
+    lines.push(`LIST ${b64(root)}`);
   }
   for (const root of config.writableRoots) {
     lines.push(`WRITE ${b64(root)}`);
