@@ -18,8 +18,13 @@ export interface SandboxExecRequest {
   readonly command: string;
   /** Arguments passed directly to the executable (ignored when `shell` is true). */
   readonly args?: readonly string[];
-  /** When true, execute `command` via the platform shell inside confinement. */
-  readonly shell?: boolean;
+  /**
+   * Controls shell execution inside confinement:
+   * - `false` / omitted: execute `command` directly with `args` (no shell).
+   * - `true`: execute `command` via the platform default shell (`/bin/sh` or `ComSpec`/`cmd.exe`).
+   * - non-empty string: execute `command` via the specified shell executable.
+   */
+  readonly shell?: boolean | string;
   /** Working directory for the spawned process. */
   readonly cwd: string;
   /** Confinement profile (`online-agent` vs `offline-verify`). */

@@ -14,10 +14,7 @@ import {
   buildMacSeatbeltProfile,
   resolveDirectShellCommand,
 } from '../../../src/runtime/sandbox/index.js';
-import {
-  buildLinuxLoopbackBootstrap,
-  tryParseDirectWindowsCommand,
-} from '../../../src/runtime/sandbox/sandbox-service.js';
+import { buildLinuxLoopbackBootstrap } from '../../../src/runtime/sandbox/sandbox-service.js';
 import {
   isWindowsSystemRoot,
   serializeWindowsLauncherConfig,
@@ -1223,23 +1220,18 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
       command: process.env['ComSpec'] ?? process.env['COMSPEC'] ?? 'cmd.exe',
       args: ['/d', '/s', '/c', 'echo hi'],
     });
-    expect(tryParseDirectWindowsCommand('node --check src/index.js')).toEqual({
-      command: 'node',
-      args: ['--check', 'src/index.js'],
+    expect(resolveDirectShellCommand('echo hi', 'linux', undefined, '/bin/bash')).toEqual({
+      command: '/bin/bash',
+      args: ['-c', 'echo hi'],
     });
-    expect(
-      tryParseDirectWindowsCommand(
-        'node --input-type=module -e "if (a !== b) process.exit(1)"',
-      ),
-    ).toEqual({
-      command: 'node',
-      args: ['--input-type=module', '-e', 'if (a !== b) process.exit(1)'],
+    expect(resolveDirectShellCommand('echo hi', 'win32', undefined, 'pwsh.exe')).toEqual({
+      command: 'pwsh.exe',
+      args: ['-NoProfile', '-Command', 'echo hi'],
     });
-    expect(tryParseDirectWindowsCommand('node --test --test-reporter="%R%"')).toBeUndefined();
-    expect(tryParseDirectWindowsCommand('echo hi')).toBeUndefined();
-    expect(tryParseDirectWindowsCommand('node -e "1" && node -e "2"')).toBeUndefined();
-    expect(tryParseDirectWindowsCommand('tool.cmd --flag')).toBeUndefined();
-    expect(tryParseDirectWindowsCommand('node -e "a\\"b"')).toBeUndefined();
+    expect(resolveDirectShellCommand('echo hi', 'win32', undefined, 'C:\\Custom\\cmd.exe')).toEqual({
+      command: 'C:\\Custom\\cmd.exe',
+      args: ['/d', '/s', '/c', 'echo hi'],
+    });
   });
 
   it('builds a valid Linux loopback listener bootstrap script and Windows AppContainer config', () => {
