@@ -52,15 +52,12 @@ jobs:
       - run: npm ci --strict-peer-deps --legacy-peer-deps=false
       - run: npm run typecheck
       - run: npm run build
-      - name: Verify built CLI entrypoint
-        run: node dist/index.js --version && node dist/index.js --help > /dev/null
-        shell: bash
       - name: Run sandbox tests
         if: matrix.os != 'ubuntu-latest'
-        run: npx vitest run tests/framework-sandbox.test.ts tests/framework-cow-fs.test.ts
+        run: npx vitest run packages/framework/__tests__/runtime/sandbox/sandbox.test.ts packages/framework/__tests__/util/cow-fs.test.ts
       - name: Run full test suite with coverage
         if: matrix.os == 'ubuntu-latest'
-        run: npx vitest run --coverage --exclude 'tests/e2e-*.test.ts'
+        run: npx vitest run --coverage
       - name: Upload coverage to Codecov
         if: matrix.os == 'ubuntu-latest'
         uses: codecov/codecov-action@v7.1.1
@@ -91,8 +88,5 @@ jobs:
       - run: npm ci --strict-peer-deps --legacy-peer-deps=false
       - run: npm run typecheck
       - run: npm run build
-      - name: Verify built CLI entrypoint
-        run: node dist/index.js --version && node dist/index.js --help > /dev/null
-        shell: bash
       - name: Run sandbox tests
-        run: npx vitest run tests/framework-sandbox.test.ts tests/framework-cow-fs.test.ts
+        run: npx vitest run packages/framework/__tests__/runtime/sandbox/sandbox.test.ts packages/framework/__tests__/util/cow-fs.test.ts

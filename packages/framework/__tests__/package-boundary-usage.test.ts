@@ -55,15 +55,11 @@ describe('package boundary usage', () => {
     expect(normalizeAgentBackendName).toBeTypeOf('function');
   });
 
-  it('does not use src-relative imports for extracted framework modules or removed subpaths in production code', () => {
-    const srcRoot = join(process.cwd(), 'src');
-    const files = walkTsFiles(srcRoot);
+  it('does not use removed subpath imports inside workspace packages', () => {
+    const packagesRoot = join(process.cwd(), 'packages');
+    const files = walkTsFiles(packagesRoot);
 
     const forbiddenPatterns = [
-      "from './logging/",
-      "from '../logging/",
-      "from './execution/",
-      "from '../execution/",
       '@cadre-dev/framework/engine',
       '@cadre-dev/framework/notifications',
     ];
@@ -71,6 +67,7 @@ describe('package boundary usage', () => {
     const violations: string[] = [];
 
     for (const file of files) {
+      if (file.includes('__tests__')) continue;
       const rel = file.replace(`${process.cwd()}/`, '');
       const content = readFileSync(file, 'utf8');
       for (const pattern of forbiddenPatterns) {
