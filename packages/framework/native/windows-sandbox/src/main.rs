@@ -16,7 +16,8 @@ mod win {
 
     use windows_sys::Win32::Foundation::{
         CloseHandle, DuplicateHandle, GetLastError, LocalFree, SetHandleInformation,
-        DUPLICATE_SAME_ACCESS, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, WAIT_FAILED,
+        DUPLICATE_SAME_ACCESS, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+        WAIT_ABANDONED, WAIT_FAILED, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Networking::WinSock::{
         bind, closesocket, getsockname, listen, socket, WSACleanup, WSAStartup, AF_INET,
@@ -35,11 +36,13 @@ mod win {
         DeriveAppContainerSidFromAppContainerName,
     };
     use windows_sys::Win32::Security::{
-        FreeSid, GetSecurityDescriptorControl, InitializeSecurityDescriptor,
-        SetKernelObjectSecurity, SetSecurityDescriptorDacl, ACL, CONTAINER_INHERIT_ACE,
-        DACL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE, PROTECTED_DACL_SECURITY_INFORMATION,
-        PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES, SECURITY_DESCRIPTOR,
-        SE_DACL_PROTECTED, SID_AND_ATTRIBUTES, UNPROTECTED_DACL_SECURITY_INFORMATION,
+        EqualSid, FreeSid, GetAce, GetAclInformation, GetSecurityDescriptorControl,
+        InitializeSecurityDescriptor, SetKernelObjectSecurity, SetSecurityDescriptorDacl,
+        ACCESS_ALLOWED_ACE, ACCESS_DENIED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION,
+        AclSizeInformation, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES,
+        SECURITY_DESCRIPTOR, SE_DACL_PROTECTED, SID_AND_ATTRIBUTES,
+        UNPROTECTED_DACL_SECURITY_INFORMATION,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, DELETE, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_EXECUTE,
@@ -55,10 +58,10 @@ mod win {
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
     use windows_sys::Win32::System::Threading::{
-        CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetExitCodeProcess,
-        InitializeProcThreadAttributeList, ResumeThread, TerminateProcess,
-        UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-        CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
+        CreateMutexW, CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess,
+        GetExitCodeProcess, InitializeProcThreadAttributeList, ReleaseMutex, ResumeThread,
+        TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW,
+        CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
         LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
         PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTF_USESTDHANDLES, STARTUPINFOEXW,
     };
@@ -68,7 +71,11 @@ mod win {
     const SECURITY_DESCRIPTOR_REVISION_1: u32 = 1;
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     const FILE_TRAVERSE: u32 = 0x0020;
+    const FILE_LIST_DIRECTORY: u32 = 0x0001;
     const SE_GROUP_ENABLED: u32 = 0x0000_0004;
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+    const INHERIT_ONLY_ACE: u8 = 0x08;
 
     struct Config {
         profile_name: String,
@@ -78,6 +85,7 @@ mod win {
         args: Vec<String>,
         env: BTreeMap<String, String>,
         read_roots: Vec<String>,
+        list_roots: Vec<String>,
         writable_roots: Vec<String>,
         deny_write_roots: Vec<String>,
         listeners: Vec<String>,
@@ -101,6 +109,37 @@ mod win {
         attr_list: Vec<u8>,
         attr_list_init: bool,
         internet_sid: PSID,
+        all_app_packages_sid: PSID,
+    }
+
+    const ACL_MUTEX_NAME: &str = "Local\\cadre-appcontainer-acl-mutex";
+
+    struct AclMutexGuard(HANDLE);
+
+    impl AclMutexGuard {
+        unsafe fn acquire() -> Result<Self, String> {
+            let name_w = to_wide(ACL_MUTEX_NAME);
+            let handle = CreateMutexW(null(), 0, name_w.as_ptr());
+            if handle.is_null() {
+                return Err(format!("CreateMutexW failed: {}", GetLastError()));
+            }
+            let wait = WaitForSingleObject(handle, INFINITE);
+            if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
+                let err = GetLastError();
+                CloseHandle(handle);
+                return Err(format!("WaitForSingleObject(ACL mutex) failed: {}", err));
+            }
+            Ok(Self(handle))
+        }
+    }
+
+    impl Drop for AclMutexGuard {
+        fn drop(&mut self) {
+            unsafe {
+                ReleaseMutex(self.0);
+                CloseHandle(self.0);
+            }
+        }
     }
 
     impl Drop for CleanupGuard {
@@ -125,7 +164,11 @@ mod win {
                 if !self.internet_sid.is_null() {
                     LocalFree(self.internet_sid);
                 }
-                if !self.app_container_sid.is_null() {
+                if !self.all_app_packages_sid.is_null() {
+                    LocalFree(self.all_app_packages_sid);
+                }
+                if !self.app_container_sid.is_null() && !self.touched.is_empty() {
+                    let _acl_lock = AclMutexGuard::acquire().ok();
                     for entry in self.touched.iter().rev() {
                         revoke_access(&entry.path, self.app_container_sid, entry);
                     }
@@ -180,6 +223,7 @@ mod win {
             args: Vec::new(),
             env: BTreeMap::new(),
             read_roots: Vec::new(),
+            list_roots: Vec::new(),
             writable_roots: Vec::new(),
             deny_write_roots: Vec::new(),
             listeners: Vec::new(),
@@ -199,6 +243,7 @@ mod win {
                 "ONLINE" => cfg.online = rest == "1",
                 "ARG" => cfg.args.push(decode_base64(rest)?),
                 "READ" => cfg.read_roots.push(decode_base64(rest)?),
+                "LIST" => cfg.list_roots.push(decode_base64(rest)?),
                 "WRITE" => cfg.writable_roots.push(decode_base64(rest)?),
                 "DENY" => cfg.deny_write_roots.push(decode_base64(rest)?),
                 "LISTENER" => cfg.listeners.push(decode_base64(rest)?),
@@ -406,9 +451,96 @@ mod win {
         ok
     }
 
+    fn minimal_roots(roots: &[String], skip_inside: &[String]) -> Vec<String> {
+        let norm = |p: &str| p.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+        let mut sorted: Vec<String> = roots
+            .iter()
+            .filter(|r| !r.is_empty())
+            .cloned()
+            .collect();
+        sorted.sort_by_key(|r| norm(r).len());
+        let mut kept: Vec<String> = Vec::new();
+        for root in sorted {
+            let key = norm(&root);
+            let covered_by_skip = skip_inside.iter().any(|s| {
+                let sk = norm(s);
+                key == sk || key.starts_with(&format!("{}\\", sk))
+            });
+            if covered_by_skip {
+                continue;
+            }
+            let covered_by_kept = kept.iter().any(|k| {
+                let kk = norm(k);
+                key == kk || key.starts_with(&format!("{}\\", kk))
+            });
+            if !covered_by_kept {
+                kept.push(root);
+            }
+        }
+        kept
+    }
+
+    unsafe fn dacl_grants_to_all_app_packages(
+        dacl: *mut ACL,
+        all_app_packages_sid: PSID,
+        app_container_sid: PSID,
+        required_rights: u32,
+        need_inherit: bool,
+    ) -> bool {
+        if all_app_packages_sid.is_null() {
+            return false;
+        }
+        if dacl.is_null() {
+            return true;
+        }
+        let mut info: ACL_SIZE_INFORMATION = zeroed();
+        if GetAclInformation(
+            dacl,
+            &mut info as *mut _ as *mut _,
+            size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        ) == 0
+        {
+            return false;
+        }
+        let inherit_flags = (CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE) as u8;
+        let mut self_mask: u32 = 0;
+        let mut inherit_mask: u32 = 0;
+        for i in 0..info.AceCount {
+            let mut ace_ptr: *mut core::ffi::c_void = null_mut();
+            if GetAce(dacl, i, &mut ace_ptr) == 0 || ace_ptr.is_null() {
+                return false;
+            }
+            let header = &*(ace_ptr as *const ACE_HEADER);
+            if header.AceType == ACCESS_DENIED_ACE_TYPE {
+                let ace = &*(ace_ptr as *const ACCESS_DENIED_ACE);
+                let ace_sid = &ace.SidStart as *const u32 as PSID;
+                if EqualSid(ace_sid, all_app_packages_sid) != 0
+                    || EqualSid(ace_sid, app_container_sid) != 0
+                {
+                    return false;
+                }
+            } else if header.AceType == ACCESS_ALLOWED_ACE_TYPE {
+                let ace = &*(ace_ptr as *const ACCESS_ALLOWED_ACE);
+                let ace_sid = &ace.SidStart as *const u32 as PSID;
+                if EqualSid(ace_sid, all_app_packages_sid) != 0 {
+                    if (header.AceFlags & INHERIT_ONLY_ACE) == 0 {
+                        self_mask |= ace.Mask;
+                    }
+                    if (header.AceFlags & inherit_flags) == inherit_flags {
+                        inherit_mask |= ace.Mask;
+                    }
+                }
+            }
+        }
+        (self_mask & required_rights) == required_rights
+            && (!need_inherit || (inherit_mask & required_rights) == required_rights)
+    }
+
     unsafe fn apply_access(
         path: &str,
         sid: PSID,
+        all_app_packages_sid: PSID,
         access_mode: ACCESS_MODE,
         dir_rights: u32,
         file_rights: u32,
@@ -447,6 +579,19 @@ mod win {
             );
             if status != 0 {
                 return Err(format!("GetNamedSecurityInfoW failed: {}", status));
+            }
+            if access_mode == GRANT_ACCESS
+                && !required
+                && dacl_grants_to_all_app_packages(
+                    old_dacl,
+                    all_app_packages_sid,
+                    sid,
+                    if is_dir { dir_rights } else { file_rights },
+                    is_dir && inherit,
+                )
+            {
+                LocalFree(sd);
+                return Ok(());
             }
             if access_mode == DENY_ACCESS && inside_writable {
                 let (sddl, prot) = read_sddl(sd)?;
@@ -676,9 +821,12 @@ mod win {
             attr_list: Vec::new(),
             attr_list_init: false,
             internet_sid: null_mut(),
+            all_app_packages_sid: null_mut(),
         };
 
         unsafe {
+            let all_app_w = to_wide("S-1-15-2-1");
+            let _ = ConvertStringSidToSidW(all_app_w.as_ptr(), &mut guard.all_app_packages_sid);
             let profile_w = to_wide(&cfg.profile_name);
             let display_w = to_wide("CADRE Sandbox");
             let desc_w = to_wide("CADRE OS-confined execution profile");
@@ -703,6 +851,7 @@ mod win {
             }
 
             let traverse_rights = FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE;
+            let list_rights = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE;
             let read_rights = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | SYNCHRONIZE;
             let write_rights =
                 FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE | SYNCHRONIZE;
@@ -714,6 +863,7 @@ mod win {
             for root in cfg
                 .read_roots
                 .iter()
+                .chain(cfg.list_roots.iter())
                 .chain(cfg.writable_roots.iter())
                 .chain(std::iter::once(&cfg.cwd))
             {
@@ -735,10 +885,14 @@ mod win {
                     }
                 }
             }
+            let minimal_writable = minimal_roots(&cfg.writable_roots, &[]);
+            let minimal_read = minimal_roots(&cfg.read_roots, &minimal_writable);
+            let acl_lock = AclMutexGuard::acquire()?;
             for ancestor in &ancestors {
                 apply_access(
                     ancestor,
                     guard.app_container_sid,
+                    guard.all_app_packages_sid,
                     GRANT_ACCESS,
                     traverse_rights,
                     traverse_rights,
@@ -750,10 +904,11 @@ mod win {
                 )?;
             }
 
-            for root in &cfg.read_roots {
+            for root in &minimal_read {
                 apply_access(
                     root,
                     guard.app_container_sid,
+                    guard.all_app_packages_sid,
                     GRANT_ACCESS,
                     read_rights,
                     read_rights,
@@ -764,10 +919,26 @@ mod win {
                     &mut guard.touched,
                 )?;
             }
-            for root in &cfg.writable_roots {
+            for root in &cfg.list_roots {
                 apply_access(
                     root,
                     guard.app_container_sid,
+                    guard.all_app_packages_sid,
+                    GRANT_ACCESS,
+                    list_rights,
+                    list_rights,
+                    false,
+                    false,
+                    false,
+                    false,
+                    &mut guard.touched,
+                )?;
+            }
+            for root in &minimal_writable {
+                apply_access(
+                    root,
+                    guard.app_container_sid,
+                    guard.all_app_packages_sid,
                     GRANT_ACCESS,
                     write_rights,
                     write_rights,
@@ -785,6 +956,7 @@ mod win {
                 apply_access(
                     root,
                     guard.app_container_sid,
+                    guard.all_app_packages_sid,
                     DENY_ACCESS,
                     deny_dir_rights,
                     deny_file_rights,
@@ -795,6 +967,7 @@ mod win {
                     &mut guard.touched,
                 )?;
             }
+            drop(acl_lock);
 
             if !cfg.listeners.is_empty() {
                 let mut wsa: WSADATA = zeroed();
