@@ -33,9 +33,9 @@ export interface SandboxExecRequest {
   readonly writableRoots?: readonly string[];
   /** Explicit read-only directory roots allowed inside confinement. */
   readonly readableRoots?: readonly string[];
-  /** macOS directory below a writable root granted for Unix-domain socket bind and connect. */
+  /** Unix directory below a writable root granted for Unix-domain socket bind and connect. */
   readonly unixSocketDir?: string;
-  /** macOS loopback listeners opened by Cadre and inherited by this process. */
+  /** Loopback listeners opened by Cadre (or inside the isolated namespace) and inherited by this process. */
   readonly loopbackListeners?: readonly SandboxLoopbackListener[];
   /** Optional standard input written to the subprocess. */
   readonly stdin?: string;
@@ -122,7 +122,7 @@ export interface SandboxServiceOptions {
   readonly extraAuthEnvKeys?: readonly string[];
 }
 
-export type ConfinementMechanism = 'sandbox-exec' | 'bwrap' | 'disabled';
+export type ConfinementMechanism = 'sandbox-exec' | 'bwrap' | 'appcontainer' | 'disabled';
 
 export interface ConfinementCheckResult {
   readonly ok: boolean;

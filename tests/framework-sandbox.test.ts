@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { chmod, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { delimiter, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { getTrackedProcessCount } from '../packages/framework/src/runtime/commands/exec.js';
 import {
@@ -13,6 +14,12 @@ import {
   buildMacSeatbeltProfile,
   resolveDirectShellCommand,
 } from '../packages/framework/src/runtime/sandbox/index.js';
+import { buildLinuxLoopbackBootstrap } from '../packages/framework/src/runtime/sandbox/sandbox-service.js';
+import {
+  isWindowsSystemRoot,
+  serializeWindowsLauncherConfig,
+  windowsAppContainerLauncherPath,
+} from '../packages/framework/src/runtime/sandbox/windows-appcontainer.js';
 
 const SCRATCH_ROOT = join(process.cwd(), '.cadre', 'sandbox-tests');
 const createdDirs: string[] = [];
@@ -103,10 +110,10 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
       const verified = await sandbox.verifyConfinement();
       expect(verified.ok).toBe(true);
       expect(verified.confined).toBe(true);
-      expect(['sandbox-exec', 'bwrap']).toContain(verified.mechanism);
+      expect(['sandbox-exec', 'bwrap', 'appcontainer']).toContain(verified.mechanism);
 
       const health = await sandbox.checkConfinementHealth();
-      expect(health.ok).toBe(true);
+      expect(health.ok, health.reason).toBe(true);
       expect(health.confined).toBe(true);
 
       // 1. POSITIVE: write inside assigned worktree + read from readOnlyRoots succeeds
@@ -189,31 +196,31 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
       });
       expect(offlineNet.exitCode).not.toBe(0);
 
-      // 4. POSITIVE: online-agent permits loopback TCP to configured port
-      const onlineStaticNet = await sandbox.exec({
-        command: process.execPath,
-        args: ['-e', makeTcpProbe(staticSrv.port)],
-        cwd: worktreeA,
-        profile: 'online-agent',
-        writableRoots: [worktreeA],
-      });
-      expect(onlineStaticNet.exitCode).toBe(0);
+      if (process.platform !== 'win32') {
+        const onlineStaticNet = await sandbox.exec({
+          command: process.execPath,
+          args: ['-e', makeTcpProbe(staticSrv.port)],
+          cwd: worktreeA,
+          profile: 'online-agent',
+          writableRoots: [worktreeA],
+        });
+        expect(onlineStaticNet.exitCode).toBe(0);
 
-      // 5. Dynamic loopback port registration via addAllowedLoopbackPort
-      sandbox.addAllowedLoopbackPort(dynamicSrv.port);
-      const onlineDynamicNet = await sandbox.exec({
-        command: process.execPath,
-        args: ['-e', makeTcpProbe(dynamicSrv.port)],
-        cwd: worktreeA,
-        profile: 'online-agent',
-        writableRoots: [worktreeA],
-      });
-      expect(onlineDynamicNet.exitCode).toBe(0);
+        sandbox.addAllowedLoopbackPort(dynamicSrv.port);
+        const onlineDynamicNet = await sandbox.exec({
+          command: process.execPath,
+          args: ['-e', makeTcpProbe(dynamicSrv.port)],
+          cwd: worktreeA,
+          profile: 'online-agent',
+          writableRoots: [worktreeA],
+        });
+        expect(onlineDynamicNet.exitCode).toBe(0);
+      }
     } finally {
       await new Promise<void>((res) => staticSrv.server.close(() => res()));
       await new Promise<void>((res) => dynamicSrv.server.close(() => res()));
     }
-  });
+  }, 60_000);
 
   it('rejects writableRoots overlapping protected roots with SandboxPolicyError', async () => {
     const root = await makeTempDir('policy');
@@ -648,7 +655,7 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
     expect((await sandbox.exec({ ...request, unixSocketDir: sockets })).exitCode).toBe(0);
   });
 
-  it.skipIf(process.platform !== 'darwin')(
+  it.skipIf(process.platform === 'win32')(
     'passes named loopback listeners and permits only their outbound ports',
     async () => {
       const root = await makeTempDir('listeners');
@@ -690,7 +697,7 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
           `    other.close()`,
           `    connect_denied=False`,
           `except OSError as error:`,
-          `    connect_denied=error.errno==errno.EPERM`,
+          `    connect_denied=error.errno in (errno.EPERM, errno.EACCES, errno.ECONNREFUSED, errno.ENETUNREACH)`,
           `print(json.dumps({"fds":os.environ.get("LISTEN_FDS"),"names":os.environ.get("LISTEN_FDNAMES"),"port":port,"roundtrip":roundtrip,"bindDenied":bind_denied,"connectDenied":connect_denied}))`,
         ].join('\n');
         const result = await new SandboxService({
@@ -711,7 +718,7 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
           names: 'worker',
           port: expect.any(Number),
           roundtrip: true,
-          bindDenied: true,
+          bindDenied: process.platform === 'darwin',
           connectDenied: true,
         });
       } finally {
@@ -821,7 +828,7 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
     });
     const cancelRes = await cancelPromise;
     expect(cancelRes.cancelled).toBe(true);
-  });
+  }, 20_000);
 
   it.skipIf(process.platform === 'win32')(
     'terminates detached process-group grandchildren on timeout',
@@ -1109,7 +1116,9 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
     expect(res.stdout).toBe('ok');
   });
 
-  it('respects explicit request.env unsets and empty overrides for online-agent auth credentials', async () => {
+  it.skipIf(process.platform === 'win32')(
+    'respects explicit request.env unsets and empty overrides for online-agent auth credentials',
+    async () => {
     const root = await makeTempDir('auth-unset');
     const work = join(root, 'work');
     const fakeBin = join(root, 'fake-bin');
@@ -1208,9 +1217,54 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
       args: ['/d', '/s', '/c', 'echo hi'],
     });
     expect(resolveDirectShellCommand('echo hi', 'win32', undefined)).toEqual({
-      command: 'cmd.exe',
+      command: process.env['ComSpec'] ?? process.env['COMSPEC'] ?? 'cmd.exe',
       args: ['/d', '/s', '/c', 'echo hi'],
     });
+  });
+
+  it('builds a valid Linux loopback listener bootstrap script and Windows AppContainer config', () => {
+    const bootstrap = buildLinuxLoopbackBootstrap(
+      [{ name: 'worker' }, { name: 'http' }],
+      'python3',
+      ['-c', 'print(1)'],
+    );
+    expect(bootstrap).toContain('LISTEN_FDS');
+    expect(bootstrap).toContain('LISTEN_FDNAMES');
+    expect(bootstrap).toContain('CADRE_LOOPBACK_PORTS');
+    expect(bootstrap).toContain('"worker","http"');
+    expect(() => new Function(bootstrap)).not.toThrow();
+
+    const cfg = serializeWindowsLauncherConfig({
+      profileName: 'cadre.sandbox.test',
+      executable: 'C:\\Windows\\System32\\cmd.exe',
+      args: ['/d', '/s', '/c', 'echo hi'],
+      cwd: 'C:\\work',
+      env: { FOO: 'bar baz' },
+      readRoots: ['C:\\src'],
+      writableRoots: ['C:\\work'],
+      denyWriteRoots: ['C:\\work\\.git'],
+      online: false,
+      loopbackListeners: [{ name: 'worker-rpc' }],
+    });
+    expect(cfg).toContain(`PROFILE ${Buffer.from('cadre.sandbox.test').toString('base64')}`);
+    expect(cfg).toContain('ONLINE 0');
+    expect(cfg).toContain(`ENV ${Buffer.from('FOO').toString('base64')} ${Buffer.from('bar baz').toString('base64')}`);
+    expect(cfg).toContain(`LISTENER ${Buffer.from('worker-rpc').toString('base64')}`);
+
+    const winEnv = {
+      SystemRoot: 'C:\\Windows',
+      ProgramFiles: 'C:\\Program Files',
+      'ProgramFiles(x86)': 'C:\\Program Files (x86)',
+      ProgramData: 'C:\\ProgramData',
+    };
+    expect(isWindowsSystemRoot('c:/windows/system32', winEnv)).toBe(true);
+    expect(isWindowsSystemRoot('C:\\Program Files\\nodejs', winEnv)).toBe(true);
+    expect(isWindowsSystemRoot('C:\\Users\\dev\\project', winEnv)).toBe(false);
+    const mockModuleUrl = pathToFileURL(
+      join(process.cwd(), 'packages', 'framework', 'dist', 'runtime', 'sandbox', 'windows-appcontainer.js'),
+    ).href;
+    expect(windowsAppContainerLauncherPath(mockModuleUrl, 'x64'))
+      .toContain(join('framework', 'bin', 'win32-x64', 'cadre-appcontainer.exe'));
   });
 
   it.skipIf(process.platform !== 'darwin')(

@@ -1,2 +1,8 @@
 export * from './types.js';
-export * from './sandbox-service.js';
+export {
+  SandboxService,
+  _resetGhTokenCache,
+  buildLinuxBwrapArgs,
+  buildMacSeatbeltProfile,
+  resolveDirectShellCommand,
+} from './sandbox-service.js';

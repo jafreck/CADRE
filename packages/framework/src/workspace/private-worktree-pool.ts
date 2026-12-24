@@ -45,14 +45,15 @@ async function remove(directory: string): Promise<void> {
 }
 
 function git(cwd: string, args: string[], input?: Buffer): Promise<Buffer> {
-  const options = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.attributesFile=/dev/null',
+  const nullDevice = process.platform === 'win32' ? 'NUL' : '/dev/null';
+  const options = ['-c', `core.hooksPath=${nullDevice}`, '-c', `core.attributesFile=${nullDevice}`,
     '-c', 'core.fsync=all', '-c', 'core.fsyncMethod=fsync', '-c', 'core.commitGraph=false',
     '-c', 'core.fsmonitor=false', '-c', 'maintenance.auto=false', '-c', 'gc.auto=0'];
   return new Promise((resolve, reject) => {
     const child = execFile('git', [...options, ...args], {
       cwd, encoding: 'buffer', maxBuffer: 512 * 1024 * 1024,
       env: {
-        PATH: process.env.PATH, LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+        PATH: process.env.PATH, LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: nullDevice,
         GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0',
       },
     }, (error, output) => error ? reject(error) : resolve(output));
