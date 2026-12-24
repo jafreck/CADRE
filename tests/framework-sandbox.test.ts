@@ -143,14 +143,11 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
       ];
 
       for (const [label, targetFile] of forbiddenTargets) {
-        const extra = process.platform === 'win32' && label === 'worktree .git marker'
-          ? `; console.log('WHOAMI:', require('node:child_process').execFileSync('whoami',['/all'],{encoding:'utf8'})); console.log('ICACLS:', require('node:child_process').execFileSync('icacls',[${JSON.stringify(targetFile)}],{encoding:'utf8'})); console.log('PARENT:', require('node:child_process').execFileSync('icacls',[${JSON.stringify(worktreeA)}],{encoding:'utf8'}));`
-          : '';
         const res = await sandbox.exec({
           command: process.execPath,
           args: [
             '-e',
-            `require('node:fs').writeFileSync(${JSON.stringify(targetFile)}, 'hacked')${extra}`,
+            `require('node:fs').writeFileSync(${JSON.stringify(targetFile)}, 'hacked')`,
           ],
           cwd: worktreeA,
           profile: 'offline-verify',
