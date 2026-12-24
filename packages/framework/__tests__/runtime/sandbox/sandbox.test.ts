@@ -1365,5 +1365,19 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
     });
     expect(result.exitCode, result.stderr).toBe(0);
     expect(result.stdout.trim()).toBe('hello-cmd');
+
+    const script = join(root, 'args.mjs');
+    await writeFile(script, 'console.log(JSON.stringify(process.argv.slice(2)));\n');
+    const nodeShim = join(root, 'node-shim.cmd');
+    await writeFile(nodeShim, `@echo off\r\n"${process.execPath}" "%~dp0args.mjs" %*\r\n`);
+    const multi = await sandbox.exec({
+      command: nodeShim,
+      args: ['--append-system-prompt', 'line1\nline2', '--model', 'small'],
+      cwd: root,
+      profile: 'online-agent',
+      timeoutMs: 20_000,
+    });
+    expect(multi.exitCode, multi.stderr).toBe(0);
+    expect(JSON.parse(multi.stdout.trim())).toEqual(['--append-system-prompt', 'line1\nline2', '--model', 'small']);
   });
 });

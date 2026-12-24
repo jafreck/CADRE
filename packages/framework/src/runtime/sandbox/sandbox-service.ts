@@ -11,7 +11,7 @@
 
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { constants, type Dirent } from 'node:fs';
+import { constants, readFileSync, type Dirent } from 'node:fs';
 import { access, chmod, lstat, mkdir, readdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:net';
 import { devNull, homedir } from 'node:os';
@@ -569,6 +569,31 @@ function quoteWindowsCmdArg(arg: string): string {
   return arg.length === 0 || /[\s&()<>^|"%!]/.test(escaped) ? `"${escaped}"` : escaped;
 }
 
+function unwrapWindowsCmdWrapper(
+  executable: string,
+  args: readonly string[],
+): { readonly executable: string; readonly args: string[] } | undefined {
+  let content: string;
+  try {
+    content = readFileSync(executable, 'utf8');
+  } catch {
+    return undefined;
+  }
+  const lines = content
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && line.toLowerCase() !== '@echo off');
+  if (lines.length !== 1) return undefined;
+  const match = /^"([^"]+)"\s+"([^"]+)"\s+%\*$/.exec(lines[0]!);
+  if (!match) return undefined;
+  const dir = dirname(executable);
+  const expand = (value: string) => value.replaceAll('%~dp0', `${dir}\\`).replaceAll('%dp0%', `${dir}\\`);
+  return {
+    executable: expand(match[1]!),
+    args: [expand(match[2]!), ...args],
+  };
+}
+
 function resolveSpawnInvocation(
   executable: string,
   args: readonly string[],
@@ -593,6 +618,10 @@ function resolveSpawnInvocation(
     };
   }
   if (/\.(?:cmd|bat)$/i.test(executable)) {
+    const unwrapped = unwrapWindowsCmdWrapper(executable, args);
+    if (unwrapped) {
+      return { executable: unwrapped.executable, args: unwrapped.args, windowsVerbatimArguments: false };
+    }
     const inner = [executable, ...args].map(quoteWindowsCmdArg).join(' ');
     return {
       executable: comSpec || 'cmd.exe',
@@ -1011,12 +1040,15 @@ export class SandboxService implements SandboxExecutor {
         for (const [k, v] of Object.entries(env)) {
           if (v !== undefined) stringEnv[k] = v;
         }
+        const unwrapped = !request.shell && /\.(?:cmd|bat)$/i.test(targetCmd)
+          ? unwrapWindowsCmdWrapper(targetCmd, targetArgs)
+          : undefined;
         await writeFile(
           configPath,
           serializeWindowsLauncherConfig({
             profileName: `cadre.sandbox.${randomUUID().replace(/-/g, '')}`,
-            executable: targetCmd,
-            args: targetArgs,
+            executable: unwrapped ? unwrapped.executable : targetCmd,
+            args: unwrapped ? unwrapped.args : targetArgs,
             cwd,
             env: stringEnv,
             readRoots: filteredReadRoots,
