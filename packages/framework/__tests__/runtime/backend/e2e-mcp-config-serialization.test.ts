@@ -25,7 +25,8 @@ vi.mock('node:fs/promises', () => ({
   access: vi.fn(),
 }));
 
-import { CopilotBackend, ClaudeBackend } from '../../../src/runtime/backend/backend.js';
+import { CopilotBackend } from '../../../src/runtime/backend/copilot-backend.js';
+import { ClaudeBackend } from '../../../src/runtime/backend/claude-backend.js';
 import type { BackendRuntimeConfig, BackendLoggerLike } from '../../../src/runtime/backend/contract.js';
 import type { AgentInvocation } from '../../../src/runtime/context/types.js';
 import { spawnProcess } from '../../../src/runtime/commands/exec.js';

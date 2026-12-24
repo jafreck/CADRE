@@ -1,7 +1,16 @@
 import { setMaxListeners } from 'node:events';
 import pLimit from 'p-limit';
-import { isExecutionSegment, loadFanOuts, validateFanOutJobs } from './fan-out.js';
+import { loadFanOuts, validateFanOutJobs } from './fan-out.js';
 import { batchAdmission, PriorityWorkerPool, type PriorityWorkerLease } from './priority-worker-pool.js';
+import { combineSignals, createLinkedController, waitForRetryDelay } from './signals.js';
+import {
+  captureRetryState,
+  isFanOutChild,
+  joinFanOut,
+  restoreRetryState,
+  type RetryStateSnapshot,
+} from './retry-state.js';
+import { validateFlowDefinition, validateNodeIds } from './validator.js';
 import {
   FlowCycleError,
   FlowExecutionError,
@@ -67,18 +76,6 @@ interface ScheduledNode<TContext> {
 }
 
 type FatalHandler = (error: FlowExecutionError) => void;
-
-interface RetryStateSnapshot {
-  outputs: Record<string, unknown>;
-  outputOwners: Map<string, string>;
-  executionOutputs: Record<string, unknown>;
-  executionOutputOrder: Map<string, number>;
-  completedExecutionIds: Set<string>;
-  failedExecutionIds: Set<string>;
-  hadError: boolean;
-  lastError?: FlowExecutionError;
-  terminalError?: FlowExecutionError;
-}
 
 export class FlowRunner<TContext = Record<string, unknown>> {
   constructor(private readonly defaults: FlowRunnerOptions<TContext> = {}) {}
@@ -1300,42 +1297,20 @@ export class FlowRunner<TContext = Record<string, unknown>> {
     }
   }
 
-  private createLinkedController(parent: AbortSignal): {
-    controller: AbortController;
-    unlink: () => void;
-  } {
-    const controller = new AbortController();
-    const onAbort = (): void => controller.abort(parent.reason);
-    if (parent.aborted) controller.abort(parent.reason);
-    else parent.addEventListener('abort', onAbort, { once: true });
-    return {
-      controller,
-      unlink: () => parent.removeEventListener('abort', onAbort),
-    };
+  private createLinkedController(parent: AbortSignal) {
+    return createLinkedController(parent);
   }
 
   private captureRetryState(state: RunnerState<TContext>): RetryStateSnapshot {
-    return {
-      outputs: { ...state.outputs },
-      outputOwners: new Map(state.outputOwners),
-      executionOutputs: { ...state.executionOutputs },
-      executionOutputOrder: new Map(state.executionOutputOrder),
-      completedExecutionIds: new Set(state.completedExecutionIds),
-      failedExecutionIds: new Set(state.failedExecutionIds),
-      hadError: state.hadError,
-      lastError: state.lastError,
-      terminalError: state.terminalError,
-    };
+    return captureRetryState(state);
   }
 
   private isFanOutChild(state: RunnerState<TContext>, executionId: string): boolean {
-    return state.fanOuts.has(executionId.slice(0, executionId.lastIndexOf('/')));
+    return isFanOutChild(state, executionId);
   }
 
   private joinFanOut(state: RunnerState<TContext>, executionId: string): Record<string, unknown> {
-    return Object.fromEntries(state.fanOuts.get(executionId)!.map(({ key }) =>
-      [key, state.executionOutputs[`${executionId}/${key}`]],
-    ));
+    return joinFanOut(state, executionId);
   }
 
   private restoreRetryState(
@@ -1343,117 +1318,15 @@ export class FlowRunner<TContext = Record<string, unknown>> {
     snapshot: RetryStateSnapshot,
     executionId: string,
   ): void {
-    const prefix = `${executionId}/`;
-    const isAttemptLocal = (id: string): boolean => id === executionId || id.startsWith(prefix);
-    const affectedStepIds = new Set<string>();
-
-    for (const id of [
-      ...state.completedExecutionIds,
-      ...state.failedExecutionIds,
-      ...Object.keys(state.executionOutputs),
-      ...snapshot.completedExecutionIds,
-      ...snapshot.failedExecutionIds,
-      ...Object.keys(snapshot.executionOutputs),
-    ]) {
-      if (isAttemptLocal(id) && !this.isFanOutChild(state, id)) {
-        const stepId = id.split('/').at(-1);
-        if (stepId) affectedStepIds.add(stepId);
-      }
-    }
-
-    for (const id of [...state.completedExecutionIds]) {
-      if (isAttemptLocal(id)) state.completedExecutionIds.delete(id);
-    }
-    for (const id of snapshot.completedExecutionIds) {
-      if (isAttemptLocal(id)) state.completedExecutionIds.add(id);
-    }
-    for (const id of [...state.failedExecutionIds]) {
-      if (isAttemptLocal(id)) state.failedExecutionIds.delete(id);
-    }
-    for (const id of snapshot.failedExecutionIds) {
-      if (isAttemptLocal(id)) state.failedExecutionIds.add(id);
-    }
-    for (const id of Object.keys(state.executionOutputs)) {
-      if (isAttemptLocal(id)) {
-        delete state.executionOutputs[id];
-        state.executionOutputOrder.delete(id);
-      }
-    }
-    for (const [id, output] of Object.entries(snapshot.executionOutputs)) {
-      if (isAttemptLocal(id)) {
-        state.executionOutputs[id] = output;
-        const order = snapshot.executionOutputOrder.get(id);
-        if (order !== undefined) state.executionOutputOrder.set(id, order);
-      }
-    }
-
-    for (const stepId of affectedStepIds) {
-      const currentOwner = state.outputOwners.get(stepId);
-      if (currentOwner && !isAttemptLocal(currentOwner)) continue;
-      const snapshotOwner = snapshot.outputOwners.get(stepId);
-      if (snapshotOwner && Object.prototype.hasOwnProperty.call(snapshot.outputs, stepId)) {
-        state.outputs[stepId] = snapshot.outputs[stepId];
-        state.outputOwners.set(stepId, snapshotOwner);
-      } else {
-        const survivingOwner = [...state.completedExecutionIds]
-          .filter(id => id.split('/').at(-1) === stepId && !this.isFanOutChild(state, id) && Object.hasOwn(state.executionOutputs, id))
-          .sort((left, right) =>
-            (state.executionOutputOrder.get(right) ?? 0) - (state.executionOutputOrder.get(left) ?? 0),
-          )[0];
-        if (survivingOwner) {
-          state.outputs[stepId] = state.executionOutputs[survivingOwner];
-          state.outputOwners.set(stepId, survivingOwner);
-        } else {
-          delete state.outputs[stepId];
-          state.outputOwners.delete(stepId);
-        }
-      }
-    }
-
-    state.hadError = snapshot.hadError || state.failedExecutionIds.size > 0;
-    if (state.lastError && isAttemptLocal(state.lastError.executionId)) {
-      state.lastError = snapshot.lastError;
-    }
-    if (state.terminalError && isAttemptLocal(state.terminalError.executionId)) {
-      state.terminalError = snapshot.terminalError;
-    }
+    restoreRetryState(state, snapshot, executionId);
   }
 
-  private combineSignals(signals: Array<AbortSignal | undefined>): {
-    signal: AbortSignal;
-    dispose: () => void;
-  } {
-    const controller = new AbortController();
-    const cleanups: Array<() => void> = [];
-    for (const signal of signals) {
-      if (!signal) continue;
-      if (signal.aborted) {
-        controller.abort(signal.reason);
-        break;
-      }
-      const onAbort = (): void => controller.abort(signal.reason);
-      signal.addEventListener('abort', onAbort, { once: true });
-      cleanups.push(() => signal.removeEventListener('abort', onAbort));
-    }
-    return {
-      signal: controller.signal,
-      dispose: () => cleanups.forEach(cleanup => cleanup()),
-    };
+  private combineSignals(signals: Array<AbortSignal | undefined>) {
+    return combineSignals(signals);
   }
 
-  private async waitForDelay(delayMs: number, signal: AbortSignal): Promise<void> {
-    if (signal.aborted) throw new Error('Flow aborted during retry backoff');
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        signal.removeEventListener('abort', onAbort);
-        resolve();
-      }, delayMs);
-      const onAbort = (): void => {
-        clearTimeout(timer);
-        reject(new Error('Flow aborted during retry backoff'));
-      };
-      signal.addEventListener('abort', onAbort, { once: true });
-    });
+  private waitForDelay(delayMs: number, signal: AbortSignal): Promise<void> {
+    return waitForRetryDelay(delayMs, signal);
   }
 
   private async emitLifecycle(
@@ -1464,83 +1337,11 @@ export class FlowRunner<TContext = Record<string, unknown>> {
   }
 
   private validateDefinition(flow: FlowDefinition<TContext>, root: string[], concurrentNodes: boolean): boolean {
-    const allNodeIds = new Set<string>();
-    const danglingRefs: Array<{ nodeId: string; missingDep: string }> = [];
-    const scopes: Array<{ items: FlowNode<TContext>[]; path: string[] }> = [];
-    let hasFanOut = false;
-
-    const collectIds = (items: FlowNode<TContext>[], path: string[], inCatchTry = false): void => {
-      scopes.push({ items, path });
-      for (const node of items) {
-        allNodeIds.add(node.id);
-        const nodePath = [...path, node.id];
-        switch (node.kind) {
-          case 'fan-out':
-            hasFanOut = true;
-            if (!concurrentNodes || inCatchTry) {
-              throw new Error(`Fan-out '${nodePath.join('/')}' requires concurrentNodes and cannot run in a catchError try scope`);
-            }
-            if ((node.dependsOn ?? []).some(id => !items.some(candidate => candidate.id === id))) {
-              throw new FlowCycleError(`Fan-out '${nodePath.join('/')}' dependsOn must name sibling nodes`);
-            }
-            break;
-          case 'conditional':
-            collectIds(node.then, [...nodePath, 'then'], inCatchTry);
-            if (node.else) collectIds(node.else, [...nodePath, 'else'], inCatchTry);
-            break;
-          case 'loop':
-            collectIds(node.do, [...nodePath, 'iteration-1'], inCatchTry);
-            break;
-          case 'sequence':
-            collectIds(node.nodes, nodePath, inCatchTry);
-            break;
-          case 'parallel':
-            for (const [key, branch] of Object.entries(node.branches)) collectIds(branch, [...nodePath, key], inCatchTry);
-            break;
-          case 'catch':
-            collectIds(node.try, [...nodePath, 'try'], true);
-            if (node.finally) collectIds(node.finally, [...nodePath, 'finally'], inCatchTry);
-            break;
-        }
-        // subflow nodes are opaque — child node IDs are not in parent scope
-      }
-    };
-    collectIds(flow.nodes, root);
-
-    for (const { items, path } of scopes) {
-      if (hasFanOut) {
-        this.validateNodeIds(items, path.join('/'));
-        for (const segment of [...path, ...items.map(node => node.id)]) {
-          if (!isExecutionSegment(segment)) throw new Error(`Invalid execution path segment '${segment}' in flow '${flow.id}' with fan-out`);
-        }
-      }
-      for (const node of items) {
-        for (const dep of node.dependsOn ?? []) {
-          if (!allNodeIds.has(dep)) {
-            danglingRefs.push({ nodeId: node.id, missingDep: dep });
-          }
-        }
-      }
-    }
-
-    if (danglingRefs.length > 0) {
-      const details = danglingRefs.map((r) => `node '${r.nodeId}' depends on non-existent '${r.missingDep}'`).join('; ');
-      throw new FlowCycleError(`Invalid dependsOn references in flow '${flow.id}': ${details}`);
-    }
-    return hasFanOut;
+    return validateFlowDefinition(flow, root, concurrentNodes);
   }
 
   private validateNodeIds(nodes: FlowNode<TContext>[], scope: string): void {
-    const seen = new Set<string>();
-    for (const node of nodes) {
-      if (seen.has(node.id)) {
-        throw new Error(`Duplicate node id '${node.id}' in scope ${scope}`);
-      }
-      if (node.priority !== undefined && !Number.isFinite(node.priority)) {
-        throw new Error(`Node '${node.id}' priority must be finite in scope ${scope}`);
-      }
-      seen.add(node.id);
-    }
+    validateNodeIds(nodes, scope);
   }
 
   private wrapError(flowId: string, nodeId: string, executionId: string, error: unknown): FlowExecutionError {

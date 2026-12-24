@@ -5,25 +5,26 @@
 ## Core DSL
 
 - `defineFlow(id, nodes, description?)`
-- `step({ id, run, input?, dependsOn?, timeoutMs?, retry? })`
-- `gate({ id, evaluate, input?, dependsOn? })`
-- `conditional({ id, when, then, else?, input?, dependsOn? })`
-- `loop({ id, do, maxIterations, while?, until?, onSkip?, dependsOn? })`
+- `step({ id, run, dependsOn?, priority?, timeoutMs?, retry? })`
+- `gate({ id, evaluate, dependsOn?, priority?, timeoutMs?, retry? })`
+- `conditional({ id, when, then, else?, dependsOn?, priority? })`
+- `loop({ id, do, maxIterations, while?, until?, onSkip?, requireConvergence?, dependsOn? })`
 - `parallel({ id, branches, concurrency?, dependsOn? })`
-- `sequence({ id }, nodes)` — auto-wires `dependsOn` to the previous sibling
-- `map({ id, do, concurrency?, input?, dependsOn? })` — dynamic fan-out over collections
+- `sequence({ id, dependsOn?, priority? }, nodes)` — auto-wires `dependsOn` to the previous sibling
+- `map({ id, items, do, concurrency?, dependsOn? })` — dynamic fan-out over collections
 - `fanOut({ id, dependsOn?, expand, run })` — keyed runtime job group on the ready-node scheduler
-- `catchError({ id, try, catch, finally? })` — try/catch/finally error handling
-- `subflow({ id, flow, contextMap, runnerOptions?, input?, dependsOn? })` — nested flow as a node
-- `gatedStep({ id, maxRetries, shouldExecute, run, evaluate })` — convenience combinator for step + gate + retry loop
+- `catchError({ id, try, catch, finally?, dependsOn? })` — try/catch/finally error handling
+- `subflow({ id, flow, contextMap, runnerOptions?, dependsOn? })` — nested flow as a node
+- `gatedStep({ id, maxRetries, shouldExecute, run, evaluate, onSkip?, dependsOn?, priority? })` — convenience combinator for step + gate + retry loop
 
-## Data Routing References
+## Accessing Context and Step Outputs
 
-- `fromStep(stepId, path?)`
-- `fromSteps(stepIds, path?)`
-- `fromContext(path?)`
-
-Path syntax is dot notation (`a.b.c`) and supports array indexes (`items.0.id`).
+Node callbacks receive a `FlowExecutionContext<TContext>` providing:
+- `ctx.context` — the typed flow context object
+- `ctx.getStepOutput<T>(stepId)` — the latest output of a completed step by ID
+- `ctx.getExecutionOutput<T>(executionId)` — output addressed by full scoped execution path
+- `ctx.getCheckpointMetadata<T>(key)` / `ctx.setCheckpointMetadata(key, value)` / `ctx.flushCheckpoint()`
+- `ctx.signal` — flow/node `AbortSignal`
 
 ## Per-Node Timeout and Retry
 
@@ -40,32 +41,6 @@ step({
   },
   run: () => callExternalApi(),
 })
-```
-
-## Contract Validation
-
-Steps can declare `inputSchema` / `outputSchema` (Zod) for compile-time and runtime contract validation:
-
-```ts
-import { z } from 'zod';
-import { validateFlowContracts } from '@cadre-dev/framework/flow';
-
-const flow = defineFlow('validated', [
-  step({
-    id: 'producer',
-    outputSchema: z.object({ count: z.number() }),
-    run: () => ({ count: 42 }),
-  }),
-  step({
-    id: 'consumer',
-    input: { data: fromStep('producer', 'count') },
-    inputSchema: z.object({ data: z.number() }),
-    run: (_ctx, input) => `Got ${input.data}`,
-  }),
-]);
-
-const result = validateFlowContracts(flow);
-// result.valid === true
 ```
 
 ## Lifecycle Hooks
@@ -105,13 +80,12 @@ const result = await runner.run(flow, context, {
 The `subflow()` DSL node delegates execution to a child `FlowDefinition`. The child flow runs via a nested `FlowRunner` and its outputs are returned as the node's output. Child step IDs are scoped to the child flow and do not collide with parent IDs.
 
 ```ts
-import { defineFlow, step, subflow, fromStep, fromContext, FlowRunner } from '@cadre-dev/framework/flow';
+import { defineFlow, step, subflow, FlowRunner } from '@cadre-dev/framework/flow';
 
 const analysisFlow = defineFlow<{ issueNumber: number }>('analysis', [
   step({
     id: 'scan',
-    input: fromContext('issueNumber'),
-    run: (_ctx, num) => ({ files: ['src/index.ts'], issue: num }),
+    run: (ctx) => ({ files: ['src/index.ts'], issue: ctx.context.issueNumber }),
   }),
 ]);
 
@@ -217,9 +191,6 @@ import {
   conditional,
   loop,
   parallel,
-  fromStep,
-  fromSteps,
-  fromContext,
 } from '@cadre-dev/framework/flow';
 
 type Context = {
@@ -230,13 +201,11 @@ type Context = {
 const flow = defineFlow<Context>('issue-pipeline', [
   step({
     id: 'extract-issue',
-    input: fromContext('payload.issueNumber'),
-    run: (_ctx, issueNumber) => ({ issueNumber, ready: true }),
+    run: (ctx) => ({ issueNumber: ctx.context.payload.issueNumber, ready: true }),
   }),
   gate({
     id: 'ready-gate',
-    input: fromStep('extract-issue.ready'),
-    evaluate: (_ctx, ready) => Boolean(ready),
+    evaluate: (ctx) => Boolean(ctx.getStepOutput<{ ready: boolean }>('extract-issue')?.ready),
   }),
   parallel({
     id: 'fan-out',
@@ -266,10 +235,12 @@ const flow = defineFlow<Context>('issue-pipeline', [
         then: [
           step({
             id: 'stabilize',
-            input: fromSteps(['scan-files', 'scan-deps']),
-            run: (ctx, refs) => {
+            run: (ctx) => {
               ctx.context.attempts -= 1;
-              return refs;
+              return {
+                files: ctx.getStepOutput('scan-files'),
+                deps: ctx.getStepOutput('scan-deps'),
+              };
             },
           }),
         ],

@@ -20,12 +20,8 @@ vi.mock('node:fs/promises', () => ({
   access: vi.fn().mockRejectedValue(new Error('not found')),
 }));
 
-import {
-  CopilotBackend,
-  ClaudeBackend,
-  isCopilotCliInvocationError,
-  parseClaudeJsonEnvelope,
-} from '../../../src/runtime/backend/backend.js';
+import { CopilotBackend, isCopilotCliInvocationError } from '../../../src/runtime/backend/copilot-backend.js';
+import { ClaudeBackend, parseClaudeJsonEnvelope } from '../../../src/runtime/backend/claude-backend.js';
 import type { BackendRuntimeConfig, BackendLoggerLike, AgentBackend, PhysicalInvocationEvent } from '../../../src/runtime/backend/contract.js';
 import type { AgentInvocation } from '../../../src/runtime/context/types.js';
 import { AgentLauncher } from '../../../src/runtime/launcher/agent-launcher.js';

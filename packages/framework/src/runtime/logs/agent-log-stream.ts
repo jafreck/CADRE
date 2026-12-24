@@ -10,6 +10,7 @@
 import { appendFile, open, readdir } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { atomicWriteJSON, ensureDir, exists, readJSON } from '../../util/fs.js';
+import { isRecord } from '../../internal/guards.js';
 import type { AgentOutputEventFormatter } from '../backend/contract.js';
 import { listAgentBackendDescriptors } from '../backend/factory.js';
 import { createAgentOutputFormatContext, formatAgentOutputEvent } from '../backend/log-formatter.js';
@@ -75,10 +76,6 @@ const VALID_STATUSES: ReadonlySet<string> = new Set<AgentLogStatus>([
   'failed',
   'cancelled',
 ]);
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
 
 function sanitizeInvocationId(invocationId: string): string {
   const sanitized = invocationId.replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^\.+/, '');

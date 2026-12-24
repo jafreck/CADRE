@@ -4,7 +4,7 @@ import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, rmdir, writeFil
 import { dirname, join, resolve } from 'node:path';
 import pLimit from 'p-limit';
 import { CowSeedCache, makeTreeRemovable } from '../util/cow.js';
-import { checkoutWorktreeWithCowSeed } from './git-worktree-provisioner.js';
+import { checkoutWorktreeWithCowSeed } from './cow-checkout.js';
 import type { WorktreeCheckoutStrategy } from './types.js';
 
 export interface PrivateWorktreePoolOptions {

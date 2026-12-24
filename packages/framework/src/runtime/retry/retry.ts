@@ -1,5 +1,6 @@
 import type { LoggerLike } from '../../core/logger.js';
 import type { RateLimitGate } from '../launcher/rate-limit-gate.js';
+import { abortableSleep as sharedAbortableSleep } from '../../internal/async.js';
 
 export type { LoggerLike };
 
@@ -69,21 +70,7 @@ export interface RetryOptions<T> {
 }
 
 function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
-  if (ms <= 0) return Promise.resolve();
-  if (signal?.aborted) {
-    return Promise.reject(signal.reason ?? new Error('Retry aborted'));
-  }
-  return new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    const onAbort = (): void => {
-      clearTimeout(timer);
-      reject(signal?.reason ?? new Error('Retry aborted'));
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
+  return sharedAbortableSleep(ms, signal, 'Retry aborted');
 }
 
 export interface RetryResult<T> {

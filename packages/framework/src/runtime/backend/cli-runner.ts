@@ -4,6 +4,7 @@ import { constants } from 'node:fs';
 import type { AgentInvocation, AgentResult, AgentTerminal, TokenUsageDetail } from '../context/types.js';
 import type { TimeoutAxis } from '../sandbox/types.js';
 import { spawnProcess, stripVSCodeEnv, trackProcess, type ProcessResult } from '../commands/exec.js';
+import { isRecord, readFiniteNumber } from '../../internal/guards.js';
 import type {
   AgentInvocationOptions,
   BackendRuntimeConfig,
@@ -64,19 +65,7 @@ export interface CliInvocationParams<TUsage = unknown> {
   ) => ParsedCliInvocationResult;
 }
 
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-export function readFiniteNumber(record: Record<string, unknown>, keys: readonly string[]): number | undefined {
-  for (const key of keys) {
-    const value = record[key];
-    if (typeof value === 'number' && Number.isFinite(value)) {
-      return value;
-    }
-  }
-  return undefined;
-}
+export { isRecord, readFiniteNumber };
 
 async function fsExists(path: string): Promise<boolean> {
   if (!path) return false;
