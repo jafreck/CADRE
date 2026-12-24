@@ -588,10 +588,6 @@ namespace CadreSandbox
                     sec.AddAccessRule(rule);
                     info.SetAccessControl(sec);
                     touched.Add(path);
-                    if (controlType == AccessControlType.Deny && insideWritable)
-                    {
-                        Console.Error.WriteLine("ACL_DIAG_FILE " + path + " sid=" + sid.Value + " sddl=" + info.GetAccessControl(AccessControlSections.Access).GetSecurityDescriptorSddlForm(AccessControlSections.Access));
-                    }
                 }
             }
             catch (Exception ex)

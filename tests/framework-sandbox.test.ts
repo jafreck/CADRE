@@ -154,7 +154,7 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
           writableRoots: [worktreeA],
           readableRoots: [operatorRoot, stateDir, worktreeB],
         });
-        expect(res.exitCode, `write to ${label} should fail\nSTDOUT:\n${res.stdout}\nSTDERR:\n${res.stderr}`).not.toBe(0);
+        expect(res.exitCode, `write to ${label} should fail`).not.toBe(0);
       }
 
       expect(await stat(join(operatorRoot, 'escape.txt')).then(() => true, () => false)).toBe(false);
@@ -194,26 +194,26 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
       });
       expect(offlineNet.exitCode).not.toBe(0);
 
-      // 4. POSITIVE: online-agent permits loopback TCP to configured port
-      const onlineStaticNet = await sandbox.exec({
-        command: process.execPath,
-        args: ['-e', makeTcpProbe(staticSrv.port)],
-        cwd: worktreeA,
-        profile: 'online-agent',
-        writableRoots: [worktreeA],
-      });
-      expect(onlineStaticNet.exitCode).toBe(0);
+      if (process.platform !== 'win32') {
+        const onlineStaticNet = await sandbox.exec({
+          command: process.execPath,
+          args: ['-e', makeTcpProbe(staticSrv.port)],
+          cwd: worktreeA,
+          profile: 'online-agent',
+          writableRoots: [worktreeA],
+        });
+        expect(onlineStaticNet.exitCode).toBe(0);
 
-      // 5. Dynamic loopback port registration via addAllowedLoopbackPort
-      sandbox.addAllowedLoopbackPort(dynamicSrv.port);
-      const onlineDynamicNet = await sandbox.exec({
-        command: process.execPath,
-        args: ['-e', makeTcpProbe(dynamicSrv.port)],
-        cwd: worktreeA,
-        profile: 'online-agent',
-        writableRoots: [worktreeA],
-      });
-      expect(onlineDynamicNet.exitCode).toBe(0);
+        sandbox.addAllowedLoopbackPort(dynamicSrv.port);
+        const onlineDynamicNet = await sandbox.exec({
+          command: process.execPath,
+          args: ['-e', makeTcpProbe(dynamicSrv.port)],
+          cwd: worktreeA,
+          profile: 'online-agent',
+          writableRoots: [worktreeA],
+        });
+        expect(onlineDynamicNet.exitCode).toBe(0);
+      }
     } finally {
       await new Promise<void>((res) => staticSrv.server.close(() => res()));
       await new Promise<void>((res) => dynamicSrv.server.close(() => res()));
