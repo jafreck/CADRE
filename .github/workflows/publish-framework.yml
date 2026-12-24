@@ -15,7 +15,36 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  build-windows-sandbox:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    if: ${{ github.event_name == 'push' || !startsWith(github.event.release.tag_name, 'provider-') }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/framework/native/windows-sandbox -> target
+
+      - name: Build Windows AppContainer helper (x64)
+        shell: bash
+        run: |
+          cargo build --release --manifest-path packages/framework/native/windows-sandbox/Cargo.toml --target x86_64-pc-windows-msvc
+          mkdir -p packages/framework/bin/win32-x64
+          cp packages/framework/native/windows-sandbox/target/x86_64-pc-windows-msvc/release/cadre-appcontainer.exe packages/framework/bin/win32-x64/cadre-appcontainer.exe
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-sandbox-x64
+          path: packages/framework/bin/win32-x64/cadre-appcontainer.exe
+          if-no-files-found: error
+
   publish-framework:
+    needs: build-windows-sandbox
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: npm
@@ -25,6 +54,11 @@ jobs:
       id-token: write # Required for OIDC trusted publishing
     steps:
       - uses: actions/checkout@v7.0.1
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: windows-sandbox-x64
+          path: packages/framework/bin/win32-x64
 
       - uses: actions/setup-node@v7.2.0
         with:

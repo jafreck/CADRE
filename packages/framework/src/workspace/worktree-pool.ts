@@ -277,7 +277,7 @@ export class WorktreePool {
   private async runGit(args: readonly string[]): Promise<string> {
     const env: NodeJS.ProcessEnv = {
       ...process.env,
-      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
       GIT_CONFIG_NOSYSTEM: '1',
       GIT_OPTIONAL_LOCKS: '0',
       GIT_TERMINAL_PROMPT: '0',

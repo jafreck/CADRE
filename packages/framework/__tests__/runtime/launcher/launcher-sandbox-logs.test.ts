@@ -6,8 +6,6 @@ import { randomUUID } from 'node:crypto';
 import {
   AgentLauncher,
   AgentLogStreamWriter,
-  ClaudeBackend,
-  CopilotBackend,
   DEFAULT_AGENT_LOG_TAIL_CHARS,
   SandboxPolicyError,
   SandboxProfileSchema,
@@ -16,6 +14,7 @@ import {
   ThreeAxisTimeoutController,
   buildLinuxBwrapArgs,
   buildMacSeatbeltProfile,
+  createAgentBackend,
   formatAgentOutputStream,
   readAgentLogMetaFiles,
   readAgentLogTail,
@@ -147,7 +146,7 @@ describe('AgentLauncher + SandboxExecutor integration', () => {
 
     const config = makeRuntimeConfig('copilot', 'gpt-5');
     const logger = makeLogger();
-    const backend = new CopilotBackend(config, logger);
+    const backend = createAgentBackend(config, logger);
     const launcher = new AgentLauncher(config, logger, { backend, sandbox });
 
     const result = await launcher.launchAgent(
@@ -208,7 +207,7 @@ describe('AgentLauncher + SandboxExecutor integration', () => {
         return { exitCode: unsupported ? 1 : 0, stdout: '', stderr: unsupported ? "error: unknown option '--usage-output-file'" : '', durationMs: 1, timedOut: false };
       },
     };
-    const backend = new CopilotBackend(makeRuntimeConfig('copilot'), makeLogger());
+    const backend = createAgentBackend(makeRuntimeConfig('copilot'), makeLogger());
     const result = await backend.invoke(makeInvocation(worktreePath), worktreePath, { sandbox, writableRoots: roots });
     expect(result.success).toBe(true);
     expect(requests).toHaveLength(2);
@@ -225,7 +224,7 @@ describe('AgentLauncher + SandboxExecutor integration', () => {
     const exec = vi.fn(async () => ({
       exitCode: 1, stdout: '', stderr: "error: unknown option '--other'\nAvailable: --usage-output-file", durationMs: 1, timedOut: false,
     }));
-    const backend = new CopilotBackend(makeRuntimeConfig('copilot'), makeLogger());
+    const backend = createAgentBackend(makeRuntimeConfig('copilot'), makeLogger());
     const result = await backend.invoke(makeInvocation(worktree), worktree, { sandbox: { confined: true, exec } });
     expect(result.success).toBe(false);
     expect(exec).toHaveBeenCalledOnce();
@@ -265,7 +264,7 @@ describe('AgentLauncher + SandboxExecutor integration', () => {
 
     const config = makeRuntimeConfig('claude', 'claude-sonnet-4-5');
     const logger = makeLogger();
-    const backend = new ClaudeBackend(config, logger);
+    const backend = createAgentBackend(config, logger);
     const launcher = new AgentLauncher(config, logger, { backend });
 
     const okResult = await launcher.launchAgent(makeInvocation(worktreePath), worktreePath, {
@@ -364,7 +363,7 @@ describe('AgentLauncher + agentLogDir live streaming integration', () => {
 
     const config = makeRuntimeConfig('claude', 'claude-sonnet-4-5');
     const logger = makeLogger();
-    const backend = new ClaudeBackend(config, logger);
+    const backend = createAgentBackend(config, logger);
     const launcher = new AgentLauncher(config, logger, {
       backend,
       sandbox,
@@ -426,7 +425,7 @@ describe('AgentLauncher + agentLogDir live streaming integration', () => {
 
     const config = makeRuntimeConfig('copilot', 'gpt-5');
     const logger = makeLogger();
-    const backend = new CopilotBackend(config, logger);
+    const backend = createAgentBackend(config, logger);
     const launcher = new AgentLauncher(config, logger, {
       backend,
       sandbox,
@@ -464,7 +463,7 @@ describe('AgentLauncher + agentLogDir live streaming integration', () => {
 
     const config = makeRuntimeConfig('copilot', 'gpt-5');
     const logger = makeLogger();
-    const backend = new CopilotBackend(config, logger);
+    const backend = createAgentBackend(config, logger);
     const launcher = new AgentLauncher(config, logger, {
       backend,
       sandbox,
@@ -523,5 +522,46 @@ describe('AgentLauncher + agentLogDir live streaming integration', () => {
 
     const entries = await readAgentLogMetaFiles(agentLogDir);
     expect(entries[0]?.meta.model).toBe('deepseek-chat');
+  });
+
+  it('uses the Antigravity model option for log metadata instead of the generic agent.model', async () => {
+    const baseDir = await makeWorkDir();
+    const worktreePath = join(baseDir, 'worktree');
+    const agentLogDir = join(baseDir, 'agent-logs');
+    await mkdir(worktreePath, { recursive: true });
+    const baseConfig = makeRuntimeConfig('claude');
+    const config: BackendRuntimeConfig = {
+      ...baseConfig,
+      agent: {
+        ...baseConfig.agent,
+        backend: 'antigravity',
+        model: 'claude-sonnet-4.6',
+        antigravity: { model: 'gemini-2.5-pro' },
+      },
+    };
+    const backend = {
+      name: 'antigravity',
+      init: async () => {},
+      invoke: async (invocation: AgentInvocation) => ({
+        agent: invocation.agent,
+        success: true,
+        exitCode: 0,
+        timedOut: false,
+        duration: 1,
+        stdout: '',
+        stderr: '',
+        tokenUsage: null,
+        outputPath: invocation.outputPath,
+        outputExists: true,
+      }),
+    };
+    const launcher = new AgentLauncher(config, makeLogger(), { backend, agentLogDir });
+
+    await launcher.launchAgent(makeInvocation(worktreePath), worktreePath, {
+      logInvocationId: 'agy-model',
+    });
+
+    const entries = await readAgentLogMetaFiles(agentLogDir);
+    expect(entries[0]?.meta.model).toBe('gemini-2.5-pro');
   });
 });

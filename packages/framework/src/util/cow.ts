@@ -368,7 +368,13 @@ export async function makeTreeRemovable(root: string): Promise<void> {
   } catch {
     return;
   }
-  if (rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) {
+  if (rootInfo.isSymbolicLink()) {
+    return;
+  }
+  if (!rootInfo.isDirectory()) {
+    if (rootInfo.isFile() && (rootInfo.mode & 0o200) === 0) {
+      await chmod(root, rootInfo.mode | 0o200).catch(() => {});
+    }
     return;
   }
 
@@ -381,8 +387,11 @@ export async function makeTreeRemovable(root: string): Promise<void> {
       const entryPath = join(currentDir, entry);
       try {
         const info = await lstat(entryPath);
-        if (!info.isSymbolicLink() && info.isDirectory()) {
+        if (info.isSymbolicLink()) continue;
+        if (info.isDirectory()) {
           dirStack.push(entryPath);
+        } else if (info.isFile() && (info.mode & 0o200) === 0) {
+          await chmod(entryPath, info.mode | 0o200).catch(() => {});
         }
       } catch {
         // Ignore entries that disappeared or cannot be inspected.

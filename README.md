@@ -15,7 +15,7 @@ This repository houses the reusable packages behind **CADRE** (Coordinated Agent
 
 - **`@cadre-dev/framework`** (`packages/framework/`): generic agent orchestration primitives published under five subpaths:
   - `@cadre-dev/framework/core`: logging (`Logger`, `LoggerLike`, `RuntimeEvent`) and token cost estimation (`CostEstimator`)
-  - `@cadre-dev/framework/runtime`: agent backends (`CopilotBackend`, `ClaudeBackend`, `DeepSeekHarnessBackend`), backend factory registry, launcher, retry logic, process utilities, sandboxing, isolation providers (`HostProvider`, `ProviderRegistry`), command diagnostics, and token tracking
+  - `@cadre-dev/framework/runtime`: agent backends (`CopilotBackend`, `ClaudeBackend`, `DeepSeekHarnessBackend`, `AntigravityBackend`), unified backend descriptor interface, backend factory registry, launcher, retry logic, process utilities, cross-platform sandboxing (macOS Seatbelt, Linux bubblewrap, Windows AppContainer), isolation providers (`HostProvider`, `ProviderRegistry`), command diagnostics, and token tracking
   - `@cadre-dev/framework/flow`: declarative flow DSL and `FlowRunner` execution engine (`defineFlow`, `step`, `parallel`, `loop`, `conditional`, `gate`, `map`, `fanOut`, `catchError`, `sequence`, `subflow`, `gatedStep`, `planDag`, `PriorityWorkerPool`)
   - `@cadre-dev/framework/util/fs`: atomic file/JSON write, filesystem helpers, and CoW seed utilities
   - `@cadre-dev/framework/workspace`: Git worktree pools (`WorktreePool`, `PrivateWorktreePool`, `GitWorktreeProvisioner`) and CoW seed management

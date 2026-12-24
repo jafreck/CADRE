@@ -16,7 +16,7 @@
     "node": ">=26.0.0"
   },
   "scripts": {
-    "clean": "rm -rf packages/*/dist packages/*/tsconfig.tsbuildinfo",
+    "clean": "node -e \"const fs=require('node:fs');for(const d of fs.readdirSync('packages')){for(const sub of ['dist','tsconfig.tsbuildinfo'])fs.rmSync('packages/'+d+'/'+sub,{recursive:true,force:true}) }\"",
     "build": "npm run build --workspaces --if-present",
     "typecheck": "npm run build --workspaces --if-present && npm run typecheck --workspaces --if-present",
     "test": "vitest run",

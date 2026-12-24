@@ -10,6 +10,9 @@
 import { appendFile, open, readdir } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { atomicWriteJSON, ensureDir, exists, readJSON } from '../../util/fs.js';
+import type { AgentOutputEventFormatter } from '../backend/contract.js';
+import { listAgentBackendDescriptors } from '../backend/factory.js';
+import { createAgentOutputFormatContext, formatAgentOutputEvent } from '../backend/log-formatter.js';
 
 export type AgentLogStatus = 'running' | 'ok' | 'failed' | 'cancelled';
 
@@ -273,56 +276,31 @@ export class AgentLogStreamWriter {
   }
 }
 
-function summarizeToolArgs(args: unknown): string {
-  if (!isRecord(args)) return '';
-  for (const key of ['path', 'file_path', 'filePath', 'command', 'pattern', 'description', 'query', 'url']) {
-    const val = args[key];
-    if (typeof val === 'string' && val.length > 0) {
-      const normalized = val.replace(/\s+/g, ' ').trim();
-      if (normalized.length > 0) {
-        return normalized.length > 100 ? `${normalized.slice(0, 99)}…` : normalized;
-      }
-    }
-  }
-  return '';
-}
-
-function extractErrorMessage(value: unknown): string | undefined {
-  if (typeof value === 'string' && value.length > 0) return value;
-  if (isRecord(value) && typeof value['message'] === 'string' && value['message'].length > 0) {
-    return value['message'];
-  }
-  return undefined;
-}
-
-type FormatSegment =
-  | { readonly kind: 'line'; readonly text: string }
-  | { kind: 'message'; messageId?: string; deltaText: string; finalText?: string };
-
 /**
- * Convert raw agent output (Copilot JSONL, Claude JSON envelopes, `[stderr]`
+ * Convert raw agent output (structured backend JSON/JSONL streams, `[stderr]`
  * lines, malformed JSON lines, or plain text) into clean, human-readable lines
  * for live and historical inspection.
  *
- * Performs `messageId`-aware deduplication so canonical `assistant.message`
- * events supersede earlier `assistant.message_delta` chunks without repeating
- * text.
+ * Delegates backend-specific event schemas to each registered backend's
+ * `descriptor.formatOutputEvent` formatter.
  */
 export function formatAgentOutputStream(raw: string): string {
   if (!raw.trim()) return '';
 
-  const lines = raw.split(/\r?\n/);
-  const segments: FormatSegment[] = [];
-  const messageSegmentsById = new Map<string, Extract<FormatSegment, { kind: 'message' }>>();
-  const toolCallNameById = new Map<string, string>();
-  let dshTextSeen = false;
+  const formatters: AgentOutputEventFormatter[] = [];
+  for (const descriptor of listAgentBackendDescriptors()) {
+    if (descriptor.formatOutputEvent) {
+      formatters.push(descriptor.formatOutputEvent);
+    }
+  }
 
-  for (const line of lines) {
+  const context = createAgentOutputFormatContext();
+  for (const line of raw.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
 
     if (!trimmed.startsWith('{')) {
-      segments.push({ kind: 'line', text: line });
+      context.segments.push({ kind: 'line', text: line });
       continue;
     }
 
@@ -330,236 +308,20 @@ export function formatAgentOutputStream(raw: string): string {
     try {
       parsed = JSON.parse(trimmed);
     } catch {
-      segments.push({ kind: 'line', text: line });
+      context.segments.push({ kind: 'line', text: line });
       continue;
     }
 
     if (!isRecord(parsed)) {
-      segments.push({ kind: 'line', text: line });
+      context.segments.push({ kind: 'line', text: line });
       continue;
     }
 
-    const type = typeof parsed['type'] === 'string' ? parsed['type'] : '';
-    const data = isRecord(parsed['data']) ? parsed['data'] : parsed;
-
-    if (type === 'assistant.message_delta') {
-      const delta =
-        typeof data['deltaContent'] === 'string'
-          ? data['deltaContent']
-          : typeof data['content'] === 'string'
-            ? data['content']
-            : '';
-      if (!delta) continue;
-
-      const messageId =
-        typeof data['messageId'] === 'string'
-          ? data['messageId']
-          : typeof parsed['messageId'] === 'string'
-            ? parsed['messageId']
-            : undefined;
-
-      if (messageId) {
-        let seg = messageSegmentsById.get(messageId);
-        if (!seg) {
-          seg = { kind: 'message', messageId, deltaText: '' };
-          messageSegmentsById.set(messageId, seg);
-          segments.push(seg);
-        }
-        seg.deltaText += delta;
-      } else {
-        const last = segments.at(-1);
-        if (last && last.kind === 'message' && !last.messageId && last.finalText === undefined) {
-          last.deltaText += delta;
-        } else {
-          segments.push({ kind: 'message', deltaText: delta });
-        }
-      }
-      continue;
-    }
-
-    if (type === 'assistant.message') {
-      const content = typeof data['content'] === 'string' ? data['content'] : '';
-      if (!content) continue;
-
-      const messageId =
-        typeof data['messageId'] === 'string'
-          ? data['messageId']
-          : typeof parsed['messageId'] === 'string'
-            ? parsed['messageId']
-            : undefined;
-
-      if (messageId) {
-        const existing = messageSegmentsById.get(messageId);
-        if (existing) {
-          existing.finalText = content;
-        } else {
-          const last = segments.at(-1);
-          if (last && last.kind === 'message' && !last.messageId && last.finalText === undefined) {
-            last.messageId = messageId;
-            last.finalText = content;
-            messageSegmentsById.set(messageId, last);
-          } else {
-            const seg: Extract<FormatSegment, { kind: 'message' }> = {
-              kind: 'message',
-              messageId,
-              deltaText: '',
-              finalText: content,
-            };
-            messageSegmentsById.set(messageId, seg);
-            segments.push(seg);
-          }
-        }
-      } else {
-        const last = segments.at(-1);
-        if (last && last.kind === 'message' && !last.messageId && last.finalText === undefined) {
-          last.finalText = content;
-        } else {
-          segments.push({ kind: 'message', deltaText: '', finalText: content });
-        }
-      }
-      continue;
-    }
-
-    if (type === 'tool.execution_start') {
-      const toolName =
-        typeof data['toolName'] === 'string' && data['toolName'].length > 0
-          ? data['toolName']
-          : 'tool';
-      const toolCallId =
-        typeof data['toolCallId'] === 'string' && data['toolCallId'].length > 0
-          ? data['toolCallId']
-          : undefined;
-      if (toolCallId) {
-        toolCallNameById.set(toolCallId, toolName);
-      }
-      const detail = summarizeToolArgs(data['arguments']);
-      segments.push({
-        kind: 'line',
-        text: `[tool → ${toolName}]${detail ? ` ${detail}` : ''}`,
-      });
-      continue;
-    }
-
-    if (type === 'tool.execution_complete') {
-      const toolCallId =
-        typeof data['toolCallId'] === 'string' && data['toolCallId'].length > 0
-          ? data['toolCallId']
-          : undefined;
-      const toolName =
-        (typeof data['toolName'] === 'string' && data['toolName'].length > 0
-          ? data['toolName']
-          : undefined) ??
-        (toolCallId ? toolCallNameById.get(toolCallId) : undefined) ??
-        'tool';
-      const ok = data['success'] !== false;
-      const errMsg = !ok ? extractErrorMessage(data['error']) : undefined;
-      segments.push({
-        kind: 'line',
-        text: `[tool ${ok ? '✓' : '✕'} ${toolName}]${errMsg ? `: ${errMsg}` : ''}`,
-      });
-      continue;
-    }
-
-    if (type === 'session.error' || type === 'error') {
-      const msg =
-        extractErrorMessage(data['message']) ??
-        extractErrorMessage(parsed['message']) ??
-        extractErrorMessage(data['error']) ??
-        extractErrorMessage(parsed['error']) ??
-        trimmed;
-      segments.push({ kind: 'line', text: `[error] ${msg}` });
-      continue;
-    }
-
-    if (type === 'result') {
-      const resultText =
-        typeof parsed['result'] === 'string'
-          ? parsed['result']
-          : typeof data['result'] === 'string'
-            ? data['result']
-            : '';
-      if (resultText.trim()) {
-        segments.push({ kind: 'line', text: resultText });
-      } else if (parsed['is_error'] === true) {
-        const errMsg = extractErrorMessage(parsed['error']) ?? extractErrorMessage(data['error']);
-        if (errMsg) {
-          segments.push({ kind: 'line', text: `[error] ${errMsg}` });
-        }
-      }
-      continue;
-    }
-
-    if (type === 'text') {
-      const text = typeof parsed['text'] === 'string' ? parsed['text'] : '';
-      if (text.trim()) {
-        dshTextSeen = true;
-        segments.push({ kind: 'line', text });
-      }
-      continue;
-    }
-
-    if (type === 'thinking') {
-      const text = typeof parsed['text'] === 'string' ? parsed['text'] : '';
-      if (text.trim()) segments.push({ kind: 'line', text: `[thinking] ${text}` });
-      continue;
-    }
-
-    if (type === 'tool_call') {
-      const toolName =
-        typeof parsed['tool'] === 'string' && parsed['tool'].length > 0 ? parsed['tool'] : 'tool';
-      const callId =
-        typeof parsed['callId'] === 'string' && parsed['callId'].length > 0
-          ? parsed['callId']
-          : undefined;
-      if (callId) toolCallNameById.set(callId, toolName);
-      const detail = summarizeToolArgs(parsed['input']);
-      segments.push({
-        kind: 'line',
-        text: `[tool → ${toolName}]${detail ? ` ${detail}` : ''}`,
-      });
-      continue;
-    }
-
-    if (type === 'tool_result') {
-      const callId =
-        typeof parsed['callId'] === 'string' && parsed['callId'].length > 0
-          ? parsed['callId']
-          : undefined;
-      const toolName = (callId ? toolCallNameById.get(callId) : undefined) ?? 'tool';
-      const ok = parsed['status'] !== 'error';
-      const errMsg = !ok
-        ? extractErrorMessage(parsed['error']) ?? extractErrorMessage(parsed['result'])
-        : undefined;
-      segments.push({
-        kind: 'line',
-        text: `[tool ${ok ? '✓' : '✕'} ${toolName}]${errMsg ? `: ${errMsg}` : ''}`,
-      });
-      continue;
-    }
-
-    if (type === 'final') {
-      const text = typeof parsed['text'] === 'string' ? parsed['text'] : '';
-      if (text.trim() && !dshTextSeen) segments.push({ kind: 'line', text });
-      const reason = isRecord(parsed['reason']) ? parsed['reason'] : undefined;
-      if (reason && reason['kind'] !== 'completed') {
-        const errMsg = extractErrorMessage(reason['error']);
-        segments.push({
-          kind: 'line',
-          text: `[error] ${errMsg ?? (typeof reason['kind'] === 'string' ? reason['kind'] : 'DSH turn failed')}`,
-        });
-      }
-      continue;
-    }
-
-    if (type === 'session' || type === 'status') continue;
-
-    if (typeof parsed['result'] === 'string' && parsed['result'].trim()) {
-      segments.push({ kind: 'line', text: parsed['result'] });
-    }
+    formatAgentOutputEvent(parsed, trimmed, context, formatters);
   }
 
   const out: string[] = [];
-  for (const seg of segments) {
+  for (const seg of context.segments) {
     if (seg.kind === 'line') {
       out.push(seg.text);
     } else {

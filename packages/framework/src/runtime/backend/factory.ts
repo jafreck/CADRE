@@ -1,50 +1,93 @@
 import {
   ensureValidAgentBackendName,
-  type BackendFactory,
-  type BackendRuntimeConfig,
-  type BackendLoggerLike,
-  type LoggerLike,
   type AgentBackend,
+  type AgentBackendDescriptor,
+  type BackendFactory,
+  type BackendLoggerLike,
+  type BackendRuntimeConfig,
+  type LoggerLike,
 } from './contract.js';
-import { CopilotBackend, ClaudeBackend, DeepSeekHarnessBackend } from './backend.js';
+import { CopilotBackend, copilotBackendDescriptor } from './copilot-backend.js';
+import { ClaudeBackend, claudeBackendDescriptor } from './claude-backend.js';
+import { DeepSeekHarnessBackend, deepseekBackendDescriptor } from './deepseek-backend.js';
+import { AntigravityBackend, antigravityBackendDescriptor } from './antigravity-backend.js';
 
-export type { BackendFactory, BackendRuntimeConfig, BackendLoggerLike, LoggerLike, AgentBackend } from './contract.js';
+export type {
+  AgentBackend,
+  AgentBackendDescriptor,
+  BackendFactory,
+  BackendLoggerLike,
+  BackendRuntimeConfig,
+  LoggerLike,
+} from './contract.js';
 
 export interface AgentBackendRegistration {
   name: string;
   factory: BackendFactory;
+  descriptor?: AgentBackendDescriptor;
 }
+
+const BUILTIN_BACKENDS: readonly AgentBackendRegistration[] = [
+  {
+    name: copilotBackendDescriptor.name,
+    factory: (config, logger) => new CopilotBackend(config, logger),
+    descriptor: copilotBackendDescriptor,
+  },
+  {
+    name: claudeBackendDescriptor.name,
+    factory: (config, logger) => new ClaudeBackend(config, logger),
+    descriptor: claudeBackendDescriptor,
+  },
+  {
+    name: deepseekBackendDescriptor.name,
+    factory: (config, logger) => new DeepSeekHarnessBackend(config, logger),
+    descriptor: deepseekBackendDescriptor,
+  },
+  {
+    name: antigravityBackendDescriptor.name,
+    factory: (config, logger) => new AntigravityBackend(config, logger),
+    descriptor: antigravityBackendDescriptor,
+  },
+];
 
 const backendFactories = new Map<string, BackendFactory>();
+const backendDescriptors = new Map<string, AgentBackendDescriptor>();
 
 function ensureBuiltInBackendsRegistered(): void {
-  if (!backendFactories.has('copilot')) {
-    registerAgentBackendFactory('copilot', (config, logger) => new CopilotBackend(config, logger));
-  }
-  if (!backendFactories.has('claude')) {
-    registerAgentBackendFactory('claude', (config, logger) => new ClaudeBackend(config, logger));
-  }
-  if (!backendFactories.has('deepseek')) {
-    registerAgentBackendFactory('deepseek', (config, logger) => new DeepSeekHarnessBackend(config, logger));
+  for (const builtin of BUILTIN_BACKENDS) {
+    if (!backendFactories.has(builtin.name)) {
+      registerAgentBackendFactory(builtin.name, builtin.factory, builtin.descriptor);
+    } else if (builtin.descriptor && !backendDescriptors.has(builtin.name)) {
+      backendDescriptors.set(builtin.name, builtin.descriptor);
+    }
   }
 }
 
-export function registerAgentBackendFactory(name: string, factory: BackendFactory): void {
+export function registerAgentBackendFactory(
+  name: string,
+  factory: BackendFactory,
+  descriptor?: AgentBackendDescriptor,
+): void {
   const normalized = ensureValidAgentBackendName(name, 'registration name');
   if (typeof factory !== 'function') {
     throw new Error(`Agent backend factory for "${normalized}" must be a function.`);
   }
   backendFactories.set(normalized, factory);
+  if (descriptor !== undefined) {
+    backendDescriptors.set(normalized, descriptor);
+  }
 }
 
 export function registerAgentBackends(registrations: readonly AgentBackendRegistration[]): void {
   for (const registration of registrations) {
-    registerAgentBackendFactory(registration.name, registration.factory);
+    registerAgentBackendFactory(registration.name, registration.factory, registration.descriptor);
   }
 }
 
 export function unregisterAgentBackendFactory(name: string): void {
-  backendFactories.delete(ensureValidAgentBackendName(name, 'unregistration name'));
+  const normalized = ensureValidAgentBackendName(name, 'unregistration name');
+  backendFactories.delete(normalized);
+  backendDescriptors.delete(normalized);
 }
 
 export function hasAgentBackendFactory(name: string): boolean {
@@ -57,8 +100,19 @@ export function listAgentBackendFactories(): string[] {
   return [...backendFactories.keys()].sort();
 }
 
+export function getAgentBackendDescriptor(name: string): AgentBackendDescriptor | undefined {
+  ensureBuiltInBackendsRegistered();
+  return backendDescriptors.get(ensureValidAgentBackendName(name, 'lookup name'));
+}
+
+export function listAgentBackendDescriptors(): AgentBackendDescriptor[] {
+  ensureBuiltInBackendsRegistered();
+  return [...backendDescriptors.values()].sort((a, b) => a.name.localeCompare(b.name));
+}
+
 export function resetAgentBackendFactories(): void {
   backendFactories.clear();
+  backendDescriptors.clear();
   ensureBuiltInBackendsRegistered();
 }
 
