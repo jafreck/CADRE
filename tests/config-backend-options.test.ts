@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { CadreConfigSchema } from '../src/config/schema.js';
 import {
+  registerAgentBackendFactory,
+  resetAgentBackendFactories,
+} from '@cadre-dev/framework/runtime';
+import {
+  getBackendWorkspaceSpec,
+  getCadreArtifactPatterns,
   isAntigravityBackend,
   isDeepSeekHarnessBackend,
   resolveBackendAgentDir,
@@ -73,5 +79,53 @@ describe('CADRE backend option resolution', () => {
     expect(resolveBackendCliCommand(agent)).toBe('custom-cli');
     expect(resolveBackendAgentDir(agent, 'unknown')).toBe('/tmp/copilot-agents');
     expect(resolveBackendCliCommand(agent, 'unknown')).toBe('copilot');
+  });
+
+  it('derives workspace specs and artifact patterns from backend descriptors', () => {
+    resetAgentBackendFactories();
+    try {
+      expect(getBackendWorkspaceSpec('copilot').excludeDirs).toEqual(['.github/agents/']);
+      expect(getBackendWorkspaceSpec('claude').mcpConfig?.relPath).toBe('.claude/settings.local.json');
+      expect(getBackendWorkspaceSpec('deepseek').agentFiles).toBeUndefined();
+      expect(getBackendWorkspaceSpec('antigravity').agentFiles?.destRelDir).toBe('.agents/agents');
+      expect(getCadreArtifactPatterns()).toEqual(
+        expect.arrayContaining(['.cadre/', 'task-', '.github/agents/', '.claude/agents/', '.dsh/', '.agents/']),
+      );
+
+      registerAgentBackendFactory(
+        'custom-ws',
+        () => ({
+          name: 'custom-ws',
+          init: async () => {},
+          invoke: async () => ({
+            agent: 'code-writer',
+            success: true,
+            exitCode: 0,
+            timedOut: false,
+            duration: 0,
+            stdout: '',
+            stderr: '',
+            tokenUsage: null,
+            outputPath: '',
+            outputExists: true,
+          }),
+        }),
+        {
+          name: 'custom-ws',
+          workspace: {
+            excludeDirs: ['.custom-ws/'],
+            mcpConfig: { relPath: '.custom-ws/mcp.json' },
+          },
+        },
+      );
+
+      expect(getBackendWorkspaceSpec('custom-ws')).toEqual({
+        excludeDirs: ['.custom-ws/'],
+        mcpConfig: { relPath: '.custom-ws/mcp.json' },
+      });
+      expect(getCadreArtifactPatterns()).toContain('.custom-ws/');
+    } finally {
+      resetAgentBackendFactories();
+    }
   });
 });

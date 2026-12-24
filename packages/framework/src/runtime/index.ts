@@ -7,9 +7,19 @@ export * from './context/types.js';
 
 export * from './retry/retry.js';
 export * from './backend/contract.js';
-export * from './backend/backend.js';
+export {
+  classifyTransientFailure,
+  parseRetryAfterMs,
+  runCliInvocation,
+  writeAgentLog,
+  type CliInvocationParams,
+  type ParsedCliInvocationResult,
+  type TransientFailureDetail,
+} from './backend/cli-runner.js';
+export { createJsonlProgressTracker } from './backend/progress-tracker.js';
+// Retained for AAMF `origin/main` compatibility (`src/agents/provider.ts`).
+export { createCopilotProgressTracker } from './backend/copilot-jsonl.js';
 export { reconcileTokenUsage } from './backend/reconcile-usage.js';
-export { withCopilotUsageReceipt, type CopilotUsageReceipt } from './backend/usage-receipt.js';
 export * from './backend/factory.js';
 export * from './launcher/agent-launcher.js';
 export * from './launcher/rate-limit-gate.js';

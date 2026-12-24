@@ -9,7 +9,8 @@ import type {
   AgentInvocationOptions,
   BackendFactory,
 } from '../backend/contract.js';
-import { createAgentBackend } from '../backend/factory.js';
+import { createAgentBackend, getAgentBackendDescriptor } from '../backend/factory.js';
+import { createJsonlProgressTracker } from '../backend/progress-tracker.js';
 import type { RateLimitGate } from './rate-limit-gate.js';
 import type { SandboxExecutor } from '../sandbox/types.js';
 import { AgentLogStreamWriter, type AgentLogStatus } from '../logs/agent-log-stream.js';
@@ -59,12 +60,16 @@ function defaultPacingSleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-function configuredLogModel(config: BackendRuntimeConfig, backendName: string): string | undefined {
-  if (backendName === 'deepseek') {
-    return config.agent.deepseek?.model;
+function configuredLogModel(config: BackendRuntimeConfig, backend: AgentBackend): string | undefined {
+  if (backend.getDefaultModel) {
+    return backend.getDefaultModel();
   }
-  if (backendName === 'antigravity') {
-    return config.agent.antigravity?.model;
+  const descriptor = backend.descriptor ?? getAgentBackendDescriptor(backend.name);
+  if (descriptor?.resolveConfiguredModel) {
+    return descriptor.resolveConfiguredModel(config);
+  }
+  if (descriptor?.usesGenericModel === false) {
+    return undefined;
   }
   return config.agent.model;
 }
@@ -193,7 +198,7 @@ export class AgentLauncher {
         `${invocation.agent}-${invocation.workItemId}${invocation.sessionId ? `-${invocation.sessionId}` : ''}-${randomUUID().slice(0, 8)}`;
       const metaOverrides = options?.logMeta;
       const effectiveModel = invocation.modelOverride
-        ?? configuredLogModel(this.config, this.backend.name)
+        ?? configuredLogModel(this.config, this.backend)
         ?? 'unknown';
       logWriter = new AgentLogStreamWriter({
         logDir: this.agentLogDir,
@@ -225,12 +230,18 @@ export class AgentLauncher {
         }
       : callerOnData;
 
+    const isProgressEvent = options?.progressTimeoutMs !== undefined && options.isProgressChunk === undefined
+      ? (this.backend.descriptor?.isProgressEvent ?? getAgentBackendDescriptor(this.backend.name)?.isProgressEvent)
+      : undefined;
+    const defaultIsProgressChunk = isProgressEvent ? createJsonlProgressTracker(isProgressEvent) : undefined;
+
     const effectiveOptions: AgentInvocationOptions | undefined =
-      options !== undefined || effectiveSandbox !== undefined || wrappedOnData !== undefined
+      options !== undefined || effectiveSandbox !== undefined || wrappedOnData !== undefined || defaultIsProgressChunk !== undefined
         ? {
             ...options,
             ...(effectiveSandbox !== undefined ? { sandbox: effectiveSandbox } : {}),
             ...(wrappedOnData !== undefined ? { onData: wrappedOnData } : {}),
+            ...(defaultIsProgressChunk !== undefined ? { isProgressChunk: defaultIsProgressChunk } : {}),
           }
         : undefined;
 

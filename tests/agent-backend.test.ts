@@ -29,7 +29,12 @@ vi.mock('node:fs/promises', () => ({
 import { spawnProcess, trackProcess } from '../packages/framework/src/runtime/commands/exec.js';
 import { exists, ensureDir } from '../src/util/fs.js';
 import { writeFile, mkdir, access } from 'node:fs/promises';
-import { AgentBackend, CopilotBackend, ClaudeBackend } from '@cadre-dev/framework/runtime';
+import { createAgentBackend, type AgentBackend } from '@cadre-dev/framework/runtime';
+
+const createCopilot = (config: ReturnType<typeof makeConfig>, logger: never) =>
+  createAgentBackend({ ...config, agent: { ...config.agent, backend: 'copilot' } }, logger);
+const createClaude = (config: ReturnType<typeof makeConfig>, logger: never) =>
+  createAgentBackend({ ...config, agent: { ...config.agent, backend: 'claude' } }, logger);
 
 const mockSpawnProcess = vi.mocked(spawnProcess);
 const mockTrackProcess = vi.mocked(trackProcess);
@@ -52,7 +57,7 @@ describe('AgentBackend interface', () => {
   it('CopilotBackend satisfies AgentBackend interface', () => {
     const config = makeConfig();
     const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } as never;
-    const backend: AgentBackend = new CopilotBackend(config, logger);
+    const backend: AgentBackend = createCopilot(config, logger);
     expect(typeof backend.name).toBe('string');
     expect(typeof backend.init).toBe('function');
     expect(typeof backend.invoke).toBe('function');
@@ -61,7 +66,7 @@ describe('AgentBackend interface', () => {
   it('ClaudeBackend satisfies AgentBackend interface', () => {
     const config = makeConfig();
     const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } as never;
-    const backend: AgentBackend = new ClaudeBackend(config, logger);
+    const backend: AgentBackend = createClaude(config, logger);
     expect(typeof backend.name).toBe('string');
     expect(typeof backend.init).toBe('function');
     expect(typeof backend.invoke).toBe('function');
@@ -84,18 +89,18 @@ describe('CopilotBackend', () => {
   });
 
   it('should have name "copilot"', () => {
-    const backend = new CopilotBackend(config, logger as never);
+    const backend = createCopilot(config, logger as never);
     expect(backend.name).toBe('copilot');
   });
 
   it('should resolve init() without error', async () => {
-    const backend = new CopilotBackend(config, logger as never);
+    const backend = createCopilot(config, logger as never);
     await expect(backend.init()).resolves.toBeUndefined();
   });
 
   it('should invoke spawnProcess with the configured CLI command', async () => {
     const customConfig = makeConfig({ cliCommand: 'gh-copilot-custom' });
-    const backend = new CopilotBackend(customConfig, logger as never);
+    const backend = createCopilot(customConfig, logger as never);
     setupSpawn(makeProcessResult());
     await backend.invoke(makeInvocation(), '/tmp/worktree');
     expect(mockSpawnProcess).toHaveBeenCalledWith(
@@ -106,7 +111,7 @@ describe('CopilotBackend', () => {
   });
 
   it('should include --agent and -p args', async () => {
-    const backend = new CopilotBackend(config, logger as never);
+    const backend = createCopilot(config, logger as never);
     setupSpawn(makeProcessResult());
     const invocation = makeInvocation({ agent: 'test-writer' });
     await backend.invoke(invocation, '/tmp/worktree');
@@ -118,7 +123,7 @@ describe('CopilotBackend', () => {
   });
 
   it('should always include --no-ask-user and --output-format json for headless execution', async () => {
-    const backend = new CopilotBackend(config, logger as never);
+    const backend = createCopilot(config, logger as never);
     setupSpawn(makeProcessResult());
     await backend.invoke(makeInvocation(), '/tmp/worktree');
 
@@ -131,7 +136,7 @@ describe('CopilotBackend', () => {
   });
 
   it('should include --allow-all-tools and --allow-all-paths when enabled in config', async () => {
-    const backend = new CopilotBackend(config, logger as never);
+    const backend = createCopilot(config, logger as never);
     setupSpawn(makeProcessResult());
     await backend.invoke(makeInvocation(), '/tmp/worktree');
 
@@ -141,7 +146,7 @@ describe('CopilotBackend', () => {
   });
 
   it('should include --effort when configured in config', async () => {
-    const backend = new CopilotBackend(makeConfig({ effort: 'high' }), logger as never);
+    const backend = createCopilot(makeConfig({ effort: 'high' }), logger as never);
     setupSpawn(makeProcessResult());
     await backend.invoke(makeInvocation(), '/tmp/worktree');
 
@@ -152,7 +157,7 @@ describe('CopilotBackend', () => {
 
   it('should not include --allow-all-tools or --allow-all-paths when disabled in config', async () => {
     const restrictedConfig = makeConfig({ allowAllTools: false, allowAllPaths: false });
-    const backend = new CopilotBackend(restrictedConfig, logger as never);
+    const backend = createCopilot(restrictedConfig, logger as never);
     setupSpawn(makeProcessResult());
     await backend.invoke(makeInvocation(), '/tmp/worktree');
 
@@ -167,7 +172,7 @@ describe('CopilotBackend', () => {
 
   it('should include --model when config.agent.model is set', async () => {
     const configWithModel = makeConfig({ model: 'claude-sonnet-4.6' });
-    const backend = new CopilotBackend(configWithModel, logger as never);
+    const backend = createCopilot(configWithModel, logger as never);
     setupSpawn(makeProcessResult());
     await backend.invoke(makeInvocation(), '/tmp/worktree');
 
@@ -178,7 +183,7 @@ describe('CopilotBackend', () => {
 
   it('should not include --model when no model is configured', async () => {
     const configNoModel = makeConfig({ model: undefined });
-    const backend = new CopilotBackend(configNoModel, logger as never);
+    const backend = createCopilot(configNoModel, logger as never);
     setupSpawn(makeProcessResult());
     await backend.invoke(makeInvocation(), '/tmp/worktree');
 
@@ -187,7 +192,7 @@ describe('CopilotBackend', () => {
   });
 
   it('should include the contextPath in the prompt', async () => {
-    const backend = new CopilotBackend(config, logger as never);
+    const backend = createCopilot(config, logger as never);
     setupSpawn(makeProcessResult());
     const invocation = makeInvocation({ contextPath: '/tmp/worktree/.cadre/ctx.json' });
     await backend.invoke(invocation, '/tmp/worktree');
@@ -199,21 +204,21 @@ describe('CopilotBackend', () => {
   });
 
   it('should call trackProcess on the spawned process', async () => {
-    const backend = new CopilotBackend(config, logger as never);
+    const backend = createCopilot(config, logger as never);
     const fakeChild = setupSpawn(makeProcessResult());
     await backend.invoke(makeInvocation(), '/tmp/worktree');
     expect(mockTrackProcess).toHaveBeenCalledWith(fakeChild);
   });
 
   it('should return success=true on exit code 0', async () => {
-    const backend = new CopilotBackend(config, logger as never);
+    const backend = createCopilot(config, logger as never);
     setupSpawn(makeProcessResult({ exitCode: 0 }));
     const result = await backend.invoke(makeInvocation(), '/tmp/worktree');
     expect(result.success).toBe(true);
   });
 
   it('should return success=false on non-zero exit code', async () => {
-    const backend = new CopilotBackend(config, logger as never);
+    const backend = createCopilot(config, logger as never);
     setupSpawn(makeProcessResult({ exitCode: 1, stderr: 'something failed' }));
     const result = await backend.invoke(makeInvocation(), '/tmp/worktree');
     expect(result.success).toBe(false);
@@ -221,7 +226,7 @@ describe('CopilotBackend', () => {
   });
 
   it('should return success=false when timedOut=true even if exitCode=0', async () => {
-    const backend = new CopilotBackend(config, logger as never);
+    const backend = createCopilot(config, logger as never);
     setupSpawn(makeProcessResult({ exitCode: 0, timedOut: true }));
     const result = await backend.invoke(makeInvocation(), '/tmp/worktree');
     expect(result.success).toBe(false);
@@ -229,7 +234,7 @@ describe('CopilotBackend', () => {
   });
 
   it('should return success=false when stderr contains "No such agent:" even if exitCode=0', async () => {
-    const backend = new CopilotBackend(config, logger as never);
+    const backend = createCopilot(config, logger as never);
     setupSpawn(makeProcessResult({
       exitCode: 0,
       stderr: 'No such agent: conflict-resolver, available: adjudicator, code-writer',
@@ -240,7 +245,7 @@ describe('CopilotBackend', () => {
   });
 
   it('should include the "No such agent" message in result.error', async () => {
-    const backend = new CopilotBackend(config, logger as never);
+    const backend = createCopilot(config, logger as never);
     const noSuchAgentMsg = 'No such agent: my-agent, available: code-writer';
     setupSpawn(makeProcessResult({ exitCode: 0, stderr: noSuchAgentMsg }));
     const result = await backend.invoke(makeInvocation(), '/tmp/worktree');
@@ -248,7 +253,7 @@ describe('CopilotBackend', () => {
   });
 
   it('should return success=false when stderr contains invalid model option error even if exitCode=0', async () => {
-    const backend = new CopilotBackend(config, logger as never);
+    const backend = createCopilot(config, logger as never);
     setupSpawn(makeProcessResult({
       exitCode: 0,
       stderr: "error: option '--model <model>' argument 'GPT-5.3-Codex' is invalid. Allowed choices are gpt-5.3-codex",
@@ -259,14 +264,14 @@ describe('CopilotBackend', () => {
   });
 
   it('should return the agent name in the result', async () => {
-    const backend = new CopilotBackend(config, logger as never);
+    const backend = createCopilot(config, logger as never);
     setupSpawn(makeProcessResult());
     const result = await backend.invoke(makeInvocation({ agent: 'code-reviewer' }), '/tmp/worktree');
     expect(result.agent).toBe('code-reviewer');
   });
 
   it('should return outputExists=true when outputPath exists', async () => {
-    const backend = new CopilotBackend(config, logger as never);
+    const backend = createCopilot(config, logger as never);
     setupSpawn(makeProcessResult());
     mockExists.mockResolvedValue(true);
     const result = await backend.invoke(makeInvocation(), '/tmp/worktree');
@@ -274,7 +279,7 @@ describe('CopilotBackend', () => {
   });
 
   it('should return outputExists=false when outputPath does not exist', async () => {
-    const backend = new CopilotBackend(config, logger as never);
+    const backend = createCopilot(config, logger as never);
     setupSpawn(makeProcessResult());
     mockAccess.mockRejectedValueOnce(new Error('ENOENT'));
     const result = await backend.invoke(makeInvocation(), '/tmp/worktree');
@@ -282,7 +287,7 @@ describe('CopilotBackend', () => {
   });
 
   it('should set CADRE_WORK_ITEM_ID env var', async () => {
-    const backend = new CopilotBackend(config, logger as never);
+    const backend = createCopilot(config, logger as never);
     setupSpawn(makeProcessResult());
     await backend.invoke(makeInvocation({ workItemId: '99' }), '/tmp/worktree');
     const [, , opts] = mockSpawnProcess.mock.calls[0];
@@ -290,7 +295,7 @@ describe('CopilotBackend', () => {
   });
 
   it('should set CADRE_WORKTREE_PATH env var', async () => {
-    const backend = new CopilotBackend(config, logger as never);
+    const backend = createCopilot(config, logger as never);
     setupSpawn(makeProcessResult());
     await backend.invoke(makeInvocation(), '/tmp/worktree');
     const [, , opts] = mockSpawnProcess.mock.calls[0];
@@ -298,7 +303,7 @@ describe('CopilotBackend', () => {
   });
 
   it('should set CADRE_PHASE env var', async () => {
-    const backend = new CopilotBackend(config, logger as never);
+    const backend = createCopilot(config, logger as never);
     setupSpawn(makeProcessResult());
     await backend.invoke(makeInvocation({ phase: 3 }), '/tmp/worktree');
     const [, , opts] = mockSpawnProcess.mock.calls[0];
@@ -306,7 +311,7 @@ describe('CopilotBackend', () => {
   });
 
   it('should set CADRE_SESSION_ID env var when taskId is provided', async () => {
-    const backend = new CopilotBackend(config, logger as never);
+    const backend = createCopilot(config, logger as never);
     setupSpawn(makeProcessResult());
     await backend.invoke(makeInvocation({ sessionId: 'session-007' }), '/tmp/worktree');
     const [, , opts] = mockSpawnProcess.mock.calls[0];
@@ -315,7 +320,7 @@ describe('CopilotBackend', () => {
 
   it('should not set CADRE_SESSION_ID env var when taskId is absent', async () => {
     vi.stubEnv('CADRE_SESSION_ID', undefined as unknown as string);
-    const backend = new CopilotBackend(config, logger as never);
+    const backend = createCopilot(config, logger as never);
     setupSpawn(makeProcessResult());
     await backend.invoke(makeInvocation({ sessionId: undefined }), '/tmp/worktree');
     const [, , opts] = mockSpawnProcess.mock.calls[0];
@@ -325,7 +330,7 @@ describe('CopilotBackend', () => {
 
   it('should prepend extraPath to PATH', async () => {
     const configWithExtraPath = makeConfig({ extraPath: ['/custom/bin', '/extra/bin'] });
-    const backend = new CopilotBackend(configWithExtraPath, logger as never);
+    const backend = createCopilot(configWithExtraPath, logger as never);
     setupSpawn(makeProcessResult());
     await backend.invoke(makeInvocation(), '/tmp/worktree');
     const [, , opts] = mockSpawnProcess.mock.calls[0];
@@ -337,21 +342,21 @@ describe('CopilotBackend', () => {
   });
 
   it('should not write a log file for the invocation', async () => {
-    const backend = new CopilotBackend(config, logger as never);
+    const backend = createCopilot(config, logger as never);
     setupSpawn(makeProcessResult({ stdout: 'some output', stderr: 'some error' }));
     await backend.invoke(makeInvocation(), '/tmp/worktree');
     expect(mockWriteFile).not.toHaveBeenCalled();
   });
 
   it('should return tokenUsage=0 when stdout has no token info', async () => {
-    const backend = new CopilotBackend(config, logger as never);
+    const backend = createCopilot(config, logger as never);
     setupSpawn(makeProcessResult({ stdout: 'no tokens here' }));
     const result = await backend.invoke(makeInvocation(), '/tmp/worktree');
     expect(result.tokenUsage).toBe(0);
   });
 
   it('should parse token usage from text pattern in stdout', async () => {
-    const backend = new CopilotBackend(config, logger as never);
+    const backend = createCopilot(config, logger as never);
     setupSpawn(makeProcessResult({ stdout: 'Total tokens: 1,234' }));
     const result = await backend.invoke(makeInvocation(), '/tmp/worktree');
     expect(result.tokenUsage).toBe(1234);
@@ -360,7 +365,7 @@ describe('CopilotBackend', () => {
   it('should use config.agent.copilot.cliCommand for the CLI invocation', async () => {
     const customConfig = makeConfig({ cliCommand: 'legacy-copilot' });
 
-    const backend = new CopilotBackend(customConfig, logger as never);
+    const backend = createCopilot(customConfig, logger as never);
     setupSpawn(makeProcessResult());
     await backend.invoke(makeInvocation(), '/tmp/worktree');
     const [cmd] = mockSpawnProcess.mock.calls[0];
@@ -368,7 +373,7 @@ describe('CopilotBackend', () => {
   });
 
   it('should use invocation.timeout when provided', async () => {
-    const backend = new CopilotBackend(config, logger as never);
+    const backend = createCopilot(config, logger as never);
     setupSpawn(makeProcessResult());
     await backend.invoke(makeInvocation({ timeout: 5_000 }), '/tmp/worktree');
     const [, , opts] = mockSpawnProcess.mock.calls[0];
@@ -390,18 +395,18 @@ describe('ClaudeBackend', () => {
   });
 
   it('should have name "claude"', () => {
-    const backend = new ClaudeBackend(config, logger as never);
+    const backend = createClaude(config, logger as never);
     expect(backend.name).toBe('claude');
   });
 
   it('should resolve init() without error', async () => {
-    const backend = new ClaudeBackend(config, logger as never);
+    const backend = createClaude(config, logger as never);
     await expect(backend.init()).resolves.toBeUndefined();
   });
 
   it('should invoke spawnProcess with the configured claude CLI command', async () => {
     const customConfig = makeConfig({ claudeCli: '/usr/local/bin/claude' });
-    const backend = new ClaudeBackend(customConfig, logger as never);
+    const backend = createClaude(customConfig, logger as never);
     setupSpawn(makeProcessResult());
     await backend.invoke(makeInvocation(), '/tmp/worktree');
     expect(mockSpawnProcess).toHaveBeenCalledWith(
@@ -412,7 +417,7 @@ describe('ClaudeBackend', () => {
   });
 
   it('should include -p, --allowedTools, and --output-format json args when allowedTools is configured', async () => {
-    const backend = new ClaudeBackend(config, logger as never);
+    const backend = createClaude(config, logger as never);
     setupSpawn(makeProcessResult());
     await backend.invoke(makeInvocation(), '/tmp/worktree');
 
@@ -428,7 +433,7 @@ describe('ClaudeBackend', () => {
     // Remove the allowedTools key entirely
     delete (noToolsConfig as Record<string, unknown>).agent?.['claude']?.['allowedTools'];
     (noToolsConfig.agent.claude as Record<string, unknown>).allowedTools = undefined;
-    const backend = new ClaudeBackend(noToolsConfig, logger as never);
+    const backend = createClaude(noToolsConfig, logger as never);
     setupSpawn(makeProcessResult());
     await backend.invoke(makeInvocation(), '/tmp/worktree');
 
@@ -440,7 +445,7 @@ describe('ClaudeBackend', () => {
 
   it('should include --model when config.agent.model is set', async () => {
     const configWithModel = makeConfig({ model: 'claude-opus-4.5' });
-    const backend = new ClaudeBackend(configWithModel, logger as never);
+    const backend = createClaude(configWithModel, logger as never);
     setupSpawn(makeProcessResult());
     await backend.invoke(makeInvocation(), '/tmp/worktree');
 
@@ -451,7 +456,7 @@ describe('ClaudeBackend', () => {
 
   it('should not include --model when no model is configured', async () => {
     const configNoModel = makeConfig({ model: undefined });
-    const backend = new ClaudeBackend(configNoModel, logger as never);
+    const backend = createClaude(configNoModel, logger as never);
     setupSpawn(makeProcessResult());
     await backend.invoke(makeInvocation(), '/tmp/worktree');
 
@@ -460,7 +465,7 @@ describe('ClaudeBackend', () => {
   });
 
   it('should include the contextPath in the prompt', async () => {
-    const backend = new ClaudeBackend(config, logger as never);
+    const backend = createClaude(config, logger as never);
     setupSpawn(makeProcessResult());
     const invocation = makeInvocation({ contextPath: '/tmp/ctx-file.json' });
     await backend.invoke(invocation, '/tmp/worktree');
@@ -472,14 +477,14 @@ describe('ClaudeBackend', () => {
   });
 
   it('should return success=true on exit code 0', async () => {
-    const backend = new ClaudeBackend(config, logger as never);
+    const backend = createClaude(config, logger as never);
     setupSpawn(makeProcessResult({ exitCode: 0 }));
     const result = await backend.invoke(makeInvocation(), '/tmp/worktree');
     expect(result.success).toBe(true);
   });
 
   it('should return success=false on non-zero exit code', async () => {
-    const backend = new ClaudeBackend(config, logger as never);
+    const backend = createClaude(config, logger as never);
     setupSpawn(makeProcessResult({ exitCode: 2, stderr: 'claude error' }));
     const result = await backend.invoke(makeInvocation(), '/tmp/worktree');
     expect(result.success).toBe(false);
@@ -487,7 +492,7 @@ describe('ClaudeBackend', () => {
   });
 
   it('should return success=false when timedOut=true', async () => {
-    const backend = new ClaudeBackend(config, logger as never);
+    const backend = createClaude(config, logger as never);
     setupSpawn(makeProcessResult({ timedOut: true }));
     const result = await backend.invoke(makeInvocation(), '/tmp/worktree');
     expect(result.success).toBe(false);
@@ -503,7 +508,7 @@ describe('ClaudeBackend', () => {
         cache_creation_input_tokens: 100,
       },
     });
-    const backend = new ClaudeBackend(config, logger as never);
+    const backend = createClaude(config, logger as never);
     setupSpawn(makeProcessResult({ stdout: claudeOutput }));
     const result = await backend.invoke(makeInvocation(), '/tmp/worktree');
     expect(result.tokenUsage).toEqual({
@@ -518,21 +523,21 @@ describe('ClaudeBackend', () => {
   });
 
   it('should parse token usage from text patterns when stdout is not JSON', async () => {
-    const backend = new ClaudeBackend(config, logger as never);
+    const backend = createClaude(config, logger as never);
     setupSpawn(makeProcessResult({ stdout: 'tokens used: 2500' }));
     const result = await backend.invoke(makeInvocation(), '/tmp/worktree');
     expect(result.tokenUsage).toBe(2500);
   });
 
   it('should return tokenUsage=0 when no token info is available', async () => {
-    const backend = new ClaudeBackend(config, logger as never);
+    const backend = createClaude(config, logger as never);
     setupSpawn(makeProcessResult({ stdout: 'agent output with no token info' }));
     const result = await backend.invoke(makeInvocation(), '/tmp/worktree');
     expect(result.tokenUsage).toBe(0);
   });
 
   it('should set CADRE_WORK_ITEM_ID env var', async () => {
-    const backend = new ClaudeBackend(config, logger as never);
+    const backend = createClaude(config, logger as never);
     setupSpawn(makeProcessResult());
     await backend.invoke(makeInvocation({ workItemId: '77' }), '/tmp/worktree');
     const [, , opts] = mockSpawnProcess.mock.calls[0];
@@ -540,7 +545,7 @@ describe('ClaudeBackend', () => {
   });
 
   it('should set CADRE_WORKTREE_PATH env var', async () => {
-    const backend = new ClaudeBackend(config, logger as never);
+    const backend = createClaude(config, logger as never);
     setupSpawn(makeProcessResult());
     await backend.invoke(makeInvocation(), '/tmp/worktree');
     const [, , opts] = mockSpawnProcess.mock.calls[0];
@@ -548,7 +553,7 @@ describe('ClaudeBackend', () => {
   });
 
   it('should set CADRE_PHASE env var', async () => {
-    const backend = new ClaudeBackend(config, logger as never);
+    const backend = createClaude(config, logger as never);
     setupSpawn(makeProcessResult());
     await backend.invoke(makeInvocation({ phase: 4 }), '/tmp/worktree');
     const [, , opts] = mockSpawnProcess.mock.calls[0];
@@ -556,7 +561,7 @@ describe('ClaudeBackend', () => {
   });
 
   it('should set CADRE_SESSION_ID env var when taskId is provided', async () => {
-    const backend = new ClaudeBackend(config, logger as never);
+    const backend = createClaude(config, logger as never);
     setupSpawn(makeProcessResult());
     await backend.invoke(makeInvocation({ sessionId: 'session-abc' }), '/tmp/worktree');
     const [, , opts] = mockSpawnProcess.mock.calls[0];
@@ -564,21 +569,21 @@ describe('ClaudeBackend', () => {
   });
 
   it('should call trackProcess on the spawned process', async () => {
-    const backend = new ClaudeBackend(config, logger as never);
+    const backend = createClaude(config, logger as never);
     const fakeChild = setupSpawn(makeProcessResult());
     await backend.invoke(makeInvocation(), '/tmp/worktree');
     expect(mockTrackProcess).toHaveBeenCalledWith(fakeChild);
   });
 
   it('should not write a log file for the invocation', async () => {
-    const backend = new ClaudeBackend(config, logger as never);
+    const backend = createClaude(config, logger as never);
     setupSpawn(makeProcessResult({ stdout: 'claude output', stderr: '' }));
     await backend.invoke(makeInvocation(), '/tmp/worktree');
     expect(mockWriteFile).not.toHaveBeenCalled();
   });
 
   it('should use invocation.timeout when provided', async () => {
-    const backend = new ClaudeBackend(config, logger as never);
+    const backend = createClaude(config, logger as never);
     setupSpawn(makeProcessResult());
     await backend.invoke(makeInvocation({ timeout: 10_000 }), '/tmp/worktree');
     const [, , opts] = mockSpawnProcess.mock.calls[0];
@@ -594,7 +599,7 @@ describe('ClaudeBackend', () => {
       },
     });
 
-    const backend = new ClaudeBackend(legacyConfig, logger as never);
+    const backend = createClaude(legacyConfig, logger as never);
     setupSpawn(makeProcessResult());
     await backend.invoke(makeInvocation(), '/tmp/worktree');
     const [cmd] = mockSpawnProcess.mock.calls[0];
@@ -616,21 +621,21 @@ describe('parseTokenUsage (via invoke)', () => {
   });
 
   it('should parse total_tokens pattern from stdout', async () => {
-    const backend = new ClaudeBackend(config, logger as never);
+    const backend = createClaude(config, logger as never);
     setupSpawn(makeProcessResult({ stdout: 'total_tokens: 3000' }));
     const result = await backend.invoke(makeInvocation(), '/tmp/worktree');
     expect(result.tokenUsage).toBe(3000);
   });
 
   it('should parse "usage: N tokens" pattern from stderr', async () => {
-    const backend = new ClaudeBackend(config, logger as never);
+    const backend = createClaude(config, logger as never);
     setupSpawn(makeProcessResult({ stderr: 'usage: 750 tokens' }));
     const result = await backend.invoke(makeInvocation(), '/tmp/worktree');
     expect(result.tokenUsage).toBe(750);
   });
 
   it('should parse comma-separated numbers in token count', async () => {
-    const backend = new ClaudeBackend(config, logger as never);
+    const backend = createClaude(config, logger as never);
     setupSpawn(makeProcessResult({ stdout: 'Total tokens: 12,345' }));
     const result = await backend.invoke(makeInvocation(), '/tmp/worktree');
     expect(result.tokenUsage).toBe(12345);
@@ -640,7 +645,7 @@ describe('parseTokenUsage (via invoke)', () => {
     const partialJson = JSON.stringify({
       usage: { input_tokens: 500 },
     });
-    const backend = new ClaudeBackend(config, logger as never);
+    const backend = createClaude(config, logger as never);
     setupSpawn(makeProcessResult({ stdout: partialJson }));
     const result = await backend.invoke(makeInvocation(), '/tmp/worktree');
     expect(result.tokenUsage).toEqual({
@@ -653,7 +658,7 @@ describe('parseTokenUsage (via invoke)', () => {
   });
 
   it('should return 0 for invalid JSON that is not a plain text token pattern', async () => {
-    const backend = new ClaudeBackend(config, logger as never);
+    const backend = createClaude(config, logger as never);
     setupSpawn(makeProcessResult({ stdout: '{not: valid json}' }));
     const result = await backend.invoke(makeInvocation(), '/tmp/worktree');
     expect(result.tokenUsage).toBe(0);

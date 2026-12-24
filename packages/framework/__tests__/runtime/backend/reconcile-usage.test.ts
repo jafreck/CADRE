@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { parseCopilotJsonl, parseCopilotUsageFile, reconcileTokenUsage, type TokenUsageDetail } from '../../../src/runtime/index.js';
+import { parseCopilotJsonl, parseCopilotUsageFile } from '../../../src/runtime/backend/copilot-jsonl.js';
+import { reconcileTokenUsage, type TokenUsageDetail } from '../../../src/runtime/index.js';
 
 describe('reconcileTokenUsage', () => {
   const primary: TokenUsageDetail = { input: 100, output: 5, model: 'selected', status: 'complete' };

@@ -167,15 +167,19 @@ vi.mock('../src/core/progress.js', async (importOriginal) => ({
   ],
 }));
 
-vi.mock('@cadre-dev/framework/runtime', () => ({
-  TokenTracker: vi.fn(),
-  RetryExecutor: vi.fn().mockImplementation(function () {
-    return {
-      execute: vi.fn(),
-    };
-  }),
-  killAllTrackedProcesses: vi.fn(),
-}));
+vi.mock('@cadre-dev/framework/runtime', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@cadre-dev/framework/runtime')>();
+  return {
+    ...actual,
+    TokenTracker: vi.fn(),
+    RetryExecutor: vi.fn().mockImplementation(function () {
+      return {
+        execute: vi.fn(),
+      };
+    }),
+    killAllTrackedProcesses: vi.fn(),
+  };
+});
 
 vi.mock('simple-git', () => {
   const mockGit = {
