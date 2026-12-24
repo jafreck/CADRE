@@ -1300,4 +1300,28 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
       expect((await link(join(work, '.git', 'config'), join(work, 'config-link'))).exitCode).not.toBe(0);
     },
   );
+
+  it('allows node --check to resolve realpath through ancestor directories inside the sandbox', async () => {
+    const root = await makeTempDir('node-check');
+    const work = join(root, 'work');
+    await mkdir(work, { recursive: true });
+    await writeFile(join(work, 'package.json'), '{"type":"module"}\n');
+    const script = join(work, 'index.js');
+    await writeFile(script, 'export const answer = 42;\n');
+
+    const sandbox = new SandboxService({
+      confinementEnabled: true,
+      protectedRoots: {},
+      scratchBaseDir: join(root, 'scratch'),
+    });
+    const result = await sandbox.exec({
+      command: process.execPath,
+      args: ['--check', script],
+      cwd: work,
+      profile: 'offline-verify',
+      writableRoots: [work],
+      timeoutMs: 20_000,
+    });
+    expect(result.exitCode, result.stderr).toBe(0);
+  });
 });

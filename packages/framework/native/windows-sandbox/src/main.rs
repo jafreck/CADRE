@@ -63,6 +63,8 @@ mod win {
 
     const ERROR_ALREADY_EXISTS_HRESULT: i32 = 0x8007_00B7u32 as i32;
     const SDDL_REVISION_1: u32 = 1;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    const FILE_TRAVERSE: u32 = 0x0020;
     const SE_GROUP_ENABLED: u32 = 0x0000_0004;
 
     struct Config {
@@ -364,6 +366,7 @@ mod win {
         access_mode: ACCESS_MODE,
         dir_rights: u32,
         file_rights: u32,
+        inherit: bool,
         required: bool,
         inside_writable: bool,
         preserve_read: bool,
@@ -374,7 +377,7 @@ mod win {
             Err(_) => return Ok(()),
         };
         let is_dir = meta.is_dir();
-        let inheritance = if is_dir {
+        let inheritance = if is_dir && inherit {
             CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE
         } else {
             0
@@ -641,11 +644,53 @@ mod win {
                 return Err(format!("CreateAppContainerProfile failed: 0x{:08X}", hr as u32));
             }
 
+            let traverse_rights = FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE;
             let read_rights = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | SYNCHRONIZE;
             let write_rights =
                 FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE | SYNCHRONIZE;
             let deny_file_rights = FILE_GENERIC_WRITE | DELETE | WRITE_DAC | WRITE_OWNER;
             let deny_dir_rights = deny_file_rights | FILE_DELETE_CHILD;
+
+            let mut ancestors: Vec<String> = Vec::new();
+            let mut seen_ancestors = std::collections::BTreeSet::new();
+            for root in cfg
+                .read_roots
+                .iter()
+                .chain(cfg.writable_roots.iter())
+                .chain(std::iter::once(&cfg.cwd))
+            {
+                if root.is_empty() {
+                    continue;
+                }
+                for ancestor in Path::new(root).ancestors().skip(1) {
+                    let text = ancestor.to_string_lossy().into_owned();
+                    let key = text.to_ascii_lowercase();
+                    if cfg
+                        .deny_write_roots
+                        .iter()
+                        .any(|d| d.to_ascii_lowercase() == key)
+                    {
+                        continue;
+                    }
+                    if seen_ancestors.insert(key) {
+                        ancestors.push(text);
+                    }
+                }
+            }
+            for ancestor in &ancestors {
+                apply_access(
+                    ancestor,
+                    guard.app_container_sid,
+                    GRANT_ACCESS,
+                    traverse_rights,
+                    traverse_rights,
+                    false,
+                    false,
+                    false,
+                    false,
+                    &mut guard.touched,
+                )?;
+            }
 
             for root in &cfg.read_roots {
                 apply_access(
@@ -654,6 +699,7 @@ mod win {
                     GRANT_ACCESS,
                     read_rights,
                     read_rights,
+                    true,
                     false,
                     false,
                     false,
@@ -667,6 +713,7 @@ mod win {
                     GRANT_ACCESS,
                     write_rights,
                     write_rights,
+                    true,
                     true,
                     false,
                     false,
@@ -683,6 +730,7 @@ mod win {
                     DENY_ACCESS,
                     deny_dir_rights,
                     deny_file_rights,
+                    true,
                     true,
                     inside_writable,
                     preserve_read,
