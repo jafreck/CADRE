@@ -492,9 +492,9 @@ namespace CadreSandbox
             return executable;
         }
 
-        private static bool IsInsideAny(string candidate, List<string> roots)
+        private static bool IsStrictlyInsideAny(string candidate, List<string> roots)
         {
-            string norm = candidate.TrimEnd('\\', '/') + "\\";
+            string norm = candidate.TrimEnd('\\', '/');
             foreach (string root in roots)
             {
                 string r = root.TrimEnd('\\', '/') + "\\";
@@ -513,8 +513,9 @@ namespace CadreSandbox
             FileSystemRights fileRights,
             AccessControlType controlType,
             List<string> touched,
-            List<string> protectedPaths,
+            Dictionary<string, string> savedSddl,
             bool required,
+            bool insideWritable,
             bool preserveRead)
         {
             try
@@ -523,12 +524,16 @@ namespace CadreSandbox
                 {
                     DirectoryInfo info = new DirectoryInfo(path);
                     DirectorySecurity sec = info.GetAccessControl(AccessControlSections.Access);
-                    if (controlType == AccessControlType.Deny)
+                    if (controlType == AccessControlType.Deny && insideWritable)
                     {
+                        string key = "D:" + path;
+                        if (!savedSddl.ContainsKey(key))
+                        {
+                            savedSddl[key] = sec.GetSecurityDescriptorSddlForm(AccessControlSections.Access);
+                        }
                         if (!sec.AreAccessRulesProtected)
                         {
                             sec.SetAccessRuleProtection(true, true);
-                            protectedPaths.Add(path);
                         }
                         sec.PurgeAccessRules(sid);
                         if (preserveRead)
@@ -555,12 +560,16 @@ namespace CadreSandbox
                 {
                     FileInfo info = new FileInfo(path);
                     FileSecurity sec = info.GetAccessControl(AccessControlSections.Access);
-                    if (controlType == AccessControlType.Deny)
+                    if (controlType == AccessControlType.Deny && insideWritable)
                     {
+                        string key = "F:" + path;
+                        if (!savedSddl.ContainsKey(key))
+                        {
+                            savedSddl[key] = sec.GetSecurityDescriptorSddlForm(AccessControlSections.Access);
+                        }
                         if (!sec.AreAccessRulesProtected)
                         {
                             sec.SetAccessRuleProtection(true, true);
-                            protectedPaths.Add(path);
                         }
                         sec.PurgeAccessRules(sid);
                         if (preserveRead)
@@ -586,9 +595,8 @@ namespace CadreSandbox
             }
         }
 
-        private static void RevokeAccessRules(List<string> touched, List<string> protectedPaths, SecurityIdentifier sid)
+        private static void RevokeAccessRules(List<string> touched, Dictionary<string, string> savedSddl, SecurityIdentifier sid)
         {
-            HashSet<string> unprotect = new HashSet<string>(protectedPaths, StringComparer.OrdinalIgnoreCase);
             for (int i = touched.Count - 1; i >= 0; i--)
             {
                 string path = touched[i];
@@ -598,16 +606,30 @@ namespace CadreSandbox
                     {
                         DirectoryInfo info = new DirectoryInfo(path);
                         DirectorySecurity sec = info.GetAccessControl(AccessControlSections.Access);
-                        sec.PurgeAccessRules(sid);
-                        if (unprotect.Contains(path)) sec.SetAccessRuleProtection(false, false);
+                        string sddl;
+                        if (savedSddl.TryGetValue("D:" + path, out sddl))
+                        {
+                            sec.SetSecurityDescriptorSddlForm(sddl, AccessControlSections.Access);
+                        }
+                        else
+                        {
+                            sec.PurgeAccessRules(sid);
+                        }
                         info.SetAccessControl(sec);
                     }
                     else if (File.Exists(path))
                     {
                         FileInfo info = new FileInfo(path);
                         FileSecurity sec = info.GetAccessControl(AccessControlSections.Access);
-                        sec.PurgeAccessRules(sid);
-                        if (unprotect.Contains(path)) sec.SetAccessRuleProtection(false, false);
+                        string sddl;
+                        if (savedSddl.TryGetValue("F:" + path, out sddl))
+                        {
+                            sec.SetSecurityDescriptorSddlForm(sddl, AccessControlSections.Access);
+                        }
+                        else
+                        {
+                            sec.PurgeAccessRules(sid);
+                        }
                         info.SetAccessControl(sec);
                     }
                 }
@@ -691,7 +713,7 @@ namespace CadreSandbox
             IntPtr dupOut = IntPtr.Zero;
             IntPtr dupErr = IntPtr.Zero;
             List<string> touchedPaths = new List<string>();
-            List<string> protectedPaths = new List<string>();
+            Dictionary<string, string> savedSddl = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             List<Socket> listenerSockets = new List<Socket>();
             SecurityIdentifier managedSid = null;
             bool createdProfile = false;
@@ -729,16 +751,17 @@ namespace CadreSandbox
 
                 foreach (string root in config.ReadRoots)
                 {
-                    ApplyAccessRule(root, managedSid, readRights, readRights, AccessControlType.Allow, touchedPaths, protectedPaths, false, false);
+                    ApplyAccessRule(root, managedSid, readRights, readRights, AccessControlType.Allow, touchedPaths, savedSddl, false, false, false);
                 }
                 foreach (string root in config.WritableRoots)
                 {
-                    ApplyAccessRule(root, managedSid, writeRights, writeRights, AccessControlType.Allow, touchedPaths, protectedPaths, true, false);
+                    ApplyAccessRule(root, managedSid, writeRights, writeRights, AccessControlType.Allow, touchedPaths, savedSddl, true, false, false);
                 }
                 foreach (string root in config.DenyWriteRoots)
                 {
-                    bool preserveRead = IsInsideAny(root, config.ReadRoots) || IsInsideAny(root, config.WritableRoots);
-                    ApplyAccessRule(root, managedSid, denyDirRights, denyFileRights, AccessControlType.Deny, touchedPaths, protectedPaths, true, preserveRead);
+                    bool insideWritable = IsStrictlyInsideAny(root, config.WritableRoots);
+                    bool preserveRead = insideWritable || IsStrictlyInsideAny(root, config.ReadRoots);
+                    ApplyAccessRule(root, managedSid, denyDirRights, denyFileRights, AccessControlType.Deny, touchedPaths, savedSddl, true, insideWritable, preserveRead);
                 }
 
                 if (config.Listeners.Count > 0)
@@ -963,7 +986,7 @@ namespace CadreSandbox
                 if (secCapPtr != IntPtr.Zero) Marshal.FreeHGlobal(secCapPtr);
                 if (capArrayPtr != IntPtr.Zero) Marshal.FreeHGlobal(capArrayPtr);
                 if (internetSid != IntPtr.Zero) Native.LocalFree(internetSid);
-                if (managedSid != null) RevokeAccessRules(touchedPaths, protectedPaths, managedSid);
+                if (managedSid != null) RevokeAccessRules(touchedPaths, savedSddl, managedSid);
                 if (createdProfile)
                 {
                     try { Native.DeleteAppContainerProfile(config.ProfileName); } catch { }

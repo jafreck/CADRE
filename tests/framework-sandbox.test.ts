@@ -111,7 +111,7 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
       expect(['sandbox-exec', 'bwrap', 'appcontainer']).toContain(verified.mechanism);
 
       const health = await sandbox.checkConfinementHealth();
-      expect(health.ok).toBe(true);
+      expect(health.ok, health.reason).toBe(true);
       expect(health.confined).toBe(true);
 
       // 1. POSITIVE: write inside assigned worktree + read from readOnlyRoots succeeds
