@@ -1,5 +1,7 @@
 node_modules/
 dist/
+packages/framework/bin/
+packages/framework/native/windows-sandbox/target/
 .cadre/
 *.log
 .DS_Store

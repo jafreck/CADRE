@@ -17,6 +17,7 @@ import { buildLinuxLoopbackBootstrap } from '../packages/framework/src/runtime/s
 import {
   isWindowsSystemRoot,
   serializeWindowsLauncherConfig,
+  windowsAppContainerLauncherPath,
 } from '../packages/framework/src/runtime/sandbox/windows-appcontainer.js';
 
 const SCRATCH_ROOT = join(process.cwd(), '.cadre', 'sandbox-tests');
@@ -1258,6 +1259,8 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
     expect(isWindowsSystemRoot('c:/windows/system32', winEnv)).toBe(true);
     expect(isWindowsSystemRoot('C:\\Program Files\\nodejs', winEnv)).toBe(true);
     expect(isWindowsSystemRoot('C:\\Users\\dev\\project', winEnv)).toBe(false);
+    expect(windowsAppContainerLauncherPath('file:///pkg/packages/framework/dist/runtime/sandbox/windows-appcontainer.js', 'x64'))
+      .toContain(join('framework', 'bin', 'win32-x64', 'cadre-appcontainer.exe'));
   });
 
   it.skipIf(process.platform !== 'darwin')(

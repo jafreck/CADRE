@@ -14,7 +14,7 @@ import { randomUUID } from 'node:crypto';
 import { constants, type Dirent } from 'node:fs';
 import { access, chmod, lstat, mkdir, readdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:net';
-import { devNull, homedir, tmpdir } from 'node:os';
+import { devNull, homedir } from 'node:os';
 import { delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { isProcessGroupAlive, stripVSCodeEnv, trackProcess } from '../commands/exec.js';
@@ -34,9 +34,8 @@ import {
   type TimeoutAxis,
 } from './types.js';
 import {
-  ensureWindowsAppContainerLauncher,
-  findWindowsCscCompiler,
   isWindowsSystemRoot,
+  resolveWindowsAppContainerLauncher,
   serializeWindowsLauncherConfig,
 } from './windows-appcontainer.js';
 
@@ -960,9 +959,7 @@ export class SandboxService implements SandboxExecutor {
       }
 
       if (mechanism === 'appcontainer') {
-        const launcherExe = await ensureWindowsAppContainerLauncher(
-          join(tmpdir(), 'cadre-sandbox-launcher'),
-        );
+        const launcherExe = await resolveWindowsAppContainerLauncher();
         const configPath = join(invocationDir, 'launcher.cfg');
         const writableLower = new Set(writableDirs.map((p) => p.toLowerCase()));
         const filteredReadRoots = readRoots.filter(
@@ -1068,7 +1065,7 @@ export class SandboxService implements SandboxExecutor {
       }
     }
     if (process.platform === 'win32') {
-      await findWindowsCscCompiler();
+      await resolveWindowsAppContainerLauncher();
       return 'appcontainer';
     }
     throw new SandboxUnavailableError(`OS confinement is not supported on platform ${process.platform}`);
