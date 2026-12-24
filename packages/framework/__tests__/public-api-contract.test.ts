@@ -106,6 +106,7 @@ describe('framework package contract', () => {
     expect(Object.keys(rootApi).sort()).toEqual([
       'AgentLauncher',
       'AgentLogStreamWriter',
+      'AntigravityBackend',
       'ClaudeBackend',
       'CopilotBackend',
       'CostEstimator',
@@ -191,6 +192,8 @@ describe('framework package contract', () => {
       'map',
       'normalizeAgentBackendName',
       'parallel',
+      'parseAntigravityJsonEnvelope',
+      'parseAntigravityStreamJson',
       'parseClaudeJsonEnvelope',
       'parseCopilotJsonl',
       'parseCopilotUsageFile',
@@ -230,6 +233,7 @@ describe('framework package contract', () => {
     expect(Object.keys(runtimeApi).sort()).toEqual([
       'AgentLauncher',
       'AgentLogStreamWriter',
+      'AntigravityBackend',
       'ClaudeBackend',
       'CopilotBackend',
       'DEFAULT_AGENT_LOG_TAIL_CHARS',
@@ -280,6 +284,8 @@ describe('framework package contract', () => {
       'killAllTrackedProcessesAsync',
       'listAgentBackendFactories',
       'normalizeAgentBackendName',
+      'parseAntigravityJsonEnvelope',
+      'parseAntigravityStreamJson',
       'parseClaudeJsonEnvelope',
       'parseCopilotJsonl',
       'parseCopilotUsageFile',

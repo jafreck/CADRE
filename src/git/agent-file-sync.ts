@@ -3,7 +3,7 @@ import { readFile, writeFile, readdir, symlink, lstat, rename } from 'node:fs/pr
 import { Logger } from '@cadre-dev/framework/core';
 import { exists, ensureDir } from '../util/fs.js';
 import { AGENT_DEFINITIONS } from '../agents/types.js';
-import { isDeepSeekHarnessBackend } from '../config/backend-options.js';
+import { isAntigravityBackend, isDeepSeekHarnessBackend } from '../config/backend-options.js';
 
 /**
  * Manages syncing agent instruction files into a worktree and bootstrapping
@@ -68,7 +68,9 @@ export class AgentFileSync {
           ? '.claude/agents/'
           : isDeepSeekHarnessBackend(this.backend)
             ? '.dsh/'
-            : '.github/agents/';
+            : isAntigravityBackend(this.backend)
+              ? '.agents/'
+              : '.github/agents/';
       const entriesToAdd = ['.cadre/', agentExcludeDir].filter(
         (entry) => !existingLines.some((l) => l === entry),
       );
@@ -151,6 +153,18 @@ export class AgentFileSync {
         ].join('\n');
         destFileName = file;
         content = frontmatter + body;
+      } else if (isAntigravityBackend(this.backend)) {
+        const frontmatter = [
+          '---',
+          `name: ${agentName}`,
+          `description: "${description.replace(/"/g, '\\"')}"`,
+          'mainAgent: true',
+          'subagent: true',
+          '---',
+          '',
+        ].join('\n');
+        destFileName = file;
+        content = frontmatter + body;
       } else {
         const frontmatter = [
           '---',
@@ -179,6 +193,7 @@ export class AgentFileSync {
    *
    * - **Copilot**: `.github/agents/{name}.agent.md` → cache
    * - **Claude**: `.claude/agents/{name}.md` → cache
+   * - **Antigravity**: `.agents/agents/{name}.md` → cache
    *
    * Existing symlinks are replaced; regular files that collide with a
    * cache entry are left untouched (the target repo may have its own agent
@@ -206,7 +221,9 @@ export class AgentFileSync {
     const destDir =
       this.backend === 'claude'
         ? join(worktreePath, '.claude', 'agents')
-        : join(worktreePath, '.github', 'agents');
+        : isAntigravityBackend(this.backend)
+          ? join(worktreePath, '.agents', 'agents')
+          : join(worktreePath, '.github', 'agents');
     await ensureDir(destDir);
 
     const cacheFiles = await readdir(this.cacheDir);

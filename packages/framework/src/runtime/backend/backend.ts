@@ -15,6 +15,10 @@ import {
   type BackendLoggerLike,
   type BackendRuntimeConfig,
   type AgentBackend,
+  type AntigravityBackendOptions,
+  type AntigravityEffortLevel,
+  type AntigravityMode,
+  type AntigravityOutputFormat,
   type CopilotBackendOptions,
   type ClaudeBackendOptions,
   type DeepSeekHarnessBackendOptions,
@@ -32,10 +36,18 @@ import {
   type ParsedCopilotUsageFile,
 } from './copilot-jsonl.js';
 import { parseDshJsonl } from './dsh-jsonl.js';
+import {
+  parseAntigravityJsonEnvelope,
+  parseAntigravityStreamJson,
+} from './antigravity-json.js';
 
 export type {
   AgentBackend,
   AgentInvocationOptions,
+  AntigravityBackendOptions,
+  AntigravityEffortLevel,
+  AntigravityMode,
+  AntigravityOutputFormat,
   BackendLoggerLike,
   BackendRuntimeConfig,
   CopilotBackendOptions,
@@ -66,6 +78,14 @@ export {
   type DshTurnReason,
   type ParsedDshJsonl,
 } from './dsh-jsonl.js';
+export {
+  parseAntigravityJsonEnvelope,
+  parseAntigravityStreamJson,
+  type AntigravityStreamEvent,
+  type AntigravityToolCall,
+  type ParsedAntigravityJsonEnvelope,
+  type ParsedAntigravityStreamJson,
+} from './antigravity-json.js';
 
 /** Parsed result of a Claude CLI `--output-format json` envelope. */
 export interface ParsedClaudeJsonEnvelope {
@@ -1314,6 +1334,201 @@ export class DeepSeekHarnessBackend implements AgentBackend {
           };
         },
       });
+    });
+  }
+}
+
+/**
+ * Backend that invokes CADRE agents via Google's Antigravity CLI (`agy`).
+ */
+export class AntigravityBackend implements AgentBackend {
+  readonly name = 'antigravity';
+
+  private readonly cliCommand: string;
+  private readonly agentDir: string;
+  private readonly outputFormat: AntigravityOutputFormat;
+  private readonly mode: AntigravityMode | undefined;
+  private readonly model: string | undefined;
+  private readonly effort: AntigravityEffortLevel | undefined;
+  private readonly useSandbox: boolean;
+  private readonly dangerouslySkipPermissions: boolean;
+  private readonly disableSlashCommands: boolean;
+  private readonly noServer: boolean;
+  private readonly printTimeout: string | undefined;
+  private readonly extraArgs: readonly string[];
+  private readonly defaultTimeout: number;
+  private readonly structuredUsageOnly: boolean;
+
+  constructor(
+    private readonly config: BackendRuntimeConfig,
+    private readonly logger: LoggerLike,
+  ) {
+    const options = getAgentBackendOptions<AntigravityBackendOptions>(config, this.name);
+    this.cliCommand = options?.cliCommand?.trim() || 'agy';
+    this.agentDir = options?.agentDir?.trim() || 'agents';
+    this.outputFormat = options?.outputFormat ?? 'json';
+    this.mode = options?.mode;
+    this.model = options?.model?.trim() || undefined;
+    this.effort = options?.effort;
+    this.useSandbox = options?.sandbox ?? false;
+    this.dangerouslySkipPermissions = options?.dangerouslySkipPermissions ?? false;
+    this.disableSlashCommands = options?.disableSlashCommands ?? false;
+    this.noServer = options?.noServer ?? false;
+    this.printTimeout = options?.printTimeout?.trim() || undefined;
+    this.extraArgs = options?.extraArgs ?? [];
+    this.defaultTimeout = config.agent.timeout ?? 120_000;
+    this.structuredUsageOnly = options?.structuredUsageOnly ?? false;
+  }
+
+  async init(): Promise<void> {
+    this.logger.debug(`AntigravityBackend initialized (cli: ${this.cliCommand}, outputFormat: ${this.outputFormat})`);
+  }
+
+  private async readAgentInstructions(agent: string, worktreePath: string): Promise<string> {
+    try {
+      const agentDir = isAbsolute(this.agentDir) ? this.agentDir : resolve(worktreePath, this.agentDir);
+      return (await readFile(join(agentDir, `${agent}.md`), 'utf-8')).trim();
+    } catch {
+      // Agent files are optional for generic framework consumers; CADRE scaffolds them.
+      return '';
+    }
+  }
+
+  private async buildPrompt(invocation: AgentInvocation, worktreePath: string): Promise<string> {
+    const agentInstructions = await this.readAgentInstructions(invocation.agent, worktreePath);
+    const task = invocation.prompt ?? `Read your context file at: ${invocation.contextPath}`;
+    const separator = invocation.promptSeparator ?? '\n\n';
+    return [agentInstructions, invocation.systemPrompt?.trim(), task]
+      .filter((part): part is string => part !== undefined && part.length > 0)
+      .join(separator);
+  }
+
+  private buildArgs(prompt: string, invocation: AgentInvocation, model: string | undefined): string[] {
+    const args: string[] = [...this.extraArgs, '-p', prompt, '--output-format', this.outputFormat];
+
+    if (this.mode) {
+      args.push('--mode', this.mode);
+    }
+    if (model) {
+      args.push('--model', model);
+    }
+    const effort = invocation.effort ?? this.effort;
+    if (effort) {
+      args.push('--effort', effort);
+    }
+    if (this.useSandbox) {
+      args.push('--sandbox');
+    }
+    if (this.dangerouslySkipPermissions) {
+      args.push('--dangerously-skip-permissions');
+    }
+    if (this.disableSlashCommands) {
+      args.push('--disable-slash-commands');
+    }
+    if (this.noServer) {
+      args.push('--no-server');
+    }
+    if (this.printTimeout) {
+      args.push('--print-timeout', this.printTimeout);
+    }
+    for (const dir of invocation.addDirs ?? []) {
+      args.push('--add-dir', dir);
+    }
+    return args;
+  }
+
+  async invoke(
+    invocation: AgentInvocation,
+    worktreePath: string,
+    options?: AgentInvocationOptions,
+  ): Promise<AgentResult> {
+    const prompt = await this.buildPrompt(invocation, worktreePath);
+    const model = invocation.modelOverride ?? this.model;
+    const timeout = invocation.timeout ?? this.defaultTimeout;
+    const args = this.buildArgs(prompt, invocation, model);
+
+    return runCliInvocation({
+      cliCommand: this.cliCommand,
+      args,
+      invocation,
+      worktreePath,
+      config: this.config,
+      logger: this.logger,
+      backendName: this.name,
+      timeout,
+      options,
+      effectiveModel: model,
+      parseResult: (r) => {
+        if (this.outputFormat === 'stream-json') {
+          const parsed = parseAntigravityStreamJson(r.stdout, model);
+          if (parsed.isStreamJson) {
+            const success = r.exitCode === 0
+              && !r.timedOut
+              && parsed.terminal.status === 'complete'
+              && parsed.errorEvents.length === 0;
+            const extraErrorText = [parsed.errorMessage, ...parsed.errorEvents].filter(Boolean).join('\n');
+            const transient = success
+              ? {}
+              : classifyTransientFailure(r.stderr, undefined, extraErrorText);
+            return {
+              success,
+              terminal: parsed.terminal,
+              ...(parsed.observedModel ? { observedModel: parsed.observedModel } : {}),
+              ...(parsed.providerCostUsd !== undefined ? { providerCostUsd: parsed.providerCostUsd } : {}),
+              stdout: parsed.textContent,
+              rawStdout: r.stdout,
+              tokenUsage: parsed.tokenUsage,
+              tokenUsageSource: parsed.tokenUsage ? 'jsonl' as const : 'none' as const,
+              toolCalls: parsed.toolCalls.map((tc) => ({ name: tc.name, status: tc.status })),
+              events: parsed.events,
+              error: success
+                ? undefined
+                : (parsed.errorMessage || r.stderr.trim() || `Exit code: ${r.exitCode}`),
+              ...transient,
+            };
+          }
+        } else {
+          const envelope = parseAntigravityJsonEnvelope(r.stdout, model);
+          if (envelope) {
+            const success = r.exitCode === 0 && !r.timedOut && !envelope.isError;
+            const error = success
+              ? undefined
+              : (envelope.errorMessage || r.stderr.trim() || `Exit code: ${r.exitCode}`);
+            const transient = success
+              ? {}
+              : classifyTransientFailure(r.stderr, undefined, envelope.errorMessage);
+            const usageParsed = envelope.tokenUsage
+              ? { tokenUsage: envelope.tokenUsage as TokenUsageDetail | number | null, source: 'json-envelope' as const }
+              : this.structuredUsageOnly
+                ? { tokenUsage: null, source: 'none' as const }
+                : parseTokenUsageWithSource(r, model, false);
+            return {
+              success,
+              terminal: envelope.terminal,
+              ...(envelope.providerCostUsd !== undefined ? { providerCostUsd: envelope.providerCostUsd } : {}),
+              stdout: envelope.response ?? r.stdout,
+              rawStdout: r.stdout,
+              tokenUsage: usageParsed.tokenUsage,
+              tokenUsageSource: usageParsed.source,
+              error,
+              ...transient,
+            };
+          }
+        }
+
+        const success = r.exitCode === 0 && !r.timedOut;
+        const transient = success ? {} : classifyTransientFailure(r.stderr);
+        const usageParsed = parseTokenUsageWithSource(r, model, this.structuredUsageOnly);
+        return {
+          success,
+          terminal: { status: 'incomplete' as const },
+          stdout: r.stdout,
+          tokenUsage: usageParsed.tokenUsage,
+          tokenUsageSource: usageParsed.source,
+          error: success ? undefined : (r.stderr.trim() || `Exit code: ${r.exitCode}`),
+          ...transient,
+        };
+      },
     });
   }
 }

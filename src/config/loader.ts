@@ -155,6 +155,10 @@ export async function loadConfig(configPath: string): Promise<RuntimeConfig> {
       ...config.agent.deepseek,
       agentDir: resolveAgentDir(config.agent.deepseek.agentDir),
     },
+    antigravity: {
+      ...config.agent.antigravity,
+      agentDir: resolveAgentDir(config.agent.antigravity.agentDir),
+    },
   };
 
   // Validate repoPath is a git repository

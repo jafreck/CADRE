@@ -11,6 +11,7 @@ vi.mock('node:fs/promises', () => ({
 }));
 
 import {
+  AntigravityBackend,
   CopilotBackend,
   ClaudeBackend,
   DeepSeekHarnessBackend,
@@ -66,6 +67,13 @@ describe('createAgentBackend', () => {
     for (const name of ['deepseek-harness', 'dsh']) {
       expect(() => createAgentBackend(makeConfig(name), makeLogger())).toThrow(/Unknown agent backend/);
     }
+  });
+
+  it('returns an AntigravityBackend only for "antigravity"', () => {
+    const backend = createAgentBackend(makeConfig('antigravity'), makeLogger());
+    expect(backend).toBeInstanceOf(AntigravityBackend);
+    expect(backend.name).toBe('antigravity');
+    expect(() => createAgentBackend(makeConfig('agy'), makeLogger())).toThrow(/Unknown agent backend/);
   });
 
   it('returns a CopilotBackend when config.agent.backend is omitted (defaults to "copilot")', () => {

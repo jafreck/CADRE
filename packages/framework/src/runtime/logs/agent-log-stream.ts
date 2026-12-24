@@ -339,6 +339,59 @@ export function formatAgentOutputStream(raw: string): string {
       continue;
     }
 
+    const eventName = typeof parsed['event'] === 'string' ? parsed['event'] : '';
+    if (eventName === 'init') continue;
+    if (eventName === 'step_update') {
+      const update = isRecord(parsed['step_update']) ? parsed['step_update'] : undefined;
+      if (!update) continue;
+      const stepType = typeof update['step_type'] === 'string' ? update['step_type'] : '';
+      const state = typeof update['state'] === 'string' ? update['state'].trim().toUpperCase() : '';
+      if (stepType === 'agent_response') {
+        const delta = typeof update['text_delta'] === 'string' ? update['text_delta'] : '';
+        if (delta) {
+          const last = segments.at(-1);
+          if (last && last.kind === 'message' && !last.messageId && last.finalText === undefined) {
+            last.deltaText += delta;
+          } else {
+            segments.push({ kind: 'message', deltaText: delta });
+          }
+        }
+      } else if (stepType === 'tool') {
+        const toolInfo = isRecord(update['tool_info']) ? update['tool_info'] : undefined;
+        const toolName =
+          typeof update['tool_name'] === 'string' && update['tool_name'].length > 0
+            ? update['tool_name']
+            : toolInfo && typeof toolInfo['name'] === 'string' && toolInfo['name'].length > 0
+              ? toolInfo['name']
+              : 'tool';
+        if (state === 'ACTIVE') {
+          const detail = summarizeToolArgs(toolInfo?.['parameters']);
+          segments.push({
+            kind: 'line',
+            text: `[tool → ${toolName}]${detail ? ` ${detail}` : ''}`,
+          });
+        } else if (state === 'DONE' || state === 'ERROR' || state === 'FAILED') {
+          const ok = state === 'DONE';
+          const errMsg = !ok ? extractErrorMessage(toolInfo?.['output']) : undefined;
+          segments.push({
+            kind: 'line',
+            text: `[tool ${ok ? '✓' : '✕'} ${toolName}]${errMsg ? `: ${errMsg}` : ''}`,
+          });
+        }
+      }
+      continue;
+    }
+    if (eventName === 'result') {
+      const res = isRecord(parsed['result']) ? parsed['result'] : parsed;
+      const status = typeof res['status'] === 'string' ? res['status'].trim().toLowerCase() : '';
+      const ok = !status || ['success', 'ok', 'completed', 'complete'].includes(status);
+      if (!ok) {
+        const errMsg = extractErrorMessage(res['error']) ?? `status: ${res['status']}`;
+        segments.push({ kind: 'line', text: `[error] ${errMsg}` });
+      }
+      continue;
+    }
+
     const type = typeof parsed['type'] === 'string' ? parsed['type'] : '';
     const data = isRecord(parsed['data']) ? parsed['data'] : parsed;
 

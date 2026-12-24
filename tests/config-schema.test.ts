@@ -950,6 +950,59 @@ describe('CadreConfigSchema', () => {
       }
     });
 
+    it('should apply Antigravity defaults and preserve its options', () => {
+      const defaults = CadreConfigSchema.safeParse({
+        ...validConfig,
+        agent: { backend: 'antigravity' },
+      });
+      expect(defaults.success).toBe(true);
+      if (defaults.success) {
+        expect(defaults.data.agent.antigravity).toEqual({
+          cliCommand: 'agy',
+          agentDir: 'agents',
+          outputFormat: 'json',
+          sandbox: false,
+          dangerouslySkipPermissions: false,
+          disableSlashCommands: false,
+          noServer: false,
+          extraArgs: [],
+          structuredUsageOnly: false,
+        });
+      }
+
+      const configured = CadreConfigSchema.safeParse({
+        ...validConfig,
+        agent: {
+          backend: 'antigravity',
+          antigravity: {
+            cliCommand: '/opt/agy/bin/agy',
+            agentDir: '.agents/agents',
+            outputFormat: 'stream-json',
+            mode: 'auto',
+            model: 'gemini-2.5-pro',
+            effort: 'high',
+            sandbox: true,
+            dangerouslySkipPermissions: true,
+            printTimeout: '10m',
+            extraArgs: ['--project', 'my-proj'],
+            structuredUsageOnly: true,
+          },
+        },
+      });
+      expect(configured.success).toBe(true);
+      if (configured.success) {
+        expect(configured.data.agent.antigravity.outputFormat).toBe('stream-json');
+        expect(configured.data.agent.antigravity.mode).toBe('auto');
+        expect(configured.data.agent.antigravity.model).toBe('gemini-2.5-pro');
+        expect(configured.data.agent.antigravity.effort).toBe('high');
+        expect(configured.data.agent.antigravity.sandbox).toBe(true);
+        expect(configured.data.agent.antigravity.dangerouslySkipPermissions).toBe(true);
+        expect(configured.data.agent.antigravity.printTimeout).toBe('10m');
+        expect(configured.data.agent.antigravity.extraArgs).toEqual(['--project', 'my-proj']);
+        expect(configured.data.agent.antigravity.structuredUsageOnly).toBe(true);
+      }
+    });
+
     it('should accept generic options for registered custom backends', () => {
       const result = CadreConfigSchema.safeParse({
         ...validConfig,
