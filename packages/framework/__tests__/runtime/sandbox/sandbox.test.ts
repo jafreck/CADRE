@@ -489,6 +489,9 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
     });
     expect(macOffline).toContain('(deny network*)');
     expect(macOffline).not.toContain('AF_UNIX');
+    expect(macOffline).toContain('(allow pseudo-tty)');
+    expect(macOffline).toContain('(allow file-read* file-write* file-ioctl (literal "/dev/ptmx"))');
+    expect(macOffline).toContain('(allow file-read* file-write* file-ioctl (regex #"^/dev/ttys[0-9]+$"))');
 
     const socketDir = join(work, 'sockets');
     const macOfflineSockets = buildMacSeatbeltProfile({
@@ -1777,6 +1780,30 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
       } finally {
         if (prevHome === undefined) delete process.env['HOME'];
         else process.env['HOME'] = prevHome;
+      }
+    },
+  );
+
+  it.skipIf(process.platform !== 'darwin')(
+    'permits PTY allocation and ioctls inside macOS Seatbelt confinement without loosening network isolation',
+    async () => {
+      const root = await makeTempDir('mac-pty');
+      const work = join(root, 'work');
+      await mkdir(work, { recursive: true });
+      const sandbox = new SandboxService({
+        confinementEnabled: true,
+        scratchBaseDir: join(root, 'scratch'),
+      });
+      for (const profile of ['online-agent', 'offline-verify'] as const) {
+        const res = await sandbox.exec({
+          command: '/usr/bin/script -q /dev/null /bin/sh -c \'stty -a >/dev/null && echo pty-ok\' </dev/null',
+          shell: true,
+          cwd: work,
+          profile,
+          writableRoots: [work],
+        });
+        expect(res.exitCode, res.stderr).toBe(0);
+        expect(res.stdout).toContain('pty-ok');
       }
     },
   );
