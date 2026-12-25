@@ -33,6 +33,9 @@ export function buildMacSeatbeltProfile(input: MacSeatbeltProfileInput): string 
   }
 
   rules.push('(allow file-write-data (literal "/dev/null"))');
+  rules.push('(allow pseudo-tty)');
+  rules.push('(allow file-read* file-write* file-ioctl (literal "/dev/ptmx"))');
+  rules.push('(allow file-read* file-write* file-ioctl (regex #"^/dev/ttys[0-9]+$"))');
   rules.push('(deny file-link)');
   // Some tools publish files with link(2). Seatbelt checks both link operands
   // against a path filter, so restricting links to writable roots still
