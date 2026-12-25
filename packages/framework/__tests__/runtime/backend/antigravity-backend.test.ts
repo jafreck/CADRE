@@ -380,4 +380,73 @@ describe('AntigravityBackend', () => {
       ),
     ).rejects.toThrow(/broken/);
   });
+
+  it('injects .gemini/config/hooks.json via scratchHomeFiles for tool restrictions when confined', async () => {
+    const worktree = await tempDir();
+    const exec = vi.fn(async (_request: SandboxExecRequest) => ({
+      exitCode: 0,
+      stdout: JSON.stringify({ status: 'SUCCESS', response: 'ok' }),
+      stderr: '',
+      durationMs: 10,
+      timedOut: false,
+    }));
+    const sandbox: SandboxExecutor = { confined: true, exec };
+    const backend = new AntigravityBackend(makeConfig({ noServer: true }), makeLogger());
+
+    await backend.invoke(
+      makeInvocation({
+        builtInTools: ['Read', 'Grep', 'Glob', 'Write', 'Edit'],
+        denyTools: ['shell'],
+        excludedTools: ['task'],
+      }),
+      worktree,
+      { sandbox, writableRoots: [] },
+    );
+
+    const req = exec.mock.calls[0]![0];
+    const hooks = JSON.parse(req.scratchHomeFiles!['.gemini/config/hooks.json']!) as {
+      'cadre-tool-policy': { PreToolUse: Array<{ matcher: string; hooks: Array<{ type: string; command: string }> }> };
+    };
+    const matcher = hooks['cadre-tool-policy'].PreToolUse[0]!.matcher;
+    expect(matcher).toContain('run_command');
+    expect(matcher).toContain('invoke_subagent');
+    expect(matcher).not.toContain('write_file');
+    expect(hooks['cadre-tool-policy'].PreToolUse[0]!.hooks[0]!.command).toContain('"decision":"deny"');
+
+    await backend.invoke(
+      makeInvocation({
+        builtInTools: ['Read', 'Grep', 'Glob'],
+        denyTools: ['shell', 'write'],
+      }),
+      worktree,
+      { sandbox, writableRoots: [] },
+    );
+    const readOnlyHooks = JSON.parse(exec.mock.calls[1]![0].scratchHomeFiles!['.gemini/config/hooks.json']!) as {
+      'cadre-tool-policy': { PreToolUse: Array<{ matcher: string }> };
+    };
+    const readOnlyMatcher = readOnlyHooks['cadre-tool-policy'].PreToolUse[0]!.matcher;
+    expect(readOnlyMatcher).toContain('run_command');
+    expect(readOnlyMatcher).toContain('write_file');
+    expect(readOnlyMatcher).toContain('edit_file');
+    expect(readOnlyMatcher).not.toContain('invoke_subagent');
+  });
+
+  it('warns and omits hooks.json when tool restrictions are passed without OS confinement', async () => {
+    const worktree = await tempDir();
+    mockProcessResult({
+      stdout: JSON.stringify({ status: 'SUCCESS', response: 'ok' }),
+    });
+    const logger = makeLogger();
+    const backend = new AntigravityBackend(makeConfig(), logger);
+    const result = await backend.invoke(
+      makeInvocation({
+        builtInTools: ['Read', 'Grep', 'Glob', 'Write', 'Edit'],
+        denyTools: ['shell'],
+      }),
+      worktree,
+    );
+
+    expect(result.success).toBe(true);
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('hooks.json'));
+  });
 });

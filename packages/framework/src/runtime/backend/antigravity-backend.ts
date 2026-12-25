@@ -26,9 +26,46 @@ import {
   runCliInvocation,
 } from './cli-runner.js';
 import { extractErrorMessage, summarizeToolArgs } from './log-formatter.js';
+import { resolveToolRestrictions } from './tool-policy.js';
 
 const ANTIGRAVITY_PROGRESS_STEP_TYPES = new Set(['agent_response', 'tool']);
 const ANTIGRAVITY_SCRATCH_MCP_CONFIG_REL = '.gemini/config/mcp_config.json';
+const ANTIGRAVITY_SCRATCH_HOOKS_CONFIG_REL = '.gemini/config/hooks.json';
+const ANTIGRAVITY_SHELL_TOOLS = [
+  'run_command',
+  'shell_exec',
+  'send_command_input',
+  'command_status',
+  'manage_task',
+  'execute_notebook',
+] as const;
+const ANTIGRAVITY_WRITE_TOOLS = [
+  'write_file',
+  'edit_file',
+  'multi_replace_file_content',
+  'replace_file_content',
+  'delete_file',
+  'delete_directory',
+  'edit_notebook',
+  'file_change',
+  'code_action',
+  'move',
+] as const;
+const ANTIGRAVITY_DELEGATE_TOOLS = [
+  'invoke_subagent',
+  'define_subagent',
+  'manage_subagents',
+  'send_message',
+  'run_workflow',
+  'swarm',
+] as const;
+
+function denyHookCommand(reason: string): string {
+  const payload = JSON.stringify({ decision: 'deny', reason });
+  return process.platform === 'win32'
+    ? `echo ${payload}`
+    : `printf '%s\\n' '${payload.replaceAll("'", "'\\''")}'`;
+}
 
 function stringRecord(value: unknown): Record<string, string> | undefined {
   if (!isRecord(value)) return undefined;
@@ -297,6 +334,30 @@ export class AntigravityBackend implements AgentBackend {
     return JSON.stringify({ mcpServers }, null, 2);
   }
 
+  private buildHooksConfigJson(invocation: AgentInvocation): string | undefined {
+    const restrictions = resolveToolRestrictions(invocation);
+    const blocked: string[] = [];
+    if (restrictions.denyShell) blocked.push(...ANTIGRAVITY_SHELL_TOOLS);
+    if (restrictions.denyWrite) blocked.push(...ANTIGRAVITY_WRITE_TOOLS);
+    if (restrictions.denyDelegate) blocked.push(...ANTIGRAVITY_DELEGATE_TOOLS);
+    if (blocked.length === 0) return undefined;
+    return JSON.stringify({
+      'cadre-tool-policy': {
+        PreToolUse: [
+          {
+            matcher: blocked.join('|'),
+            hooks: [
+              {
+                type: 'command',
+                command: denyHookCommand('Tool disabled by invocation policy'),
+              },
+            ],
+          },
+        ],
+      },
+    }, null, 2);
+  }
+
   async invoke(
     invocation: AgentInvocation,
     worktreePath: string,
@@ -307,14 +368,22 @@ export class AntigravityBackend implements AgentBackend {
     const timeout = invocation.timeout ?? this.defaultTimeout;
     const args = this.buildArgs(prompt, invocation, model);
     const mcpConfigJson = await this.buildMcpConfigJson(invocation, worktreePath);
+    const hooksConfigJson = this.buildHooksConfigJson(invocation);
     if (mcpConfigJson && !options?.sandbox?.confined) {
       this.logger.warn(
         'AntigravityBackend received mcpServers without OS confinement; skipping scratch HOME mcp_config.json injection',
       );
     }
-    const scratchHomeFiles = mcpConfigJson && options?.sandbox?.confined
-      ? { [ANTIGRAVITY_SCRATCH_MCP_CONFIG_REL]: mcpConfigJson }
-      : undefined;
+    if (hooksConfigJson && !options?.sandbox?.confined) {
+      this.logger.warn(
+        'AntigravityBackend received tool restrictions without OS confinement; skipping scratch HOME hooks.json injection',
+      );
+    }
+    const scratchHomeFiles: Record<string, string> = {};
+    if (options?.sandbox?.confined) {
+      if (mcpConfigJson) scratchHomeFiles[ANTIGRAVITY_SCRATCH_MCP_CONFIG_REL] = mcpConfigJson;
+      if (hooksConfigJson) scratchHomeFiles[ANTIGRAVITY_SCRATCH_HOOKS_CONFIG_REL] = hooksConfigJson;
+    }
 
     return runCliInvocation({
       cliCommand: this.cliCommand,
@@ -328,7 +397,7 @@ export class AntigravityBackend implements AgentBackend {
       options,
       effectiveModel: model,
       allowLocalLoopback: options?.allowLocalLoopback ?? true,
-      ...(scratchHomeFiles !== undefined ? { scratchHomeFiles } : {}),
+      ...(Object.keys(scratchHomeFiles).length > 0 ? { scratchHomeFiles } : {}),
       parseResult: (r) => {
         if (this.outputFormat === 'stream-json') {
           const parsed = parseAntigravityStreamJson(r.stdout, model);
