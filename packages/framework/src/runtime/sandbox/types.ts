@@ -18,8 +18,13 @@ export interface SandboxExecRequest {
   readonly command: string;
   /** Arguments passed directly to the executable (ignored when `shell` is true). */
   readonly args?: readonly string[];
-  /** When true, execute `command` via the platform shell inside confinement. */
-  readonly shell?: boolean;
+  /**
+   * Controls shell execution inside confinement:
+   * - `false` / omitted: execute `command` directly with `args` (no shell).
+   * - `true`: execute `command` via the platform default shell (`/bin/sh` or `ComSpec`/`cmd.exe`).
+   * - non-empty string: execute `command` via the specified shell executable.
+   */
+  readonly shell?: boolean | string;
   /** Working directory for the spawned process. */
   readonly cwd: string;
   /** Confinement profile (`online-agent` vs `offline-verify`). */
@@ -37,6 +42,17 @@ export interface SandboxExecRequest {
   readonly unixSocketDir?: string;
   /** Loopback listeners opened by Cadre (or inside the isolated namespace) and inherited by this process. */
   readonly loopbackListeners?: readonly SandboxLoopbackListener[];
+  /**
+   * Allow binding and connecting to ephemeral localhost TCP ports under `online-agent`
+   * (e.g. an agent CLI's embedded local language server). Rejected under `offline-verify`.
+   */
+  readonly allowLocalLoopback?: boolean;
+  /**
+   * Optional files to seed into the per-invocation scratch `HOME` directory
+   * (relative paths under scratch `HOME`, written with mode `0o600` before spawn).
+   * Only applied when OS confinement is enabled.
+   */
+  readonly scratchHomeFiles?: Readonly<Record<string, string>>;
   /** Optional standard input written to the subprocess. */
   readonly stdin?: string;
   /** Total budget timeout in milliseconds before terminating the subprocess. */
@@ -140,6 +156,7 @@ export interface MacSeatbeltProfileInput {
   readonly defaultDenyParentRoots: readonly string[];
   readonly readOnlyPaths: readonly string[];
   readonly allowedLoopbackPorts: readonly number[];
+  readonly allowLocalLoopback?: boolean;
   readonly unixSocketDir?: string;
   readonly loopbackListenerPorts?: readonly number[];
 }

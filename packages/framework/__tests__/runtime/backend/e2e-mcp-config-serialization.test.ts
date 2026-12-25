@@ -27,8 +27,10 @@ vi.mock('node:fs/promises', () => ({
 
 import { CopilotBackend } from '../../../src/runtime/backend/copilot-backend.js';
 import { ClaudeBackend } from '../../../src/runtime/backend/claude-backend.js';
+import { AntigravityBackend } from '../../../src/runtime/backend/antigravity-backend.js';
 import type { BackendRuntimeConfig, LoggerLike } from '../../../src/runtime/backend/contract.js';
 import type { AgentInvocation } from '../../../src/runtime/context/types.js';
+import type { SandboxExecRequest, SandboxExecutor } from '../../../src/runtime/sandbox/types.js';
 import { spawnProcess } from '../../../src/runtime/commands/exec.js';
 
 const mockSpawnProcess = vi.mocked(spawnProcess);
@@ -209,6 +211,58 @@ describe('e2e: MCP config serialization through backend invoke pipeline', () => 
       // Claude passes config through as-is, no mcpServers wrapper
       expect(mcpPayload).toEqual({
         'aamf-kb': { type: 'url', url: 'http://localhost:9000/sse' },
+      });
+    });
+  });
+
+  describe('AntigravityBackend', () => {
+    function makeAntigravityConfig(): BackendRuntimeConfig {
+      return {
+        agent: {
+          backend: 'antigravity',
+          timeout: 300_000,
+          backends: {
+            antigravity: {
+              cliCommand: 'agy',
+              outputFormat: 'stream-json',
+              noServer: true,
+            },
+          },
+        },
+        environment: { extraPath: [] },
+      };
+    }
+
+    it('should serialize mcpServers into scratchHomeFiles .gemini/config/mcp_config.json when confined', async () => {
+      const exec = vi.fn(async (_request: SandboxExecRequest) => ({
+        exitCode: 0,
+        stdout: '',
+        stderr: '',
+        durationMs: 5,
+        timedOut: false,
+      }));
+      const sandbox: SandboxExecutor = { confined: true, exec };
+      const backend = new AntigravityBackend(makeAntigravityConfig(), makeLogger());
+
+      await backend.invoke(
+        makeInvocation({
+          mcpServers: {
+            lore: { command: 'node', args: ['/opt/lore.js'] },
+            'aamf-kb': { type: 'http', url: 'http://127.0.0.1:9000/mcp' },
+          },
+        }),
+        '/tmp/worktree',
+        { sandbox, writableRoots: [] },
+      );
+
+      expect(exec).toHaveBeenCalledTimes(1);
+      const req = exec.mock.calls[0]![0];
+      expect(req.allowLocalLoopback).toBe(true);
+      expect(JSON.parse(req.scratchHomeFiles!['.gemini/config/mcp_config.json']!)).toEqual({
+        mcpServers: {
+          lore: { command: 'node', args: ['/opt/lore.js'], disabled: false },
+          'aamf-kb': { url: 'http://127.0.0.1:9000/mcp', disabled: false },
+        },
       });
     });
   });

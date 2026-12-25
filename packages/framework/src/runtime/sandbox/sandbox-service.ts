@@ -12,7 +12,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { constants, readFileSync } from 'node:fs';
-import { access, lstat, mkdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { access, lstat, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { devNull, homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
@@ -30,6 +30,7 @@ import {
 } from './loopback.js';
 import {
   configureConfinedToolchain,
+  isInside,
   isPathInside,
   pathsOverlap,
   resolveCanonicalMaybeMissing,
@@ -58,16 +59,138 @@ import {
 export { buildLinuxBwrapArgs, buildLinuxLoopbackBootstrap, buildMacSeatbeltProfile };
 
 let cachedGhTokenPromise: Promise<string | undefined> | undefined;
+let cachedAntigravityKeychainAuthPromise: Promise<AntigravityAuthSeed | undefined> | undefined;
+
+interface AntigravityAuthSeed {
+  readonly unifiedSession: boolean;
+  readonly tokenJson: string;
+}
 
 const DEFAULT_ONLINE_AUTH_ENV_KEYS: readonly string[] = [
   'COPILOT_GITHUB_TOKEN',
   'CLAUDE_CODE_OAUTH_TOKEN',
   'ANTHROPIC_API_KEY',
+  'GEMINI_API_KEY',
 ];
 
-/** Reset the cached `gh auth token` lookup (intended for tests). */
+const ANTIGRAVITY_UNIFIED_SESSION_REL = '.gemini/antigravity-unified-session';
+const ANTIGRAVITY_UNIFIED_TOKEN_REL = '.gemini/antigravity-cli/antigravity-oauth-token-unified';
+const ANTIGRAVITY_LEGACY_TOKEN_REL = '.gemini/antigravity-cli/antigravity-oauth-token';
+const GO_KEYRING_BASE64_PREFIX = 'go-keyring-base64:';
+
+/** Reset cached host auth lookups (intended for tests). */
 export function _resetGhTokenCache(): void {
   cachedGhTokenPromise = undefined;
+  cachedAntigravityKeychainAuthPromise = undefined;
+}
+
+function decodeGoKeyringSecret(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith(GO_KEYRING_BASE64_PREFIX)) {
+    return Buffer.from(trimmed.slice(GO_KEYRING_BASE64_PREFIX.length), 'base64').toString('utf-8');
+  }
+  return trimmed;
+}
+
+async function readNonEmptyFile(filePath: string): Promise<string | undefined> {
+  try {
+    const text = (await readFile(filePath, 'utf-8')).trim();
+    return text.length > 0 ? text : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function readMacKeychainGenericPassword(service: string, account: string): Promise<string | undefined> {
+  try {
+    const execFileAsync = promisify(execFile);
+    const res = await execFileAsync(
+      '/usr/bin/security',
+      ['find-generic-password', '-s', service, '-a', account, '-w'],
+      { timeout: 5_000, encoding: 'utf-8' },
+    );
+    const decoded = decodeGoKeyringSecret(res.stdout);
+    return decoded.length > 0 ? decoded : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function resolveAntigravityAuth(hostHome: string = homedir()): Promise<AntigravityAuthSeed | undefined> {
+  const hostUnified = await stat(join(hostHome, ANTIGRAVITY_UNIFIED_SESSION_REL)).then(
+    () => true,
+    () => false,
+  );
+  const fileCandidates: ReadonlyArray<readonly [string, boolean]> = hostUnified
+    ? [
+        [ANTIGRAVITY_UNIFIED_TOKEN_REL, true],
+        [ANTIGRAVITY_LEGACY_TOKEN_REL, false],
+      ]
+    : [
+        [ANTIGRAVITY_LEGACY_TOKEN_REL, false],
+        [ANTIGRAVITY_UNIFIED_TOKEN_REL, true],
+      ];
+
+  for (const [relPath, unifiedSession] of fileCandidates) {
+    const tokenJson = await readNonEmptyFile(join(hostHome, relPath));
+    if (tokenJson) {
+      return { unifiedSession, tokenJson };
+    }
+  }
+
+  if (process.platform !== 'darwin') return undefined;
+
+  if (!cachedAntigravityKeychainAuthPromise) {
+    cachedAntigravityKeychainAuthPromise = (async () => {
+      const keychainCandidates: ReadonlyArray<readonly [string, boolean]> = hostUnified
+        ? [
+            ['antigravity-unified', true],
+            ['antigravity', false],
+          ]
+        : [
+            ['antigravity', false],
+            ['antigravity-unified', true],
+          ];
+      for (const [account, unifiedSession] of keychainCandidates) {
+        const tokenJson = await readMacKeychainGenericPassword('gemini', account);
+        if (tokenJson) {
+          return { unifiedSession, tokenJson };
+        }
+      }
+      return undefined;
+    })();
+  }
+  const resolved = await cachedAntigravityKeychainAuthPromise;
+  if (!resolved) {
+    cachedAntigravityKeychainAuthPromise = undefined;
+  }
+  return resolved;
+}
+
+function validateScratchHomeFiles(
+  files: Readonly<Record<string, string>> | undefined,
+): Array<readonly [string, string]> {
+  if (!files) return [];
+  const entries: Array<readonly [string, string]> = [];
+  const virtualRoot = resolve('/cadre-scratch-home');
+  for (const [relPath, content] of Object.entries(files)) {
+    if (
+      !relPath
+      || relPath.includes('\0')
+      || isAbsolute(relPath)
+      || relPath.startsWith('\\')
+      || /^[A-Za-z]:/.test(relPath)
+      || relPath.split(/[/\\]/).includes('..')
+    ) {
+      throw new SandboxPolicyError(`Invalid scratchHomeFiles path: ${relPath}`);
+    }
+    const target = resolve(virtualRoot, relPath);
+    if (target === virtualRoot || !isInside(virtualRoot, target)) {
+      throw new SandboxPolicyError(`scratchHomeFiles path escapes scratch HOME: ${relPath}`);
+    }
+    entries.push([relPath, content]);
+  }
+  return entries;
 }
 
 async function resolveCopilotAuthToken(): Promise<string | undefined> {
@@ -162,15 +285,19 @@ export function resolveDirectShellCommand(
   command: string,
   platform: NodeJS.Platform = process.platform,
   comSpec: string | undefined = process.env['ComSpec'] ?? process.env['COMSPEC'],
+  shellExecutable?: string,
 ): { readonly command: string; readonly args: readonly string[] } {
+  const explicit = shellExecutable?.trim() || undefined;
   if (platform === 'win32') {
+    const exe = explicit ?? (comSpec || 'cmd.exe');
+    const isPowerShell = /(?:^|[/\\])(?:pwsh|powershell)(?:\.exe)?$/i.test(exe);
     return {
-      command: comSpec || 'cmd.exe',
-      args: ['/d', '/s', '/c', command],
+      command: exe,
+      args: isPowerShell ? ['-NoProfile', '-Command', command] : ['/d', '/s', '/c', command],
     };
   }
   return {
-    command: '/bin/sh',
+    command: explicit ?? '/bin/sh',
     args: ['-c', command],
   };
 }
@@ -385,6 +512,10 @@ export class SandboxService implements SandboxExecutor {
     const requestedWritable = (request.writableRoots ?? [cwd]).map((p) => resolve(p));
     const requestedReadable = (request.readableRoots ?? []).map((p) => resolve(p));
     validateLoopbackListeners(request.loopbackListeners ?? []);
+    if (request.allowLocalLoopback && request.profile !== 'online-agent') {
+      throw new SandboxPolicyError('allowLocalLoopback is only permitted under the online-agent profile');
+    }
+    const scratchHomeFileEntries = validateScratchHomeFiles(request.scratchHomeFiles);
     let unixSocketDir: string | undefined;
     if (request.unixSocketDir !== undefined) {
       const requested = resolve(request.unixSocketDir);
@@ -460,7 +591,7 @@ export class SandboxService implements SandboxExecutor {
       });
 
       const toolchainReadRoots: string[] = [];
-      await configureConfinedToolchain(env, cargoHomeDir, toolchainReadRoots);
+      await configureConfinedToolchain(env, cargoHomeDir, toolchainReadRoots, request.profile);
 
       // Forward explicit provider credentials ONLY for online-agent (never offline-verify),
       // while respecting explicit caller overrides/unsets in `request.env`.
@@ -482,6 +613,36 @@ export class SandboxService implements SandboxExecutor {
           const token = await resolveCopilotAuthToken();
           if (token) env['COPILOT_GITHUB_TOKEN'] = token;
         }
+        if (
+          !env['GEMINI_API_KEY'] &&
+          !request.shell &&
+          /(?:^|[/\\])agy(?:\.(?:exe|cmd|bat))?$/i.test(request.command) &&
+          !request.scratchHomeFiles?.[ANTIGRAVITY_UNIFIED_TOKEN_REL] &&
+          !request.scratchHomeFiles?.[ANTIGRAVITY_LEGACY_TOKEN_REL]
+        ) {
+          const agyAuth = await resolveAntigravityAuth();
+          if (agyAuth) {
+            await mkdir(join(homeDir, '.gemini', 'antigravity-cli'), { recursive: true, mode: 0o700 });
+            if (agyAuth.unifiedSession) {
+              await writeFile(join(homeDir, ANTIGRAVITY_UNIFIED_SESSION_REL), '', { mode: 0o600 });
+              await writeFile(join(homeDir, ANTIGRAVITY_UNIFIED_TOKEN_REL), agyAuth.tokenJson, {
+                encoding: 'utf-8',
+                mode: 0o600,
+              });
+            } else {
+              await writeFile(join(homeDir, ANTIGRAVITY_LEGACY_TOKEN_REL), agyAuth.tokenJson, {
+                encoding: 'utf-8',
+                mode: 0o600,
+              });
+            }
+          }
+        }
+      }
+
+      for (const [relPath, content] of scratchHomeFileEntries) {
+        const destPath = join(homeDir, relPath);
+        await mkdir(dirname(destPath), { recursive: true, mode: 0o700 });
+        await writeFile(destPath, content, { encoding: 'utf-8', mode: 0o600 });
       }
 
       const resolvedCmd = !request.shell
@@ -531,7 +692,14 @@ export class SandboxService implements SandboxExecutor {
       }
       const defaultDenyParentRoots = [...defaultDenySet];
 
-      const resolvedShell = request.shell ? resolveDirectShellCommand(request.command) : undefined;
+      const resolvedShell = request.shell
+        ? resolveDirectShellCommand(
+            request.command,
+            process.platform,
+            process.env['ComSpec'] ?? process.env['COMSPEC'],
+            typeof request.shell === 'string' ? request.shell : undefined,
+          )
+        : undefined;
       const targetCmd = resolvedShell ? resolvedShell.command : request.command;
       const targetArgs = resolvedShell ? [...resolvedShell.args] : [...(request.args ?? [])];
       const requestedListeners = request.loopbackListeners ?? [];
@@ -548,6 +716,7 @@ export class SandboxService implements SandboxExecutor {
             defaultDenyParentRoots,
             readOnlyPaths,
             allowedLoopbackPorts: [...this.allowedLoopbackPorts],
+            allowLocalLoopback: request.allowLocalLoopback,
             unixSocketDir,
             loopbackListenerPorts: prepared.listeners.map(({ port }) => port),
           });
@@ -742,7 +911,7 @@ export class SandboxService implements SandboxExecutor {
     const pathEntries = [
       ...this.extraPath,
       join(homedir(), '.cargo', 'bin'),
-      ...(isWin ? [] : ['/opt/homebrew/bin']),
+      ...(isWin ? [] : [join(homedir(), '.local', 'bin'), '/opt/homebrew/bin']),
       ...(process.env['PATH'] ?? '').split(delimiter),
       ...(isWin ? [] : ['/usr/bin', '/bin']),
     ].filter((p) => isAbsolute(p));
@@ -806,7 +975,14 @@ export class SandboxService implements SandboxExecutor {
       }
     }
     delete env['NODE_V8_COVERAGE'];
-    const resolvedShell = request.shell ? resolveDirectShellCommand(request.command) : undefined;
+    const resolvedShell = request.shell
+      ? resolveDirectShellCommand(
+          request.command,
+          process.platform,
+          process.env['ComSpec'] ?? process.env['COMSPEC'],
+          typeof request.shell === 'string' ? request.shell : undefined,
+        )
+      : undefined;
     const cmd = resolvedShell ? resolvedShell.command : request.command;
     const args = resolvedShell ? resolvedShell.args : [...(request.args ?? [])];
     return this.spawnProcess(cmd, args, cwd, env, request);

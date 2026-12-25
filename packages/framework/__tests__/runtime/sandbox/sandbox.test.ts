@@ -1,6 +1,8 @@
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
+import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
@@ -449,6 +451,36 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
     expect(writableAllowIdx).toBeGreaterThan(parentDenyIdx);
     expect(strictDenyIdx).toBeGreaterThan(writableAllowIdx);
 
+    const macOnlineLoopback = buildMacSeatbeltProfile({
+      profile: 'online-agent',
+      readRoots: ['/usr'],
+      writableDirs: [work],
+      strictDenyWriteRoots: [],
+      defaultDenyParentRoots: [],
+      readOnlyPaths: [],
+      allowedLoopbackPorts: [9999],
+      allowLocalLoopback: true,
+    });
+    expect(macOnlineLoopback).toContain('(remote tcp "*:443")');
+    expect(macOnlineLoopback).toContain('(remote tcp "localhost:*")');
+    expect(macOnlineLoopback).toContain('(allow network-bind (local tcp "localhost:*"))');
+    expect(macOnlineLoopback).toContain('(allow network-inbound (local tcp "localhost:*"))');
+
+    const macOfflineLoopbackIgnored = buildMacSeatbeltProfile({
+      profile: 'offline-verify',
+      readRoots: ['/usr'],
+      writableDirs: [work],
+      strictDenyWriteRoots: [],
+      defaultDenyParentRoots: [],
+      readOnlyPaths: [],
+      allowedLoopbackPorts: [],
+      allowLocalLoopback: true,
+    });
+    expect(macOfflineLoopbackIgnored).toContain('(deny network*)');
+    expect(macOfflineLoopbackIgnored).not.toContain('network-bind');
+    expect(macOfflineLoopbackIgnored).not.toContain('network-inbound');
+    expect(macOfflineLoopbackIgnored).not.toContain('localhost:*');
+
     const macOffline = buildMacSeatbeltProfile({
       profile: 'offline-verify',
       readRoots: ['/usr'],
@@ -460,6 +492,11 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
     });
     expect(macOffline).toContain('(deny network*)');
     expect(macOffline).not.toContain('AF_UNIX');
+    expect(macOffline).toContain('(allow pseudo-tty)');
+    expect(macOffline).toContain('(allow file-read-data file-write-data file-ioctl (literal "/dev/ptmx"))');
+    expect(macOffline).toContain(
+      '(allow file-read-data file-write-data file-ioctl (require-all (regex #"^/dev/ttys[0-9]+$") (extension "com.apple.sandbox.pty")))',
+    );
 
     const socketDir = join(work, 'sockets');
     const macOfflineSockets = buildMacSeatbeltProfile({
@@ -672,17 +709,24 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
       if (!address || typeof address === 'string') throw new Error('Missing TCP port');
       try {
         const script = [
-          `import errno,json,os,socket,sys,threading`,
+          `import errno,fcntl,json,os,socket,sys,threading,time`,
           `ports=json.loads(os.environ["CADRE_LOOPBACK_PORTS"])`,
           `port=ports["worker"]`,
+          `nonblock=bool(fcntl.fcntl(3,fcntl.F_GETFL)&os.O_NONBLOCK)`,
           `listener=socket.socket(fileno=3)`,
+          `accept_err=None`,
           `def serve():`,
-          `    conn,_=listener.accept()`,
-          `    data=conn.recv(4)`,
-          `    conn.sendall(data)`,
-          `    conn.close()`,
+          `    global accept_err`,
+          `    try:`,
+          `        conn,_=listener.accept()`,
+          `        data=conn.recv(4)`,
+          `        conn.sendall(data)`,
+          `        conn.close()`,
+          `    except OSError as exc:`,
+          `        accept_err=exc.errno`,
           `thread=threading.Thread(target=serve,daemon=True)`,
           `thread.start()`,
+          `time.sleep(0.05)`,
           `client=socket.create_connection(("127.0.0.1",port),timeout=2)`,
           `client.sendall(b"ping")`,
           `roundtrip=client.recv(4)==b"ping"`,
@@ -700,7 +744,7 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
           `    connect_denied=False`,
           `except OSError as error:`,
           `    connect_denied=error.errno in (errno.EPERM, errno.EACCES, errno.ECONNREFUSED, errno.ENETUNREACH)`,
-          `print(json.dumps({"fds":os.environ.get("LISTEN_FDS"),"names":os.environ.get("LISTEN_FDNAMES"),"port":port,"roundtrip":roundtrip,"bindDenied":bind_denied,"connectDenied":connect_denied}))`,
+          `print(json.dumps({"fds":os.environ.get("LISTEN_FDS"),"names":os.environ.get("LISTEN_FDNAMES"),"port":port,"nonblock":nonblock,"acceptErr":accept_err,"roundtrip":roundtrip,"bindDenied":bind_denied,"connectDenied":connect_denied}))`,
         ].join('\n');
         const result = await new SandboxService({
           confinementEnabled: true,
@@ -719,6 +763,8 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
           fds: '1',
           names: 'worker',
           port: expect.any(Number),
+          nonblock: false,
+          acceptErr: null,
           roundtrip: true,
           bindDenied: process.platform === 'darwin',
           connectDenied: true,
@@ -1222,6 +1268,18 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
       command: process.env['ComSpec'] ?? process.env['COMSPEC'] ?? 'cmd.exe',
       args: ['/d', '/s', '/c', 'echo hi'],
     });
+    expect(resolveDirectShellCommand('echo hi', 'linux', undefined, '/bin/bash')).toEqual({
+      command: '/bin/bash',
+      args: ['-c', 'echo hi'],
+    });
+    expect(resolveDirectShellCommand('echo hi', 'win32', undefined, 'pwsh.exe')).toEqual({
+      command: 'pwsh.exe',
+      args: ['-NoProfile', '-Command', 'echo hi'],
+    });
+    expect(resolveDirectShellCommand('echo hi', 'win32', undefined, 'C:\\Custom\\cmd.exe')).toEqual({
+      command: 'C:\\Custom\\cmd.exe',
+      args: ['/d', '/s', '/c', 'echo hi'],
+    });
   });
 
   it('builds a valid Linux loopback listener bootstrap script and Windows AppContainer config', () => {
@@ -1382,4 +1440,426 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
     expect(multi.exitCode, multi.stderr).toBe(0);
     expect(JSON.parse(multi.stdout.trim())).toEqual(['--append-system-prompt', 'line1\nline2', '--model', 'small']);
   });
+
+  it('rejects allowLocalLoopback under offline-verify and allows ephemeral localhost bind only under online-agent', async () => {
+    const root = await makeTempDir('local-loopback');
+    const work = join(root, 'work');
+    await mkdir(work, { recursive: true });
+
+    const sandbox = new SandboxService({
+      confinementEnabled: true,
+      scratchBaseDir: join(root, 'scratch'),
+    });
+
+    await expect(
+      sandbox.exec({
+        command: process.execPath,
+        args: ['-e', 'process.exit(0)'],
+        cwd: work,
+        profile: 'offline-verify',
+        writableRoots: [work],
+        allowLocalLoopback: true,
+      }),
+    ).rejects.toThrow(SandboxPolicyError);
+
+    if (process.platform === 'darwin') {
+      const loopbackRoundtrip = [
+        `const net = require('node:net');`,
+        `const srv = net.createServer((s) => s.end('pong'));`,
+        `srv.on('error', (e) => { process.stderr.write(e.code || e.message); process.exit(42); });`,
+        `srv.listen(0, '127.0.0.1', () => {`,
+        `  const port = srv.address().port;`,
+        `  const c = net.connect(port, '127.0.0.1');`,
+        `  let out = '';`,
+        `  c.on('data', (d) => { out += d; });`,
+        `  c.on('end', () => { srv.close(() => process.exit(out === 'pong' ? 0 : 2)); });`,
+        `  c.on('error', (e) => { process.stderr.write(e.code || e.message); process.exit(43); });`,
+        `});`,
+      ].join('\n');
+
+      const denied = await sandbox.exec({
+        command: process.execPath,
+        args: ['-e', loopbackRoundtrip],
+        cwd: work,
+        profile: 'online-agent',
+        writableRoots: [work],
+      });
+      expect(denied.exitCode).toBe(42);
+
+      const allowed = await sandbox.exec({
+        command: process.execPath,
+        args: ['-e', loopbackRoundtrip],
+        cwd: work,
+        profile: 'online-agent',
+        writableRoots: [work],
+        allowLocalLoopback: true,
+      });
+      expect(allowed.exitCode, allowed.stderr).toBe(0);
+
+      // Non-443 external TCP and UDP bind must remain denied even with allowLocalLoopback
+      const non443Denied = await sandbox.exec({
+        command: process.execPath,
+        args: [
+          '-e',
+          `const net = require('node:net');
+           const s = net.connect(80, '1.1.1.1');
+           s.on('error', (e) => process.exit(e.code === 'EPERM' ? 42 : 43));
+           s.on('connect', () => { s.destroy(); process.exit(0); });`,
+        ],
+        cwd: work,
+        profile: 'online-agent',
+        writableRoots: [work],
+        allowLocalLoopback: true,
+      });
+      expect(non443Denied.exitCode, non443Denied.stderr).toBe(42);
+
+      const udpDenied = await sandbox.exec({
+        command: process.execPath,
+        args: [
+          '-e',
+          `const dgram = require('node:dgram');
+           const sock = dgram.createSocket('udp4');
+           sock.on('error', (e) => process.exit(e.code === 'EPERM' ? 42 : 43));
+           sock.bind(0, '127.0.0.1', () => sock.close(() => process.exit(0)));`,
+        ],
+        cwd: work,
+        profile: 'online-agent',
+        writableRoots: [work],
+        allowLocalLoopback: true,
+      });
+      expect(udpDenied.exitCode, udpDenied.stderr).toBe(42);
+    }
+  });
+
+  it('seeds validated scratchHomeFiles into isolated scratch HOME and rejects escaping paths', async () => {
+    const root = await makeTempDir('scratch-home-files');
+    const work = join(root, 'work');
+    await mkdir(work, { recursive: true });
+
+    const sandbox = new SandboxService({
+      confinementEnabled: true,
+      scratchBaseDir: join(root, 'scratch'),
+    });
+
+    for (const badPath of ['', '/etc/passwd', '../escape.json', 'a/../../escape.json', 'a\0b.json']) {
+      await expect(
+        sandbox.exec({
+          command: process.execPath,
+          args: ['-e', 'process.exit(0)'],
+          cwd: work,
+          profile: 'online-agent',
+          writableRoots: [],
+          scratchHomeFiles: { [badPath]: '{}' },
+        }),
+      ).rejects.toThrow(SandboxPolicyError);
+    }
+
+    const res = await sandbox.exec({
+      command: process.execPath,
+      args: [
+        '-e',
+        `const fs = require('node:fs');
+         const path = require('node:path');
+         const p = path.join(process.env.HOME, '.gemini', 'config', 'mcp_config.json');
+         process.stdout.write(fs.readFileSync(p, 'utf8'));`,
+      ],
+      cwd: work,
+      profile: 'online-agent',
+      writableRoots: [],
+      scratchHomeFiles: {
+        '.gemini/config/mcp_config.json': '{"mcpServers":{"lore":{"command":"node"}}}',
+      },
+    });
+    expect(res.exitCode, res.stderr).toBe(0);
+    expect(JSON.parse(res.stdout)).toEqual({ mcpServers: { lore: { command: 'node' } } });
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'includes ~/.local/bin in default confined PATH on non-Windows platforms',
+    async () => {
+      const root = await makeTempDir('local-bin-path');
+      const work = join(root, 'work');
+      await mkdir(work, { recursive: true });
+
+      const sandbox = new SandboxService({
+        confinementEnabled: true,
+        scratchBaseDir: join(root, 'scratch'),
+      });
+      const res = await sandbox.exec({
+        command: process.execPath,
+        args: ['-e', 'process.stdout.write(process.env.PATH ?? "")'],
+        cwd: work,
+        profile: 'offline-verify',
+        writableRoots: [work],
+      });
+      expect(res.exitCode, res.stderr).toBe(0);
+      expect(res.stdout.split(delimiter)).toContain(join(homedir(), '.local', 'bin'));
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'stages minimal Antigravity OAuth token into scratch HOME only for online-agent agy invocations',
+    async () => {
+      const root = await makeTempDir('agy-auth-stage');
+      const fakeHostHome = join(root, 'host-home');
+      const work = join(root, 'work');
+      const fakeBin = join(root, 'fake-bin');
+      const fakeAgy = join(fakeBin, 'agy');
+      await Promise.all([
+        mkdir(join(fakeHostHome, '.gemini', 'antigravity-cli'), { recursive: true }),
+        mkdir(work, { recursive: true }),
+        mkdir(fakeBin, { recursive: true }),
+      ]);
+      await writeFile(join(fakeHostHome, '.gemini', 'antigravity-unified-session'), '', 'utf-8');
+      await writeFile(
+        join(fakeHostHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token-unified'),
+        '{"access_token":"test-tok"}',
+        'utf-8',
+      );
+      await writeFile(
+        join(fakeHostHome, '.gemini', 'antigravity-cli', 'sibling-secret.txt'),
+        'do-not-expose',
+        'utf-8',
+      );
+
+      const inspectScript = [
+        `const fs = require('node:fs');`,
+        `const path = require('node:path');`,
+        `const h = process.env.HOME;`,
+        `const hasFlag = fs.existsSync(path.join(h, '.gemini', 'antigravity-unified-session'));`,
+        `const tokPath = path.join(h, '.gemini', 'antigravity-cli', 'antigravity-oauth-token-unified');`,
+        `const token = fs.existsSync(tokPath) ? fs.readFileSync(tokPath, 'utf8') : null;`,
+        `const sibling = fs.existsSync(path.join(h, '.gemini', 'antigravity-cli', 'sibling-secret.txt'));`,
+        `process.stdout.write(JSON.stringify({ hasFlag, token, sibling }));`,
+      ].join(' ');
+      await writeFile(
+        fakeAgy,
+        `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} -e ${JSON.stringify(inspectScript)}\n`,
+        'utf-8',
+      );
+      await chmod(fakeAgy, 0o755);
+
+      const prevHome = process.env['HOME'];
+      process.env['HOME'] = fakeHostHome;
+      try {
+        const sandbox = new SandboxService({
+          confinementEnabled: true,
+          scratchBaseDir: join(root, 'scratch'),
+          extraReadRoots: [fakeBin],
+        });
+
+        const onlineAgy = await sandbox.exec({
+          command: fakeAgy,
+          args: [],
+          cwd: work,
+          profile: 'online-agent',
+          writableRoots: [],
+        });
+        expect(onlineAgy.exitCode, onlineAgy.stderr).toBe(0);
+        expect(JSON.parse(onlineAgy.stdout)).toEqual({
+          hasFlag: true,
+          token: '{"access_token":"test-tok"}',
+          sibling: false,
+        });
+
+        const offlineAgy = await sandbox.exec({
+          command: fakeAgy,
+          args: [],
+          cwd: work,
+          profile: 'offline-verify',
+          writableRoots: [],
+        });
+        expect(offlineAgy.exitCode, offlineAgy.stderr).toBe(0);
+        expect(JSON.parse(offlineAgy.stdout)).toEqual({
+          hasFlag: false,
+          token: null,
+          sibling: false,
+        });
+
+        const nonAgy = await sandbox.exec({
+          command: process.execPath,
+          args: ['-e', inspectScript],
+          cwd: work,
+          profile: 'online-agent',
+          writableRoots: [],
+        });
+        expect(nonAgy.exitCode, nonAgy.stderr).toBe(0);
+        expect(JSON.parse(nonAgy.stdout)).toEqual({
+          hasFlag: false,
+          token: null,
+          sibling: false,
+        });
+
+        const apiKeyAgy = await sandbox.exec({
+          command: fakeAgy,
+          args: [],
+          cwd: work,
+          profile: 'online-agent',
+          writableRoots: [],
+          env: { GEMINI_API_KEY: 'explicit-api-key' },
+        });
+        expect(apiKeyAgy.exitCode, apiKeyAgy.stderr).toBe(0);
+        expect(JSON.parse(apiKeyAgy.stdout)).toEqual({
+          hasFlag: false,
+          token: null,
+          sibling: false,
+        });
+      } finally {
+        if (prevHome === undefined) delete process.env['HOME'];
+        else process.env['HOME'] = prevHome;
+      }
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'symlinks host crates.io cache read-only only for offline-verify or CARGO_NET_OFFLINE=true',
+    async () => {
+      const root = await makeTempDir('cargo-registry');
+      const rawHostHome = join(root, 'host-home');
+      const work = join(root, 'work');
+      await Promise.all([
+        mkdir(rawHostHome, { recursive: true }),
+        mkdir(work, { recursive: true }),
+      ]);
+      const fakeHostHome = await realpath(rawHostHome);
+      const crateCacheDir = join(fakeHostHome, '.cargo', 'registry', 'cache', 'index.crates.io-0123456789abcdef');
+      await mkdir(crateCacheDir, { recursive: true });
+      await writeFile(join(crateCacheDir, 'demo-0.1.0.crate'), 'cached-bytes', 'utf-8');
+
+      const probeScript = [
+        `const fs = require('node:fs');`,
+        `const path = require('node:path');`,
+        `const dir = path.join(process.env.CARGO_HOME, 'registry', 'cache', 'index.crates.io-0123456789abcdef');`,
+        `let isSymlink = false;`,
+        `try { isSymlink = fs.lstatSync(dir).isSymbolicLink(); } catch {}`,
+        `let canWrite = false;`,
+        `try {`,
+        `  fs.mkdirSync(dir, { recursive: true });`,
+        `  fs.writeFileSync(path.join(dir, 'downloaded.crate'), 'new');`,
+        `  canWrite = true;`,
+        `} catch {}`,
+        `process.stdout.write(JSON.stringify({ isSymlink, canWrite }));`,
+      ].join(' ');
+
+      const prevHome = process.env['HOME'];
+      process.env['HOME'] = fakeHostHome;
+      try {
+        const sandbox = new SandboxService({
+          confinementEnabled: true,
+          scratchBaseDir: join(root, 'scratch'),
+        });
+
+        const offline = await sandbox.exec({
+          command: process.execPath,
+          args: ['-e', probeScript],
+          cwd: work,
+          profile: 'offline-verify',
+          writableRoots: [work],
+        });
+        expect(offline.exitCode, offline.stderr).toBe(0);
+        expect(JSON.parse(offline.stdout)).toEqual({ isSymlink: true, canWrite: false });
+
+        const online = await sandbox.exec({
+          command: process.execPath,
+          args: ['-e', probeScript],
+          cwd: work,
+          profile: 'online-agent',
+          writableRoots: [work],
+        });
+        expect(online.exitCode, online.stderr).toBe(0);
+        expect(JSON.parse(online.stdout)).toEqual({ isSymlink: false, canWrite: true });
+
+        const onlineOfflineCargo = await sandbox.exec({
+          command: process.execPath,
+          args: ['-e', probeScript],
+          cwd: work,
+          profile: 'online-agent',
+          writableRoots: [work],
+          env: { CARGO_NET_OFFLINE: 'true' },
+        });
+        expect(onlineOfflineCargo.exitCode, onlineOfflineCargo.stderr).toBe(0);
+        expect(JSON.parse(onlineOfflineCargo.stdout)).toEqual({ isSymlink: true, canWrite: false });
+
+        // Host crate cache directory was never mutated
+        expect(await lstat(join(crateCacheDir, 'downloaded.crate')).then(() => true, () => false)).toBe(false);
+      } finally {
+        if (prevHome === undefined) delete process.env['HOME'];
+        else process.env['HOME'] = prevHome;
+      }
+    },
+  );
+
+  it.skipIf(process.platform !== 'darwin')(
+    'permits own PTY allocation and ioctls while blocking other ttys and offline-verify network',
+    async () => {
+      const root = await makeTempDir('mac-pty');
+      const work = join(root, 'work');
+      await mkdir(work, { recursive: true });
+      const sandbox = new SandboxService({
+        confinementEnabled: true,
+        scratchBaseDir: join(root, 'scratch'),
+      });
+      const holder = spawn('/usr/bin/script', ['-q', '/dev/null', '/bin/sh', '-c', 'tty; sleep 10'], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      const outsideTty = await new Promise<string>((resolve, reject) => {
+        let output = '';
+        const timer = setTimeout(() => reject(new Error(`Timed out waiting for tty path: ${output}`)), 5_000);
+        holder.once('error', (err) => { clearTimeout(timer); reject(err); });
+        holder.stdout?.on('data', (chunk: Buffer) => {
+          output += chunk.toString('utf8');
+          const match = /\/dev\/ttys\d+/.exec(output);
+          if (match) {
+            clearTimeout(timer);
+            resolve(match[0]);
+          }
+        });
+      });
+      const server = createServer((socket) => { socket.destroy(); });
+      const port = await new Promise<number>((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', () => {
+          const addr = server.address();
+          if (addr && typeof addr === 'object') resolve(addr.port);
+          else reject(new Error('No listening port'));
+        });
+      });
+      try {
+        for (const profile of ['online-agent', 'offline-verify'] as const) {
+          const res = await sandbox.exec({
+            command: '/usr/bin/script -q /dev/null /bin/sh -c \'stty -a >/dev/null && echo pty-ok\' </dev/null',
+            shell: true,
+            cwd: work,
+            profile,
+            writableRoots: [work],
+          });
+          expect(res.exitCode, res.stderr).toBe(0);
+          expect(res.stdout).toContain('pty-ok');
+        }
+        const crossTty = await sandbox.exec({
+          command: `head -c 1 ${JSON.stringify(outsideTty)}`,
+          shell: true,
+          cwd: work,
+          profile: 'offline-verify',
+          writableRoots: [work],
+        });
+        expect(crossTty.exitCode).not.toBe(0);
+        expect(crossTty.stderr).toMatch(/Operation not permitted/i);
+        const net = await sandbox.exec({
+          command: process.execPath,
+          args: [
+            '-e',
+            `const s = require('node:net').connect({ host: '127.0.0.1', port: ${port} }); s.on('connect', () => process.exit(0)); s.on('error', () => process.exit(42));`,
+          ],
+          cwd: work,
+          profile: 'offline-verify',
+          writableRoots: [work],
+        });
+        expect(net.exitCode).toBe(42);
+      } finally {
+        holder.kill('SIGKILL');
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    },
+  );
 });

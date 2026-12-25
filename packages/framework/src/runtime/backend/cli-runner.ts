@@ -59,6 +59,10 @@ export interface CliInvocationParams<TUsage = unknown, TAgent extends string = s
   effectiveModel?: string;
   /** Prefix for injected invocation metadata env vars (defaults to `'CADRE'`). Pass `''` to disable. */
   envPrefix?: string;
+  /** Allow ephemeral localhost TCP bind/connect inside `online-agent` confinement. */
+  allowLocalLoopback?: boolean;
+  /** Optional relative-path files seeded into per-invocation scratch `HOME` when confined. */
+  scratchHomeFiles?: Readonly<Record<string, string>>;
   /** Existing direct CLI receipt path. Confined processes require a secured reader. */
   usageFilePath?: string;
   readUsageReceipt?: () => Promise<string | undefined>;
@@ -117,7 +121,13 @@ function buildAgentEnvOverrides(
  * Adapt a {@link SandboxExecutor} into a unified {@link CommandExecutor} using
  * the `'online-agent'` profile.
  */
-function adaptSandboxExecutor(sandbox: SandboxExecutor): CommandExecutor {
+function adaptSandboxExecutor(
+  sandbox: SandboxExecutor,
+  sandboxOverrides?: {
+    allowLocalLoopback?: boolean;
+    scratchHomeFiles?: Readonly<Record<string, string>>;
+  },
+): CommandExecutor {
   return {
     confined: sandbox.confined,
     supportsWritableRoots: true,
@@ -131,6 +141,10 @@ function adaptSandboxExecutor(sandbox: SandboxExecutor): CommandExecutor {
         ...(request.stdin !== undefined ? { stdin: request.stdin } : {}),
         ...(request.writableRoots !== undefined ? { writableRoots: request.writableRoots } : {}),
         ...(request.readableRoots !== undefined ? { readableRoots: request.readableRoots } : {}),
+        ...(sandboxOverrides?.allowLocalLoopback ? { allowLocalLoopback: true } : {}),
+        ...(sandboxOverrides?.scratchHomeFiles !== undefined
+          ? { scratchHomeFiles: sandboxOverrides.scratchHomeFiles }
+          : {}),
         timeoutMs: request.timeoutMs,
         ...(request.inactivityTimeoutMs !== undefined ? { inactivityTimeoutMs: request.inactivityTimeoutMs } : {}),
         ...(request.progressTimeoutMs !== undefined ? { progressTimeoutMs: request.progressTimeoutMs } : {}),
@@ -420,7 +434,10 @@ async function executeCliInvocation<TUsage, TAgent extends string>(
   const executor: CommandExecutor = options?.executor
     ? options.executor
     : options?.sandbox
-      ? adaptSandboxExecutor(options.sandbox)
+      ? adaptSandboxExecutor(options.sandbox, {
+          allowLocalLoopback: params.allowLocalLoopback || options.allowLocalLoopback,
+          scratchHomeFiles: params.scratchHomeFiles,
+        })
       : createDirectHostExecutor(config, logger);
 
   const execEnv =

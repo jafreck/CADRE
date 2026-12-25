@@ -33,6 +33,11 @@ export function buildMacSeatbeltProfile(input: MacSeatbeltProfileInput): string 
   }
 
   rules.push('(allow file-write-data (literal "/dev/null"))');
+  rules.push('(allow pseudo-tty)');
+  rules.push('(allow file-read-data file-write-data file-ioctl (literal "/dev/ptmx"))');
+  rules.push(
+    '(allow file-read-data file-write-data file-ioctl (require-all (regex #"^/dev/ttys[0-9]+$") (extension "com.apple.sandbox.pty")))',
+  );
   rules.push('(deny file-link)');
   // Some tools publish files with link(2). Seatbelt checks both link operands
   // against a path filter, so restricting links to writable roots still
@@ -67,11 +72,19 @@ export function buildMacSeatbeltProfile(input: MacSeatbeltProfileInput): string 
     );
     const outboundTargets = [
       '(remote tcp "*:443")',
-      ...[...validPorts, ...listenerPorts].map((port) => `(remote tcp "localhost:${port}")`),
+      ...(input.allowLocalLoopback
+        ? ['(remote tcp "localhost:*")']
+        : [...validPorts, ...listenerPorts].map((port) => `(remote tcp "localhost:${port}")`)),
       '(literal "/private/var/run/mDNSResponder")',
     ];
     rules.push(
       `(allow network-outbound ${outboundTargets.join(' ')})`,
+      ...(input.allowLocalLoopback
+        ? [
+            '(allow network-bind (local tcp "localhost:*"))',
+            '(allow network-inbound (local tcp "localhost:*"))',
+          ]
+        : []),
       '(allow mach-lookup (global-name "com.apple.dnssd.service") (global-name "com.apple.trustd.agent") (global-name "com.apple.SecurityServer"))',
     );
   } else {

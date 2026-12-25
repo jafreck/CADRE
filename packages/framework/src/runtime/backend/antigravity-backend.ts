@@ -1,3 +1,5 @@
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import type { AgentInvocation, AgentResult, TokenUsageDetail } from '../context/types.js';
 import {
   getAgentBackendOptions,
@@ -26,6 +28,13 @@ import {
 import { extractErrorMessage, summarizeToolArgs } from './log-formatter.js';
 
 const ANTIGRAVITY_PROGRESS_STEP_TYPES = new Set(['agent_response', 'tool']);
+const ANTIGRAVITY_SCRATCH_MCP_CONFIG_REL = '.gemini/config/mcp_config.json';
+
+function stringRecord(value: unknown): Record<string, string> | undefined {
+  if (!isRecord(value)) return undefined;
+  const entries = Object.entries(value).filter((entry): entry is [string, string] => typeof entry[1] === 'string');
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
 
 export function isAntigravityProgressEvent(parsed: Record<string, unknown>): boolean {
   if (parsed['event'] !== 'step_update') return false;
@@ -220,6 +229,73 @@ export class AntigravityBackend implements AgentBackend {
     return args;
   }
 
+  private mapMcpServer(name: string, raw: Record<string, unknown>): Record<string, unknown> {
+    const disabled = typeof raw['disabled'] === 'boolean' ? raw['disabled'] : false;
+    if (typeof raw['command'] === 'string' && raw['command'].trim().length > 0) {
+      const args = Array.isArray(raw['args'])
+        ? raw['args'].filter((arg): arg is string => typeof arg === 'string')
+        : undefined;
+      const env = stringRecord(raw['env']);
+      return {
+        command: raw['command'],
+        ...(args && args.length > 0 ? { args } : {}),
+        ...(env ? { env } : {}),
+        ...(typeof raw['cwd'] === 'string' && raw['cwd'].trim().length > 0 ? { cwd: raw['cwd'] } : {}),
+        disabled,
+      };
+    }
+    const url =
+      typeof raw['url'] === 'string' && raw['url'].trim().length > 0
+        ? raw['url']
+        : typeof raw['serverUrl'] === 'string' && raw['serverUrl'].trim().length > 0
+          ? raw['serverUrl']
+          : undefined;
+    if (url !== undefined) {
+      const headers = stringRecord(raw['headers']);
+      return {
+        url,
+        ...(headers ? { headers } : {}),
+        disabled,
+      };
+    }
+    throw new Error(
+      `Antigravity backend cannot map MCP server "${name}" to mcp_config.json `
+      + '(expected a string command or url/serverUrl)',
+    );
+  }
+
+  private async readWorkspaceMcpServers(worktreePath: string): Promise<Record<string, unknown>> {
+    try {
+      const relPath = this.descriptor.workspace?.mcpConfig?.relPath ?? '.agents/mcp_config.json';
+      const raw = JSON.parse(await readFile(join(worktreePath, relPath), 'utf-8')) as unknown;
+      if (!isRecord(raw) || !isRecord(raw['mcpServers'])) return {};
+      return raw['mcpServers'];
+    } catch {
+      return {};
+    }
+  }
+
+  private async buildMcpConfigJson(
+    invocation: AgentInvocation,
+    worktreePath: string,
+  ): Promise<string | undefined> {
+    const workspaceServers = await this.readWorkspaceMcpServers(worktreePath);
+    const merged: Record<string, unknown> = {
+      ...workspaceServers,
+      ...(invocation.mcpServers ?? {}),
+    };
+    const entries = Object.entries(merged);
+    if (entries.length === 0) return undefined;
+    const mcpServers: Record<string, Record<string, unknown>> = {};
+    for (const [name, raw] of entries) {
+      if (!isRecord(raw)) {
+        throw new Error(`Antigravity backend MCP server "${name}" config must be an object`);
+      }
+      mcpServers[name] = this.mapMcpServer(name, raw);
+    }
+    return JSON.stringify({ mcpServers }, null, 2);
+  }
+
   async invoke<TAgent extends string = string>(
     invocation: AgentInvocation<TAgent>,
     worktreePath: string,
@@ -229,6 +305,15 @@ export class AntigravityBackend implements AgentBackend {
     const model = invocation.modelOverride ?? this.model;
     const timeout = invocation.timeout ?? this.defaultTimeout;
     const args = this.buildArgs(prompt, invocation, model);
+    const mcpConfigJson = await this.buildMcpConfigJson(invocation, worktreePath);
+    if (mcpConfigJson && !options?.sandbox?.confined) {
+      this.logger.warn(
+        'AntigravityBackend received mcpServers without OS confinement; skipping scratch HOME mcp_config.json injection',
+      );
+    }
+    const scratchHomeFiles = mcpConfigJson && options?.sandbox?.confined
+      ? { [ANTIGRAVITY_SCRATCH_MCP_CONFIG_REL]: mcpConfigJson }
+      : undefined;
 
     return runCliInvocation<unknown, TAgent>({
       cliCommand: this.cliCommand,
@@ -241,6 +326,8 @@ export class AntigravityBackend implements AgentBackend {
       timeout,
       options,
       effectiveModel: model,
+      allowLocalLoopback: options?.allowLocalLoopback ?? true,
+      ...(scratchHomeFiles !== undefined ? { scratchHomeFiles } : {}),
       parseResult: (r) => {
         if (this.outputFormat === 'stream-json') {
           const parsed = parseAntigravityStreamJson(r.stdout, model);

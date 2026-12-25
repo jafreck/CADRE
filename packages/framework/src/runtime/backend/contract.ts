@@ -174,6 +174,8 @@ export interface AgentInvocationOptions {
   writableRoots?: readonly string[];
   /** Explicit read-only directory roots passed to a confined executor or `sandbox.exec()`. */
   readableRoots?: readonly string[];
+  /** Allow ephemeral localhost TCP bind/connect inside `online-agent` confinement (e.g. embedded CLI servers). */
+  allowLocalLoopback?: boolean;
   /** Monotonic inactivity timeout (ms) enforced across host, sandbox, and container executors. */
   inactivityTimeoutMs?: number;
   /** Monotonic progress timeout (ms) enforced across host, sandbox, and container executors. */
