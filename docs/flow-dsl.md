@@ -50,9 +50,11 @@ step({
 ```ts
 const runner = new FlowRunner({
   hooks: {
-    onNodeStart: (nodeId, node) => console.log(`Starting ${nodeId}`),
-    onNodeComplete: (nodeId, node, output) => console.log(`Completed ${nodeId}`),
-    onNodeSkip: (nodeId) => console.log(`Skipped ${nodeId} (checkpoint)`),
+    onEvent: (event) => {
+      if (event.type === 'node-start') console.log(`Starting ${event.nodeId}`);
+      if (event.type === 'node-complete') console.log(`Completed ${event.nodeId}`, event.output);
+      if (event.type === 'node-skipped') console.log(`Skipped ${event.nodeId} (${event.reason ?? 'loop'})`);
+    },
     onUpstreamFailure: (nodeId, node, failedDeps) => {
       console.log(`${nodeId} skipped due to failed deps: ${failedDeps}`);
       return null; // optional recovery output

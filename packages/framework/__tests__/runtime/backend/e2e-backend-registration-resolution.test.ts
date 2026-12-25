@@ -7,7 +7,7 @@ import {
   resetAgentBackendFactories,
   unregisterAgentBackendFactory,
   type AgentBackend,
-  type BackendLoggerLike,
+  type LoggerLike,
   type BackendRuntimeConfig,
 } from '../../../src/index.ts';
 
@@ -16,15 +16,16 @@ function makeConfig(backend: string): BackendRuntimeConfig {
     agent: {
       backend,
       timeout: 300_000,
-      copilot: { cliCommand: 'copilot', agentDir: '.github/agents' },
-      claude: { cliCommand: 'claude' },
+      backends: {
+        copilot: { cliCommand: 'copilot', agentDir: '.github/agents' },
+        claude: { cliCommand: 'claude' },
+      },
     },
-    copilot: { timeout: 300_000 },
     environment: { extraPath: [] },
   };
 }
 
-function makeLogger(): BackendLoggerLike {
+function makeLogger(): LoggerLike {
   return {
     debug: vi.fn(),
     info: vi.fn(),
@@ -66,7 +67,7 @@ describe('backend registration/resolution e2e (framework public api)', () => {
         duration: 0,
         stdout: 'ok',
         stderr: '',
-        tokenUsage: 0,
+        tokenUsage: null,
         outputPath: invocation.outputPath,
         outputExists: true,
       }),

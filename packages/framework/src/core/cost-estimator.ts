@@ -67,7 +67,7 @@ export interface CostEstimatorConfig {
   models?: Record<string, { input: number; output: number }>;
   /** Merge-style overrides applied on top of the base table (built-in or `models`). */
   costOverrides?: Record<string, { input: number; output: number }>;
-  /** Unit of prices in `models` and `costOverrides`. Defaults to `'per-1k'` for backward compatibility. */
+  /** Unit of prices in `models` and `costOverrides`. Defaults to `'per-1k'`. */
   pricingUnit?: PricingUnit;
   /** Default input/output token split ratio when only total tokens are known. Defaults to 0.75. */
   defaultInputRatio?: number;
@@ -77,6 +77,17 @@ export interface CostEstimatorConfig {
   cacheWriteMultiplier?: number;
   /** Optional callback invoked once per unknown model identifier that falls back to default pricing. */
   onUnknownModel?: (model: string) => void;
+}
+
+/** Structured token usage accepted directly by {@link CostEstimator.estimate}. */
+export interface TokenUsageInput {
+  readonly input: number;
+  readonly output: number;
+  /** Optional total token count used when `input` and `output` are both 0 (e.g. plain-text estimated usage). */
+  readonly total?: number;
+  readonly cachedInput?: number;
+  readonly cacheWriteInput?: number;
+  readonly model?: string;
 }
 
 export interface CostEstimate {
@@ -110,7 +121,6 @@ export class CostEstimator {
   constructor(config: CostEstimatorConfig = {}) {
     const unitScale = config.pricingUnit === 'per-1m' ? 1 / 1000 : 1;
 
-    // Normalize all stored entries internally to USD per 1K tokens.
     if (config.models) {
       this.costs = {};
       for (const [model, pricing] of Object.entries(config.models)) {
@@ -150,23 +160,50 @@ export class CostEstimator {
     return this.costs['default'];
   }
 
-  estimate(totalTokens: number, model?: string): CostEstimate {
-    const cost = this.resolvePricing(model);
-    const inputTokens = Math.round(totalTokens * this.inputRatio);
-    const outputTokens = totalTokens - inputTokens;
+  /**
+   * Estimate cost from either a total token count (split via `defaultInputRatio`)
+   * or a structured {@link TokenUsageInput} (e.g. `AgentResult.tokenUsage`).
+   */
+  estimate(usage: number | TokenUsageInput, model?: string): CostEstimate {
+    if (typeof usage === 'number') {
+      const cost = this.resolvePricing(model);
+      const inputTokens = Math.round(usage * this.inputRatio);
+      const outputTokens = usage - inputTokens;
+      const inputCost = (inputTokens / 1000) * cost.input;
+      const outputCost = (outputTokens / 1000) * cost.output;
 
-    const inputCost = (inputTokens / 1000) * cost.input;
-    const outputCost = (outputTokens / 1000) * cost.output;
+      return {
+        totalTokens: usage,
+        inputTokens,
+        outputTokens,
+        inputCost,
+        outputCost,
+        totalCost: inputCost + outputCost,
+        model: model ?? 'default',
+      };
+    }
 
-    return {
-      totalTokens,
-      inputTokens,
-      outputTokens,
-      inputCost,
-      outputCost,
-      totalCost: inputCost + outputCost,
-      model: model ?? 'default',
-    };
+    const effectiveModel = model ?? usage.model;
+    if (
+      usage.input === 0 &&
+      usage.output === 0 &&
+      usage.total !== undefined &&
+      usage.total > 0 &&
+      usage.cachedInput === undefined &&
+      usage.cacheWriteInput === undefined
+    ) {
+      return this.estimate(usage.total, effectiveModel);
+    }
+    if (usage.cachedInput !== undefined || usage.cacheWriteInput !== undefined) {
+      return this.estimateWithCache(
+        usage.input,
+        usage.output,
+        usage.cachedInput ?? 0,
+        effectiveModel,
+        usage.cacheWriteInput ?? 0,
+      );
+    }
+    return this.estimateDetailed(usage.input, usage.output, effectiveModel);
   }
 
   estimateDetailed(
@@ -232,19 +269,9 @@ export class CostEstimator {
     };
   }
 
-  /** Project cost for an expected total token count and model before invocation. */
-  projectCost(totalTokens: number, model?: string): CostEstimate {
-    return this.estimate(totalTokens, model);
-  }
-
   /** Return all model identifiers with configured pricing (excluding `'default'`). */
   getSupportedModels(): string[] {
     return Object.keys(this.costs).filter((k) => k !== 'default');
-  }
-
-  estimateIssueTokens(historicalAvgTokens?: number): number {
-    const DEFAULT_ISSUE_TOKENS = 200_000;
-    return historicalAvgTokens ?? DEFAULT_ISSUE_TOKENS;
   }
 
   format(estimate: CostEstimate): string {

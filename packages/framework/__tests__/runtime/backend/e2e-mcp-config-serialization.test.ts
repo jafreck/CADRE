@@ -28,14 +28,14 @@ vi.mock('node:fs/promises', () => ({
 import { CopilotBackend } from '../../../src/runtime/backend/copilot-backend.js';
 import { ClaudeBackend } from '../../../src/runtime/backend/claude-backend.js';
 import { AntigravityBackend } from '../../../src/runtime/backend/antigravity-backend.js';
-import type { BackendRuntimeConfig, BackendLoggerLike } from '../../../src/runtime/backend/contract.js';
+import type { BackendRuntimeConfig, LoggerLike } from '../../../src/runtime/backend/contract.js';
 import type { AgentInvocation } from '../../../src/runtime/context/types.js';
 import type { SandboxExecRequest, SandboxExecutor } from '../../../src/runtime/sandbox/types.js';
 import { spawnProcess } from '../../../src/runtime/commands/exec.js';
 
 const mockSpawnProcess = vi.mocked(spawnProcess);
 
-function makeLogger(): BackendLoggerLike {
+function makeLogger(): LoggerLike {
   return { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
 }
 
@@ -82,13 +82,15 @@ describe('e2e: MCP config serialization through backend invoke pipeline', () => 
           backend: 'copilot',
           model: 'claude-sonnet-4.6',
           timeout: 300_000,
-          copilot: {
-            cliCommand: 'copilot',
-            agentDir: '.github/agents',
-            allowAllTools: true,
-            allowAllPaths: true,
+          backends: {
+            copilot: {
+              cliCommand: 'copilot',
+              agentDir: '.github/agents',
+              allowAllTools: true,
+              allowAllPaths: true,
+            },
+            claude: { cliCommand: 'claude' },
           },
-          claude: { cliCommand: 'claude' },
         },
         environment: { extraPath: [] },
       };
@@ -178,10 +180,12 @@ describe('e2e: MCP config serialization through backend invoke pipeline', () => 
           backend: 'claude',
           model: 'claude-sonnet-4.6',
           timeout: 300_000,
-          copilot: { cliCommand: 'copilot', agentDir: '.github/agents' },
-          claude: {
-            cliCommand: 'claude',
-            allowedTools: 'Bash,Read,Write,Edit',
+          backends: {
+            copilot: { cliCommand: 'copilot', agentDir: '.github/agents' },
+            claude: {
+              cliCommand: 'claude',
+              allowedTools: 'Bash,Read,Write,Edit',
+            },
           },
         },
         environment: { extraPath: [] },
@@ -217,10 +221,12 @@ describe('e2e: MCP config serialization through backend invoke pipeline', () => 
         agent: {
           backend: 'antigravity',
           timeout: 300_000,
-          antigravity: {
-            cliCommand: 'agy',
-            outputFormat: 'stream-json',
-            noServer: true,
+          backends: {
+            antigravity: {
+              cliCommand: 'agy',
+              outputFormat: 'stream-json',
+              noServer: true,
+            },
           },
         },
         environment: { extraPath: [] },

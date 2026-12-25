@@ -12,8 +12,6 @@ import {
   SandboxService,
   SandboxUnavailableError,
   ThreeAxisTimeoutController,
-  buildLinuxBwrapArgs,
-  buildMacSeatbeltProfile,
   createAgentBackend,
   formatAgentOutputStream,
   readAgentLogMetaFiles,
@@ -64,8 +62,10 @@ function makeRuntimeConfig(backend: 'copilot' | 'claude', model = 'gpt-5'): Back
       backend,
       model,
       timeout: 30_000,
-      copilot: { cliCommand: 'copilot' },
-      claude: { cliCommand: 'claude' },
+      backends: {
+        copilot: { cliCommand: 'copilot' },
+        claude: { cliCommand: 'claude' },
+      },
     },
     environment: {
       extraPath: [],
@@ -91,8 +91,6 @@ describe('Framework barrel exports for sandbox, logs, and three-axis timeout', (
     expect(SandboxProfileSchema).toBe(runtimeBarrel.SandboxProfileSchema);
     expect(SandboxUnavailableError).toBe(runtimeBarrel.SandboxUnavailableError);
     expect(SandboxPolicyError).toBe(runtimeBarrel.SandboxPolicyError);
-    expect(buildMacSeatbeltProfile).toBe(runtimeBarrel.buildMacSeatbeltProfile);
-    expect(buildLinuxBwrapArgs).toBe(runtimeBarrel.buildLinuxBwrapArgs);
     expect(AgentLogStreamWriter).toBe(runtimeBarrel.AgentLogStreamWriter);
     expect(formatAgentOutputStream).toBe(runtimeBarrel.formatAgentOutputStream);
     expect(readAgentLogMetaFiles).toBe(runtimeBarrel.readAgentLogMetaFiles);
@@ -495,7 +493,7 @@ describe('AgentLauncher + agentLogDir live streaming integration', () => {
         ...baseConfig.agent,
         backend: 'deepseek',
         model: 'claude-sonnet-4.6',
-        deepseek: { model: 'deepseek-chat' },
+        backends: { ...baseConfig.agent.backends, deepseek: { model: 'deepseek-chat' } },
       },
     };
     const backend = {
@@ -536,7 +534,7 @@ describe('AgentLauncher + agentLogDir live streaming integration', () => {
         ...baseConfig.agent,
         backend: 'antigravity',
         model: 'claude-sonnet-4.6',
-        antigravity: { model: 'gemini-2.5-pro' },
+        backends: { ...baseConfig.agent.backends, antigravity: { model: 'gemini-2.5-pro' } },
       },
     };
     const backend = {

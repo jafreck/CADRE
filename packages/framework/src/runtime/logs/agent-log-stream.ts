@@ -12,7 +12,7 @@ import { basename, join } from 'node:path';
 import { atomicWriteJSON, ensureDir, exists, readJSON } from '../../util/fs.js';
 import { isRecord } from '../../internal/guards.js';
 import type { AgentOutputEventFormatter } from '../backend/contract.js';
-import { listAgentBackendDescriptors } from '../backend/factory.js';
+import { getAgentBackendDescriptor, listAgentBackendDescriptors } from '../backend/factory.js';
 import { createAgentOutputFormatContext, formatAgentOutputEvent } from '../backend/log-formatter.js';
 
 export type AgentLogStatus = 'running' | 'ok' | 'failed' | 'cancelled';
@@ -22,6 +22,7 @@ export interface AgentLogMetadata {
   readonly generation?: number;
   readonly stage: string;
   readonly role: string;
+  readonly backend?: string;
   readonly taskId?: string;
   readonly unitId?: string;
   readonly model: string;
@@ -264,6 +265,7 @@ export class AgentLogStreamWriter {
       ...(m.generation !== undefined ? { generation: m.generation } : {}),
       stage: m.stage,
       role: m.role,
+      ...(m.backend !== undefined ? { backend: m.backend } : {}),
       ...(m.taskId !== undefined ? { taskId: m.taskId } : {}),
       ...(m.unitId !== undefined ? { unitId: m.unitId } : {}),
       model: m.model,
@@ -281,12 +283,17 @@ export class AgentLogStreamWriter {
  * Delegates backend-specific event schemas to each registered backend's
  * `descriptor.formatOutputEvent` formatter.
  */
-export function formatAgentOutputStream(raw: string): string {
+export function formatAgentOutputStream(raw: string, backendName?: string): string {
   if (!raw.trim()) return '';
 
   const formatters: AgentOutputEventFormatter[] = [];
+  const trimmedBackend = backendName?.trim();
+  const preferred = trimmedBackend ? getAgentBackendDescriptor(trimmedBackend) : undefined;
+  if (preferred?.formatOutputEvent) {
+    formatters.push(preferred.formatOutputEvent);
+  }
   for (const descriptor of listAgentBackendDescriptors()) {
-    if (descriptor.formatOutputEvent) {
+    if (descriptor.formatOutputEvent && descriptor.formatOutputEvent !== preferred?.formatOutputEvent) {
       formatters.push(descriptor.formatOutputEvent);
     }
   }

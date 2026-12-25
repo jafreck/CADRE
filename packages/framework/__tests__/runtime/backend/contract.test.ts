@@ -11,10 +11,11 @@ function makeConfig(): BackendRuntimeConfig {
     agent: {
       backend: 'copilot',
       timeout: 300_000,
-      copilot: { cliCommand: 'copilot', agentDir: '.github/agents' },
-      claude: { cliCommand: 'claude' },
+      backends: {
+        copilot: { cliCommand: 'copilot', agentDir: '.github/agents' },
+        claude: { cliCommand: 'claude' },
+      },
     },
-    copilot: { timeout: 300_000 },
     environment: { extraPath: [] },
   };
 }
@@ -28,46 +29,41 @@ describe('backend contract helpers', () => {
     expect(() => ensureValidAgentBackendName('  ', 'selection')).toThrow(/must be a non-empty string/);
   });
 
-  it('reads built-in backend options', () => {
+  it('reads configured backend options', () => {
     const options = getAgentBackendOptions<{ cliCommand?: string; agentDir?: string }>(makeConfig(), 'copilot');
     expect(options).toEqual({ cliCommand: 'copilot', agentDir: '.github/agents' });
   });
 
-  it('merges generic backend options over built-in options', () => {
-    const config = makeConfig();
-    config.agent.backends = {
-      copilot: {
-        cliCommand: 'copilot-enterprise',
-      },
-    };
-
-    const options = getAgentBackendOptions<{ cliCommand?: string; agentDir?: string }>(config, 'copilot');
-    expect(options).toEqual({ cliCommand: 'copilot-enterprise', agentDir: '.github/agents' });
+  it('normalizes backend lookup names case-insensitively', () => {
+    const options = getAgentBackendOptions<{ cliCommand?: string; agentDir?: string }>(makeConfig(), '  CoPiLot ');
+    expect(options).toEqual({ cliCommand: 'copilot', agentDir: '.github/agents' });
   });
 
   it('reads DeepSeek Harness options for the deepseek name', () => {
     const config = makeConfig();
-    config.agent.deepseek = { cliCommand: 'dsh-alt', approvalPolicy: 'never', profile: 'headless' };
+    const deepseekOpts = { cliCommand: 'dsh-alt', approvalPolicy: 'never', profile: 'headless' };
+    config.agent.backends = { ...config.agent.backends, deepseek: deepseekOpts };
 
-    expect(getAgentBackendOptions(config, 'deepseek')).toEqual(config.agent.deepseek);
+    expect(getAgentBackendOptions(config, 'deepseek')).toEqual(deepseekOpts);
     expect(getAgentBackendOptions(config, 'deepseek-harness')).toBeUndefined();
     expect(getAgentBackendOptions(config, 'dsh')).toBeUndefined();
   });
 
   it('reads Antigravity options for the antigravity name', () => {
     const config = makeConfig();
-    config.agent.antigravity = { cliCommand: 'agy-alt', outputFormat: 'stream-json', mode: 'auto' };
+    const agyOpts = { cliCommand: 'agy-alt', outputFormat: 'stream-json', mode: 'auto' };
+    config.agent.backends = { ...config.agent.backends, antigravity: agyOpts };
 
-    expect(getAgentBackendOptions(config, 'antigravity')).toEqual(config.agent.antigravity);
+    expect(getAgentBackendOptions(config, 'antigravity')).toEqual(agyOpts);
     expect(getAgentBackendOptions(config, 'agy')).toBeUndefined();
   });
 
-  it('throws when generic backend options are not objects', () => {
+  it('throws when configured backend options are not objects', () => {
     const config = makeConfig();
     config.agent.backends = {
       custom: 'invalid' as unknown as Record<string, unknown>,
     };
 
-    expect(() => getAgentBackendOptions(config, 'custom')).toThrow(/generic options must be an object/);
+    expect(() => getAgentBackendOptions(config, 'custom')).toThrow(/configured options must be an object/);
   });
 });

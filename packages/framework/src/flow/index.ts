@@ -38,6 +38,7 @@ export type {
   FlowFanOutJob,
   FlowCatchNode,
   FlowSubflowNode,
+  FlowSubflowNodeBase,
   FlowDefinition,
   FlowExecutionContext,
   FlowRunResult,

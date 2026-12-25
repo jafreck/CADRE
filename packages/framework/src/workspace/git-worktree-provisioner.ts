@@ -8,14 +8,13 @@
  * @module workspace/git-worktree-provisioner
  */
 
-import { lstat, mkdir, readFile, rm } from 'node:fs/promises';
+import { lstat, mkdir, readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { CowSeedCache, makeTreeRemovable } from '../util/cow.js';
 import { ensureDir, exists } from '../util/fs.js';
 import {
   checkoutDetachedTree,
   checkoutWorktreeWithCowSeed,
-  getGitDirWorktreeLock,
   type CowWorktreeCheckoutOptions,
   type CowWorktreeCheckoutResult,
   type WorktreeCheckoutMode,
@@ -24,14 +23,13 @@ import {
   canonicalPath,
   runGitInCwd,
   runGitStatusCode,
-  runGitWithGitDir,
 } from './git-exec.js';
 import {
   GitWorktreeError,
   type GitWorktreeDiffEntry,
+  type GitWorktreeProvisionerOptions,
   type GitWorktreeSession,
   type PrepareGitWorktreeOptions,
-  type WorktreeCheckoutStrategy,
 } from './types.js';
 
 export {
@@ -42,8 +40,8 @@ export {
   type WorktreeCheckoutMode,
 };
 
-const DEFAULT_COMMIT_AUTHOR_NAME = 'CADRE';
-const DEFAULT_COMMIT_AUTHOR_EMAIL = 'cadre@local';
+const DEFAULT_COMMIT_AUTHOR_NAME = 'Agent';
+const DEFAULT_COMMIT_AUTHOR_EMAIL = 'agent@local';
 
 const ignore = (): undefined => undefined;
 
@@ -157,6 +155,14 @@ interface AuthorIdentity {
 export class GitWorktreeProvisioner {
   private readonly seedCaches = new Map<string, CowSeedCache>();
   private readonly sessionAuthors = new Map<string, AuthorIdentity>();
+  private readonly defaultAuthor: AuthorIdentity;
+
+  constructor(options?: GitWorktreeProvisionerOptions) {
+    this.defaultAuthor = {
+      name: options?.defaultCommitAuthorName ?? DEFAULT_COMMIT_AUTHOR_NAME,
+      email: options?.defaultCommitAuthorEmail ?? DEFAULT_COMMIT_AUTHOR_EMAIL,
+    };
+  }
 
   async prepareWorktree(options: PrepareGitWorktreeOptions): Promise<GitWorktreeSession> {
     const resolvedRepoRoot = await canonicalPath(resolve(options.repoRoot));
@@ -181,8 +187,8 @@ export class GitWorktreeProvisioner {
     const recordAuthor = (canonicalWorktreePath: string): void => {
       if (options.commitAuthorName !== undefined || options.commitAuthorEmail !== undefined) {
         this.sessionAuthors.set(canonicalWorktreePath, {
-          name: options.commitAuthorName ?? DEFAULT_COMMIT_AUTHOR_NAME,
-          email: options.commitAuthorEmail ?? DEFAULT_COMMIT_AUTHOR_EMAIL,
+          name: options.commitAuthorName ?? this.defaultAuthor.name,
+          email: options.commitAuthorEmail ?? this.defaultAuthor.email,
         });
       }
     };
@@ -299,9 +305,9 @@ export class GitWorktreeProvisioner {
     }
 
     const canonicalWt = await canonicalPath(session.worktreePath);
-    const defaultAuthor = this.sessionAuthors.get(canonicalWt);
-    const authorName = author?.name ?? defaultAuthor?.name ?? DEFAULT_COMMIT_AUTHOR_NAME;
-    const authorEmail = author?.email ?? defaultAuthor?.email ?? DEFAULT_COMMIT_AUTHOR_EMAIL;
+    const sessionAuthor = this.sessionAuthors.get(canonicalWt);
+    const authorName = author?.name ?? sessionAuthor?.name ?? this.defaultAuthor.name;
+    const authorEmail = author?.email ?? sessionAuthor?.email ?? this.defaultAuthor.email;
 
     await runGitInCwd(session.worktreePath, [
       '-c',

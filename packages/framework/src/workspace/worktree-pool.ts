@@ -46,7 +46,7 @@ function isInside(root: string, candidate: string): boolean {
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
-export class WorktreePool {
+export class WorktreePool implements AsyncDisposable {
   readonly gitDir: string;
   readonly stateDir: string;
   readonly runId: string;
@@ -141,6 +141,7 @@ export class WorktreePool {
         env,
         usedCowCheckout: checkoutResult.usedCowCheckout,
         release,
+        [Symbol.asyncDispose]: release,
       };
     } catch (err) {
       this.activeLeases.delete(leaseId);
@@ -212,6 +213,11 @@ export class WorktreePool {
     });
 
     return removed;
+  }
+
+  /** Clean up orphaned worktree leases when disposing the pool via `await using`. */
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.cleanupOrphans();
   }
 
   // ─── Internal Helpers ─────────────────────────────────────────────────────

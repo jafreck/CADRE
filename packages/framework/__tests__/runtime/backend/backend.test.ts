@@ -22,7 +22,7 @@ vi.mock('node:fs/promises', () => ({
 
 import { CopilotBackend, isCopilotCliInvocationError } from '../../../src/runtime/backend/copilot-backend.js';
 import { ClaudeBackend, parseClaudeJsonEnvelope } from '../../../src/runtime/backend/claude-backend.js';
-import type { BackendRuntimeConfig, BackendLoggerLike, AgentBackend, PhysicalInvocationEvent } from '../../../src/runtime/backend/contract.js';
+import type { BackendRuntimeConfig, LoggerLike, AgentBackend, PhysicalInvocationEvent } from '../../../src/runtime/backend/contract.js';
 import type { AgentInvocation } from '../../../src/runtime/context/types.js';
 import { AgentLauncher } from '../../../src/runtime/launcher/agent-launcher.js';
 import type { SandboxExecRequest } from '../../../src/runtime/sandbox/types.js';
@@ -38,15 +38,17 @@ function makeConfig(overrides: Partial<BackendRuntimeConfig> = {}): BackendRunti
     agent: {
       backend: 'copilot',
       timeout: 300_000,
-      copilot: { cliCommand: 'copilot', agentDir: '.github/agents' },
-      claude: { cliCommand: 'claude' },
+      backends: {
+        copilot: { cliCommand: 'copilot', agentDir: '.github/agents' },
+        claude: { cliCommand: 'claude' },
+      },
     },
     environment: { extraPath: [] },
     ...overrides,
   };
 }
 
-function makeLogger(): BackendLoggerLike {
+function makeLogger(): LoggerLike {
   return { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
 }
 
@@ -105,7 +107,7 @@ describe('isCopilotCliInvocationError', () => {
 
 describe('CopilotBackend', () => {
   let backend: CopilotBackend;
-  let logger: BackendLoggerLike;
+  let logger: LoggerLike;
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -358,11 +360,14 @@ describe('CopilotBackend', () => {
   it('should support inline prompt, systemPrompt, tool restrictions, and Copilot CLI options', async () => {
     mockProcessResult({ stdout: 'ok', exitCode: 0 });
     const config = makeConfig();
-    config.agent.copilot = {
-      ...config.agent.copilot,
-      noCustomInstructions: true,
-      disableBuiltinMcps: true,
-      context: 'long_context',
+    config.agent.backends = {
+      ...config.agent.backends,
+      copilot: {
+        ...config.agent.backends?.copilot,
+        noCustomInstructions: true,
+        disableBuiltinMcps: true,
+        context: 'long_context',
+      },
     };
     backend = new CopilotBackend(config, logger);
 
@@ -370,8 +375,10 @@ describe('CopilotBackend', () => {
       makeInvocation({
         prompt: 'Analyze the diff',
         systemPrompt: 'You are concise.',
-        excludedTools: ['web_search', 'fetch'],
-        denyTools: ['shell(git push)'],
+        toolPolicy: {
+          exclude: ['web_search', 'fetch'],
+          deny: ['shell(git push)'],
+        },
       }),
       '/tmp/worktree',
     );
@@ -410,7 +417,7 @@ describe('CopilotBackend', () => {
 
 describe('ClaudeBackend', () => {
   let backend: ClaudeBackend;
-  let logger: BackendLoggerLike;
+  let logger: LoggerLike;
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -514,18 +521,23 @@ describe('ClaudeBackend', () => {
     expect(spawnOpts).toMatchObject({ onData });
   });
 
-  it('should forward inline prompt, systemPrompt, allowedTools, disallowedTools, and strictMcpConfig', async () => {
+  it('should forward inline prompt, systemPrompt, toolPolicy allow/deny, and strictMcpConfig', async () => {
     mockProcessResult({ stdout: JSON.stringify({ result: 'done' }), exitCode: 0 });
     const config = makeConfig();
-    config.agent.claude = { cliCommand: 'claude', strictMcpConfig: true };
+    config.agent.backends = {
+      ...config.agent.backends,
+      claude: { cliCommand: 'claude', strictMcpConfig: true },
+    };
     backend = new ClaudeBackend(config, logger);
 
     await backend.invoke(
       makeInvocation({
         prompt: 'Summarize changes',
         systemPrompt: 'Be terse.',
-        allowedTools: ['Read', 'Grep'],
-        disallowedTools: ['Bash'],
+        toolPolicy: {
+          allow: ['Read', 'Grep'],
+          deny: ['Bash'],
+        },
       }),
       '/tmp/worktree',
     );
@@ -559,10 +571,13 @@ describe('ClaudeBackend', () => {
   it('supports builtInTools, per-invocation strictMcpConfig, wrapped mcpConfigFormat, and structuredUsageOnly', async () => {
     mockProcessResult({ stdout: JSON.stringify({ result: 'done' }), exitCode: 0 });
     const config = makeConfig();
-    config.agent.claude = {
-      cliCommand: 'claude',
-      mcpConfigFormat: 'wrapped',
-      structuredUsageOnly: true,
+    config.agent.backends = {
+      ...config.agent.backends,
+      claude: {
+        cliCommand: 'claude',
+        mcpConfigFormat: 'wrapped',
+        structuredUsageOnly: true,
+      },
     };
     backend = new ClaudeBackend(config, logger);
 
@@ -570,8 +585,8 @@ describe('ClaudeBackend', () => {
       makeInvocation({
         prompt: 'Analyze',
         systemPrompt: 'System',
-        builtInTools: ['Read', 'Grep'],
-        strictMcpConfig: true,
+        toolPolicy: { builtIn: ['Read', 'Grep'] },
+        backendOptions: { claude: { strictMcpConfig: true } },
         mcpServers: { lore: { command: 'lore', args: ['mcp'] } },
       }),
       '/tmp/worktree',
@@ -611,7 +626,8 @@ describe('CopilotBackend extensions', () => {
     const backend = new CopilotBackend(makeConfig(), makeLogger());
     const prompt = '例\n'.repeat(50_000);
     await backend.invoke(makeInvocation({
-      prompt, systemPrompt: 'prefix', promptSeparator: '\r\n', copilot: { promptTransport: 'stdin' },
+      prompt, systemPrompt: 'prefix', promptSeparator: '\r\n',
+      backendOptions: { copilot: { promptTransport: 'stdin' } },
     }), '/work', { env: { INPUT_FOLDER: '/input' } });
     expect(input.writableEnded).toBe(true);
     expect(input.read()).toEqual(Buffer.from(`prefix\r\n${prompt}`));
@@ -630,10 +646,13 @@ describe('CopilotBackend extensions', () => {
     mockProcessResult({ stdout: 'plain response without usage', exitCode: 0 });
     const config = makeConfig();
     config.agent.backend = 'copilot';
-    config.agent.copilot = {
-      cliCommand: 'copilot',
-      excludedToolsFormat: 'csv',
-      structuredUsageOnly: true,
+    config.agent.backends = {
+      ...config.agent.backends,
+      copilot: {
+        cliCommand: 'copilot',
+        excludedToolsFormat: 'csv',
+        structuredUsageOnly: true,
+      },
     };
     const backend = new CopilotBackend(config, makeLogger());
 
@@ -642,7 +661,7 @@ describe('CopilotBackend extensions', () => {
         systemPrompt: 'STABLE',
         prompt: 'DYNAMIC',
         promptSeparator: '\n\n---\n\n',
-        excludedTools: ['write', 'shell'],
+        toolPolicy: { exclude: ['write', 'shell'] },
       }),
       '/tmp/worktree',
     );
@@ -663,7 +682,12 @@ describe('physical invocation lifecycle', () => {
 
   it('awaits each reservation and settlement around the fallback without changing bytes or grants', async () => {
     const launcher = new AgentLauncher(makeConfig({
-      agent: { backend: 'copilot', copilot: { allowAllTools: true, effort: 'high', context: 'default', structuredUsageOnly: true } },
+      agent: {
+        backend: 'copilot',
+        backends: {
+          copilot: { allowAllTools: true, effort: 'high', context: 'default', structuredUsageOnly: true },
+        },
+      },
     }), makeLogger());
     const requests: SandboxExecRequest[] = [];
     const order: string[] = [];
@@ -677,8 +701,9 @@ describe('physical invocation lifecycle', () => {
     const roots = ['/source', '/input dir'];
     const result = await launcher.launchAgent(makeInvocation({
       systemPrompt: '前\n', prompt: '\n後 ', promptSeparator: '', effort: 'medium', modelOverride: 'requested',
-      copilot: { promptTransport: 'stdin', context: 'long_context', availableTools: ['view', 'grep'], allowTools: ['read'] },
-      addDirs: roots, denyTools: ['shell', 'write'], excludedTools: ['task'],
+      backendOptions: { copilot: { promptTransport: 'stdin', context: 'long_context' } },
+      toolPolicy: { builtIn: ['view', 'grep'], allow: ['read'], deny: ['shell', 'write'], exclude: ['task'] },
+      addDirs: roots,
     }), '/work', {
       writableRoots: [], readableRoots: roots, env: { SOURCE_FOLDER: roots[0], INPUT_FOLDER: undefined },
       progressTimeoutMs: 1200, isProgressChunk,
@@ -773,7 +798,9 @@ describe('physical invocation lifecycle', () => {
     }));
     const result = await new ClaudeBackend(makeConfig(), makeLogger()).invoke(makeInvocation({
       systemPrompt: 'prefix', prompt: 'suffix', promptSeparator: '', effort: 'low', modelOverride: 'chosen',
-      builtInTools: ['Read'], allowedTools: ['Read'], addDirs: ['/source'], copilot: { promptTransport: 'stdin' },
+      toolPolicy: { builtIn: ['Read'], allow: ['Read'] },
+      addDirs: ['/source'],
+      backendOptions: { copilot: { promptTransport: 'stdin' } },
     }), '/work', { sandbox: { confined: false, exec }, env: { SOURCE_FOLDER: '/source' } });
     const request = exec.mock.calls[0][0];
     expect(request.env?.SOURCE_FOLDER).toBe('/source');

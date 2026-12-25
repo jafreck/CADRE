@@ -554,8 +554,8 @@ export function getTrackedProcessCount(): number {
  * Resolve the login-shell environment by spawning `bash -lc 'env'`
  * (or `zsh -lc` on macOS). The result is cached after the first call.
  *
- * Useful alongside `stripVSCodeEnv` for normalizing the execution
- * environment when running from VS Code, containers, or CI.
+ * Useful for normalizing the execution environment when running from IDEs,
+ * containers, or CI.
  */
 let _loginShellEnvCache: Record<string, string> | null = null;
 

@@ -10,6 +10,7 @@ export {
   GitWorktreeError,
   type AcquireWorktreeOptions,
   type GitWorktreeDiffEntry,
+  type GitWorktreeProvisionerOptions,
   type GitWorktreeSession,
   type PrepareGitWorktreeOptions,
   type WorkspaceCacheSeedSpec,

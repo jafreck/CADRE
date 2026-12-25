@@ -12,6 +12,7 @@ function makeProcessResult(overrides: Partial<ProcessResult> = {}): ProcessResul
     stderr: '',
     signal: null,
     timedOut: false,
+    duration: 0,
     ...overrides,
   };
 }
@@ -81,11 +82,15 @@ describe('HostSession.exec()', () => {
 
     await session.exec('cmd', ['arg'], { env, cwd, timeoutMs });
 
-    expect(spawnProcessSpy).toHaveBeenCalledWith('cmd', ['arg'], {
-      env,
-      cwd,
-      timeout: timeoutMs,
-    });
+    expect(spawnProcessSpy).toHaveBeenCalledWith(
+      'cmd',
+      ['arg'],
+      expect.objectContaining({
+        env: expect.objectContaining(env),
+        cwd,
+        timeout: timeoutMs,
+      }),
+    );
   });
 
   it('returns the exit code, stdout, and stderr from spawnProcess', async () => {

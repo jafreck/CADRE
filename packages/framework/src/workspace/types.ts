@@ -28,7 +28,7 @@ export interface AcquireWorktreeOptions {
   readonly cacheKey?: string;
 }
 
-export interface WorktreeLease {
+export interface WorktreeLease extends AsyncDisposable {
   readonly leaseId: string;
   /** Path to the detached Git checkout directory. */
   readonly path: string;
@@ -39,6 +39,7 @@ export interface WorktreeLease {
   readonly env: Record<string, string>;
   readonly usedCowCheckout: boolean;
   release(): Promise<void>;
+  [Symbol.asyncDispose](): Promise<void>;
 }
 
 export interface GitWorktreeSession {
@@ -48,6 +49,13 @@ export interface GitWorktreeSession {
   readonly branchName: string;
   readonly baseCommitSha: string;
   readonly usedCowCheckout: boolean;
+}
+
+export interface GitWorktreeProvisionerOptions {
+  /** Default git author name for checkpoint commits when not specified per session or call. Defaults to `'Agent'`. */
+  readonly defaultCommitAuthorName?: string;
+  /** Default git author email for checkpoint commits when not specified per session or call. Defaults to `'agent@local'`. */
+  readonly defaultCommitAuthorEmail?: string;
 }
 
 export interface PrepareGitWorktreeOptions {

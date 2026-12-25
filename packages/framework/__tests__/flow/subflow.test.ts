@@ -318,8 +318,8 @@ describe('subflow node', () => {
         contextMap: () => ({}),
         runnerOptions: {
           hooks: {
-            onNodeComplete: (nodeId) => {
-              hookCalls.push(nodeId);
+            onEvent: (event) => {
+              if (event.type === 'node-complete') hookCalls.push(event.nodeId);
             },
           },
         },

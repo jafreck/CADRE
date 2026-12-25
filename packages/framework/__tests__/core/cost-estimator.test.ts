@@ -55,21 +55,28 @@ describe('CostEstimator', () => {
     });
   });
 
-  describe('estimateIssueTokens', () => {
-    it('should return the default 200,000 tokens when no argument is provided', () => {
-      expect(estimator.estimateIssueTokens()).toBe(200_000);
+  describe('estimate with TokenUsageInput', () => {
+    it('should estimate directly from structured input/output usage', () => {
+      const result = estimator.estimate({ input: 8000, output: 2000, model: 'gpt-4o' });
+      expect(result.inputTokens).toBe(8000);
+      expect(result.outputTokens).toBe(2000);
+      expect(result.totalTokens).toBe(10000);
+      expect(result.inputCost).toBeCloseTo(0.04, 4);
+      expect(result.outputCost).toBeCloseTo(0.03, 4);
+      expect(result.model).toBe('gpt-4o');
     });
 
-    it('should return the historical average when provided', () => {
-      expect(estimator.estimateIssueTokens(150_000)).toBe(150_000);
-    });
-
-    it('should return zero when zero is explicitly provided', () => {
-      expect(estimator.estimateIssueTokens(0)).toBe(0);
-    });
-
-    it('should return large values unchanged', () => {
-      expect(estimator.estimateIssueTokens(1_000_000)).toBe(1_000_000);
+    it('should apply cache discounts when cachedInput/cacheWriteInput are present', () => {
+      const result = estimator.estimate({
+        input: 10000,
+        output: 2000,
+        cachedInput: 5000,
+        model: 'gpt-4o',
+      });
+      expect(result.cachedInputTokens).toBe(5000);
+      expect(result.freshInputCost).toBeCloseTo(0.025, 6);
+      expect(result.cachedInputCost).toBeCloseTo(0.0025, 6);
+      expect(result.inputCost).toBeCloseTo(0.0275, 4);
     });
   });
 
@@ -205,8 +212,7 @@ describe('CostEstimator', () => {
       expect(onUnknownModel).toHaveBeenCalledWith('missing-model');
     });
 
-    it('should expose projectCost, getSupportedModels, and static formatCost', () => {
-      expect(estimator.projectCost(10_000, 'gpt-4o').totalCost).toBeCloseTo(0.075, 4);
+    it('should expose getSupportedModels and static formatCost', () => {
       expect(estimator.getSupportedModels()).toContain('gpt-4o');
       expect(estimator.getSupportedModels()).not.toContain('default');
       expect(CostEstimator.formatCost(1.23456)).toBe('$1.2346');
@@ -231,6 +237,13 @@ describe('CostEstimator', () => {
         expect(DEFAULT_MODEL_PRICING[model].input).toBeGreaterThan(0);
         expect(DEFAULT_MODEL_PRICING[model].output).toBeGreaterThan(0);
       }
+    });
+
+    it('estimates plain-text TokenUsageInput with input: 0, output: 0, total: N using defaultInputRatio', () => {
+      const est = estimator.estimate({ input: 0, output: 0, total: 10_000, model: 'gpt-4o' });
+      const numeric = estimator.estimate(10_000, 'gpt-4o');
+      expect(est).toEqual(numeric);
+      expect(est.totalCost).toBeGreaterThan(0);
     });
   });
 });

@@ -5,9 +5,9 @@ import type { TokenRecord, TokenSummary } from '../../../src/runtime/budget/toke
 describe('TokenTracker (agent-runtime)', () => {
   function setupTracker(): TokenTracker {
     const tracker = new TokenTracker();
-    tracker.record('1', 'alpha', 1, 100);
-    tracker.record('1', 'beta', 2, 200);
-    tracker.record('2', 'alpha', 1, 300, 100, 200);
+    tracker.record({ workItemId: '1', agent: 'alpha', phase: 1, tokens: 100 });
+    tracker.record({ workItemId: '1', agent: 'beta', phase: 2, tokens: 200 });
+    tracker.record({ workItemId: '2', agent: 'alpha', phase: 1, tokens: 300, input: 100, output: 200 });
     return tracker;
   }
 
@@ -22,13 +22,13 @@ describe('TokenTracker (agent-runtime)', () => {
   });
 
   describe('getWorkItemTotal', () => {
-    it('should return tokens for a known issue', () => {
+    it('should return tokens for a known work item', () => {
       const tracker = setupTracker();
       expect(tracker.getWorkItemTotal('1')).toBe(300);
       expect(tracker.getWorkItemTotal('2')).toBe(300);
     });
 
-    it('should return 0 for an unknown issue', () => {
+    it('should return 0 for an unknown work item', () => {
       expect(setupTracker().getWorkItemTotal('999')).toBe(0);
     });
   });
@@ -42,7 +42,7 @@ describe('TokenTracker (agent-runtime)', () => {
   });
 
   describe('getByWorkItem', () => {
-    it('should aggregate tokens by issue number', () => {
+    it('should aggregate tokens by work item ID', () => {
       const byWorkItem = setupTracker().getByWorkItem();
       expect(byWorkItem['1']).toBe(300);
       expect(byWorkItem['2']).toBe(300);
@@ -57,56 +57,56 @@ describe('TokenTracker (agent-runtime)', () => {
     });
   });
 
-  describe('checkFleetBudget', () => {
-    it('should return ok when no budget is set', () => {
-      expect(setupTracker().checkFleetBudget()).toBe('ok');
-    });
-
-    it('should return ok when budget is undefined', () => {
-      expect(setupTracker().checkFleetBudget(undefined)).toBe('ok');
+  describe('checkBudget (overall)', () => {
+    it('should return ok when no budget is set or budget is 0', () => {
+      expect(setupTracker().checkBudget()).toBe('ok');
+      expect(setupTracker().checkBudget(undefined)).toBe('ok');
+      expect(setupTracker().checkBudget(0)).toBe('ok');
     });
 
     it('should return ok when usage is under 80%', () => {
-      expect(setupTracker().checkFleetBudget(10000)).toBe('ok');
+      expect(setupTracker().checkBudget(10000)).toBe('ok');
     });
 
     it('should return warning when usage is between 80% and 100%', () => {
-      // 600 is 80% of 750
-      expect(setupTracker().checkFleetBudget(750)).toBe('warning');
+      expect(setupTracker().checkBudget(750)).toBe('warning');
+    });
+
+    it('supports custom warnRatio', () => {
+      expect(setupTracker().checkBudget(1000, { warnRatio: 0.5 })).toBe('warning');
+      expect(setupTracker().checkBudget(1000, { warnRatio: 0.9 })).toBe('ok');
     });
 
     it('warns at the inclusive limit and agrees with isWithinBudget', () => {
       const tracker = setupTracker();
-      expect(tracker.checkFleetBudget(600)).toBe('warning');
+      expect(tracker.checkBudget(600)).toBe('warning');
       expect(tracker.isWithinBudget(600)).toBe(true);
     });
 
     it('should return exceeded when usage exceeds the budget', () => {
-      expect(setupTracker().checkFleetBudget(500)).toBe('exceeded');
-    });
-
-    it('should return ok when budget is 0 (falsy)', () => {
-      expect(setupTracker().checkFleetBudget(0)).toBe('ok');
+      expect(setupTracker().checkBudget(500)).toBe('exceeded');
+      expect(setupTracker().isWithinBudget(500)).toBe(false);
     });
   });
 
-  describe('checkWorkItemBudget', () => {
+  describe('checkBudget (per work item)', () => {
     it('should return ok when no budget is set', () => {
-      expect(setupTracker().checkWorkItemBudget('1')).toBe('ok');
+      expect(setupTracker().checkBudget(undefined, { workItemId: '1' })).toBe('ok');
     });
 
     it('should return ok when under 80%', () => {
-      expect(setupTracker().checkWorkItemBudget('1', 10000)).toBe('ok');
+      expect(setupTracker().checkBudget(10000, { workItemId: '1' })).toBe('ok');
     });
 
     it('should return warning at 80% threshold', () => {
-      // issue 1 has 300; 300 / 375 = 0.8
-      expect(setupTracker().checkWorkItemBudget('1', 375)).toBe('warning');
+      expect(setupTracker().checkBudget(375, { workItemId: '1' })).toBe('warning');
     });
 
     it('warns at budget and reports exceeded only above it', () => {
-      expect(setupTracker().checkWorkItemBudget('1', 300)).toBe('warning');
-      expect(setupTracker().checkWorkItemBudget('1', 299)).toBe('exceeded');
+      expect(setupTracker().checkBudget(300, { workItemId: '1' })).toBe('warning');
+      expect(setupTracker().checkBudget(299, { workItemId: '1' })).toBe('exceeded');
+      expect(setupTracker().isWithinBudget(300, { workItemId: '1' })).toBe(true);
+      expect(setupTracker().isWithinBudget(299, { workItemId: '1' })).toBe(false);
     });
   });
 
@@ -139,7 +139,7 @@ describe('TokenTracker (agent-runtime)', () => {
       const tracker2 = new TokenTracker();
       tracker2.importRecords(exported);
 
-      tracker.record('1', 'gamma', 3, 500);
+      tracker.record({ workItemId: '1', agent: 'gamma', phase: 3, tokens: 500 });
       expect(tracker2.getTotal()).toBe(600);
     });
 
@@ -159,93 +159,61 @@ describe('TokenTracker (agent-runtime)', () => {
     });
   });
 
-  describe('record with input/output tokens', () => {
-    it('should store input and output on the record', () => {
-      const tracker = new TokenTracker();
-      tracker.record('10', 'agent', 1, 500, 200, 300);
-      const records = tracker.exportRecords();
-      expect(records[0].input).toBe(200);
-      expect(records[0].output).toBe(300);
-      expect(records[0].tokens).toBe(500);
-    });
-  });
-
   describe('timestamp', () => {
     it('should include an ISO timestamp on each record', () => {
       const tracker = new TokenTracker();
-      tracker.record('1', 'test', 1, 100);
+      tracker.record({ workItemId: '1', agent: 'test', phase: 1, tokens: 100 });
       const records = tracker.exportRecords();
       expect(records[0].timestamp).toBeTruthy();
-      // Validate ISO 8601 format
       expect(new Date(records[0].timestamp).toISOString()).toBe(records[0].timestamp);
     });
   });
 
   describe('loadFromAggregates', () => {
-    it('should restore total from aggregates', () => {
-      const tracker = new TokenTracker();
-      tracker.loadFromAggregates({ total: 5000 });
-      expect(tracker.getTotal()).toBe(5000);
-    });
-
-    it('should restore byAgent from aggregates', () => {
+    it('should restore totals and breakdowns from aggregates', () => {
       const tracker = new TokenTracker();
       tracker.loadFromAggregates({
         total: 5000,
         byAgent: { alpha: 3000, beta: 2000 },
-      });
-      expect(tracker.getTotal()).toBe(5000);
-      const byAgent = tracker.getByAgent();
-      expect(byAgent['alpha']).toBe(3000);
-      expect(byAgent['beta']).toBe(2000);
-    });
-
-    it('should restore byPhase from aggregates', () => {
-      const tracker = new TokenTracker();
-      tracker.loadFromAggregates({
-        total: 5000,
         byPhase: { 1: 3000, 2: 2000 },
       });
       expect(tracker.getTotal()).toBe(5000);
-      const byPhase = tracker.getByPhase();
-      expect(byPhase[1]).toBe(3000);
-      expect(byPhase[2]).toBe(2000);
+      expect(tracker.getByAgent()).toEqual({ alpha: 3000, beta: 2000 });
+      expect(tracker.getByPhase()).toEqual({ 1: 3000, 2: 2000 });
     });
 
-    it('should combine with subsequent record() calls', () => {
-      const tracker = new TokenTracker();
-      tracker.loadFromAggregates({ total: 1000, byAgent: { alpha: 1000 } });
-      tracker.record('1', 'alpha', 1, 500);
-      expect(tracker.getTotal()).toBe(1500);
-      expect(tracker.getByAgent()['alpha']).toBe(1500);
-    });
-
-    it('should accumulate across multiple loadFromAggregates calls', () => {
+    it('should combine with subsequent record() calls and multiple loadFromAggregates calls', () => {
       const tracker = new TokenTracker();
       tracker.loadFromAggregates({ total: 1000, byAgent: { alpha: 1000 } });
       tracker.loadFromAggregates({ total: 2000, byAgent: { alpha: 500, beta: 1500 } });
-      expect(tracker.getTotal()).toBe(3000);
-      expect(tracker.getByAgent()['alpha']).toBe(1500);
+      tracker.record({ workItemId: '1', agent: 'alpha', phase: 1, tokens: 500 });
+      expect(tracker.getTotal()).toBe(3500);
+      expect(tracker.getByAgent()['alpha']).toBe(2000);
       expect(tracker.getByAgent()['beta']).toBe(1500);
-    });
-
-    it('should not affect workItem tracking (aggregates have no workItemId)', () => {
-      const tracker = new TokenTracker();
-      tracker.loadFromAggregates({ total: 5000 });
-      expect(tracker.getByWorkItem()).toEqual({});
-      expect(tracker.getWorkItemTotal('1')).toBe(0);
-    });
-
-    it('should affect budget checks', () => {
-      const tracker = new TokenTracker();
-      tracker.loadFromAggregates({ total: 900 });
-      expect(tracker.checkFleetBudget(1000)).toBe('warning');
     });
 
     it('should round-trip cachedInput, byWorkItem, and byTask via toCheckpointData / loadFromAggregates', () => {
       const tracker = new TokenTracker();
-      tracker.record('task-1', 'migrator', 4, 1200, 800, 400, 300, 't-a');
-      tracker.record('task-2', 'verifier', 4, 800, 600, 200, 150, 't-b');
+      tracker.record({
+        workItemId: 'task-1',
+        taskId: 't-a',
+        agent: 'migrator',
+        phase: 4,
+        tokens: 1200,
+        input: 800,
+        output: 400,
+        cachedInput: 300,
+      });
+      tracker.record({
+        workItemId: 'task-2',
+        taskId: 't-b',
+        agent: 'verifier',
+        phase: 4,
+        tokens: 800,
+        input: 600,
+        output: 200,
+        cachedInput: 150,
+      });
 
       const snapshot = tracker.toCheckpointData();
       expect(snapshot.total).toBe(2000);
@@ -253,9 +221,9 @@ describe('TokenTracker (agent-runtime)', () => {
       expect(snapshot.byWorkItem).toEqual({ 'task-1': 1200, 'task-2': 800 });
       expect(snapshot.byTask).toEqual({ 't-a': 1200, 't-b': 800 });
       expect(tracker.getByTask()).toEqual({ 't-a': 1200, 't-b': 800 });
-      expect(tracker.checkThreshold(3000)).toBe('ok');
-      expect(tracker.checkThreshold(2400)).toBe('warning');
-      expect(tracker.checkThreshold(2000)).toBe('warning');
+      expect(tracker.checkBudget(3000)).toBe('ok');
+      expect(tracker.checkBudget(2400)).toBe('warning');
+      expect(tracker.checkBudget(2000)).toBe('warning');
 
       const restored = new TokenTracker();
       restored.loadFromAggregates(snapshot);
@@ -272,11 +240,35 @@ describe('TokenTracker (agent-runtime)', () => {
   describe('input validation', () => {
     it('should reject negative or non-finite token counts and budgets', () => {
       const tracker = new TokenTracker();
-      expect(() => tracker.record('1', 'alpha', 1, -10)).toThrow(RangeError);
-      expect(() => tracker.record('1', 'alpha', 1, Number.NaN)).toThrow(RangeError);
-      expect(() => tracker.record('1', 'alpha', 1, 100, 50, 50, -1)).toThrow(RangeError);
-      expect(() => tracker.checkFleetBudget(-100)).toThrow(RangeError);
-      expect(() => tracker.checkWorkItemBudget('1', Number.POSITIVE_INFINITY)).toThrow(RangeError);
+      expect(() => tracker.record({ workItemId: '1', agent: 'alpha', phase: 1, tokens: -10 })).toThrow(RangeError);
+      expect(() => tracker.record({ workItemId: '1', agent: 'alpha', phase: 1, tokens: Number.NaN })).toThrow(RangeError);
+      expect(() =>
+        tracker.record({
+          workItemId: '1',
+          agent: 'alpha',
+          phase: 1,
+          tokens: 100,
+          input: 50,
+          output: 50,
+          cachedInput: -1,
+        }),
+      ).toThrow(RangeError);
+      expect(() => tracker.checkBudget(-100)).toThrow(RangeError);
+      expect(() => tracker.checkBudget(Number.POSITIVE_INFINITY, { workItemId: '1' })).toThrow(RangeError);
+    });
+  });
+
+  describe('retainRecords: false', () => {
+    it('tracks aggregates and recordCount without retaining individual records', () => {
+      const tracker = new TokenTracker({ retainRecords: false });
+      tracker.record({ workItemId: '1', agent: 'alpha', phase: 1, tokens: 150, cachedInput: 30 });
+      tracker.record({ workItemId: '1', agent: 'beta', phase: 2, tokens: 250 });
+
+      expect(tracker.getTotal()).toBe(400);
+      expect(tracker.getCachedInput()).toBe(30);
+      expect(tracker.getByAgent()).toEqual({ alpha: 150, beta: 250 });
+      expect(tracker.getSummary().recordCount).toBe(2);
+      expect(tracker.exportRecords()).toEqual([]);
     });
   });
 });

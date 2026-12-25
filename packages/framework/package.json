@@ -28,6 +28,10 @@
       "types": "./dist/runtime/index.d.ts",
       "default": "./dist/runtime/index.js"
     },
+    "./diagnostics": {
+      "types": "./dist/diagnostics/index.d.ts",
+      "default": "./dist/diagnostics/index.js"
+    },
     "./flow": {
       "types": "./dist/flow/index.d.ts",
       "default": "./dist/flow/index.js"
@@ -48,6 +52,9 @@
       ],
       "runtime": [
         "dist/runtime/index.d.ts"
+      ],
+      "diagnostics": [
+        "dist/diagnostics/index.d.ts"
       ],
       "flow": [
         "dist/flow/index.d.ts"

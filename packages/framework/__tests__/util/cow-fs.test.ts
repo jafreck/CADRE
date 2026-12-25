@@ -15,14 +15,16 @@ import { join, resolve } from 'node:path';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import {
   CowSeedCache,
-  assertCanonicalRealDir,
   cloneDirCow,
   computeCacheSeedKey,
-  hasDisallowedSeedEntries,
   hashLockfiles,
   makeTreeRemovable,
   sanitizeClonedSeedTree,
-} from '@cadre-dev/framework/util/fs';
+} from '@cadre-dev/framework/workspace';
+import {
+  assertCanonicalRealDir,
+  hasDisallowedSeedEntries,
+} from '../../src/util/cow.js';
 
 const SCRATCH_ROOT = resolve(process.cwd(), '.cadre', 'cow-fs-tests');
 const createdDirs: string[] = [];

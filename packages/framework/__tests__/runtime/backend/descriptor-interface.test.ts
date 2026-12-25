@@ -14,11 +14,11 @@ import {
   unregisterAgentBackendFactory,
   type AgentBackendDescriptor,
   type AgentInvocationOptions,
-  type BackendLoggerLike,
+  type LoggerLike,
   type BackendRuntimeConfig,
 } from '../../../src/runtime/index.js';
 
-function makeLogger(): BackendLoggerLike {
+function makeLogger(): LoggerLike {
   return { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
 }
 
@@ -28,10 +28,12 @@ function makeConfig(backend: string): BackendRuntimeConfig {
       backend,
       model: 'generic-model',
       timeout: 30_000,
-      copilot: { cliCommand: 'copilot', agentDir: '.github/agents' },
-      claude: { cliCommand: 'claude', agentDir: '.claude/agents' },
-      deepseek: { cliCommand: 'dsh', model: 'deepseek-chat' },
-      antigravity: { cliCommand: 'agy', model: 'gemini-3' },
+      backends: {
+        copilot: { cliCommand: 'copilot', agentDir: '.github/agents' },
+        claude: { cliCommand: 'claude', agentDir: '.claude/agents' },
+        deepseek: { cliCommand: 'dsh', model: 'deepseek-chat' },
+        antigravity: { cliCommand: 'agy', model: 'gemini-3' },
+      },
     },
     environment: { extraPath: [] },
   };
@@ -73,7 +75,7 @@ describe('unified AgentBackend descriptor interface', () => {
         duration: 1,
         stdout: '',
         stderr: '',
-        tokenUsage: 0,
+        tokenUsage: null,
         outputPath: '',
         outputExists: true,
       }),
@@ -91,7 +93,6 @@ describe('unified AgentBackend descriptor interface', () => {
       const customDescriptor: AgentBackendDescriptor = {
         name: 'acme',
         defaultCliCommand: 'acme-cli',
-        usesGenericModel: false,
         resolveConfiguredModel: () => 'acme-model-v2',
         workspace: {
           excludeDirs: ['.acme/'],
@@ -112,7 +113,7 @@ describe('unified AgentBackend descriptor interface', () => {
           name: 'acme',
           descriptor: customDescriptor,
           init: async () => {},
-          invoke: async (_inv, _wt, opts) => {
+          invoke: async (_inv, _wt, opts?: AgentInvocationOptions) => {
             opts?.onData?.('{"kind":"acme-say","msg":"hello world"}\n', 'stdout');
             return {
               agent: 'code-writer',
@@ -160,7 +161,7 @@ describe('unified AgentBackend descriptor interface', () => {
     const logDir = await mkdtemp(join(tmpdir(), 'cadre-nomodel-backend-'));
     try {
       const config = makeConfig('deepseek');
-      config.agent.deepseek = { cliCommand: 'dsh' };
+      config.agent.backends = { ...config.agent.backends, deepseek: { cliCommand: 'dsh' } };
 
       const launcher = new AgentLauncher(config, makeLogger(), {
         agentLogDir: logDir,
@@ -232,7 +233,7 @@ describe('unified AgentBackend descriptor interface', () => {
         name: 'deepseek',
         descriptor: getAgentBackendDescriptor('deepseek'),
         init: async () => {},
-        invoke: async (_inv, _wt, opts) => {
+        invoke: async (_inv, _wt, opts?: AgentInvocationOptions) => {
           seenOptions = opts;
           return {
             agent: 'code-writer',

@@ -3,7 +3,9 @@ import type { PriorityWorkerPool } from './priority-worker-pool.js';
 export type MaybePromise<T> = T | Promise<T>;
 
 /** Shared pool view; explicitly select the same key type configured on the runner. */
-export type FlowWorkerPool<TPriority = number> = Pick<PriorityWorkerPool<TPriority>, 'acquire' | 'run'>;
+export type FlowWorkerPool<TPriority = number> = Pick<PriorityWorkerPool<TPriority>, 'acquire' | 'run'> & {
+  batchAdmission?(submit: () => void): void;
+};
 
 /** Negative means `a` is higher priority; ties retain declaration order. */
 export type FlowReadyNodeComparator<TContext = Record<string, unknown>> = (
@@ -135,9 +137,9 @@ export interface FlowFanOutNode<TContext = Record<string, unknown>, TPayload = u
   extends FlowNodeBase<TContext> {
   kind: 'fan-out';
   /** Resolve the complete manifest before any child can be admitted. Requires concurrentNodes. */
-  expand: (ctx: FlowExecutionContext<TContext>) => MaybePromise<readonly FlowFanOutJob<TPayload>[]>;
+  expand(ctx: FlowExecutionContext<TContext>): MaybePromise<readonly FlowFanOutJob<TPayload>[]>;
   /** Execute one job. Results are joined in an object keyed by job key. */
-  run: (ctx: FlowExecutionContext<TContext>, job: FlowFanOutJob<TPayload>) => MaybePromise<TOutput>;
+  run(ctx: FlowExecutionContext<TContext>, job: FlowFanOutJob<TPayload>): MaybePromise<TOutput>;
   /** There is no whole-group timeout/retry; use the flow signal in callbacks. */
   timeoutMs?: never;
   retry?: never;
@@ -153,19 +155,36 @@ export interface FlowCatchNode<TContext = Record<string, unknown>> extends FlowN
   finally?: FlowNode<TContext>[];
 }
 
-export interface FlowSubflowNode<TContext = Record<string, unknown>, TChildContext = Record<string, unknown>>
+export interface FlowSubflowNode<TContext = Record<string, unknown>, TChildContext = unknown>
   extends FlowNodeBase<TContext> {
   kind: 'subflow';
   /** The child flow definition, or a thunk that produces one. */
   flow: FlowDefinition<TChildContext> | ((ctx: FlowExecutionContext<TContext>) => MaybePromise<FlowDefinition<TChildContext>>);
   /** Map parent context to the child flow's context. */
-  contextMap: (ctx: FlowExecutionContext<TContext>) => MaybePromise<TChildContext>;
+  contextMap(ctx: FlowExecutionContext<TContext>): MaybePromise<TChildContext>;
   /** Optional runner options for the child flow. */
   runnerOptions?: FlowRunnerOptions<TChildContext>
     | ((ctx: FlowExecutionContext<TContext>) => MaybePromise<FlowRunnerOptions<TChildContext>>);
 }
 
-export type FlowNode<TContext = Record<string, unknown>, TChildContext = any> =
+/**
+ * Existential subflow node member allowing child flows with arbitrary invariant
+ * context types (`FlowDefinition<ChildCtx>`) to be placed in a parent `FlowNode<TContext>[]`.
+ */
+export interface FlowSubflowNodeBase<TContext = Record<string, unknown>> extends FlowNodeBase<TContext> {
+  kind: 'subflow';
+  // Child context type is erased at the parent node-list boundary; individual
+  // `subflow<TParent, TChild>()` calls remain strictly typed via `FlowSubflowNode`.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  flow: FlowDefinition<any> | ((ctx: FlowExecutionContext<TContext>) => MaybePromise<FlowDefinition<any>>);
+  contextMap(ctx: FlowExecutionContext<TContext>): MaybePromise<unknown>;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  runnerOptions?: FlowRunnerOptions<any>
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    | ((ctx: FlowExecutionContext<TContext>) => MaybePromise<FlowRunnerOptions<any>>);
+}
+
+export type FlowNode<TContext = Record<string, unknown>, TChildContext = unknown> =
   | FlowStepNode<TContext>
   | FlowGateNode<TContext>
   | FlowConditionalNode<TContext>
@@ -173,9 +192,10 @@ export type FlowNode<TContext = Record<string, unknown>, TChildContext = any> =
   | FlowParallelNode<TContext>
   | FlowSequenceNode<TContext>
   | FlowMapNode<TContext>
-  | FlowFanOutNode<TContext, any>
+  | FlowFanOutNode<TContext, unknown>
   | FlowCatchNode<TContext>
-  | FlowSubflowNode<TContext, TChildContext>;
+  | FlowSubflowNode<TContext, TChildContext>
+  | FlowSubflowNodeBase<TContext>;
 
 export interface FlowDefinition<TContext = Record<string, unknown>> {
   id: string;
@@ -234,14 +254,8 @@ export interface FlowLifecycleEvent<TContext = Record<string, unknown>> {
 }
 
 export interface FlowLifecycleHooks<TContext = Record<string, unknown>> {
-  /** Rich event stream containing stable execution identity and timing. */
+  /** Rich event stream containing stable execution identity, node metadata, output, and timing. */
   onEvent?: (event: FlowLifecycleEvent<TContext>) => MaybePromise<void>;
-  /** Called before a node starts executing. */
-  onNodeStart?: (nodeId: string, node: FlowNode<TContext>) => MaybePromise<void>;
-  /** Called after a node completes successfully. */
-  onNodeComplete?: (nodeId: string, node: FlowNode<TContext>, output: unknown) => MaybePromise<void>;
-  /** Called when a node is skipped (checkpoint resume or loop skip). */
-  onNodeSkip?: (nodeId: string, node: FlowNode<TContext>) => MaybePromise<void>;
   /**
    * Called when a node is skipped because one or more of its `dependsOn`
    * targets failed (or were themselves upstream-failed).  Requires

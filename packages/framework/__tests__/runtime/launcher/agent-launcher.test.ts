@@ -8,7 +8,7 @@ vi.mock('../../../src/runtime/backend/factory.js', () => ({
 }));
 
 import { AgentLauncher } from '../../../src/runtime/launcher/agent-launcher.js';
-import type { BackendRuntimeConfig, BackendLoggerLike, AgentBackend } from '../../../src/runtime/backend/contract.js';
+import type { BackendRuntimeConfig, LoggerLike, AgentBackend } from '../../../src/runtime/backend/contract.js';
 import type { AgentInvocation, AgentResult } from '../../../src/runtime/context/types.js';
 import { createAgentBackend } from '../../../src/runtime/backend/factory.js';
 
@@ -19,21 +19,23 @@ function makeConfig(): BackendRuntimeConfig {
     agent: {
       backend: 'copilot',
       timeout: 300_000,
-      copilot: { cliCommand: 'copilot', agentDir: '.github/agents' },
-      claude: { cliCommand: 'claude' },
+      backends: {
+        copilot: { cliCommand: 'copilot', agentDir: '.github/agents' },
+        claude: { cliCommand: 'claude' },
+      },
     },
     environment: { extraPath: [] },
   };
 }
 
-function makeLogger(): BackendLoggerLike {
+function makeLogger(): LoggerLike {
   return { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
 }
 
 function makeInvocation(overrides: Partial<AgentInvocation> = {}): AgentInvocation {
   return {
     agent: 'code-writer',
-    issueNumber: 42,
+    workItemId: '42',
     phase: 3,
     contextPath: '/tmp/ctx.json',
     outputPath: '/tmp/output.md',
@@ -57,7 +59,7 @@ describe('AgentLauncher', () => {
         duration: 1000,
         stdout: '',
         stderr: '',
-        tokenUsage: 100,
+        tokenUsage: { input: 60, output: 40, model: 'test', status: 'complete' },
         outputPath: '/tmp/output.md',
         outputExists: true,
       } satisfies AgentResult),
@@ -100,7 +102,7 @@ describe('AgentLauncher', () => {
       duration: 500,
       stdout: '',
       stderr: 'error',
-      tokenUsage: 0,
+      tokenUsage: null,
       outputPath: '/tmp/output.md',
       outputExists: false,
       error: 'process failed',
@@ -125,7 +127,7 @@ describe('AgentLauncher', () => {
         duration: 10,
         stdout: 'ok',
         stderr: '',
-        tokenUsage: 0,
+        tokenUsage: null,
         outputPath: '/tmp/output.md',
         outputExists: true,
       }),
@@ -173,7 +175,7 @@ describe('AgentLauncher', () => {
         duration: 100,
         stdout: '',
         stderr: '429 rate limit',
-        tokenUsage: 0,
+        tokenUsage: null,
         outputPath: '/tmp/output.md',
         outputExists: false,
         error: '429 rate limit',
@@ -188,7 +190,7 @@ describe('AgentLauncher', () => {
         duration: 100,
         stdout: 'ok',
         stderr: '',
-        tokenUsage: 10,
+        tokenUsage: { input: 6, output: 4, model: 'test', status: 'complete' },
         outputPath: '/tmp/output.md',
         outputExists: true,
       } satisfies AgentResult);

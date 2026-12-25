@@ -1,6 +1,7 @@
 import type { AgentInvocation, AgentResult } from '../context/types.js';
 import type { LoggerLike } from '../../core/logger.js';
 import type { SandboxExecutor } from '../sandbox/types.js';
+import type { CommandExecutor } from '../types.js';
 import type { AgentLogMetadata } from '../logs/agent-log-stream.js';
 
 export type { LoggerLike };
@@ -10,8 +11,6 @@ export type BackendOptions = Record<string, unknown>;
 export type CopilotEffortLevel = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
 export type CopilotContextTier = 'default' | 'long_context' | (string & {});
-
-export type BackendLoggerLike = LoggerLike;
 
 export interface CopilotBackendOptions extends BackendOptions {
   cliCommand?: string;
@@ -30,7 +29,7 @@ export interface CopilotBackendOptions extends BackendOptions {
   /** Pass --context <tier> to the Copilot CLI. */
   context?: CopilotContextTier;
   /**
-   * How `invocation.excludedTools` is formatted into CLI flags.
+   * How `invocation.toolPolicy?.exclude` is formatted into CLI flags.
    * `'repeated'` (default) emits `--excluded-tools=<tool>` per entry;
    * `'csv'` emits a single `--excluded-tools=a,b,c` flag.
    */
@@ -135,18 +134,12 @@ export interface BackendAgentConfig {
   backend: string;
   model?: string;
   timeout?: number;
+  /** Per-backend configuration keyed by canonical lowercase backend name (e.g. `'copilot'`, `'claude'`, `'deepseek'`, `'antigravity'`). */
   backends?: Record<string, BackendOptions | undefined>;
-  copilot?: CopilotBackendOptions;
-  claude?: ClaudeBackendOptions;
-  deepseek?: DeepSeekHarnessBackendOptions;
-  antigravity?: AntigravityBackendOptions;
 }
 
 export interface BackendRuntimeConfig {
   agent: BackendAgentConfig;
-  copilot?: {
-    timeout: number;
-  };
   environment: {
     extraPath: string[];
   };
@@ -173,19 +166,21 @@ export interface AgentInvocationOptions {
   onData?: (chunk: string, stream: 'stdout' | 'stderr') => void;
   /** Optional AbortSignal to cancel the running agent subprocess. */
   signal?: AbortSignal;
+  /** Optional unified command executor (e.g. HostSession, SandboxSession, DockerSession). */
+  executor?: CommandExecutor;
   /** Optional OS-confinement executor; when provided, CLI backends run via `sandbox.exec()` with `profile: 'online-agent'`. */
   sandbox?: SandboxExecutor;
-  /** Explicit writable directory roots passed to `sandbox.exec()` (pass `[]` for read-only roles). */
+  /** Explicit writable directory roots passed to a confined executor or `sandbox.exec()` (pass `[]` for read-only roles). */
   writableRoots?: readonly string[];
-  /** Explicit read-only directory roots passed to `sandbox.exec()`. */
+  /** Explicit read-only directory roots passed to a confined executor or `sandbox.exec()`. */
   readableRoots?: readonly string[];
   /** Allow ephemeral localhost TCP bind/connect inside `online-agent` confinement (e.g. embedded CLI servers). */
   allowLocalLoopback?: boolean;
-  /** Monotonic inactivity timeout (ms) forwarded to `sandbox.exec()`. */
+  /** Monotonic inactivity timeout (ms) enforced across host, sandbox, and container executors. */
   inactivityTimeoutMs?: number;
-  /** Monotonic progress timeout (ms) forwarded to `sandbox.exec()`. */
+  /** Monotonic progress timeout (ms) enforced across host, sandbox, and container executors. */
   progressTimeoutMs?: number;
-  /** Optional predicate identifying stdout/stderr chunks that count as meaningful progress for `sandbox.exec()`. */
+  /** Optional predicate identifying stdout/stderr chunks that count as meaningful progress for `progressTimeoutMs`. */
   isProgressChunk?: (chunk: string, stream: 'stdout' | 'stderr') => boolean;
   /** Optional explicit invocation ID used for `AgentLogStreamWriter` filenames when `agentLogDir` is configured. */
   logInvocationId?: string;
@@ -281,11 +276,6 @@ export interface AgentBackendDescriptor {
   readonly defaultCliCommand?: string;
   /** Default agent instruction directory when none is explicitly configured. */
   readonly defaultAgentDir?: string;
-  /**
-   * Whether the backend uses the top-level `config.agent.model` fallback when no
-   * backend-specific model is configured. Defaults to `true`.
-   */
-  readonly usesGenericModel?: boolean;
   /** Resolve the backend's configured model for logging/metadata from runtime config. */
   resolveConfiguredModel?(config: BackendRuntimeConfig): string | undefined;
   /** Resolve the backend's configured CLI command from runtime config. */
@@ -300,26 +290,21 @@ export interface AgentBackendDescriptor {
   readonly isProgressEvent?: AgentProgressEventPredicate;
 }
 
-export interface AgentBackend {
+export interface AgentBackend<TAgent extends string = string> {
   readonly name: string;
   /** Optional descriptor exposing backend capabilities, defaults, and worktree conventions. */
   readonly descriptor?: AgentBackendDescriptor;
   /** Optional configured default model used for log metadata (distinguishes explicit `undefined` from absent). */
   getDefaultModel?(): string | undefined;
   init(): Promise<void>;
-  invoke(invocation: AgentInvocation, worktreePath: string, options?: AgentInvocationOptions): Promise<AgentResult>;
+  invoke(
+    invocation: AgentInvocation<TAgent>,
+    worktreePath: string,
+    options?: AgentInvocationOptions,
+  ): Promise<AgentResult<TAgent>>;
 }
 
 export type BackendFactory = (config: BackendRuntimeConfig, logger: LoggerLike) => AgentBackend;
-
-const BUILTIN_OPTION_KEYS: Readonly<
-  Record<string, keyof Pick<BackendAgentConfig, 'copilot' | 'claude' | 'deepseek' | 'antigravity'>>
-> = {
-  copilot: 'copilot',
-  claude: 'claude',
-  deepseek: 'deepseek',
-  antigravity: 'antigravity',
-};
 
 export function normalizeAgentBackendName(name: string): string {
   return name.trim().toLowerCase();
@@ -333,7 +318,11 @@ export function ensureValidAgentBackendName(name: string, context: string): stri
   return normalized;
 }
 
-function assertBackendOptionsShape(backendName: string, source: string, options: unknown): asserts options is BackendOptions {
+function assertBackendOptionsShape(
+  backendName: string,
+  source: string,
+  options: unknown,
+): asserts options is BackendOptions {
   if (options === undefined) {
     return;
   }
@@ -347,18 +336,7 @@ export function getAgentBackendOptions<TOptions extends object = BackendOptions>
   backendName: string,
 ): TOptions | undefined {
   const normalizedName = ensureValidAgentBackendName(backendName, 'name');
-  const explicit = config.agent.backends?.[normalizedName];
-  const builtinKey = Object.prototype.hasOwnProperty.call(BUILTIN_OPTION_KEYS, normalizedName)
-    ? BUILTIN_OPTION_KEYS[normalizedName]
-    : undefined;
-  const builtin = builtinKey ? config.agent[builtinKey] : undefined;
-
-  assertBackendOptionsShape(normalizedName, 'generic', explicit);
-  assertBackendOptionsShape(normalizedName, 'built-in', builtin);
-
-  if (explicit && builtin) {
-    return { ...builtin, ...explicit } as TOptions;
-  }
-
-  return (explicit ?? builtin) as TOptions | undefined;
+  const options = config.agent.backends?.[normalizedName];
+  assertBackendOptionsShape(normalizedName, 'configured', options);
+  return options as TOptions | undefined;
 }

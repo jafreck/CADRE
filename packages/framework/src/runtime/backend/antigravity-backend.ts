@@ -110,7 +110,6 @@ export const antigravityBackendDescriptor: AgentBackendDescriptor = {
   name: 'antigravity',
   defaultCliCommand: 'agy',
   defaultAgentDir: 'agents',
-  usesGenericModel: false,
   resolveConfiguredModel: (config) =>
     getAgentBackendOptions<AntigravityBackendOptions>(config, 'antigravity')?.model?.trim() || undefined,
   resolveCliCommand: (config) =>
@@ -297,11 +296,11 @@ export class AntigravityBackend implements AgentBackend {
     return JSON.stringify({ mcpServers }, null, 2);
   }
 
-  async invoke(
-    invocation: AgentInvocation,
+  async invoke<TAgent extends string = string>(
+    invocation: AgentInvocation<TAgent>,
     worktreePath: string,
     options?: AgentInvocationOptions,
-  ): Promise<AgentResult> {
+  ): Promise<AgentResult<TAgent>> {
     const prompt = await readInlineAgentPrompt(this.agentDir, invocation, worktreePath);
     const model = invocation.modelOverride ?? this.model;
     const timeout = invocation.timeout ?? this.defaultTimeout;
@@ -316,7 +315,7 @@ export class AntigravityBackend implements AgentBackend {
       ? { [ANTIGRAVITY_SCRATCH_MCP_CONFIG_REL]: mcpConfigJson }
       : undefined;
 
-    return runCliInvocation({
+    return runCliInvocation<unknown, TAgent>({
       cliCommand: this.cliCommand,
       args,
       invocation,
@@ -369,8 +368,8 @@ export class AntigravityBackend implements AgentBackend {
               ? {}
               : classifyTransientFailure(r.stderr, undefined, envelope.errorMessage);
             const usageParsed = envelope.tokenUsage
-              ? { tokenUsage: envelope.tokenUsage as TokenUsageDetail | number | null, source: 'json-envelope' as const }
-              : parsePlainTextTokenUsage(r, this.structuredUsageOnly);
+              ? { tokenUsage: envelope.tokenUsage as TokenUsageDetail | null, source: 'json-envelope' as const }
+              : parsePlainTextTokenUsage(r, this.structuredUsageOnly, model);
             return {
               success,
               terminal: envelope.terminal,
@@ -387,7 +386,7 @@ export class AntigravityBackend implements AgentBackend {
 
         const success = r.exitCode === 0 && !r.timedOut;
         const transient = success ? {} : classifyTransientFailure(r.stderr);
-        const usageParsed = parsePlainTextTokenUsage(r, this.structuredUsageOnly);
+        const usageParsed = parsePlainTextTokenUsage(r, this.structuredUsageOnly, model);
         return {
           success,
           terminal: { status: 'incomplete' as const },

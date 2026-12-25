@@ -1,12 +1,15 @@
 import { execShell } from './exec.js';
 import { extractFailures } from './parse-failures.js';
 import { computeRegressions } from './regression.js';
+import type { CommandExecutor } from '../types.js';
 
 export interface VerifyCommandConfig {
   command: string;
   cwd: string;
   timeout: number;
   maxFixRounds: number;
+  /** Optional executor (e.g. an offline-verify SandboxSession or DockerSession). Defaults to host shell execution. */
+  executor?: CommandExecutor;
   /** When provided, enables regression-based mode: only failures absent from the baseline trigger fixes. */
   baseline?: Set<string>;
   /** Fallback failure value when extractFailures returns empty on a non-zero exit. */
@@ -22,6 +25,18 @@ export interface VerifyCommandResult {
   output: string;
 }
 
+async function runVerificationShell(
+  command: string,
+  cwd: string,
+  timeout: number,
+  executor?: CommandExecutor,
+): Promise<{ exitCode: number | null; stdout: string; stderr: string }> {
+  if (executor) {
+    return executor.run({ command, shell: true, cwd, timeoutMs: timeout });
+  }
+  return execShell(command, { cwd, timeout });
+}
+
 /**
  * Run a shell command with an extract-failures / diff-baseline / fix / retry loop.
  *
@@ -30,15 +45,12 @@ export interface VerifyCommandResult {
  * - **Exit-code mode** (no baseline): any non-zero exit triggers the fix callback. Retries while exit code ≠ 0.
  */
 export async function verifyCommand(config: VerifyCommandConfig): Promise<VerifyCommandResult> {
-  const { command, cwd, timeout, maxFixRounds, baseline, sentinelValue, onFixNeeded } = config;
+  const { command, cwd, timeout, maxFixRounds, executor, baseline, sentinelValue, onFixNeeded } = config;
 
-  let result = await execShell(command, { cwd, timeout });
+  let result = await runVerificationShell(command, cwd, timeout, executor);
   let output = result.stderr + result.stdout;
   let failures = extractFailures(output);
 
-  // When the command passes (exit code 0), discard any "failures" extracted
-  // from benign stderr noise (e.g. CLI help text, deprecation warnings).
-  // A passing command has no actionable failures by definition.
   if (result.exitCode === 0) {
     failures = [];
   }
@@ -57,7 +69,7 @@ export async function verifyCommand(config: VerifyCommandConfig): Promise<Verify
   for (let round = 0; round < maxFixRounds && shouldRetry(); round++) {
     await onFixNeeded(output, round);
 
-    result = await execShell(command, { cwd, timeout });
+    result = await runVerificationShell(command, cwd, timeout, executor);
     output = result.stderr + result.stdout;
     failures = extractFailures(output);
 

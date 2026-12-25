@@ -197,7 +197,6 @@ export const copilotBackendDescriptor: AgentBackendDescriptor = {
   name: 'copilot',
   defaultCliCommand: 'copilot',
   defaultAgentDir: '.github/agents',
-  usesGenericModel: true,
   resolveConfiguredModel: (config) => config.agent.model,
   resolveCliCommand: (config) =>
     getAgentBackendOptions<CopilotBackendOptions>(config, 'copilot')?.cliCommand?.trim() || 'copilot',
@@ -279,7 +278,8 @@ export class CopilotBackend implements AgentBackend {
   private buildCopilotCommand(invocation: AgentInvocation, model: string | undefined, usageFilePath?: string) {
     const args: string[] = [];
     let stdin: string | undefined;
-    const { copilot } = invocation;
+    const copilot = invocation.backendOptions?.copilot;
+    const policy = invocation.toolPolicy;
 
     if (invocation.prompt !== undefined) {
       const viaStdin = copilot?.promptTransport === 'stdin';
@@ -298,12 +298,12 @@ export class CopilotBackend implements AgentBackend {
     if (usageFilePath) {
       args.push('--usage-output-file', usageFilePath);
     }
-    if (copilot?.availableTools) {
-      if (!copilot.availableTools.length) throw new RangeError('availableTools must not be empty');
-      args.push('--available-tools', ...copilot.availableTools);
+    if (policy?.builtIn) {
+      if (!policy.builtIn.length) throw new RangeError('toolPolicy.builtIn must not be empty');
+      args.push('--available-tools', ...policy.builtIn);
     }
-    if (copilot?.allowTools) {
-      for (const tool of copilot.allowTools) args.push(`--allow-tool=${tool}`);
+    if (policy?.allow) {
+      for (const tool of policy.allow) args.push(`--allow-tool=${tool}`);
     } else if (this.allowAllTools) args.push('--allow-all-tools');
     if (this.allowAllPaths) args.push('--allow-all-paths');
     if (this.noCustomInstructions) args.push('--no-custom-instructions');
@@ -319,17 +319,17 @@ export class CopilotBackend implements AgentBackend {
     if (model) {
       args.push('--model', model);
     }
-    if (invocation.excludedTools && invocation.excludedTools.length > 0) {
+    if (policy?.exclude && policy.exclude.length > 0) {
       if (this.excludedToolsFormat === 'csv') {
-        args.push(`--excluded-tools=${invocation.excludedTools.join(',')}`);
+        args.push(`--excluded-tools=${policy.exclude.join(',')}`);
       } else {
-        for (const tool of invocation.excludedTools) {
+        for (const tool of policy.exclude) {
           args.push(`--excluded-tools=${tool}`);
         }
       }
     }
-    if (invocation.denyTools && invocation.denyTools.length > 0) {
-      for (const tool of invocation.denyTools) {
+    if (policy?.deny && policy.deny.length > 0) {
+      for (const tool of policy.deny) {
         args.push(`--deny-tool=${tool}`);
       }
     }
@@ -341,17 +341,17 @@ export class CopilotBackend implements AgentBackend {
     return { args, stdin };
   }
 
-  async invoke(
-    invocation: AgentInvocation,
+  async invoke<TAgent extends string = string>(
+    invocation: AgentInvocation<TAgent>,
     worktreePath: string,
     options?: AgentInvocationOptions,
-  ): Promise<AgentResult> {
+  ): Promise<AgentResult<TAgent>> {
     const model = invocation.modelOverride ?? this.defaultModel;
     const timeout = invocation.timeout ?? this.defaultTimeout;
     const runWith = ({ usageFilePath, receipt, reason }: {
       usageFilePath?: string; receipt?: CopilotUsageReceipt; reason?: InvocationFallback['reason'];
     } = {}) =>
-      runPhysicalInvocation<ParsedCopilotUsageFile>({
+      runPhysicalInvocation<ParsedCopilotUsageFile, TAgent>({
         cliCommand: this.cliCommand,
         ...this.buildCopilotCommand(invocation, model, receipt?.path ?? usageFilePath),
         invocation,
@@ -372,7 +372,7 @@ export class CopilotBackend implements AgentBackend {
           const jsonl = parseCopilotJsonl(r.stdout, model);
           let stdout = r.stdout;
           let rawStdout: string | undefined;
-          let tokenUsage: TokenUsageDetail | number | null;
+          let tokenUsage: TokenUsageDetail | null;
           let tokenUsageSource: 'usage-file' | 'jsonl' | 'json-envelope' | 'text' | 'none';
           let premiumRequests: number | undefined;
           let toolCalls: Array<{ name: string; status: string }> | undefined;
@@ -390,7 +390,7 @@ export class CopilotBackend implements AgentBackend {
               tokenUsageSource = !usageFileResult || (usageFileResult.tokenUsage.status !== 'complete' && jsonl.tokenUsage?.status === 'complete')
                 ? 'jsonl' : 'usage-file';
             } else {
-              const parsed = parsePlainTextTokenUsage({ stdout, stderr: r.stderr }, this.structuredUsageOnly);
+              const parsed = parsePlainTextTokenUsage({ stdout, stderr: r.stderr }, this.structuredUsageOnly, model);
               tokenUsage = parsed.tokenUsage;
               tokenUsageSource = parsed.source;
             }
@@ -400,7 +400,7 @@ export class CopilotBackend implements AgentBackend {
               tokenUsage = usageFileResult.tokenUsage;
               tokenUsageSource = 'usage-file';
             } else {
-              const parsed = parsePlainTextTokenUsage(r, this.structuredUsageOnly);
+              const parsed = parsePlainTextTokenUsage(r, this.structuredUsageOnly, model);
               tokenUsage = parsed.tokenUsage;
               tokenUsageSource = parsed.source;
             }
@@ -429,15 +429,24 @@ export class CopilotBackend implements AgentBackend {
               ? undefined
               : (r.stderr.trim() || sessionErrorMsg || `Exit code: ${r.exitCode}`),
             failureMessage: r.stderr.includes('No such agent:')
-              ? `Agent ${invocation.agent} not found in Copilot agent directory — run 'cadre agents scaffold' or check agentDir config`
+              ? `Agent ${invocation.agent} not found in Copilot agent directory — verify agent instruction files and agentDir configuration`
               : undefined,
             ...transient,
           };
         },
       }, reason, usageFilePath || receipt ? copilotFallback : undefined);
 
-    const confined = options?.sandbox?.confined;
-    if (!this.supportsUsageOutputFile || (confined && process.platform !== 'darwin' && process.platform !== 'linux')) {
+    const confined = options?.executor
+      ? options.executor.confined
+      : Boolean(options?.sandbox?.confined);
+    const supportsHostReceipt = options?.executor
+      ? !options.executor.confined || options.executor.supportsWritableRoots === true
+      : true;
+    if (
+      !this.supportsUsageOutputFile
+      || !supportsHostReceipt
+      || (confined && process.platform !== 'darwin' && process.platform !== 'linux')
+    ) {
       return (await runWith()).result;
     }
     const { result, fallback } = confined

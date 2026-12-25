@@ -13,6 +13,7 @@ import { createAgentBackend, getAgentBackendDescriptor } from '../backend/factor
 import { createJsonlProgressTracker } from '../backend/progress-tracker.js';
 import type { RateLimitGate } from './rate-limit-gate.js';
 import type { SandboxExecutor } from '../sandbox/types.js';
+import type { CommandExecutor } from '../types.js';
 import { AgentLogStreamWriter, type AgentLogStatus } from '../logs/agent-log-stream.js';
 import { abortableSleep } from '../../internal/async.js';
 
@@ -22,9 +23,9 @@ export interface AgentDefinitionLike {
 }
 
 /** Optional dependency-injection and runtime controls for AgentLauncher. */
-export interface AgentLauncherOptions {
+export interface AgentLauncherOptions<TAgent extends string = string> {
   /** Pre-constructed AgentBackend instance to use for this launcher. */
-  backend?: AgentBackend;
+  backend?: AgentBackend<TAgent>;
   /** Scoped BackendFactory invoked for this launcher without touching global factories. */
   backendFactory?: BackendFactory;
   /** Optional shared rate-limit / transport-storm backoff gate across concurrent launches. */
@@ -36,7 +37,9 @@ export interface AgentLauncherOptions {
   /** Sleep function for invocation pacing (injectable for deterministic testing). */
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   /** Optional hook invoked after every launch completes (e.g. to persist agent logs). */
-  onLog?: (invocation: AgentInvocation, result: AgentResult) => Promise<void> | void;
+  onLog?: (invocation: AgentInvocation<TAgent>, result: AgentResult<TAgent>) => Promise<void> | void;
+  /** Optional default unified command executor forwarded to backend invocations when not overridden per-call. */
+  executor?: CommandExecutor;
   /** Optional default OS-confinement executor forwarded to backend invocations when not overridden per-call. */
   sandbox?: SandboxExecutor;
   /** Optional directory for automatic live agent log streaming (`<id>.log` + `<id>.meta.json`). */
@@ -55,9 +58,6 @@ function configuredLogModel(config: BackendRuntimeConfig, backend: AgentBackend)
   if (descriptor?.resolveConfiguredModel) {
     return descriptor.resolveConfiguredModel(config);
   }
-  if (descriptor?.usesGenericModel === false) {
-    return undefined;
-  }
   return config.agent.model;
 }
 
@@ -72,13 +72,14 @@ async function statOrNull(filePath: string): Promise<{ size: number } | null> {
 /**
  * Spawns agent invocations as headless child processes via the configured backend.
  */
-export class AgentLauncher {
-  private readonly backend: AgentBackend;
+export class AgentLauncher<TAgent extends string = string> {
+  private readonly backend: AgentBackend<TAgent> | AgentBackend;
   private readonly rateLimitGate?: RateLimitGate;
   private readonly invocationDelayMs: number;
   private readonly now: () => number;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
-  private readonly onLog?: (invocation: AgentInvocation, result: AgentResult) => Promise<void> | void;
+  private readonly onLog?: (invocation: AgentInvocation<TAgent>, result: AgentResult<TAgent>) => Promise<void> | void;
+  private readonly executor?: CommandExecutor;
   private readonly sandbox?: SandboxExecutor;
   private readonly agentLogDir?: string;
   private nextLaunchAllowedAt = 0;
@@ -87,7 +88,7 @@ export class AgentLauncher {
   constructor(
     private readonly config: BackendRuntimeConfig,
     private readonly logger: LoggerLike,
-    options?: AgentLauncherOptions,
+    options?: AgentLauncherOptions<TAgent>,
   ) {
     if (options?.backend) {
       this.backend = options.backend;
@@ -101,6 +102,7 @@ export class AgentLauncher {
     this.now = options?.now ?? (() => Date.now());
     this.sleep = options?.sleep ?? defaultPacingSleep;
     this.onLog = options?.onLog;
+    this.executor = options?.executor;
     this.sandbox = options?.sandbox;
     this.agentLogDir = options?.agentLogDir;
   }
@@ -171,10 +173,10 @@ export class AgentLauncher {
    * Launch an agent in the context of a specific worktree.
    */
   async launchAgent(
-    invocation: AgentInvocation,
+    invocation: AgentInvocation<TAgent>,
     worktreePath: string,
     options?: AgentInvocationOptions,
-  ): Promise<AgentResult> {
+  ): Promise<AgentResult<TAgent>> {
     const queueDelayMs = await this.awaitLaunchGate(options?.signal);
 
     const invokeStartMs = this.now();
@@ -193,6 +195,7 @@ export class AgentLauncher {
         meta: {
           stage: metaOverrides?.stage ?? `phase-${invocation.phase}`,
           role: metaOverrides?.role ?? invocation.agent,
+          backend: metaOverrides?.backend ?? this.backend.name,
           model: metaOverrides?.model ?? effectiveModel,
           attempt: metaOverrides?.attempt ?? 1,
           startedAt: metaOverrides?.startedAt ?? new Date(invokeStartMs).toISOString(),
@@ -208,6 +211,7 @@ export class AgentLauncher {
       await logWriter.start();
     }
 
+    const effectiveExecutor = options?.executor ?? (options?.sandbox ? undefined : this.executor);
     const effectiveSandbox = options?.sandbox ?? this.sandbox;
     const callerOnData = options?.onData;
     const wrappedOnData = logWriter
@@ -223,20 +227,26 @@ export class AgentLauncher {
     const defaultIsProgressChunk = isProgressEvent ? createJsonlProgressTracker(isProgressEvent) : undefined;
 
     const effectiveOptions: AgentInvocationOptions | undefined =
-      options !== undefined || effectiveSandbox !== undefined || wrappedOnData !== undefined || defaultIsProgressChunk !== undefined
+      options !== undefined
+      || effectiveExecutor !== undefined
+      || effectiveSandbox !== undefined
+      || wrappedOnData !== undefined
+      || defaultIsProgressChunk !== undefined
         ? {
             ...options,
+            ...(effectiveExecutor !== undefined ? { executor: effectiveExecutor } : {}),
             ...(effectiveSandbox !== undefined ? { sandbox: effectiveSandbox } : {}),
             ...(wrappedOnData !== undefined ? { onData: wrappedOnData } : {}),
             ...(defaultIsProgressChunk !== undefined ? { isProgressChunk: defaultIsProgressChunk } : {}),
           }
         : undefined;
 
-    let rawResult: AgentResult;
+    let rawResult: AgentResult<TAgent>;
     try {
+      const invokeBackend = this.backend as AgentBackend<TAgent>;
       rawResult = effectiveOptions !== undefined
-        ? await this.backend.invoke(invocation, worktreePath, effectiveOptions)
-        : await this.backend.invoke(invocation, worktreePath);
+        ? await invokeBackend.invoke(invocation, worktreePath, effectiveOptions)
+        : await invokeBackend.invoke(invocation, worktreePath);
     } catch (err) {
       if (logWriter) {
         const aborted = options?.signal?.aborted === true;
@@ -256,15 +266,15 @@ export class AgentLauncher {
         : rawResult.cancelled
           ? 'cancelled'
           : 'failed';
-      const usageDetail =
-        rawResult.tokenUsage !== null && typeof rawResult.tokenUsage === 'object'
-          ? rawResult.tokenUsage
-          : undefined;
+      const usageDetail = rawResult.tokenUsage ?? undefined;
+      const hasSplitUsage =
+        usageDetail !== undefined
+        && !(usageDetail.input === 0 && usageDetail.output === 0 && usageDetail.status === 'estimated');
       await logWriter.complete({
         status,
         completedAt: new Date(this.now()).toISOString(),
         durationMs: rawResult.duration,
-        ...(usageDetail
+        ...(hasSplitUsage
           ? {
               inputTokens: usageDetail.input,
               outputTokens: usageDetail.output,
@@ -277,7 +287,7 @@ export class AgentLauncher {
       });
     }
 
-    const result: AgentResult = queueDelayMs > 0
+    const result: AgentResult<TAgent> = queueDelayMs > 0
       ? { ...rawResult, queueDelayMs }
       : rawResult;
 

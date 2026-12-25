@@ -1,4 +1,4 @@
-// @cadre-dev/framework/core — logging & cost estimation primitives
+// @cadre-dev/framework/core — logging, cost estimation, and registry primitives
 
 export {
   Logger,
@@ -7,7 +7,6 @@ export {
   type LogEntry,
   type RuntimeEvent,
   type LoggerConfig,
-  type LoggerOptions,
 } from './logger.js';
 export {
   CostEstimator,
@@ -15,4 +14,13 @@ export {
   type CostEstimatorConfig,
   type CostEstimate,
   type PricingUnit,
+  type TokenUsageInput,
 } from './cost-estimator.js';
+export {
+  Registry,
+  normalizeRegistryKey,
+  assertRegistryKey,
+  type RegistryFactory,
+  type RegistryRegistration,
+  type RegistryOptions,
+} from './registry.js';

@@ -16,7 +16,7 @@ vi.mock('../../../src/runtime/commands/exec.js', () => ({
 import { AntigravityBackend } from '../../../src/runtime/backend/antigravity-backend.js';
 import type {
   AntigravityBackendOptions,
-  BackendLoggerLike,
+  LoggerLike,
   BackendRuntimeConfig,
 } from '../../../src/runtime/backend/contract.js';
 import type { AgentInvocation } from '../../../src/runtime/context/types.js';
@@ -32,7 +32,7 @@ async function tempDir(): Promise<string> {
   return dir;
 }
 
-function makeLogger(): BackendLoggerLike {
+function makeLogger(): LoggerLike {
   return { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
 }
 
@@ -42,11 +42,13 @@ function makeConfig(antigravity: AntigravityBackendOptions = {}): BackendRuntime
       backend: 'antigravity',
       model: 'claude-sonnet-4.6',
       timeout: 300_000,
-      antigravity: {
-        cliCommand: 'agy',
-        agentDir: '/nonexistent-agent-dir',
-        outputFormat: 'json',
-        ...antigravity,
+      backends: {
+        antigravity: {
+          cliCommand: 'agy',
+          agentDir: '/nonexistent-agent-dir',
+          outputFormat: 'json',
+          ...antigravity,
+        },
       },
     },
     environment: { extraPath: [] },
