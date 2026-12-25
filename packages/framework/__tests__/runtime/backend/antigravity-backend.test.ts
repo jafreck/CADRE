@@ -229,6 +229,29 @@ describe('AntigravityBackend', () => {
     });
   });
 
+  it('returns only the final agent_response step for multi-step stream-json output', async () => {
+    const worktree = await tempDir();
+    const finalJson = '{"status":"pass"}';
+    mockProcessResult({
+      stdout: [
+        JSON.stringify({ event: 'init', conversation_id: 's-multi', init: { model: 'gemini-helium-high' } }),
+        JSON.stringify({ event: 'step_update', step_update: { step_index: 2, state: 'DONE', step_type: 'agent_response', text_delta: 'Waiting for checks.\n' } }),
+        JSON.stringify({ event: 'step_update', step_update: { step_index: 5, state: 'DONE', step_type: 'agent_response', text_delta: finalJson } }),
+        JSON.stringify({
+          event: 'result',
+          result: { conversation_id: 's-multi', status: 'SUCCESS', response: `Waiting for checks.\n${finalJson}` },
+        }),
+      ].join('\n'),
+    });
+
+    const backend = new AntigravityBackend(makeConfig({ outputFormat: 'stream-json' }), makeLogger());
+    const result = await backend.invoke(makeInvocation(), worktree);
+
+    expect(result.success).toBe(true);
+    expect(result.stdout).toBe(finalJson);
+    expect(result.terminal).toEqual({ status: 'complete', content: finalJson });
+  });
+
   it('classifies rate limit failures from Antigravity JSON envelope errors', async () => {
     const worktree = await tempDir();
     mockProcessResult({

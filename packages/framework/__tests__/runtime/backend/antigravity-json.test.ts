@@ -204,200 +204,205 @@ describe('parseAntigravityStreamJson', () => {
     expect(parsed.errorMessage).toContain('without a result event');
   });
 
-  it('returns only the final agent_response step when result.response concatenates multiple steps', () => {
-    const finalJson = '{"status":"pass","summary":"scaffold ready"}';
-    const stream = [
-      JSON.stringify({ event: 'init', conversation_id: 'e31a4745', init: { model: 'gemini-helium-high' } }),
-      JSON.stringify({
-        event: 'step_update',
-        step_update: {
-          step_index: 26,
-          state: 'ACTIVE',
-          step_type: 'agent_response',
-          text_delta: "I've created the Cargo workspace scaffold with all 13 crates...",
-        },
-      }),
-      JSON.stringify({
-        event: 'step_update',
-        step_update: {
-          step_index: 28,
-          state: 'ACTIVE',
-          step_type: 'agent_response',
-          text_delta: 'Waiting for `cargo +nightly test` and the `target/debug/celeborn-worker` binary check to finish.\n',
-        },
-      }),
-      JSON.stringify({
-        event: 'step_update',
-        step_update: {
-          step_index: 32,
-          state: 'ACTIVE',
-          step_type: 'agent_response',
-          text_delta: '{"status":"pass",',
-        },
-      }),
-      JSON.stringify({
-        event: 'step_update',
-        step_update: {
-          step_index: 32,
-          state: 'DONE',
-          step_type: 'agent_response',
-          text_delta: '"summary":"scaffold ready"}',
-        },
-      }),
-      JSON.stringify({
+  describe('multi-step agent_response handling', () => {
+    function stepEvent(stepIndex: unknown, textDelta: string, state = 'DONE'): string {
+      const step_update: Record<string, unknown> = { state, step_type: 'agent_response', text_delta: textDelta };
+      if (stepIndex !== undefined) {
+        step_update['step_index'] = stepIndex;
+      }
+      return JSON.stringify({ event: 'step_update', step_update });
+    }
+
+    function resultEvent(overrides: Record<string, unknown> = {}): string {
+      return JSON.stringify({
         event: 'result',
-        result: {
+        result: { conversation_id: 'conv-multi', status: 'SUCCESS', ...overrides },
+      });
+    }
+
+    it('returns only the final agent_response step when result.response concatenates multiple steps', () => {
+      const finalJson = '{"status":"pass","summary":"scaffold ready"}';
+      const stream = [
+        JSON.stringify({ event: 'init', conversation_id: 'e31a4745', init: { model: 'gemini-helium-high' } }),
+        stepEvent(26, "I've created the Cargo workspace scaffold with all 13 crates...", 'ACTIVE'),
+        stepEvent(28, 'Waiting for `cargo +nightly test` and the `target/debug/celeborn-worker` binary check to finish.\n', 'ACTIVE'),
+        stepEvent(32, '{"status":"pass",', 'ACTIVE'),
+        stepEvent(32, '"summary":"scaffold ready"}', 'DONE'),
+        resultEvent({
           conversation_id: 'e31a4745',
-          status: 'SUCCESS',
           response:
             "I've created the Cargo workspace scaffold with all 13 crates...\n"
             + 'Waiting for `cargo +nightly test` and the `target/debug/celeborn-worker` binary check to finish.\n'
             + finalJson,
-        },
-      }),
-    ].join('\n');
+        }),
+      ].join('\n');
 
-    const parsed = parseAntigravityStreamJson(stream);
-    expect(parsed.textContent).toBe(finalJson);
-    expect(parsed.terminal).toEqual({ status: 'complete', content: finalJson });
-    expect(JSON.parse(parsed.textContent)).toEqual({ status: 'pass', summary: 'scaffold ready' });
-  });
+      const parsed = parseAntigravityStreamJson(stream);
+      expect(parsed.textContent).toBe(finalJson);
+      expect(parsed.terminal).toEqual({ status: 'complete', content: finalJson });
+    });
 
-  it('returns only the final agent_response step when result.response is omitted', () => {
-    const finalJson = '{"status":"pass","summary":"done"}';
-    const stream = [
-      JSON.stringify({
-        event: 'step_update',
-        step_update: { step_index: 0, state: 'DONE', step_type: 'agent_response', text_delta: 'Starting build.\n' },
-      }),
-      JSON.stringify({
-        event: 'step_update',
-        step_update: { step_index: 4, state: 'DONE', step_type: 'agent_response', text_delta: 'Waiting for checks.\n' },
-      }),
-      JSON.stringify({
-        event: 'step_update',
-        step_update: { step_index: 8, state: 'ACTIVE', step_type: 'agent_response', text_delta: '{"status":"pass",' },
-      }),
-      JSON.stringify({
-        event: 'step_update',
-        step_update: { step_index: 8, state: 'DONE', step_type: 'agent_response', text_delta: '"summary":"done"}' },
-      }),
-      JSON.stringify({
-        event: 'result',
-        result: { conversation_id: 'conv-multi', status: 'SUCCESS' },
-      }),
-    ].join('\n');
+    it('returns only the final agent_response step when result.response is omitted', () => {
+      const finalJson = '{"status":"pass","summary":"done"}';
+      const stream = [
+        stepEvent(0, 'Starting build.\n'),
+        stepEvent(4, 'Waiting for checks.\n'),
+        stepEvent(8, '{"status":"pass",', 'ACTIVE'),
+        stepEvent(8, '"summary":"done"}', 'DONE'),
+        resultEvent(),
+      ].join('\n');
 
-    const parsed = parseAntigravityStreamJson(stream);
-    expect(parsed.textContent).toBe(finalJson);
-    expect(parsed.terminal).toEqual({ status: 'complete', content: finalJson });
-  });
+      const parsed = parseAntigravityStreamJson(stream);
+      expect(parsed.textContent).toBe(finalJson);
+      expect(parsed.terminal).toEqual({ status: 'complete', content: finalJson });
+    });
 
-  it('returns only the final step on exact (no-separator) concatenation and ignores trailing whitespace-only steps', () => {
-    const finalJson = '{"ok":true}';
-    const stream = [
-      JSON.stringify({
-        event: 'step_update',
-        step_update: { step_index: 2, state: 'DONE', step_type: 'agent_response', text_delta: 'Progress...' },
-      }),
-      JSON.stringify({
-        event: 'step_update',
-        step_update: { step_index: 5, state: 'DONE', step_type: 'agent_response', text_delta: finalJson },
-      }),
-      JSON.stringify({
-        event: 'step_update',
-        step_update: { step_index: 6, state: 'DONE', step_type: 'agent_response', text_delta: '\n' },
-      }),
-      JSON.stringify({
-        event: 'result',
-        result: { conversation_id: 'conv-exact', status: 'SUCCESS', response: `Progress...${finalJson}\n` },
-      }),
-    ].join('\n');
+    it('returns only the final step on exact (no-separator) concatenation', () => {
+      const finalJson = '{"ok":true}';
+      const stream = [
+        stepEvent(2, 'Progress...'),
+        stepEvent(5, finalJson),
+        resultEvent({ response: `Progress...${finalJson}` }),
+      ].join('\n');
 
-    const parsed = parseAntigravityStreamJson(stream);
-    expect(parsed.textContent).toBe(finalJson);
-    expect(parsed.terminal).toEqual({ status: 'complete', content: finalJson });
-  });
+      const parsed = parseAntigravityStreamJson(stream);
+      expect(parsed.textContent).toBe(finalJson);
+      expect(parsed.terminal).toEqual({ status: 'complete', content: finalJson });
+    });
 
-  it('preserves result.response when it is not a concatenation of the streamed agent_response steps', () => {
-    const stream = [
-      JSON.stringify({
-        event: 'step_update',
-        step_update: { step_index: 1, state: 'DONE', step_type: 'agent_response', text_delta: 'Working...' },
-      }),
-      JSON.stringify({
-        event: 'step_update',
-        step_update: { step_index: 3, state: 'DONE', step_type: 'agent_response', text_delta: 'Still working...' },
-      }),
-      JSON.stringify({
-        event: 'result',
-        result: { conversation_id: 'conv-diverge', status: 'SUCCESS', response: '{"final":"from-result"}' },
-      }),
-    ].join('\n');
+    it('ignores leading, intermediate, and trailing whitespace-only steps', () => {
+      const finalJson = '{"ok":true}';
+      const stream = [
+        stepEvent(1, '  \n'),
+        stepEvent(2, 'Progress...'),
+        stepEvent(3, '\t\n'),
+        stepEvent(5, finalJson),
+        stepEvent(6, '\n'),
+        resultEvent({ response: `  \nProgress...\t\n${finalJson}\n` }),
+      ].join('\n');
 
-    const parsed = parseAntigravityStreamJson(stream);
-    expect(parsed.textContent).toBe('{"final":"from-result"}');
-    expect(parsed.terminal).toEqual({ status: 'complete', content: '{"final":"from-result"}' });
-  });
+      const parsed = parseAntigravityStreamJson(stream);
+      expect(parsed.textContent).toBe(finalJson);
+      expect(parsed.terminal).toEqual({ status: 'complete', content: finalJson });
+    });
 
-  it('preserves result.response when extra content appears beyond the streamed steps', () => {
-    const stream = [
-      JSON.stringify({
-        event: 'step_update',
-        step_update: { step_index: 1, state: 'DONE', step_type: 'agent_response', text_delta: 'Step 1' },
-      }),
-      JSON.stringify({
-        event: 'step_update',
-        step_update: { step_index: 2, state: 'DONE', step_type: 'agent_response', text_delta: 'Step 2' },
-      }),
-      JSON.stringify({
-        event: 'result',
-        result: { conversation_id: 'conv-extra', status: 'SUCCESS', response: 'Step 1\nStep 2\nStep 3' },
-      }),
-    ].join('\n');
+    it('handles CRLF/LF line-ending normalization and multi-whitespace separators', () => {
+      const stream = [
+        stepEvent(1, 'Line 1\r\nLine 2'),
+        stepEvent(2, '{\r\n  "ok": true\r\n}'),
+        resultEvent({ response: '\nLine 1\nLine 2\n\n  {\n  "ok": true\n}\r\n' }),
+      ].join('\n');
 
-    const parsed = parseAntigravityStreamJson(stream);
-    expect(parsed.textContent).toBe('Step 1\nStep 2\nStep 3');
-  });
+      const parsed = parseAntigravityStreamJson(stream);
+      expect(parsed.textContent).toBe('{\r\n  "ok": true\r\n}');
+      expect(parsed.terminal).toEqual({ status: 'complete', content: '{\r\n  "ok": true\r\n}' });
+    });
 
-  it('picks the highest step_index when agent_response events arrive out of order', () => {
-    const finalJson = '{"step":10}';
-    const stream = [
-      JSON.stringify({
-        event: 'step_update',
-        step_update: { step_index: 10, state: 'ACTIVE', step_type: 'agent_response', text_delta: finalJson },
-      }),
-      JSON.stringify({
-        event: 'step_update',
-        step_update: { step_index: 2, state: 'DONE', step_type: 'agent_response', text_delta: 'Earlier progress' },
-      }),
-      JSON.stringify({
-        event: 'result',
-        result: { conversation_id: 'conv-ooo', status: 'SUCCESS' },
-      }),
-    ].join('\n');
+    it('preserves result.response when it already contains only the final step', () => {
+      const finalJson = '{"final":"only"}';
+      const stream = [
+        stepEvent(1, 'Progress...'),
+        stepEvent(3, finalJson),
+        resultEvent({ response: finalJson }),
+      ].join('\n');
 
-    const parsed = parseAntigravityStreamJson(stream);
-    expect(parsed.textContent).toBe(finalJson);
-  });
+      const parsed = parseAntigravityStreamJson(stream);
+      expect(parsed.textContent).toBe(finalJson);
+      expect(parsed.terminal).toEqual({ status: 'complete', content: finalJson });
+    });
 
-  it('falls back to flat concatenation when agent_response deltas lack step_index', () => {
-    const stream = [
-      JSON.stringify({
-        event: 'step_update',
-        step_update: { state: 'ACTIVE', step_type: 'agent_response', text_delta: '{"a":' },
-      }),
-      JSON.stringify({
-        event: 'step_update',
-        step_update: { state: 'DONE', step_type: 'agent_response', text_delta: '1}' },
-      }),
-      JSON.stringify({
-        event: 'result',
-        result: { conversation_id: 'conv-noindex', status: 'SUCCESS' },
-      }),
-    ].join('\n');
+    it('preserves result.response when it diverges from streamed steps', () => {
+      const cases = [
+        { name: 'completely different text', response: '{"final":"from-result"}' },
+        { name: 'extra trailing content', response: 'Step 1\nStep 2\nStep 3' },
+        { name: 'extra leading prefix', response: 'Prefix\nStep 1\nStep 2' },
+        { name: 'non-whitespace separator', response: 'Step 1\n---\nStep 2' },
+        { name: 'missing first step', response: 'Step 2' },
+        { name: 'explicit empty string', response: '' },
+      ];
 
-    const parsed = parseAntigravityStreamJson(stream);
-    expect(parsed.textContent).toBe('{"a":1}');
+      for (const { response } of cases) {
+        const stream = [
+          stepEvent(1, 'Step 1'),
+          stepEvent(2, 'Step 2'),
+          resultEvent({ response }),
+        ].join('\n');
+
+        const parsed = parseAntigravityStreamJson(stream);
+        expect(parsed.textContent).toBe(response);
+        expect(parsed.terminal).toEqual({ status: 'complete', content: response });
+      }
+    });
+
+    it('picks the highest step_index when deltas arrive out of order or interleaved', () => {
+      const stream = [
+        stepEvent(10, '{"step":', 'ACTIVE'),
+        stepEvent(2, 'Earlier ', 'ACTIVE'),
+        stepEvent(10, '10}', 'DONE'),
+        stepEvent(2, 'progress', 'DONE'),
+        resultEvent({ response: 'Earlier progress\n{"step":10}' }),
+      ].join('\n');
+
+      const parsed = parseAntigravityStreamJson(stream);
+      expect(parsed.textContent).toBe('{"step":10}');
+      expect(parsed.terminal).toEqual({ status: 'complete', content: '{"step":10}' });
+    });
+
+    it('still collapses steps when an unindexed agent_response delta is whitespace-only', () => {
+      const finalJson = '{"ok":true}';
+      const stream = [
+        stepEvent(1, 'Progress...'),
+        stepEvent(2, finalJson),
+        stepEvent(undefined, '\n'),
+        resultEvent({ response: `Progress...\n${finalJson}\n` }),
+      ].join('\n');
+
+      const parsed = parseAntigravityStreamJson(stream);
+      expect(parsed.textContent).toBe(finalJson);
+      expect(parsed.terminal).toEqual({ status: 'complete', content: finalJson });
+    });
+
+    it('falls back to flat concatenation when non-whitespace deltas have missing or invalid step_index', () => {
+      for (const badIndex of [undefined, null, '2', 1.5, -1]) {
+        const stream = [
+          stepEvent(badIndex, '{"a":', 'ACTIVE'),
+          stepEvent(badIndex, '1}', 'DONE'),
+          resultEvent(),
+        ].join('\n');
+
+        const parsed = parseAntigravityStreamJson(stream);
+        expect(parsed.textContent).toBe('{"a":1}');
+        expect(parsed.terminal).toEqual({ status: 'complete', content: '{"a":1}' });
+      }
+
+      const mixed = [
+        stepEvent(1, 'Progress...'),
+        stepEvent(undefined, 'unindexed'),
+        stepEvent(2, '{"ok":true}'),
+        resultEvent(),
+      ].join('\n');
+      const parsedMixed = parseAntigravityStreamJson(mixed);
+      expect(parsedMixed.textContent).toBe('Progress...unindexed{"ok":true}');
+      expect(parsedMixed.terminal).toEqual({ status: 'complete', content: 'Progress...unindexed{"ok":true}' });
+    });
+
+    it('preserves all streamed steps on incomplete and error streams', () => {
+      const incompleteStream = [
+        stepEvent(1, 'Created files.\n'),
+        stepEvent(2, 'Running tests...'),
+      ].join('\n');
+      const incomplete = parseAntigravityStreamJson(incompleteStream);
+      expect(incomplete.textContent).toBe('Created files.\nRunning tests...');
+      expect(incomplete.terminal).toEqual({ status: 'incomplete' });
+
+      const errorStream = [
+        stepEvent(1, 'Created files.\n'),
+        stepEvent(2, 'Tests failed.'),
+        resultEvent({ status: 'ERROR', error: 'command failed' }),
+      ].join('\n');
+      const errored = parseAntigravityStreamJson(errorStream);
+      expect(errored.textContent).toBe('Created files.\nTests failed.');
+      expect(errored.terminal).toEqual({ status: 'error' });
+    });
   });
 });

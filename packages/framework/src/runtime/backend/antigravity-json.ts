@@ -41,6 +41,11 @@ export interface ParsedAntigravityStreamJson {
   /** True when stdout contained at least one recognized Antigravity stream-json event. */
   isStreamJson: boolean;
   terminal: AgentTerminal;
+  /**
+   * Extracted assistant text content. On successful multi-step `agent_response` streams where
+   * `result.response` is omitted or concatenates all non-empty steps, contains only the final
+   * non-empty `agent_response` step; otherwise preserves `result.response` or streamed order.
+   */
   textContent: string;
   conversationId?: string;
   observedModel?: string;
@@ -220,42 +225,56 @@ export function parseAntigravityJsonEnvelope(
   };
 }
 
-function isConcatenationOfSteps(response: string, steps: readonly string[]): boolean {
+function skipWhitespace(value: string, start: number): number {
+  let cursor = start;
+  while (cursor < value.length) {
+    const ch = value[cursor];
+    if (ch === undefined || !/\s/.test(ch)) break;
+    cursor += 1;
+  }
+  return cursor;
+}
+
+function normalizeLineEndings(value: string): string {
+  return value.replaceAll('\r\n', '\n');
+}
+
+function isConcatenationOfSteps(response: string, trimmedSteps: readonly string[]): boolean {
+  const normalizedResponse = normalizeLineEndings(response);
   let cursor = 0;
-  for (const step of steps) {
-    const segment = step.trim();
-    if (!segment) continue;
-    while (cursor < response.length && /\s/.test(response[cursor]!)) {
-      cursor += 1;
-    }
-    if (!response.startsWith(segment, cursor)) {
+  for (const segment of trimmedSteps) {
+    cursor = skipWhitespace(normalizedResponse, cursor);
+    if (!normalizedResponse.startsWith(segment, cursor)) {
       return false;
     }
     cursor += segment.length;
   }
-  while (cursor < response.length && /\s/.test(response[cursor]!)) {
-    cursor += 1;
-  }
-  return cursor === response.length;
+  return skipWhitespace(normalizedResponse, cursor) === normalizedResponse.length;
 }
 
-function resolveStreamTextContent(
-  resultResponse: string | undefined,
-  textSegments: readonly string[],
-  agentResponseByStep: ReadonlyMap<number, string>,
-  hasUnindexedAgentResponse: boolean,
-): string {
-  const nonEmptySteps = !hasUnindexedAgentResponse
-    ? [...agentResponseByStep.entries()]
-        .sort(([a], [b]) => a - b)
-        .map(([, text]) => text)
-        .filter((text) => text.trim().length > 0)
-    : [];
+function resolveStreamTextContent(params: {
+  resultResponse: string | undefined;
+  textSegments: readonly string[];
+  agentResponseByStep: ReadonlyMap<number, string>;
+  hasUnindexedAgentResponse: boolean;
+  isComplete: boolean;
+}): string {
+  const { resultResponse, textSegments, agentResponseByStep, hasUnindexedAgentResponse, isComplete } = params;
 
-  if (nonEmptySteps.length > 1) {
-    const finalStep = nonEmptySteps[nonEmptySteps.length - 1]!;
-    if (resultResponse === undefined || isConcatenationOfSteps(resultResponse, nonEmptySteps)) {
-      return finalStep;
+  if (isComplete && !hasUnindexedAgentResponse) {
+    const nonEmptySteps = [...agentResponseByStep.entries()]
+      .sort(([a], [b]) => a - b)
+      .map(([, raw]) => ({ raw, trimmed: normalizeLineEndings(raw.trim()) }))
+      .filter((step) => step.trimmed.length > 0);
+
+    const finalStep = nonEmptySteps.at(-1);
+    if (nonEmptySteps.length > 1 && finalStep !== undefined) {
+      if (
+        resultResponse === undefined
+        || isConcatenationOfSteps(resultResponse, nonEmptySteps.map((step) => step.trimmed))
+      ) {
+        return finalStep.raw;
+      }
     }
   }
 
@@ -264,6 +283,14 @@ function resolveStreamTextContent(
 
 /**
  * Parse the newline-delimited event stream written by `agy -p ... --output-format stream-json`.
+ *
+ * When a successful turn emits multiple non-empty `agent_response` steps (for example,
+ * intermediate progress prose emitted while waiting on background commands followed by a final
+ * structured JSON reply) and `result.response` is omitted or is the concatenation of those steps,
+ * `textContent` and `terminal.content` return only the final non-empty `agent_response` step.
+ * Incomplete and error streams preserve the full streamed text for diagnostics.
+ * Note: `--output-format json` (`parseAntigravityJsonEnvelope`) has no step boundaries and cannot
+ * separate intermediate steps from the final reply.
  *
  * Verified `agy 1.6.3` event shapes:
  * - `{"event":"init","conversation_id":"...","init":{"model":"...","cwd":"...","tools":[...],"permission_mode":"..."}}`
@@ -333,14 +360,16 @@ export function parseAntigravityStreamJson(
         const state = typeof update['state'] === 'string' ? update['state'].trim().toUpperCase() : undefined;
 
         if (stepType === 'agent_response') {
-          if (typeof update['text_delta'] === 'string' && update['text_delta'].length > 0) {
-            textSegments.push(update['text_delta']);
-            const stepIndex = typeof update['step_index'] === 'number' && Number.isFinite(update['step_index'])
-              ? update['step_index']
+          const delta = update['text_delta'];
+          if (typeof delta === 'string' && delta.length > 0) {
+            textSegments.push(delta);
+            const rawStepIndex = update['step_index'];
+            const stepIndex = typeof rawStepIndex === 'number' && Number.isInteger(rawStepIndex) && rawStepIndex >= 0
+              ? rawStepIndex
               : undefined;
             if (stepIndex !== undefined) {
-              agentResponseByStep.set(stepIndex, (agentResponseByStep.get(stepIndex) ?? '') + update['text_delta']);
-            } else {
+              agentResponseByStep.set(stepIndex, (agentResponseByStep.get(stepIndex) ?? '') + delta);
+            } else if (delta.trim().length > 0) {
               hasUnindexedAgentResponse = true;
             }
           }
@@ -414,13 +443,19 @@ export function parseAntigravityStreamJson(
     };
   }
 
-  const textContent = resolveStreamTextContent(
+  const resultFailed = sawResult && resultStatus !== undefined && !isSuccessStatus(resultStatus);
+  const isComplete = errorEvents.length === 0
+    && !resultFailed
+    && sawResult
+    && isSuccessStatus(resultStatus ?? 'SUCCESS');
+
+  const textContent = resolveStreamTextContent({
     resultResponse,
     textSegments,
     agentResponseByStep,
     hasUnindexedAgentResponse,
-  );
-  const resultFailed = sawResult && resultStatus !== undefined && !isSuccessStatus(resultStatus);
+    isComplete,
+  });
 
   let errorMessage: string | undefined;
   if (errorEvents.length > 0) {
@@ -433,7 +468,7 @@ export function parseAntigravityStreamJson(
 
   const terminal: AgentTerminal = errorEvents.length > 0 || resultFailed
     ? { status: 'error' }
-    : sawResult && isSuccessStatus(resultStatus ?? 'SUCCESS')
+    : isComplete
       ? { status: 'complete', content: textContent }
       : { status: 'incomplete' };
 
