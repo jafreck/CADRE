@@ -42,6 +42,17 @@ export interface SandboxExecRequest {
   readonly unixSocketDir?: string;
   /** Loopback listeners opened by Cadre (or inside the isolated namespace) and inherited by this process. */
   readonly loopbackListeners?: readonly SandboxLoopbackListener[];
+  /**
+   * Allow binding and connecting to ephemeral localhost TCP ports under `online-agent`
+   * (e.g. an agent CLI's embedded local language server). Rejected under `offline-verify`.
+   */
+  readonly allowLocalLoopback?: boolean;
+  /**
+   * Optional files to seed into the per-invocation scratch `HOME` directory
+   * (relative paths under scratch `HOME`, written with mode `0o600` before spawn).
+   * Only applied when OS confinement is enabled.
+   */
+  readonly scratchHomeFiles?: Readonly<Record<string, string>>;
   /** Optional standard input written to the subprocess. */
   readonly stdin?: string;
   /** Total budget timeout in milliseconds before terminating the subprocess. */
@@ -145,6 +156,7 @@ export interface MacSeatbeltProfileInput {
   readonly defaultDenyParentRoots: readonly string[];
   readonly readOnlyPaths: readonly string[];
   readonly allowedLoopbackPorts: readonly number[];
+  readonly allowLocalLoopback?: boolean;
   readonly unixSocketDir?: string;
   readonly loopbackListenerPorts?: readonly number[];
 }

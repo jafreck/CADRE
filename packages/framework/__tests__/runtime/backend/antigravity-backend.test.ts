@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -20,6 +20,7 @@ import type {
   BackendRuntimeConfig,
 } from '../../../src/runtime/backend/contract.js';
 import type { AgentInvocation } from '../../../src/runtime/context/types.js';
+import type { SandboxExecRequest, SandboxExecutor } from '../../../src/runtime/sandbox/types.js';
 import { spawnProcess } from '../../../src/runtime/commands/exec.js';
 
 const mockSpawnProcess = vi.mocked(spawnProcess);
@@ -262,5 +263,98 @@ describe('AntigravityBackend', () => {
     expect(result.success).toBe(true);
     expect(result.tokenUsage).toBeNull();
     expect(result.tokenUsageSource).toBe('none');
+  });
+
+  it('forwards allowLocalLoopback and seeds .gemini/config/mcp_config.json via scratchHomeFiles when confined', async () => {
+    const worktree = await tempDir();
+    await mkdir(join(worktree, '.agents'), { recursive: true });
+    await writeFile(
+      join(worktree, '.agents', 'mcp_config.json'),
+      JSON.stringify({
+        mcpServers: {
+          workspaceSrv: { serverUrl: 'http://127.0.0.1:9001/mcp' },
+          lore: { command: 'old-lore' },
+        },
+      }),
+      'utf-8',
+    );
+
+    const exec = vi.fn(async (_request: SandboxExecRequest) => ({
+      exitCode: 0,
+      stdout: JSON.stringify({ status: 'SUCCESS', response: 'ok' }),
+      stderr: '',
+      durationMs: 10,
+      timedOut: false,
+    }));
+    const sandbox: SandboxExecutor = { confined: true, exec };
+
+    const backend = new AntigravityBackend(makeConfig({ noServer: true }), makeLogger());
+    const result = await backend.invoke(
+      makeInvocation({
+        mcpServers: {
+          lore: { command: 'node', args: ['/path/to/lore.js', '--stdio'], env: { LORE_DB: '/db' } },
+          remote: { type: 'http', url: 'https://mcp.example.com/mcp', headers: { Authorization: 'Bearer x' } },
+        },
+      }),
+      worktree,
+      { sandbox, writableRoots: [] },
+    );
+
+    expect(result.success).toBe(true);
+    expect(exec).toHaveBeenCalledTimes(1);
+    const req = exec.mock.calls[0]![0];
+    expect(req.allowLocalLoopback).toBe(true);
+    expect(req.writableRoots).toEqual([]);
+    expect(req.scratchHomeFiles).toBeDefined();
+    expect(JSON.parse(req.scratchHomeFiles!['.gemini/config/mcp_config.json']!)).toEqual({
+      mcpServers: {
+        workspaceSrv: {
+          url: 'http://127.0.0.1:9001/mcp',
+          disabled: false,
+        },
+        lore: {
+          command: 'node',
+          args: ['/path/to/lore.js', '--stdio'],
+          env: { LORE_DB: '/db' },
+          disabled: false,
+        },
+        remote: {
+          url: 'https://mcp.example.com/mcp',
+          headers: { Authorization: 'Bearer x' },
+          disabled: false,
+        },
+      },
+    });
+  });
+
+  it('warns and omits scratchHomeFiles when mcpServers is passed without OS confinement', async () => {
+    const worktree = await tempDir();
+    mockProcessResult({
+      stdout: JSON.stringify({ status: 'SUCCESS', response: 'ok' }),
+    });
+    const logger = makeLogger();
+    const backend = new AntigravityBackend(makeConfig(), logger);
+    const result = await backend.invoke(
+      makeInvocation({
+        mcpServers: { lore: { command: 'node', args: ['lore.js'] } },
+      }),
+      worktree,
+    );
+
+    expect(result.success).toBe(true);
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('mcp_config.json'));
+  });
+
+  it('rejects malformed MCP server entries with a descriptive error', async () => {
+    const worktree = await tempDir();
+    const backend = new AntigravityBackend(makeConfig(), makeLogger());
+    await expect(
+      backend.invoke(
+        makeInvocation({
+          mcpServers: { broken: { type: 'http' } },
+        }),
+        worktree,
+      ),
+    ).rejects.toThrow(/broken/);
   });
 });
