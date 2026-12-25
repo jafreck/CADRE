@@ -23,9 +23,18 @@ import {
   runCliInvocation,
 } from './cli-runner.js';
 import { extractErrorMessage, summarizeToolArgs } from './log-formatter.js';
+import { resolveToolRestrictions } from './tool-policy.js';
 
 const DSH_TEXT_SEEN_KEY = 'dshTextSeen';
 const DSH_PROGRESS_EVENTS = new Set(['text', 'thinking', 'tool_call', 'tool_result']);
+const DSH_SHELL_PLUGINS = ['tool-bash', 'tool-pwsh', 'tool-jobs'] as const;
+const DSH_DELEGATE_PLUGINS = [
+  'tool-subagent',
+  'tool-subagent-fork',
+  'tool-subagent-control',
+  'tool-agent-team',
+  'tool-workflow',
+] as const;
 
 export function isDshProgressEvent(parsed: Record<string, unknown>): boolean {
   return typeof parsed['type'] === 'string' && DSH_PROGRESS_EVENTS.has(parsed['type']);
@@ -276,6 +285,20 @@ export class DeepSeekHarnessBackend implements AgentBackend {
       return this.mapMcpServer(name, raw);
     });
     if (mcpEntries.length > 0) entries.push({ insert: mcpEntries });
+
+    const restrictions = resolveToolRestrictions(invocation);
+    if (restrictions.denyShell) {
+      for (const id of DSH_SHELL_PLUGINS) entries.push({ id, disabled: true });
+    }
+    if (restrictions.denyWrite) {
+      entries.push({
+        id: 'tool-fs',
+        config: { read: true, readImage: true, write: false, edit: false, applyPatch: false },
+      });
+    }
+    if (restrictions.denyDelegate) {
+      for (const id of DSH_DELEGATE_PLUGINS) entries.push({ id, disabled: true });
+    }
     return entries;
   }
 

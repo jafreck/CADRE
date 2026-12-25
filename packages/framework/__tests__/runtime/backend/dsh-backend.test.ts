@@ -369,4 +369,86 @@ describe('DeepSeekHarnessBackend', () => {
       '/tmp/worktree',
     )).rejects.toThrow(/cannot map MCP server "bad"/);
   });
+
+  it('disables shell and delegation plugins in the DSH patch for edit-only invocations', async () => {
+    const backend = new DeepSeekHarnessBackend(makeConfig(), logger);
+    let capturedPatch: unknown;
+    mockSpawnProcess.mockImplementation(((_cmd, args) => {
+      const index = args.indexOf('--patch');
+      if (index >= 0) capturedPatch = JSON.parse(readFileSync(args[index + 1], 'utf-8'));
+      const { stream } = sink();
+      return {
+        promise: Promise.resolve({ stdout: completedStream(), stderr: '', exitCode: 0, timedOut: false }),
+        process: { stdin: stream } as never,
+      };
+    }) as never);
+
+    await backend.invoke(
+      makeInvocation({
+        builtInTools: ['Read', 'Grep', 'Glob', 'Write', 'Edit'],
+        denyTools: ['shell'],
+        excludedTools: ['task'],
+      }),
+      '/tmp/worktree',
+    );
+
+    expect(capturedPatch).toEqual([
+      { id: 'tool-bash', disabled: true },
+      { id: 'tool-pwsh', disabled: true },
+      { id: 'tool-jobs', disabled: true },
+      { id: 'tool-subagent', disabled: true },
+      { id: 'tool-subagent-fork', disabled: true },
+      { id: 'tool-subagent-control', disabled: true },
+      { id: 'tool-agent-team', disabled: true },
+      { id: 'tool-workflow', disabled: true },
+    ]);
+  });
+
+  it('disables shell and filesystem writes in the DSH patch for read-only invocations', async () => {
+    const backend = new DeepSeekHarnessBackend(makeConfig(), logger);
+    let capturedPatch: unknown;
+    mockSpawnProcess.mockImplementation(((_cmd, args) => {
+      const index = args.indexOf('--patch');
+      if (index >= 0) capturedPatch = JSON.parse(readFileSync(args[index + 1], 'utf-8'));
+      const { stream } = sink();
+      return {
+        promise: Promise.resolve({ stdout: completedStream(), stderr: '', exitCode: 0, timedOut: false }),
+        process: { stdin: stream } as never,
+      };
+    }) as never);
+
+    await backend.invoke(
+      makeInvocation({
+        builtInTools: ['Read', 'Grep', 'Glob'],
+        denyTools: ['shell', 'write'],
+      }),
+      '/tmp/worktree',
+    );
+
+    expect(capturedPatch).toEqual([
+      { id: 'tool-bash', disabled: true },
+      { id: 'tool-pwsh', disabled: true },
+      { id: 'tool-jobs', disabled: true },
+      {
+        id: 'tool-fs',
+        config: { read: true, readImage: true, write: false, edit: false, applyPatch: false },
+      },
+    ]);
+  });
+
+  it('does not add tool patches when no tool restrictions are provided', async () => {
+    const backend = new DeepSeekHarnessBackend(makeConfig(), logger);
+    let sawPatch = false;
+    mockSpawnProcess.mockImplementation(((_cmd, args) => {
+      sawPatch = args.includes('--patch');
+      const { stream } = sink();
+      return {
+        promise: Promise.resolve({ stdout: completedStream(), stderr: '', exitCode: 0, timedOut: false }),
+        process: { stdin: stream } as never,
+      };
+    }) as never);
+
+    await backend.invoke(makeInvocation(), '/tmp/worktree');
+    expect(sawPatch).toBe(false);
+  });
 });
