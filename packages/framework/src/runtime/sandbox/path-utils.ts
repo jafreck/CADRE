@@ -2,6 +2,7 @@ import { constants, type Dirent } from 'node:fs';
 import { access, mkdir, readdir, realpath, stat, symlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import type { SandboxProfile } from './types.js';
 
 export const SYSTEM_READ_ROOTS: readonly string[] = [
   '/usr',
@@ -123,6 +124,7 @@ export async function configureConfinedToolchain(
   env: NodeJS.ProcessEnv,
   cargoHomeDir: string,
   extraReads: string[],
+  profile: SandboxProfile = 'offline-verify',
 ): Promise<void> {
   if (process.platform === 'darwin') {
     let active = '/Library/Developer/CommandLineTools';
@@ -171,26 +173,36 @@ export async function configureConfinedToolchain(
     }
   }
 
-  // Symlink only public crates.io registry cache/index read-only into private CARGO_HOME.
-  for (const kind of ['cache', 'index'] as const) {
-    const source = join(hostHome, '.cargo', 'registry', kind);
-    let items: Dirent[] = [];
-    try {
-      items = await readdir(source, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const item of items) {
-      if (!item.isDirectory() || !/^index\.crates\.io-[0-9a-f]{16}$/.test(item.name)) continue;
-      const cache = join(source, item.name);
+  const cargoOffline =
+    profile === 'offline-verify'
+    || env['CARGO_NET_OFFLINE'] === 'true'
+    || env['CARGO_NET_OFFLINE'] === '1';
+
+  // Symlink only public crates.io registry cache/index read-only into private CARGO_HOME
+  // when Cargo runs offline. Under online-agent without CARGO_NET_OFFLINE, Cargo writes
+  // downloaded crates and index updates into CARGO_HOME/registry and would hit EPERM
+  // through a read-only symlink.
+  if (cargoOffline) {
+    for (const kind of ['cache', 'index'] as const) {
+      const source = join(hostHome, '.cargo', 'registry', kind);
+      let items: Dirent[] = [];
       try {
-        if ((await realpath(cache)) !== cache) continue;
-        const dest = join(cargoHomeDir, 'registry', kind);
-        await mkdir(dest, { recursive: true, mode: 0o700 });
-        await symlink(cache, join(dest, item.name));
-        extraReads.push(cache);
+        items = await readdir(source, { withFileTypes: true });
       } catch {
-        // Ignore inaccessible or pre-existing symlink
+        continue;
+      }
+      for (const item of items) {
+        if (!item.isDirectory() || !/^index\.crates\.io-[0-9a-f]{16}$/.test(item.name)) continue;
+        const cache = join(source, item.name);
+        try {
+          if ((await realpath(cache)) !== cache) continue;
+          const dest = join(cargoHomeDir, 'registry', kind);
+          await mkdir(dest, { recursive: true, mode: 0o700 });
+          await symlink(cache, join(dest, item.name));
+          extraReads.push(cache);
+        } catch {
+          // Ignore inaccessible or pre-existing symlink
+        }
       }
     }
   }

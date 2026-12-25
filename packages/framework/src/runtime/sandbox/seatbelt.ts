@@ -67,11 +67,19 @@ export function buildMacSeatbeltProfile(input: MacSeatbeltProfileInput): string 
     );
     const outboundTargets = [
       '(remote tcp "*:443")',
-      ...[...validPorts, ...listenerPorts].map((port) => `(remote tcp "localhost:${port}")`),
+      ...(input.allowLocalLoopback
+        ? ['(remote tcp "localhost:*")']
+        : [...validPorts, ...listenerPorts].map((port) => `(remote tcp "localhost:${port}")`)),
       '(literal "/private/var/run/mDNSResponder")',
     ];
     rules.push(
       `(allow network-outbound ${outboundTargets.join(' ')})`,
+      ...(input.allowLocalLoopback
+        ? [
+            '(allow network-bind (local tcp "localhost:*"))',
+            '(allow network-inbound (local tcp "localhost:*"))',
+          ]
+        : []),
       '(allow mach-lookup (global-name "com.apple.dnssd.service") (global-name "com.apple.trustd.agent") (global-name "com.apple.SecurityServer"))',
     );
   } else {

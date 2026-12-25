@@ -53,6 +53,10 @@ export interface CliInvocationParams<TUsage = unknown> {
   timeout: number;
   options?: AgentInvocationOptions;
   effectiveModel?: string;
+  /** Allow ephemeral localhost TCP bind/connect inside `online-agent` confinement. */
+  allowLocalLoopback?: boolean;
+  /** Optional relative-path files seeded into per-invocation scratch `HOME` when confined. */
+  scratchHomeFiles?: Readonly<Record<string, string>>;
   /** Existing direct CLI receipt path. Confined processes require a secured reader. */
   usageFilePath?: string;
   readUsageReceipt?: () => Promise<string | undefined>;
@@ -405,6 +409,8 @@ async function executeCliInvocation<TUsage>(params: CliInvocationParams<TUsage>)
       ...(stdin !== undefined ? { stdin } : {}),
       ...(options.writableRoots !== undefined ? { writableRoots: options.writableRoots } : {}),
       ...(options.readableRoots !== undefined ? { readableRoots: options.readableRoots } : {}),
+      ...(params.allowLocalLoopback || options.allowLocalLoopback ? { allowLocalLoopback: true } : {}),
+      ...(params.scratchHomeFiles !== undefined ? { scratchHomeFiles: params.scratchHomeFiles } : {}),
       timeoutMs: timeout,
       ...(options.inactivityTimeoutMs !== undefined ? { inactivityTimeoutMs: options.inactivityTimeoutMs } : {}),
       ...(options.progressTimeoutMs !== undefined ? { progressTimeoutMs: options.progressTimeoutMs } : {}),

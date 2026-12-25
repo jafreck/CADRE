@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { createServer, type Server } from 'node:net';
 import {
   SandboxPolicyError,
@@ -29,6 +30,30 @@ function listenerFileDescriptor(server: Server): number {
     throw new Error('Loopback listener has an invalid file descriptor');
   }
   return fd;
+}
+
+function setListenerBlocking(server: Server): boolean {
+  const handle: unknown = Reflect.get(server, '_handle');
+  if (typeof handle !== 'object' || handle === null) return false;
+  const setBlocking: unknown = Reflect.get(handle, 'setBlocking');
+  if (typeof setBlocking !== 'function') return false;
+  return (setBlocking as (blocking: boolean) => number).call(handle, true) === 0;
+}
+
+function clearNonBlockOnListeners(listeners: readonly ActiveLoopbackListener[]): void {
+  if (listeners.length === 0) return;
+  const allCleared = listeners.every(({ server }) => setListenerBlocking(server));
+  if (allCleared || process.platform === 'win32') return;
+  const fds = listeners.map(({ fd }) => fd);
+  spawnSync(
+    'python3',
+    [
+      '-c',
+      'import fcntl,os,sys\nfor i in range(int(sys.argv[1])):\n fd=3+i; fcntl.fcntl(fd,fcntl.F_SETFL,fcntl.fcntl(fd,fcntl.F_GETFL)&~os.O_NONBLOCK)',
+      String(fds.length),
+    ],
+    { stdio: ['ignore', 'ignore', 'ignore', ...fds] },
+  );
 }
 
 export function validateLoopbackListeners(
@@ -84,7 +109,10 @@ export function buildLinuxLoopbackBootstrap(
     `      ports[name] = srv.address().port;`,
     `    }`,
     `    const fds = servers.map(s => s._handle.fd);`,
-    `    cp.spawnSync('python3', ['-c', 'import fcntl,os,sys\\nfor i in range(int(sys.argv[1])):\\n fd=3+i; fcntl.fcntl(fd,fcntl.F_SETFL,fcntl.fcntl(fd,fcntl.F_GETFL)&~os.O_NONBLOCK)', String(names.length)], { stdio: ['ignore', 'ignore', 'ignore', ...fds] });`,
+    `    const cleared = servers.every(s => typeof s._handle?.setBlocking === 'function' && s._handle.setBlocking(true) === 0);`,
+    `    if (!cleared) {`,
+    `      cp.spawnSync('python3', ['-c', 'import fcntl,os,sys\\nfor i in range(int(sys.argv[1])):\\n fd=3+i; fcntl.fcntl(fd,fcntl.F_SETFL,fcntl.fcntl(fd,fcntl.F_GETFL)&~os.O_NONBLOCK)', String(names.length)], { stdio: ['ignore', 'ignore', 'ignore', ...fds] });`,
+    `    }`,
     `    const env = Object.assign({}, process.env, {`,
     `      LISTEN_FDS: String(names.length),`,
     `      LISTEN_FDNAMES: names.join(':'),`,
@@ -143,6 +171,7 @@ export async function openLoopbackListeners(
     closeLoopbackListeners(listeners);
     throw error;
   }
+  clearNonBlockOnListeners(listeners);
   return {
     listeners,
     environment: listeners.length === 0
