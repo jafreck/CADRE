@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { chmod, lstat, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
@@ -490,8 +491,10 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
     expect(macOffline).toContain('(deny network*)');
     expect(macOffline).not.toContain('AF_UNIX');
     expect(macOffline).toContain('(allow pseudo-tty)');
-    expect(macOffline).toContain('(allow file-read* file-write* file-ioctl (literal "/dev/ptmx"))');
-    expect(macOffline).toContain('(allow file-read* file-write* file-ioctl (regex #"^/dev/ttys[0-9]+$"))');
+    expect(macOffline).toContain('(allow file-read-data file-write-data file-ioctl (literal "/dev/ptmx"))');
+    expect(macOffline).toContain(
+      '(allow file-read-data file-write-data file-ioctl (require-all (regex #"^/dev/ttys[0-9]+$") (extension "com.apple.sandbox.pty")))',
+    );
 
     const socketDir = join(work, 'sockets');
     const macOfflineSockets = buildMacSeatbeltProfile({
@@ -1785,7 +1788,7 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
   );
 
   it.skipIf(process.platform !== 'darwin')(
-    'permits PTY allocation and ioctls inside macOS Seatbelt confinement without loosening network isolation',
+    'permits own PTY allocation and ioctls while blocking other ttys and offline-verify network',
     async () => {
       const root = await makeTempDir('mac-pty');
       const work = join(root, 'work');
@@ -1794,16 +1797,66 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
         confinementEnabled: true,
         scratchBaseDir: join(root, 'scratch'),
       });
-      for (const profile of ['online-agent', 'offline-verify'] as const) {
-        const res = await sandbox.exec({
-          command: '/usr/bin/script -q /dev/null /bin/sh -c \'stty -a >/dev/null && echo pty-ok\' </dev/null',
+      const holder = spawn('/usr/bin/script', ['-q', '/dev/null', '/bin/sh', '-c', 'tty; sleep 10'], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      const outsideTty = await new Promise<string>((resolve, reject) => {
+        let output = '';
+        const timer = setTimeout(() => reject(new Error(`Timed out waiting for tty path: ${output}`)), 5_000);
+        holder.once('error', (err) => { clearTimeout(timer); reject(err); });
+        holder.stdout?.on('data', (chunk: Buffer) => {
+          output += chunk.toString('utf8');
+          const match = /\/dev\/ttys\d+/.exec(output);
+          if (match) {
+            clearTimeout(timer);
+            resolve(match[0]);
+          }
+        });
+      });
+      const server = createServer((socket) => { socket.destroy(); });
+      const port = await new Promise<number>((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', () => {
+          const addr = server.address();
+          if (addr && typeof addr === 'object') resolve(addr.port);
+          else reject(new Error('No listening port'));
+        });
+      });
+      try {
+        for (const profile of ['online-agent', 'offline-verify'] as const) {
+          const res = await sandbox.exec({
+            command: '/usr/bin/script -q /dev/null /bin/sh -c \'stty -a >/dev/null && echo pty-ok\' </dev/null',
+            shell: true,
+            cwd: work,
+            profile,
+            writableRoots: [work],
+          });
+          expect(res.exitCode, res.stderr).toBe(0);
+          expect(res.stdout).toContain('pty-ok');
+        }
+        const crossTty = await sandbox.exec({
+          command: `head -c 1 ${JSON.stringify(outsideTty)}`,
           shell: true,
           cwd: work,
-          profile,
+          profile: 'offline-verify',
           writableRoots: [work],
         });
-        expect(res.exitCode, res.stderr).toBe(0);
-        expect(res.stdout).toContain('pty-ok');
+        expect(crossTty.exitCode).not.toBe(0);
+        expect(crossTty.stderr).toMatch(/Operation not permitted/i);
+        const net = await sandbox.exec({
+          command: process.execPath,
+          args: [
+            '-e',
+            `const s = require('node:net').connect({ host: '127.0.0.1', port: ${port} }); s.on('connect', () => process.exit(0)); s.on('error', () => process.exit(42));`,
+          ],
+          cwd: work,
+          profile: 'offline-verify',
+          writableRoots: [work],
+        });
+        expect(net.exitCode).toBe(42);
+      } finally {
+        holder.kill('SIGKILL');
+        await new Promise<void>((resolve) => server.close(() => resolve()));
       }
     },
   );
