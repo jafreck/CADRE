@@ -220,6 +220,48 @@ export function parseAntigravityJsonEnvelope(
   };
 }
 
+function isConcatenationOfSteps(response: string, steps: readonly string[]): boolean {
+  let cursor = 0;
+  for (const step of steps) {
+    const segment = step.trim();
+    if (!segment) continue;
+    while (cursor < response.length && /\s/.test(response[cursor]!)) {
+      cursor += 1;
+    }
+    if (!response.startsWith(segment, cursor)) {
+      return false;
+    }
+    cursor += segment.length;
+  }
+  while (cursor < response.length && /\s/.test(response[cursor]!)) {
+    cursor += 1;
+  }
+  return cursor === response.length;
+}
+
+function resolveStreamTextContent(
+  resultResponse: string | undefined,
+  textSegments: readonly string[],
+  agentResponseByStep: ReadonlyMap<number, string>,
+  hasUnindexedAgentResponse: boolean,
+): string {
+  const nonEmptySteps = !hasUnindexedAgentResponse
+    ? [...agentResponseByStep.entries()]
+        .sort(([a], [b]) => a - b)
+        .map(([, text]) => text)
+        .filter((text) => text.trim().length > 0)
+    : [];
+
+  if (nonEmptySteps.length > 1) {
+    const finalStep = nonEmptySteps[nonEmptySteps.length - 1]!;
+    if (resultResponse === undefined || isConcatenationOfSteps(resultResponse, nonEmptySteps)) {
+      return finalStep;
+    }
+  }
+
+  return resultResponse ?? textSegments.join('');
+}
+
 /**
  * Parse the newline-delimited event stream written by `agy -p ... --output-format stream-json`.
  *
@@ -234,6 +276,8 @@ export function parseAntigravityStreamJson(
 ): ParsedAntigravityStreamJson {
   const events: AntigravityStreamEvent[] = [];
   const textSegments: string[] = [];
+  const agentResponseByStep = new Map<number, string>();
+  let hasUnindexedAgentResponse = false;
   const toolCalls: AntigravityToolCall[] = [];
   const callsByStep = new Map<string, AntigravityToolCall>();
   const errorEvents: string[] = [];
@@ -291,6 +335,14 @@ export function parseAntigravityStreamJson(
         if (stepType === 'agent_response') {
           if (typeof update['text_delta'] === 'string' && update['text_delta'].length > 0) {
             textSegments.push(update['text_delta']);
+            const stepIndex = typeof update['step_index'] === 'number' && Number.isFinite(update['step_index'])
+              ? update['step_index']
+              : undefined;
+            if (stepIndex !== undefined) {
+              agentResponseByStep.set(stepIndex, (agentResponseByStep.get(stepIndex) ?? '') + update['text_delta']);
+            } else {
+              hasUnindexedAgentResponse = true;
+            }
           }
         } else if (stepType === 'tool') {
           const toolInfo = isRecord(update['tool_info']) ? update['tool_info'] : undefined;
@@ -362,7 +414,12 @@ export function parseAntigravityStreamJson(
     };
   }
 
-  const textContent = resultResponse ?? textSegments.join('');
+  const textContent = resolveStreamTextContent(
+    resultResponse,
+    textSegments,
+    agentResponseByStep,
+    hasUnindexedAgentResponse,
+  );
   const resultFailed = sawResult && resultStatus !== undefined && !isSuccessStatus(resultStatus);
 
   let errorMessage: string | undefined;
