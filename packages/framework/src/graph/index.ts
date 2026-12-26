@@ -28,6 +28,7 @@ export {
   GraphLoopExhaustionError,
   type MaybePromise,
   type RunCondition,
+  type FailurePolicy,
   type NodeStatus,
   type NodeRef,
   type NodeDependency,

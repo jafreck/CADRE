@@ -1,6 +1,6 @@
 /**
- * Internal active-run state, lexical TaskContext builder, task timeout wrapper,
- * and serialized checkpoint persistence helpers.
+ * Internal active-run state, per-scope AbortController tree, lexical
+ * TaskContext builder, task timeout wrapper, and serialized checkpoint helpers.
  *
  * @module graph/run-context
  */
@@ -10,6 +10,7 @@ import {
   GraphError,
   GraphTimeoutError,
   type DagNodeMetrics,
+  type FailurePolicy,
   type GraphCheckpoint,
   type GraphDefinition,
   type GraphNode,
@@ -22,10 +23,99 @@ import {
   type TaskContext,
 } from './types.js';
 
+export interface ScopeState {
+  readonly id: string;
+  readonly onFailure: FailurePolicy;
+  /** Aborted when the graph is externally cancelled or times out. */
+  readonly cleanupController: AbortController;
+  /** Aborted on external cancel/timeout, parent normal abort, or fail-fast within this scope. */
+  readonly normalController: AbortController;
+  failFastTriggered: boolean;
+  detach(): void;
+}
+
+export function createRootScope(
+  graphId: string,
+  onFailure: FailurePolicy,
+  rootController: AbortController,
+): ScopeState {
+  const normalController = new AbortController();
+  const onAbort = (): void => {
+    if (!normalController.signal.aborted) {
+      normalController.abort(rootController.signal.reason);
+    }
+  };
+  if (rootController.signal.aborted) {
+    onAbort();
+  } else {
+    rootController.signal.addEventListener('abort', onAbort, { once: true });
+  }
+  return {
+    id: graphId,
+    onFailure,
+    cleanupController: rootController,
+    normalController,
+    failFastTriggered: false,
+    detach: () => {
+      rootController.signal.removeEventListener('abort', onAbort);
+    },
+  };
+}
+
+export function createChildScope(
+  id: string,
+  onFailure: FailurePolicy,
+  parent: ScopeState,
+  isolateFromParentFailFast: boolean,
+): ScopeState {
+  const cleanupController = new AbortController();
+  const normalController = new AbortController();
+
+  const onParentCleanup = (): void => {
+    const reason = parent.cleanupController.signal.reason;
+    if (!cleanupController.signal.aborted) cleanupController.abort(reason);
+    if (!normalController.signal.aborted) normalController.abort(reason);
+  };
+  const onParentNormal = (): void => {
+    if (!normalController.signal.aborted) {
+      normalController.abort(parent.normalController.signal.reason);
+    }
+  };
+
+  if (parent.cleanupController.signal.aborted) {
+    onParentCleanup();
+  } else {
+    parent.cleanupController.signal.addEventListener('abort', onParentCleanup, { once: true });
+  }
+
+  if (!isolateFromParentFailFast) {
+    if (parent.normalController.signal.aborted) {
+      onParentNormal();
+    } else {
+      parent.normalController.signal.addEventListener('abort', onParentNormal, { once: true });
+    }
+  }
+
+  return {
+    id,
+    onFailure,
+    cleanupController,
+    normalController,
+    failFastTriggered: false,
+    detach: () => {
+      parent.cleanupController.signal.removeEventListener('abort', onParentCleanup);
+      if (!isolateFromParentFailFast) {
+        parent.normalController.signal.removeEventListener('abort', onParentNormal);
+      }
+    },
+  };
+}
+
 export interface LiveNode<TContext> {
   readonly executionPath: string;
   readonly pathSegments: readonly string[];
   readonly scopePath: readonly string[];
+  readonly scope: ScopeState;
   readonly node: GraphNode<TContext>;
   readonly dependencies: readonly string[];
   readonly parentBarrier?: string;
@@ -33,18 +123,21 @@ export interface LiveNode<TContext> {
   readonly declarationOrder: number;
   status: NodeStatus;
   upstreamFailed: boolean;
-  recovered: boolean;
+  inCatch: boolean;
   output?: unknown;
   error?: GraphError;
   metrics?: DagNodeMetrics;
   exactTail?: bigint;
   exactWeight?: bigint;
   activeChildren?: string[];
+  activeScope?: ScopeState;
   branchCase?: string;
   loopState?: {
     iteration: number;
     outputs: Record<string, unknown>[];
     converged: boolean;
+    phase: 'body' | 'recover';
+    pendingBodyOutputs?: Record<string, unknown>;
   };
   waiter?: LaneWaiter;
 }
@@ -53,23 +146,20 @@ export interface ActiveRun<TContext> {
   readonly graph: GraphDefinition<TContext>;
   readonly context: TContext;
   readonly options: GraphRunOptions;
-  readonly onFailure: 'fail-fast' | 'continue';
+  readonly onFailure: FailurePolicy;
   readonly startedAt: string;
   /** Aborted only on external `options.signal` or graph-level `options.timeoutMs`. */
   readonly controller: AbortController;
-  /** Aborted on external cancel/timeout OR when an unhandled failure triggers fail-fast. */
-  readonly normalController: AbortController;
+  readonly rootScope: ScopeState;
   readonly nodes: Map<string, LiveNode<TContext>>;
   readonly checkpointOutputs: Record<string, unknown>;
   readonly checkpointDecisions: Record<string, unknown>;
-  readonly restoredStatuses: Map<string, NodeStatus>;
   checkpointMetadata?: Record<string, unknown>;
   checkpointWriteTail: Promise<void>;
   readonly activeTasks: Set<Promise<void>>;
   activeControls: number;
   batchHoldingControls: number;
   nextDeclarationOrder: number;
-  failFastTriggered: boolean;
   abortReason?: 'cancelled' | 'timed-out';
   firstError?: GraphError;
   hadError: boolean;
@@ -170,14 +260,13 @@ export function buildTaskContext<TContext>(
     status: (target: string | NodeRef<any>): NodeStatus | undefined => {
       const found = findLexicalPath(
         target,
-        (p) => run.nodes.has(p) || run.restoredStatuses.has(p) || Object.hasOwn(run.checkpointOutputs, p),
+        (p) => run.nodes.has(p) || Object.hasOwn(run.checkpointOutputs, p),
       );
       if (found === undefined) return undefined;
-      return run.nodes.get(found)?.status ?? run.restoredStatuses.get(found) ?? 'completed';
+      return run.nodes.get(found)?.status ?? 'completed';
     },
     statusAt: (executionPath: string): NodeStatus | undefined =>
       run.nodes.get(executionPath)?.status
-      ?? run.restoredStatuses.get(executionPath)
       ?? (Object.hasOwn(run.checkpointOutputs, executionPath) ? 'completed' : undefined),
     error: (target: string | NodeRef<any>): Error | undefined => {
       const found = findLexicalPath(target, (p) => run.nodes.get(p)?.error !== undefined);

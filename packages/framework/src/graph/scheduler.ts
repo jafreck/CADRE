@@ -1,7 +1,8 @@
 /**
  * Dynamic weighted ready-DAG scheduler with named concurrency lanes,
- * zero-slot control splicing (`branch`, `loop`, `expand`), lexical output
- * scoping, failure recovery, and prefix-tree checkpointing.
+ * zero-slot control splicing (`branch`, `loop`, `expand`), per-scope failure
+ * boundaries, owner-side recovery (`catch`, `loop.recover`), lexical output
+ * scoping, and prefix-tree checkpointing.
  *
  * @module graph/scheduler
  */
@@ -17,12 +18,15 @@ import { executeWithRetry } from './retry.js';
 import {
   buildRunResult,
   buildTaskContext,
+  createChildScope,
+  createRootScope,
   persistCheckpoint,
   resolveDepId,
   runWithOptionalTimeout,
   wrapGraphError,
   type ActiveRun,
   type LiveNode,
+  type ScopeState,
 } from './run-context.js';
 import {
   GraphCycleError,
@@ -41,7 +45,6 @@ import {
   type GraphRunStatus,
   type LoopNode,
   type LoopResult,
-  type NodeStatus,
   type ReadyTaskInfo,
   type RunCondition,
   type SchedulerOptions,
@@ -57,6 +60,40 @@ const DEFAULT_METRICS: DagNodeMetrics = {
   downstreamIds: [],
   downstreamCount: 0,
 };
+
+function collectChildCauses<TContext>(failed: readonly LiveNode<TContext>[]): GraphError[] {
+  const causes: GraphError[] = [];
+  for (const child of failed) {
+    if (!child.error) continue;
+    if (child.error.causes.length > 0) {
+      causes.push(...child.error.causes);
+    } else {
+      causes.push(child.error);
+    }
+  }
+  return causes;
+}
+
+function buildBarrierError<TContext>(
+  graphId: string,
+  barrier: LiveNode<TContext>,
+  failed: readonly LiveNode<TContext>[],
+): { readonly error: GraphError; readonly firstChildErr?: GraphError; readonly causes: GraphError[] } {
+  const firstChildErr = failed.find((c) => c.error)?.error;
+  const causes = collectChildCauses(failed);
+  const detail = failed
+    .map((c) => (c.error ? `${c.node.id} (${c.error.message})` : c.node.id))
+    .join(', ');
+  const error = new GraphError(
+    `${barrier.node.kind} '${barrier.node.id}' failed due to child failure: ${detail}`,
+    graphId,
+    barrier.node.id,
+    barrier.executionPath,
+    firstChildErr,
+    causes,
+  );
+  return { error, firstChildErr, causes };
+}
 
 export class Scheduler {
   private readonly pool: LanePool;
@@ -96,32 +133,25 @@ export class Scheduler {
     assertValidSegment(graph.id, 'graph.id');
     const startedAt = new Date().toISOString();
     const controller = new AbortController();
-    const normalController = new AbortController();
-    const onGlobalAbort = (): void => {
-      if (!normalController.signal.aborted) {
-        normalController.abort(controller.signal.reason);
-      }
-    };
-    controller.signal.addEventListener('abort', onGlobalAbort, { once: true });
+    const onFailure = options.onFailure ?? 'fail-fast';
+    const rootScope = createRootScope(graph.id, onFailure, controller);
 
     const run: ActiveRun<TContext> = {
       graph,
       context,
       options,
-      onFailure: options.onFailure ?? 'fail-fast',
+      onFailure,
       startedAt,
       controller,
-      normalController,
+      rootScope,
       nodes: new Map(),
       checkpointOutputs: {},
       checkpointDecisions: {},
-      restoredStatuses: new Map(),
       checkpointWriteTail: Promise.resolve(),
       activeTasks: new Set(),
       activeControls: 0,
       batchHoldingControls: 0,
       nextDeclarationOrder: 0,
-      failFastTriggered: false,
       firstError: undefined,
       hadError: false,
       settled: false,
@@ -130,7 +160,7 @@ export class Scheduler {
     };
 
     // Validate & register top-level scope (checks segment names, duplicate IDs, dangling deps, cycles, lanes)
-    this.registerScope(run, graph.nodes, [graph.id], undefined);
+    this.registerScope(run, graph.nodes, [graph.id], undefined, rootScope);
 
     // Load checkpoint if present
     if (options.checkpoint) {
@@ -179,7 +209,11 @@ export class Scheduler {
       }
       removeExternalAbort?.();
       removeExternalAbort = undefined;
-      controller.signal.removeEventListener('abort', onGlobalAbort);
+      for (const node of run.nodes.values()) {
+        node.activeScope?.detach();
+        node.activeScope = undefined;
+      }
+      rootScope.detach();
     };
 
     const donePromise = new Promise<void>((resolve, reject) => {
@@ -224,8 +258,10 @@ export class Scheduler {
     }
   }
 
-  private signalForNode<TContext>(run: ActiveRun<TContext>, entry: LiveNode<TContext>): AbortSignal {
-    return entry.inCleanupHandler ? run.controller.signal : run.normalController.signal;
+  private signalForNode<TContext>(entry: LiveNode<TContext>): AbortSignal {
+    return entry.inCleanupHandler
+      ? entry.scope.cleanupController.signal
+      : entry.scope.normalController.signal;
   }
 
   private registerScope<TContext>(
@@ -233,6 +269,7 @@ export class Scheduler {
     nodes: readonly GraphNode<TContext>[],
     scopePath: readonly string[],
     parentBarrier: string | undefined,
+    scope: ScopeState,
   ): string[] {
     const scopePrefix = scopePath.join('/');
     const parentInCleanup = parentBarrier !== undefined && Boolean(run.nodes.get(parentBarrier)?.inCleanupHandler);
@@ -248,20 +285,6 @@ export class Scheduler {
       seen.add(node.id);
       const depIds = (node.dependsOn ?? []).map(resolveDepId);
       resolvedDepIds.set(node.id, depIds);
-
-      if (node.recover) {
-        const cond = node.runWhen ?? 'all-succeeded';
-        if (cond === 'all-succeeded') {
-          throw new Error(
-            `Node '${scopePrefix}/${node.id}' sets recover: true with runWhen: 'all-succeeded'; use runWhen: 'any-failed' or 'always'`,
-          );
-        }
-        if (depIds.length === 0) {
-          throw new Error(
-            `Node '${scopePrefix}/${node.id}' sets recover: true without any dependencies to recover`,
-          );
-        }
-      }
 
       if (node.kind === 'task') {
         const laneName = node.lane ?? 'default';
@@ -300,6 +323,7 @@ export class Scheduler {
         executionPath,
         pathSegments,
         scopePath,
+        scope,
         node,
         dependencies,
         parentBarrier,
@@ -307,7 +331,7 @@ export class Scheduler {
         declarationOrder: ++run.nextDeclarationOrder,
         status: 'pending',
         upstreamFailed: false,
-        recovered: false,
+        inCatch: false,
       });
       registeredPaths.push(executionPath);
     }
@@ -372,69 +396,11 @@ export class Scheduler {
     return { shouldRun: !anyFailed && !anySkipped, upstreamFailed: anyFailed };
   }
 
-  private hasPendingRecovery<TContext>(
-    run: ActiveRun<TContext>,
-    entry: LiveNode<TContext>,
-  ): boolean {
-    let current: LiveNode<TContext> | undefined = entry;
-    while (current) {
-      const visited = new Set<string>([current.executionPath]);
-      const queue = [current.executionPath];
-      while (queue.length > 0) {
-        const path = queue.pop()!;
-        for (const candidate of run.nodes.values()) {
-          if (candidate.status !== 'pending' && candidate.status !== 'running') continue;
-          if (!candidate.dependencies.includes(path)) continue;
-          const cond = candidate.node.runWhen ?? 'all-succeeded';
-          if (candidate.node.recover && (cond === 'any-failed' || cond === 'always')) {
-            return true;
-          }
-          if (cond === 'all-succeeded' && !visited.has(candidate.executionPath)) {
-            visited.add(candidate.executionPath);
-            queue.push(candidate.executionPath);
-          }
-        }
-      }
-      current = current.parentBarrier ? run.nodes.get(current.parentBarrier) : undefined;
-    }
-    return false;
-  }
-
-  private markDependenciesRecovered<TContext>(
-    run: ActiveRun<TContext>,
-    entry: LiveNode<TContext>,
-  ): void {
-    const visited = new Set<string>();
-    const queue = [...entry.dependencies];
-    while (queue.length > 0) {
-      const depPath = queue.pop()!;
-      if (visited.has(depPath)) continue;
-      visited.add(depPath);
-      const dep = run.nodes.get(depPath);
-      if (!dep) continue;
-      if (dep.status === 'failed') {
-        dep.recovered = true;
-        const prefix = `${dep.executionPath}/`;
-        for (const nested of run.nodes.values()) {
-          if (nested.status === 'failed' && nested.executionPath.startsWith(prefix)) {
-            nested.recovered = true;
-          }
-        }
-      } else if (dep.status === 'skipped' && dep.upstreamFailed) {
-        for (const upstream of dep.dependencies) {
-          queue.push(upstream);
-        }
-      }
-    }
-  }
-
-  private triggerFailFast<TContext>(run: ActiveRun<TContext>, error: GraphError): void {
-    if (run.onFailure !== 'fail-fast' || run.failFastTriggered) return;
-    run.failFastTriggered = true;
-    run.hadError = true;
-    run.firstError ??= error;
-    if (!run.normalController.signal.aborted) {
-      run.normalController.abort(error);
+  private triggerScopeFailFast(scope: ScopeState, error: GraphError): void {
+    if (scope.onFailure !== 'fail-fast' || scope.failFastTriggered) return;
+    scope.failFastTriggered = true;
+    if (!scope.normalController.signal.aborted) {
+      scope.normalController.abort(error);
     }
   }
 
@@ -457,7 +423,7 @@ export class Scheduler {
         const depsReady = entry.dependencies.every((id) => this.isDependencySettled(run.nodes.get(id)));
         if (!depsReady) continue;
 
-        if (run.failFastTriggered && !entry.inCleanupHandler) {
+        if (!entry.inCleanupHandler && entry.scope.normalController.signal.aborted) {
           entry.status = 'skipped';
           entry.upstreamFailed = true;
           this.emitEventAsync(run, {
@@ -502,9 +468,6 @@ export class Scheduler {
         if (Object.hasOwn(run.checkpointOutputs, entry.executionPath)) {
           entry.output = run.checkpointOutputs[entry.executionPath];
           entry.status = 'completed';
-          if (entry.node.recover) {
-            this.markDependenciesRecovered(run, entry);
-          }
           this.emitEventAsync(run, {
             type: 'node-skipped',
             graphId: run.graph.id,
@@ -540,7 +503,7 @@ export class Scheduler {
       for (const entry of run.nodes.values()) {
         if (entry.status !== 'pending' || entry.node.kind !== 'task') continue;
         if ((entry.node.slots ?? 1) === 0) continue;
-        if (run.failFastTriggered && !entry.inCleanupHandler) continue;
+        if (this.signalForNode(entry).aborted) continue;
         const depsReady = entry.dependencies.every((id) => this.isDependencySettled(run.nodes.get(id)));
         if (!depsReady) continue;
         const laneName = entry.node.lane ?? 'default';
@@ -558,7 +521,7 @@ export class Scheduler {
         lane.batchDepth += 1;
         try {
           for (const entry of entries) {
-            if (entry.status !== 'pending' || this.signalForNode(run, entry).aborted) continue;
+            if (entry.status !== 'pending' || this.signalForNode(entry).aborted) continue;
             this.launchSlottedTask(run, entry, lane, laneName);
           }
         } finally {
@@ -589,7 +552,7 @@ export class Scheduler {
   ): void {
     const taskNode = entry.node as TaskNode<TContext>;
     const slots = taskNode.slots ?? 1;
-    const nodeSignal = this.signalForNode(run, entry);
+    const nodeSignal = this.signalForNode(entry);
     entry.status = 'running';
 
     const info: ReadyTaskInfo = {
@@ -660,7 +623,9 @@ export class Scheduler {
     startedAt: string,
   ): Promise<void> {
     await this.emitCancelled(run, entry, attempt, startedAt);
-    if (run.failFastTriggered && !run.controller.signal.aborted && entry.status === 'running') {
+    if (!run.controller.signal.aborted && entry.status === 'running') {
+      entry.activeScope?.detach();
+      entry.activeScope = undefined;
       entry.status = 'skipped';
       entry.upstreamFailed = true;
       this.onChildSettled(run, entry);
@@ -672,7 +637,7 @@ export class Scheduler {
     entry: LiveNode<TContext>,
   ): Promise<void> {
     const taskNode = entry.node as TaskNode<TContext>;
-    const nodeSignal = this.signalForNode(run, entry);
+    const nodeSignal = this.signalForNode(entry);
     const startedAt = new Date().toISOString();
     let finalAttempt = 1;
 
@@ -746,14 +711,18 @@ export class Scheduler {
       try {
         await this.completeNode(run, entry, completedValue, finalAttempt, startedAt);
       } catch (persistError) {
-        await this.failNode(run, entry, persistError, finalAttempt, startedAt);
+        await this.failNode(run, entry, persistError, finalAttempt, startedAt, false);
       }
     }
   }
 
-  private launchControlNode<TContext>(run: ActiveRun<TContext>, entry: LiveNode<TContext>): void {
-    entry.status = 'running';
-    const nodeSignal = this.signalForNode(run, entry);
+  private runControlJob<TContext>(
+    run: ActiveRun<TContext>,
+    entry: LiveNode<TContext>,
+    startedAt: string,
+    work: () => Promise<void>,
+  ): void {
+    const nodeSignal = this.signalForNode(entry);
     run.activeControls += 1;
     let holdingBatch = true;
     run.batchHoldingControls += 1;
@@ -768,36 +737,10 @@ export class Scheduler {
     const batchReleaseTimer = setTimeout(() => releaseBatchHold(true), 0);
     batchReleaseTimer.unref();
 
-    const startedAt = new Date().toISOString();
-
     let job!: Promise<void>;
     job = (async () => {
       try {
-        await this.emitEvent(run, {
-          type: 'node-start',
-          graphId: run.graph.id,
-          nodeId: entry.node.id,
-          nodeKind: entry.node.kind,
-          executionPath: entry.executionPath,
-          attempt: 1,
-          startedAt,
-        });
-        if (nodeSignal.aborted) {
-          await this.handleNodeCancelled(run, entry, 1, startedAt);
-          return;
-        }
-
-        switch (entry.node.kind) {
-          case 'branch':
-            await this.startBranch(run, entry, entry.node, startedAt);
-            break;
-          case 'expand':
-            await this.startExpand(run, entry, entry.node, startedAt);
-            break;
-          case 'loop':
-            await this.startLoop(run, entry, entry.node, startedAt);
-            break;
-        }
+        await work();
       } catch (err) {
         if (nodeSignal.aborted) {
           await this.handleNodeCancelled(run, entry, 1, startedAt);
@@ -816,13 +759,86 @@ export class Scheduler {
     run.activeTasks.add(job);
   }
 
+  private launchControlNode<TContext>(run: ActiveRun<TContext>, entry: LiveNode<TContext>): void {
+    entry.status = 'running';
+    const nodeSignal = this.signalForNode(entry);
+    const startedAt = new Date().toISOString();
+
+    this.runControlJob(run, entry, startedAt, async () => {
+      await this.emitEvent(run, {
+        type: 'node-start',
+        graphId: run.graph.id,
+        nodeId: entry.node.id,
+        nodeKind: entry.node.kind,
+        executionPath: entry.executionPath,
+        attempt: 1,
+        startedAt,
+      });
+      if (nodeSignal.aborted) {
+        await this.handleNodeCancelled(run, entry, 1, startedAt);
+        return;
+      }
+
+      switch (entry.node.kind) {
+        case 'branch':
+          await this.startBranch(run, entry, entry.node, startedAt);
+          break;
+        case 'expand':
+          await this.startExpand(run, entry, entry.node, startedAt);
+          break;
+        case 'loop':
+          await this.startLoop(run, entry, entry.node, startedAt);
+          break;
+      }
+    });
+  }
+
+  private launchCatch<TContext>(
+    run: ActiveRun<TContext>,
+    entry: LiveNode<TContext>,
+    error: GraphError,
+    startedAt: string,
+  ): void {
+    entry.inCatch = true;
+    entry.status = 'running';
+    const nodeSignal = this.signalForNode(entry);
+
+    this.runControlJob(run, entry, startedAt, async () => {
+      if (nodeSignal.aborted) {
+        await this.handleNodeCancelled(run, entry, 1, startedAt);
+        return;
+      }
+      const ctx = buildTaskContext(run, entry, 1, nodeSignal, startedAt);
+      const catchNodes = await entry.node.catch!(ctx, error);
+      if (nodeSignal.aborted) {
+        await this.handleNodeCancelled(run, entry, 1, startedAt);
+        return;
+      }
+      if (catchNodes.length === 0) {
+        await this.completeNode(run, entry, {}, 1, startedAt);
+        return;
+      }
+      const catchScopePath = [...entry.pathSegments, 'catch'];
+      const childScope = createChildScope(
+        catchScopePath.join('/'),
+        entry.scope.onFailure,
+        entry.scope,
+        entry.inCleanupHandler,
+      );
+      entry.activeScope = childScope;
+      const childPaths = this.registerScope(run, catchNodes, catchScopePath, entry.executionPath, childScope);
+      entry.activeChildren = childPaths;
+      this.recomputeMetrics(run);
+    });
+  }
+
   private async startBranch<TContext>(
     run: ActiveRun<TContext>,
     entry: LiveNode<TContext>,
     node: BranchNode<TContext>,
     startedAt: string,
   ): Promise<void> {
-    const nodeSignal = this.signalForNode(run, entry);
+    const nodeSignal = this.signalForNode(entry);
     let chosen: string | undefined;
     const saved = run.checkpointDecisions[entry.executionPath] as { case?: string | null } | undefined;
     if (saved && Object.hasOwn(saved, 'case')) {
@@ -857,7 +873,15 @@ export class Scheduler {
     }
 
     assertValidSegment(chosen!, `branch case of '${entry.executionPath}'`);
-    const childPaths = this.registerScope(run, caseNodes, [...entry.pathSegments, chosen!], entry.executionPath);
+    const caseScopePath = [...entry.pathSegments, chosen!];
+    const childScope = createChildScope(
+      caseScopePath.join('/'),
+      node.onFailure ?? entry.scope.onFailure,
+      entry.scope,
+      entry.inCleanupHandler,
+    );
+    entry.activeScope = childScope;
+    const childPaths = this.registerScope(run, caseNodes, caseScopePath, entry.executionPath, childScope);
     entry.activeChildren = childPaths;
     this.recomputeMetrics(run);
   }
@@ -868,7 +892,7 @@ export class Scheduler {
     node: ExpandNode<TContext>,
     startedAt: string,
   ): Promise<void> {
-    const nodeSignal = this.signalForNode(run, entry);
+    const nodeSignal = this.signalForNode(entry);
     const ctx = buildTaskContext(run, entry, 1, nodeSignal, startedAt);
     let children: readonly GraphNode<TContext>[];
 
@@ -900,7 +924,14 @@ export class Scheduler {
       return;
     }
 
-    const childPaths = this.registerScope(run, children, entry.pathSegments, entry.executionPath);
+    const childScope = createChildScope(
+      entry.executionPath,
+      node.onFailure ?? entry.scope.onFailure,
+      entry.scope,
+      entry.inCleanupHandler,
+    );
+    entry.activeScope = childScope;
+    const childPaths = this.registerScope(run, children, entry.pathSegments, entry.executionPath, childScope);
     entry.activeChildren = childPaths;
     this.recomputeMetrics(run);
   }
@@ -915,17 +946,12 @@ export class Scheduler {
       completedIterations?: number;
       outputs?: Record<string, unknown>[];
       needsUntilCheck?: boolean;
-      lastChildStatuses?: Record<string, NodeStatus>;
     } | undefined;
-    if (saved?.lastChildStatuses) {
-      for (const [path, status] of Object.entries(saved.lastChildStatuses)) {
-        run.restoredStatuses.set(path, status);
-      }
-    }
     entry.loopState = {
       iteration: saved?.completedIterations ?? 0,
       outputs: saved?.outputs ? [...saved.outputs] : [],
       converged: false,
+      phase: 'body',
     };
     await this.advanceLoop(run, entry, node, startedAt, Boolean(saved?.needsUntilCheck));
   }
@@ -938,7 +964,7 @@ export class Scheduler {
     justFinishedIteration: boolean,
   ): Promise<void> {
     const state = entry.loopState!;
-    const nodeSignal = this.signalForNode(run, entry);
+    const nodeSignal = this.signalForNode(entry);
 
     while (true) {
       if (nodeSignal.aborted) {
@@ -1045,6 +1071,18 @@ export class Scheduler {
       if (bodyNodes.length === 0) {
         state.outputs.push({});
         state.iteration = nextIter;
+        if (!node.until && node.recover) {
+          const result: LoopResult = {
+            iterations: state.iteration,
+            outputs: state.outputs,
+            termination: 'until',
+            converged: true,
+            exhausted: false,
+            skipped: false,
+          };
+          await this.completeNode(run, entry, result, 1, startedAt);
+          return;
+        }
         run.checkpointDecisions[entry.executionPath] = {
           completedIterations: state.iteration,
           outputs: state.outputs,
@@ -1055,8 +1093,16 @@ export class Scheduler {
         continue;
       }
 
-      const iterScope = [...entry.pathSegments, `iter-${nextIter}`];
-      const childPaths = this.registerScope(run, bodyNodes, iterScope, entry.executionPath);
+      const iterScopePath = [...entry.pathSegments, `iter-${nextIter}`];
+      const childScope = createChildScope(
+        iterScopePath.join('/'),
+        node.onFailure ?? entry.scope.onFailure,
+        entry.scope,
+        entry.inCleanupHandler,
+      );
+      state.phase = 'body';
+      entry.activeScope = childScope;
+      const childPaths = this.registerScope(run, bodyNodes, iterScopePath, entry.executionPath, childScope);
       entry.activeChildren = childPaths;
       this.recomputeMetrics(run);
       return;
@@ -1071,86 +1117,190 @@ export class Scheduler {
 
     const children = barrier.activeChildren.map((p) => run.nodes.get(p)!);
     barrier.activeChildren = undefined;
-    const failed = children.filter((c) => c.status === 'failed' && !c.recovered);
-
-    run.activeControls += 1;
-    let holdingBatch = true;
-    run.batchHoldingControls += 1;
-    const releaseBatchHold = (reschedule: boolean): void => {
-      if (!holdingBatch) return;
-      holdingBatch = false;
-      run.batchHoldingControls -= 1;
-      if (reschedule && run.batchHoldingControls === 0) {
-        this.scheduleFrontier(run);
-      }
-    };
-    const batchReleaseTimer = setTimeout(() => releaseBatchHold(true), 0);
-    batchReleaseTimer.unref();
+    barrier.activeScope?.detach();
+    barrier.activeScope = undefined;
+    const failed = children.filter((c) => c.status === 'failed');
 
     const startedAt = new Date().toISOString();
-    let job!: Promise<void>;
-    job = (async () => {
-      try {
-        if (run.controller.signal.aborted) return;
+    this.runControlJob(run, barrier, startedAt, async () => {
+      if (run.controller.signal.aborted) return;
+
+      const collected: Record<string, unknown> = {};
+      for (const c of children) {
+        if (c.status === 'completed') collected[c.node.id] = c.output;
+      }
+
+      // Catch subgraph settled: either completes the caught node or fails permanently
+      if (barrier.inCatch) {
         if (failed.length > 0) {
-          const firstChildErr = failed.find((c) => c.error)?.error;
-          const err = new GraphError(
-            `${barrier.node.kind} '${barrier.node.id}' failed due to child failure: ${failed.map((c) => c.node.id).join(', ')}`,
-            run.graph.id,
-            barrier.node.id,
-            barrier.executionPath,
-            firstChildErr,
-          );
-          await this.failNode(run, barrier, err, 1, startedAt);
+          const { error } = buildBarrierError(run.graph.id, barrier, failed);
+          await this.failNode(run, barrier, error, 1, startedAt, false);
           return;
         }
+        if (this.signalForNode(barrier).aborted) {
+          await this.handleNodeCancelled(run, barrier, 1, startedAt);
+          return;
+        }
+        await this.completeNode(run, barrier, collected, 1, startedAt);
+        return;
+      }
 
-        if (run.failFastTriggered && !barrier.inCleanupHandler) {
+      // Loop iteration failure with owner-side `recover` subgraph
+      if (
+        barrier.node.kind === 'loop'
+        && barrier.loopState?.phase === 'body'
+        && failed.length > 0
+        && barrier.node.recover
+      ) {
+        const loopNode = barrier.node;
+        const loopState = barrier.loopState;
+        const { error, firstChildErr, causes } = buildBarrierError(run.graph.id, barrier, failed);
+
+        if (this.signalForNode(barrier).aborted) {
           await this.handleNodeCancelled(run, barrier, 1, startedAt);
           return;
         }
 
-        const collected: Record<string, unknown> = {};
-        const childStatuses: Record<string, NodeStatus> = {};
-        for (const c of children) {
-          childStatuses[c.executionPath] = c.status;
-          if (c.status === 'completed') collected[c.node.id] = c.output;
+        if (loopState.iteration + 1 >= loopNode.maxIterations) {
+          loopState.outputs.push(collected);
+          loopState.iteration += 1;
+          const result: LoopResult = {
+            iterations: loopState.iteration,
+            outputs: loopState.outputs,
+            termination: 'max-iterations',
+            converged: false,
+            exhausted: true,
+            skipped: false,
+          };
+          const finalErr = loopNode.requireConvergence
+            ? new GraphLoopExhaustionError(
+                run.graph.id,
+                loopNode.id,
+                barrier.executionPath,
+                result,
+                firstChildErr,
+                causes,
+              )
+            : error;
+          await this.failNode(run, barrier, finalErr, 1, startedAt);
+          return;
         }
 
-        if (barrier.node.kind === 'branch') {
-          const result: BranchResult = { branch: barrier.branchCase, outputs: collected };
-          await this.completeNode(run, barrier, result, 1, startedAt);
-        } else if (barrier.node.kind === 'expand') {
-          await this.completeNode(run, barrier, collected, 1, startedAt);
-        } else if (barrier.node.kind === 'loop') {
-          const loopState = barrier.loopState!;
+        const iterNum = loopState.iteration + 1;
+        const iterScopePath = [...barrier.pathSegments, `iter-${iterNum}`];
+        const recoverCtx = buildTaskContext(
+          run,
+          barrier,
+          1,
+          this.signalForNode(barrier),
+          startedAt,
+          iterScopePath,
+        );
+        const recoverNodes = await loopNode.recover!(recoverCtx, error, loopState.iteration);
+        if (this.signalForNode(barrier).aborted) {
+          await this.handleNodeCancelled(run, barrier, 1, startedAt);
+          return;
+        }
+
+        if (recoverNodes.length === 0) {
           loopState.outputs.push(collected);
           loopState.iteration += 1;
           run.checkpointDecisions[barrier.executionPath] = {
             completedIterations: loopState.iteration,
             outputs: loopState.outputs,
-            needsUntilCheck: true,
-            lastChildStatuses: childStatuses,
+            needsUntilCheck: false,
           };
           await persistCheckpoint(run, 'running');
-          await this.advanceLoop(run, barrier, barrier.node, startedAt, true);
+          await this.advanceLoop(run, barrier, loopNode, startedAt, false);
+          return;
         }
-      } catch (err) {
-        if (this.signalForNode(run, barrier).aborted) {
-          await this.handleNodeCancelled(run, barrier, 1, startedAt);
-        } else {
-          await this.failNode(run, barrier, err, 1, startedAt);
-        }
-      } finally {
-        clearTimeout(batchReleaseTimer);
-        releaseBatchHold(false);
-        run.activeControls -= 1;
-        run.activeTasks.delete(job);
-        this.scheduleFrontier(run);
-      }
-    })();
 
-    run.activeTasks.add(job);
+        const recoverScopePath = [...iterScopePath, 'recover'];
+        const recoverScope = createChildScope(
+          recoverScopePath.join('/'),
+          loopNode.onFailure ?? barrier.scope.onFailure,
+          barrier.scope,
+          barrier.inCleanupHandler,
+        );
+        loopState.phase = 'recover';
+        loopState.pendingBodyOutputs = collected;
+        barrier.activeScope = recoverScope;
+        const childPaths = this.registerScope(
+          run,
+          recoverNodes,
+          recoverScopePath,
+          barrier.executionPath,
+          recoverScope,
+        );
+        barrier.activeChildren = childPaths;
+        this.recomputeMetrics(run);
+        return;
+      }
+
+      if (failed.length > 0) {
+        const { error } = buildBarrierError(run.graph.id, barrier, failed);
+        await this.failNode(run, barrier, error, 1, startedAt);
+        return;
+      }
+
+      if (this.signalForNode(barrier).aborted) {
+        await this.handleNodeCancelled(run, barrier, 1, startedAt);
+        return;
+      }
+
+      if (barrier.node.kind === 'branch') {
+        const result: BranchResult = { branch: barrier.branchCase, outputs: collected };
+        await this.completeNode(run, barrier, result, 1, startedAt);
+      } else if (barrier.node.kind === 'expand') {
+        await this.completeNode(run, barrier, collected, 1, startedAt);
+      } else if (barrier.node.kind === 'loop') {
+        const loopNode = barrier.node;
+        const loopState = barrier.loopState!;
+
+        if (loopState.phase === 'recover') {
+          loopState.outputs.push({
+            ...(loopState.pendingBodyOutputs ?? {}),
+            recover: collected,
+          });
+          loopState.pendingBodyOutputs = undefined;
+          loopState.phase = 'body';
+          loopState.iteration += 1;
+          run.checkpointDecisions[barrier.executionPath] = {
+            completedIterations: loopState.iteration,
+            outputs: loopState.outputs,
+            needsUntilCheck: false,
+          };
+          await persistCheckpoint(run, 'running');
+          await this.advanceLoop(run, barrier, loopNode, startedAt, false);
+          return;
+        }
+
+        loopState.outputs.push(collected);
+        loopState.iteration += 1;
+
+        // When `recover` is configured without a custom `until`, a clean body run converges automatically.
+        if (!loopNode.until && loopNode.recover) {
+          const result: LoopResult = {
+            iterations: loopState.iteration,
+            outputs: loopState.outputs,
+            termination: 'until',
+            converged: true,
+            exhausted: false,
+            skipped: false,
+          };
+          await this.completeNode(run, barrier, result, 1, startedAt);
+          return;
+        }
+
+        run.checkpointDecisions[barrier.executionPath] = {
+          completedIterations: loopState.iteration,
+          outputs: loopState.outputs,
+          needsUntilCheck: true,
+        };
+        await persistCheckpoint(run, 'running');
+        await this.advanceLoop(run, barrier, loopNode, startedAt, true);
+      }
+    });
   }
 
   private async completeNode<TContext>(
@@ -1162,9 +1312,6 @@ export class Scheduler {
   ): Promise<void> {
     entry.output = output;
     entry.status = 'completed';
-    if (entry.node.recover) {
-      this.markDependenciesRecovered(run, entry);
-    }
     run.checkpointOutputs[entry.executionPath] = output;
     await persistCheckpoint(run, 'running');
     const finishedAt = new Date().toISOString();
@@ -1189,13 +1336,26 @@ export class Scheduler {
     error: unknown,
     attempt: number,
     startedAt: string,
+    allowCatch = true,
   ): Promise<void> {
     const wrapped = wrapGraphError(run.graph.id, entry.node.id, entry.executionPath, error);
+
+    if (
+      allowCatch
+      && entry.node.catch
+      && !entry.inCatch
+      && !this.signalForNode(entry).aborted
+    ) {
+      this.launchCatch(run, entry, wrapped, startedAt);
+      return;
+    }
+
+    entry.activeScope?.detach();
+    entry.activeScope = undefined;
     entry.status = 'failed';
     entry.error = wrapped;
 
-    const deferredForRecovery = this.hasPendingRecovery(run, entry);
-    if (!deferredForRecovery) {
+    if (entry.parentBarrier === undefined) {
       run.hadError = true;
       run.firstError ??= wrapped;
     }
@@ -1214,9 +1374,7 @@ export class Scheduler {
       error: wrapped,
     });
 
-    if (!deferredForRecovery && run.onFailure === 'fail-fast') {
-      this.triggerFailFast(run, wrapped);
-    }
+    this.triggerScopeFailFast(entry.scope, wrapped);
 
     if (!run.controller.signal.aborted) {
       await persistCheckpoint(run, 'running', wrapped.message).catch(() => undefined);
@@ -1257,13 +1415,6 @@ export class Scheduler {
 
     const remaining = [...run.nodes.values()].filter((n) => !this.isDependencySettled(n));
     if (remaining.length === 0) {
-      // Ensure any failure whose recovery handler did not complete is reflected as a run error.
-      for (const node of run.nodes.values()) {
-        if (node.status === 'failed' && !node.recovered) {
-          run.hadError = true;
-          run.firstError ??= node.error;
-        }
-      }
       run.settled = true;
       run.resolveDone();
       return;

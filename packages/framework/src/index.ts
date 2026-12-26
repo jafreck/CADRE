@@ -57,6 +57,7 @@ export {
   type InvalidateCheckpointOptions,
   type MaybePromise,
   type RunCondition,
+  type FailurePolicy,
   type NodeStatus,
   type NodeRef,
   type NodeDependency,

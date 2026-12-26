@@ -12,8 +12,10 @@ import type {
   BranchNode,
   ExpandManifestNode,
   ExpandPlanNode,
+  FailurePolicy,
   GraphDefinition,
   GraphNode,
+  GraphNodeBase,
   LoopNode,
   MaybePromise,
   NodeDependency,
@@ -91,7 +93,8 @@ export function forEach<TContext = Record<string, unknown>, TItem = unknown>(con
   readonly dependsOn?: readonly NodeDependency[];
   readonly weight?: number;
   readonly runWhen?: RunCondition;
-  readonly recover?: boolean;
+  readonly onFailure?: FailurePolicy;
+  readonly catch?: GraphNodeBase<TContext>['catch'];
   readonly items: readonly TItem[] | ((ctx: TaskContext<TContext>) => MaybePromise<readonly TItem[]>);
   readonly build: (item: TItem, index: number, ctx: TaskContext<TContext>) => GraphNode<TContext>;
 }): ExpandPlanNode<TContext> {
@@ -100,7 +103,8 @@ export function forEach<TContext = Record<string, unknown>, TItem = unknown>(con
     dependsOn: config.dependsOn,
     weight: config.weight,
     runWhen: config.runWhen,
-    recover: config.recover,
+    onFailure: config.onFailure,
+    catch: config.catch,
     plan: async (ctx) => {
       const items = typeof config.items === 'function' ? await config.items(ctx) : config.items;
       return items.map((item, idx) => config.build(item, idx, ctx));
@@ -125,7 +129,7 @@ export interface AgentTaskConfig<TContext = Record<string, unknown>, TOutput = A
   readonly dependsOn?: readonly NodeDependency[];
   readonly weight?: number;
   readonly runWhen?: RunCondition;
-  readonly recover?: boolean;
+  readonly catch?: GraphNodeBase<TContext>['catch'];
   readonly lane?: string;
   readonly slots?: number;
   readonly timeoutMs?: number;
@@ -166,7 +170,7 @@ export function agentTask<TContext = Record<string, unknown>, TOutput = AgentRes
     dependsOn: config.dependsOn,
     weight: config.weight,
     runWhen: config.runWhen,
-    recover: config.recover,
+    catch: config.catch,
     lane: config.lane,
     slots: config.slots,
     timeoutMs: config.timeoutMs,
