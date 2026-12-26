@@ -17,7 +17,12 @@ export {
   type PricingUnit,
 } from './cost.js';
 
-export { ClaudeAdapter, claude, type ClaudeAdapterOptions } from './adapters/claude.js';
+export {
+  ClaudeAdapter,
+  claude,
+  type ClaudeAdapterOptions,
+  type ClaudeOutputFormat,
+} from './adapters/claude.js';
 export { CopilotAdapter, copilot, type CopilotAdapterOptions } from './adapters/copilot.js';
 export { DeepSeekAdapter, deepseek, type DeepSeekAdapterOptions, type DeepSeekApprovalPolicy } from './adapters/deepseek.js';
 export {

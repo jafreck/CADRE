@@ -1,5 +1,5 @@
 /**
- * Anthropic Claude CLI adapter (`claude -p ... --output-format json`).
+ * Anthropic Claude CLI adapter (`claude -p ... --output-format stream-json --verbose`).
  *
  * @module agent/adapters/claude
  */
@@ -17,19 +17,26 @@ import {
 import type {
   AdapterExecutionContext,
   AgentAdapter,
+  AgentEffort,
   AgentEvent,
   AgentParsedOutput,
   AgentRequest,
   AgentResponse,
   AgentStreamParser,
+  AgentToolCallSummary,
   McpServerSpec,
   TokenUsage,
   ToolPolicy,
 } from '../types.js';
 
+export type ClaudeOutputFormat = 'stream-json' | 'json';
+
 export interface ClaudeAdapterOptions {
   readonly cliCommand?: string;
   readonly model?: string;
+  readonly effort?: AgentEffort;
+  readonly outputFormat?: ClaudeOutputFormat;
+  readonly promptTransport?: 'auto' | 'argv' | 'stdin';
   readonly timeoutMs?: number;
   readonly allowedTools?: readonly string[];
   readonly strictMcpConfig?: boolean;
@@ -38,6 +45,7 @@ export interface ClaudeAdapterOptions {
   readonly extraArgs?: readonly string[];
 }
 
+const LONG_PROMPT_STDIN_THRESHOLD = 16_384;
 const CLAUDE_AUTH_ENV_KEYS = ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN'] as const;
 
 function mapMcpServer(spec: McpServerSpec): Record<string, unknown> {
@@ -81,19 +89,10 @@ export interface ParsedClaudeEnvelope {
   readonly errorMessage?: string;
 }
 
-export function parseClaudeJsonEnvelope(
-  stdout: string,
+function parseClaudeResultRecord(
+  parsed: Record<string, unknown>,
   fallbackModel?: string,
 ): ParsedClaudeEnvelope | null {
-  const trimmed = stdout.trim();
-  if (!trimmed) return null;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(trimmed);
-  } catch {
-    return null;
-  }
-  if (!isRecord(parsed)) return null;
   const hasEnvelope =
     'result' in parsed
     || 'usage' in parsed
@@ -139,11 +138,121 @@ export function parseClaudeJsonEnvelope(
   };
 }
 
+export function parseClaudeJsonEnvelope(
+  stdout: string,
+  fallbackModel?: string,
+): ParsedClaudeEnvelope | null {
+  const trimmed = stdout.trim();
+  if (!trimmed) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+  if (!isRecord(parsed)) return null;
+  return parseClaudeResultRecord(parsed, fallbackModel);
+}
+
 function createClaudeParser(
   fallbackModel: string | undefined,
   structuredUsageOnly: boolean,
 ): AgentStreamParser {
   let lineBuffer = '';
+  let observedModel: string | undefined;
+  let resultEnvelope: ParsedClaudeEnvelope | null = null;
+  const textSegments: string[] = [];
+  const toolCalls: AgentToolCallSummary[] = [];
+  const toolNameById = new Map<string, string>();
+
+  const handleLine = (raw: string): AgentEvent[] => {
+    const trimmed = raw.trim();
+    if (!trimmed) return [];
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return [{ type: 'raw', stream: 'stdout', text: `${raw}\n` }];
+    }
+    if (!isRecord(parsed) || typeof parsed['type'] !== 'string') {
+      return [{ type: 'raw', stream: 'stdout', text: `${raw}\n` }];
+    }
+
+    const events: AgentEvent[] = [];
+    const type = parsed['type'];
+
+    if (type === 'system') {
+      if (typeof parsed['model'] === 'string' && parsed['model'].trim()) {
+        observedModel = parsed['model'].trim();
+      }
+      return events;
+    }
+
+    if (type === 'assistant') {
+      const message = isRecord(parsed['message']) ? parsed['message'] : undefined;
+      if (message && typeof message['model'] === 'string' && message['model'].trim()) {
+        observedModel = message['model'].trim();
+      }
+      const content = message && Array.isArray(message['content']) ? message['content'] : [];
+      for (const block of content) {
+        if (!isRecord(block) || typeof block['type'] !== 'string') continue;
+        if (block['type'] === 'text' && typeof block['text'] === 'string' && block['text']) {
+          textSegments.push(block['text']);
+          events.push({ type: 'text', text: block['text'] });
+        } else if (block['type'] === 'thinking' && typeof block['thinking'] === 'string' && block['thinking']) {
+          events.push({ type: 'thinking', text: block['thinking'] });
+        } else if (block['type'] === 'tool_use' && typeof block['name'] === 'string') {
+          const callId = typeof block['id'] === 'string' ? block['id'] : undefined;
+          if (callId) toolNameById.set(callId, block['name']);
+          events.push({
+            type: 'tool_start',
+            name: block['name'],
+            ...(callId ? { callId } : {}),
+            args: block['input'],
+          });
+        }
+      }
+      return events;
+    }
+
+    if (type === 'user') {
+      const message = isRecord(parsed['message']) ? parsed['message'] : undefined;
+      const content = message && Array.isArray(message['content']) ? message['content'] : [];
+      for (const block of content) {
+        if (!isRecord(block) || block['type'] !== 'tool_result') continue;
+        const callId = typeof block['tool_use_id'] === 'string' ? block['tool_use_id'] : undefined;
+        const name = (callId ? toolNameById.get(callId) : undefined) ?? 'tool';
+        const ok = block['is_error'] !== true;
+        const errMsg = !ok && typeof block['content'] === 'string' ? block['content'] : undefined;
+        toolCalls.push({ name, ok });
+        events.push({
+          type: 'tool_end',
+          name,
+          ok,
+          ...(callId ? { callId } : {}),
+          ...(errMsg ? { error: errMsg } : {}),
+        });
+      }
+      return events;
+    }
+
+    if (type === 'result') {
+      const env = parseClaudeResultRecord(parsed, observedModel ?? fallbackModel);
+      if (env) {
+        resultEnvelope = env;
+        if (env.usage) events.push({ type: 'usage', usage: env.usage });
+        if (env.text && textSegments.length === 0) {
+          events.push({ type: 'text', text: env.text });
+        }
+        if (!env.ok) {
+          events.push({ type: 'error', message: env.errorMessage ?? 'Claude CLI error' });
+        }
+      }
+      return events;
+    }
+
+    return [{ type: 'raw', stream: 'stdout', text: `${raw}\n` }];
+  };
 
   return {
     feed(chunk: string, stream: 'stdout' | 'stderr'): readonly AgentEvent[] {
@@ -155,41 +264,29 @@ function createClaudeParser(
       const lines = lineBuffer.split(/\r?\n/);
       lineBuffer = lines.pop() ?? '';
       for (const raw of lines) {
-        const trimmed = raw.trim();
-        if (!trimmed) continue;
-        try {
-          const parsed = JSON.parse(trimmed) as unknown;
-          if (isRecord(parsed) && parsed['type'] === 'result') {
-            if (typeof parsed['result'] === 'string' && parsed['result']) {
-              events.push({ type: 'text', text: parsed['result'] });
-            } else if (parsed['is_error'] === true) {
-              const msg = typeof parsed['error'] === 'string' ? parsed['error'] : 'Claude CLI error';
-              events.push({ type: 'error', message: msg });
-            }
-            continue;
-          }
-        } catch {
-          // Non-JSON chunk — pass through as raw
-        }
-        events.push({ type: 'raw', stream: 'stdout', text: `${raw}\n` });
+        events.push(...handleLine(raw));
       }
       return events;
     },
     finalize(exec: SandboxExecResult): AgentParsedOutput {
-      const envelope = parseClaudeJsonEnvelope(exec.stdout, fallbackModel);
+      if (lineBuffer.trim().length > 0) {
+        handleLine(lineBuffer);
+        lineBuffer = '';
+      }
+      const envelope = resultEnvelope ?? parseClaudeJsonEnvelope(exec.stdout, observedModel ?? fallbackModel);
       if (envelope) {
         const ok = exec.exitCode === 0 && !exec.timedOut && envelope.ok;
         const usage = envelope.usage
-          ?? parsePlainTextTokenUsage(exec.stdout, exec.stderr, fallbackModel, structuredUsageOnly);
+          ?? parsePlainTextTokenUsage(exec.stdout, exec.stderr, observedModel ?? fallbackModel, structuredUsageOnly);
         const classified = ok ? undefined : classifyErrorKind(exec.stderr, undefined, envelope.errorMessage);
         return {
           ok,
-          text: envelope.text ?? exec.stdout,
+          text: envelope.text ?? (textSegments.length > 0 ? textSegments.join('\n') : exec.stdout),
           rawStdout: exec.stdout,
-          model: envelope.model ?? fallbackModel,
+          model: envelope.model ?? observedModel ?? fallbackModel,
           usage,
           ...(envelope.costUsd !== undefined ? { costUsd: envelope.costUsd } : {}),
-          toolCalls: [],
+          toolCalls,
           ...(!ok
             ? {
                 error: {
@@ -206,10 +303,10 @@ function createClaudeParser(
       const classified = ok ? undefined : classifyErrorKind(exec.stderr);
       return {
         ok,
-        text: exec.stdout,
-        model: fallbackModel,
-        usage: parsePlainTextTokenUsage(exec.stdout, exec.stderr, fallbackModel, structuredUsageOnly),
-        toolCalls: [],
+        text: textSegments.length > 0 ? textSegments.join('\n') : exec.stdout,
+        model: observedModel ?? fallbackModel,
+        usage: parsePlainTextTokenUsage(exec.stdout, exec.stderr, observedModel ?? fallbackModel, structuredUsageOnly),
+        toolCalls,
         ...(!ok
           ? {
               error: {
@@ -229,6 +326,9 @@ export class ClaudeAdapter implements AgentAdapter {
   readonly defaultModel?: string;
 
   private readonly cliCommand: string;
+  private readonly effort?: AgentEffort;
+  private readonly outputFormat: ClaudeOutputFormat;
+  private readonly promptTransport: 'auto' | 'argv' | 'stdin';
   private readonly defaultTimeoutMs: number;
   private readonly defaultAllowedTools?: readonly string[];
   private readonly strictMcpConfig: boolean;
@@ -239,6 +339,9 @@ export class ClaudeAdapter implements AgentAdapter {
   constructor(options: ClaudeAdapterOptions = {}) {
     this.cliCommand = options.cliCommand?.trim() || 'claude';
     this.defaultModel = options.model?.trim() || undefined;
+    this.effort = options.effort;
+    this.outputFormat = options.outputFormat ?? 'stream-json';
+    this.promptTransport = options.promptTransport ?? 'auto';
     this.defaultTimeoutMs = options.timeoutMs ?? 120_000;
     this.defaultAllowedTools = options.allowedTools;
     this.strictMcpConfig = options.strictMcpConfig ?? false;
@@ -258,13 +361,17 @@ export class ClaudeAdapter implements AgentAdapter {
 
   async invoke(request: AgentRequest, runtime: AdapterExecutionContext): Promise<AgentResponse> {
     const model = request.model ?? this.defaultModel;
-    const args: string[] = [...this.extraArgs, '-p', request.prompt];
+    const useStdin = this.promptTransport === 'stdin'
+      || (this.promptTransport === 'auto' && request.prompt.length > LONG_PROMPT_STDIN_THRESHOLD);
+    const args: string[] = [...this.extraArgs, '-p'];
+    if (!useStdin) args.push(request.prompt);
 
     if (request.systemPrompt) {
       args.push('--append-system-prompt', request.systemPrompt);
     }
-    if (request.effort) {
-      args.push('--effort', request.effort);
+    const effort = request.effort ?? this.effort;
+    if (effort) {
+      args.push('--effort', effort);
     }
     for (const dir of request.filesystem?.readableRoots ?? []) {
       args.push('--add-dir', dir);
@@ -284,7 +391,10 @@ export class ClaudeAdapter implements AgentAdapter {
       : this.strictMcpConfig;
     if (strictMcp) args.push('--strict-mcp-config');
 
-    args.push('--output-format', 'json');
+    args.push('--output-format', this.outputFormat);
+    if (this.outputFormat === 'stream-json') {
+      args.push('--verbose');
+    }
     if (model) args.push('--model', model);
 
     if (request.mcpServers && Object.keys(request.mcpServers).length > 0) {
@@ -305,6 +415,7 @@ export class ClaudeAdapter implements AgentAdapter {
       {
         command: this.cliCommand,
         args,
+        ...(useStdin ? { stdin: request.prompt } : {}),
         env: this.buildEnv(request),
         timeout,
       },

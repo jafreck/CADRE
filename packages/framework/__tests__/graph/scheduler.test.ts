@@ -6,9 +6,11 @@ import {
   branch,
   chain,
   defineGraph,
+  executeWithRetry,
   expand,
   forEach,
   GraphCycleError,
+  GraphError,
   GraphLoopExhaustionError,
   GraphTimeoutError,
   invalidateCheckpoint,
@@ -18,6 +20,7 @@ import {
   task,
   type GraphCheckpoint,
   type GraphCheckpointAdapter,
+  type GraphEvent,
   type LoopResult,
 } from '@cadre-dev/framework/graph';
 
@@ -389,5 +392,274 @@ describe('Weighted Ready-DAG Scheduler', () => {
     gate.resolve();
     await Promise.all([slotJob, graphJob]);
     expect(order).toEqual(['external-start', 'external-end', 'graph-t1']);
+  });
+
+  it('enforces task timeoutMs even when run() ignores ctx.signal', async () => {
+    const g = defineGraph('uncooperative-timeout', [
+      task({
+        id: 'hang',
+        timeoutMs: 35,
+        run: () => new Promise(() => {
+          // Intentionally never settles and ignores ctx.signal
+        }),
+      }),
+    ]);
+    await expect(new Scheduler().run(g, {})).rejects.toThrow(GraphTimeoutError);
+  });
+
+  it('re-evaluates loop until on checkpoint resume and preserves ctx.status() for prior iterations', async () => {
+    let saved: GraphCheckpoint | null = null;
+    const adapter: GraphCheckpointAdapter = {
+      load: () => saved,
+      save: (snap) => { saved = snap; },
+    };
+
+    let workCalls = 0;
+    let untilCalls = 0;
+    let sawPriorStatus: string | undefined;
+
+    const makeGraph = (throwOnFirstUntil: boolean) =>
+      defineGraph('loop-resume', [
+        loop({
+          id: 'iter-loop',
+          maxIterations: 3,
+          until: (ctx, iter) => {
+            untilCalls += 1;
+            sawPriorStatus = ctx.status('work');
+            if (throwOnFirstUntil && untilCalls === 1) {
+              throw new Error('crash-during-until');
+            }
+            return iter >= 1 && ctx.output<string>('work') === 'done-1';
+          },
+          body: (i) => [
+            task({
+              id: 'work',
+              run: () => {
+                workCalls += 1;
+                return `done-${i + 1}`;
+              },
+            }),
+          ],
+        }),
+      ]);
+
+    const scheduler = new Scheduler();
+    await expect(scheduler.run(makeGraph(true), {}, { checkpoint: adapter })).rejects.toThrow('crash-during-until');
+    expect(workCalls).toBe(1);
+    expect(untilCalls).toBe(1);
+
+    // Resume: must re-run `until` for iter-1 (converging immediately!) without executing iter-2!
+    const resumed = await scheduler.run(makeGraph(false), {}, { checkpoint: adapter });
+    expect(resumed.status).toBe('completed');
+    expect(workCalls).toBe(1);
+    expect(untilCalls).toBe(2);
+    expect(sawPriorStatus).toBe('completed');
+    const loopOut = resumed.rootOutputs['iter-loop'] as LoopResult;
+    expect(loopOut.converged).toBe(true);
+    expect(loopOut.iterations).toBe(1);
+  });
+
+  it('does not stall unrelated slotted tasks while an async expand.discover() is awaiting I/O', async () => {
+    const discoverGate = deferred<string[]>();
+    const timeline: string[] = [];
+
+    const g = defineGraph('no-global-stall', [
+      expand({
+        id: 'slow-expand',
+        discover: async () => {
+          timeline.push('discover-start');
+          const items = await discoverGate.promise;
+          timeline.push('discover-end');
+          return items;
+        },
+        build: (items) => items.map((id) => task({ id, run: () => { timeline.push(id); return id; } })),
+      }),
+      task({
+        id: 'independent',
+        run: () => {
+          timeline.push('independent-ran');
+          discoverGate.resolve(['child-a']);
+          return 'ok';
+        },
+      }),
+    ]);
+
+    const res = await new Scheduler({ concurrency: 2 }).run(g, {});
+    expect(res.status).toBe('completed');
+    expect(timeline.indexOf('independent-ran')).toBeLessThan(timeline.indexOf('discover-end'));
+    expect(timeline).toContain('child-a');
+  });
+
+  it('rejects unknown branch keys, supports boolean/undefined branches, and handles large checkpoint chains without stack overflow', async () => {
+    // Unknown branch key throws GraphError
+    const badBranch = defineGraph('bad-branch', [
+      branch({
+        id: 'pick',
+        select: () => 'nonexistent',
+        cases: { a: [task({ id: 'a1', run: () => 1 })] },
+      }),
+    ]);
+    await expect(new Scheduler().run(badBranch, {})).rejects.toThrow(GraphError);
+
+    // Boolean + undefined branch skip
+    const okBranch = defineGraph('ok-branch', [
+      branch({
+        id: 'bool',
+        select: () => true,
+        cases: {
+          then: [task({ id: 'yes', run: () => 'Y' })],
+          else: [task({ id: 'no', run: () => 'N' })],
+        },
+      }),
+      branch({
+        id: 'skip',
+        select: () => undefined,
+        cases: { a: [task({ id: 'a', run: () => 'A' })] },
+      }),
+    ]);
+    const branchRes = await new Scheduler().run(okBranch, {});
+    expect(branchRes.rootOutputs['bool']).toEqual({ branch: 'then', outputs: { yes: 'Y' } });
+    expect(branchRes.rootOutputs['skip']).toEqual({ branch: undefined, outputs: {} });
+
+    // 1,500 pre-checkpointed chained nodes restore iteratively without stack overflow
+    const count = 1_500;
+    const nodes = chain(
+      Array.from({ length: count }, (_, i) => task({ id: `n${i}`, run: () => i })),
+    );
+    const outputs: Record<string, unknown> = {};
+    for (let i = 0; i < count - 1; i++) {
+      outputs[`deep-chain/n${i}`] = i;
+    }
+    const checkpoint: GraphCheckpointAdapter = {
+      load: () => ({
+        graphId: 'deep-chain',
+        status: 'running',
+        startedAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        outputs,
+        decisions: {},
+      }),
+      save: () => undefined,
+    };
+    const deepRes = await new Scheduler().run(defineGraph('deep-chain', nodes), {}, { checkpoint });
+    expect(deepRes.status).toBe('completed');
+    expect(deepRes.rootOutputs[`n${count - 1}`]).toBe(count - 1);
+  });
+
+  it('prevents multi-slot starvation, isolates checkpoint save failures from task onError, and covers executeWithRetry/metadata/fail-fast', async () => {
+    // Multi-slot head-of-line reservation: high-priority 2-slot task runs before lower-priority 1-slot task
+    const scheduler = new Scheduler({ lanes: { compute: 2 } });
+    const g1Gate = deferred();
+    const order: string[] = [];
+
+    const firstLease = await scheduler.acquireSlot({ lane: 'compute', slots: 1 });
+    expect(scheduler.getLaneStats('compute')).toEqual({ capacity: 2, activeSlots: 1, queued: 0 });
+
+    const heavyJob = scheduler.runSlot(async () => {
+      order.push('heavy-2slot');
+    }, { lane: 'compute', slots: 2, weight: 10 });
+
+    const lightJob = scheduler.runSlot(async () => {
+      order.push('light-1slot');
+    }, { lane: 'compute', slots: 1, weight: 1 });
+
+    // Light 1-slot task must NOT jump ahead of the higher-priority 2-slot task
+    await new Promise((r) => setTimeout(r, 20));
+    expect(order).toEqual([]);
+    firstLease.release();
+    await Promise.all([heavyJob, lightJob]);
+    expect(order).toEqual(['heavy-2slot', 'light-1slot']);
+
+    // Checkpoint save error does NOT trigger taskNode.onError
+    let onErrorCalled = false;
+    const failingCheckpoint: GraphCheckpointAdapter = {
+      load: () => null,
+      save: () => { throw new Error('disk-full'); },
+    };
+    const gPersist = defineGraph('persist-fail', [
+      task({
+        id: 'ok-work',
+        run: () => 'computed',
+        onError: () => {
+          onErrorCalled = true;
+          return 'recovered';
+        },
+      }),
+    ]);
+    await expect(new Scheduler().run(gPersist, {}, { checkpoint: failingCheckpoint })).rejects.toThrow('disk-full');
+    expect(onErrorCalled).toBe(false);
+
+    // Metadata + fail-fast sibling abort + events + while loop
+    const events: GraphEvent[] = [];
+    let siblingAborted = false;
+    const gFailFast = defineGraph('fail-fast', [
+      task({
+        id: 'meta',
+        slots: 0,
+        run: async (ctx) => {
+          ctx.setMetadata('owner', 'cadre');
+          await ctx.flushCheckpoint();
+          return ctx.getMetadata<string>('owner');
+        },
+      }),
+      task({
+        id: 'slow-sibling',
+        dependsOn: ['meta'],
+        run: (ctx) =>
+          new Promise<void>((_res, rej) => {
+            g1Gate.resolve();
+            ctx.signal.addEventListener('abort', () => {
+              siblingAborted = true;
+              rej(new Error('sibling-aborted'));
+            });
+          }),
+      }),
+      task({
+        id: 'boom',
+        dependsOn: ['meta'],
+        run: async () => {
+          await g1Gate.promise;
+          throw new Error('kaboom');
+        },
+      }),
+    ]);
+    await expect(
+      new Scheduler({ concurrency: 2 }).run(gFailFast, {}, { onEvent: (e) => { events.push(e); } }),
+    ).rejects.toThrow('kaboom');
+    expect(siblingAborted).toBe(true);
+    expect(events.some((e) => e.type === 'node-failed' && e.nodeId === 'boom')).toBe(true);
+
+    // Loop with while returning false immediately (skipped = true)
+    const gWhile = defineGraph('while-loop', [
+      loop({
+        id: 'w',
+        maxIterations: 3,
+        while: () => false,
+        body: [task({ id: 'never', run: () => 1 })],
+      }),
+    ]);
+    const whileRes = await new Scheduler().run(gWhile, {});
+    expect((whileRes.rootOutputs['w'] as LoopResult).skipped).toBe(true);
+
+    // executeWithRetry backoff strategies + shouldRetry
+    const delays: number[] = [];
+    let tries = 0;
+    const retryRes = await executeWithRetry(
+      async (attempt) => {
+        tries = attempt;
+        if (attempt < 3) throw new Error('flaky');
+        return 'ok';
+      },
+      {
+        maxAttempts: 4,
+        backoff: 'linear',
+        baseDelayMs: 2,
+        maxDelayMs: 10,
+        onRetry: (ev) => { delays.push(ev.delayMs); },
+      },
+    );
+    expect(retryRes.value).toBe('ok');
+    expect(tries).toBe(3);
+    expect(delays).toEqual([2, 4]);
   });
 });

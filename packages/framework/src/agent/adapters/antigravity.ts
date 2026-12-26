@@ -15,7 +15,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { isRecord } from '../../internal/guards.js';
-import type { SandboxExecResult } from '../../sandbox/types.js';
+import { SandboxPolicyError, type SandboxExecResult } from '../../sandbox/types.js';
 import { classifyErrorKind, parsePlainTextTokenUsage } from '../internal/transient.js';
 import type {
   AdapterExecutionContext,
@@ -575,6 +575,7 @@ export class AntigravityAdapter implements AgentAdapter {
     const scratchFiles: Record<string, string> = {};
     const mcpJson = await this.buildMcpJson(request);
     const hooksJson = this.buildHooksJson(request.tools);
+    const hasExplicitMcp = request.mcpServers !== undefined && Object.keys(request.mcpServers).length > 0;
 
     if (runtime.confined) {
       if (mcpJson) scratchFiles[ANTIGRAVITY_MCP_CONFIG_REL] = mcpJson;
@@ -591,8 +592,16 @@ export class AntigravityAdapter implements AgentAdapter {
         }
       }
     } else {
-      if (mcpJson) runtime.logger.warn('AntigravityAdapter: mcpServers requires confined mode for scratch HOME injection');
-      if (hooksJson) runtime.logger.warn('AntigravityAdapter: tool restrictions require confined mode for scratch HOME hooks injection');
+      if (hooksJson) {
+        throw new SandboxPolicyError(
+          'AntigravityAdapter cannot enforce ToolPolicy restrictions when Sandbox confinement is disabled',
+        );
+      }
+      if (hasExplicitMcp) {
+        throw new SandboxPolicyError(
+          'AntigravityAdapter requires Sandbox confinement to inject request.mcpServers via scratch HOME',
+        );
+      }
     }
 
     const { response } = await runtime.exec(
@@ -606,6 +615,9 @@ export class AntigravityAdapter implements AgentAdapter {
       },
       createAntigravityParser(this.outputFormat, model, this.structuredUsageOnly),
     );
+    if (!response.ok && response.error?.kind === 'auth') {
+      this.cachedKeychainAuthPromise = undefined;
+    }
     return response;
   }
 }

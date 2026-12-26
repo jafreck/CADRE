@@ -16,6 +16,11 @@ Provides OS-level confinement and subprocess lifecycle management across macOS, 
   - `DirectDriver` (`mode: 'disabled'`, explicit unconfined host execution sharing the same timeout and cancellation semantics)
 - **`runProcess` & `ThreeAxisTimeoutController`**: unified subprocess runner with detached process-group teardown (`SIGTERM` → `SIGKILL` / `taskkill /T /F`), `AbortSignal`, and monotonic `inactivityMs`, `progressMs`, and `totalMs` timeout axes.
 - **Orthogonal `NetworkPolicy`**: `{ mode: 'none', listeners? }` vs `{ mode: 'online', allowedLoopbackPorts?, allowLocalLoopback?, listeners? }`. The sandbox layer contains zero agent-vendor auth logic.
+  - *Platform differences under `mode: 'online'`*:
+    - **macOS (`SeatbeltDriver`)**: outbound TCP restricted to port `443` plus explicit `allowedLoopbackPorts` (or all localhost TCP when `allowLocalLoopback: true`); `unixSocketDir` scopes `AF_UNIX` bind/connect.
+    - **Linux (`BwrapDriver`)**: uses `--share-net` (shares the host network namespace; `allowedLoopbackPorts` and `allowLocalLoopback` are not port-filtered).
+    - **Windows (`AppContainerDriver`)**: grants `INTERNET_CLIENT` capability (`allowedLoopbackPorts`, `allowLocalLoopback`, and `unixSocketDir` are not enforced separately; offline loopback handoff uses `listeners`).
+    - **Docker (`DockerSandboxDriver`)**: maps `'none'` → `--network none` and `'online'` → `--network bridge` (loopback listener FD handoff is unsupported).
 
 ---
 
@@ -25,10 +30,11 @@ Encapsulates headless agent CLI differences behind a clean, runtime-agnostic con
 
 - **`AgentRequest` / `AgentResponse`**:
   - Expresses *intent* (`prompt`, `systemPrompt`, `cwd`, `model`, `effort`, semantic `ToolPolicy`, normalized `McpServerSpec`, `filesystem`, `timeout`, `signal`, `onEvent`).
-  - `ToolPolicy` (`{ shell?, write?, delegate?, allow?, deny? }`) is translated natively by each adapter (Claude `--disallowedTools`, Copilot `--deny-tool`/`--excluded-tools`, DeepSeek ephemeral `--patch`, Antigravity scratch-HOME `hooks.json`).
+  - `ToolPolicy` (`{ shell?, write?, delegate?, allow?, deny? }`) is translated natively by each adapter (Claude `--disallowedTools`, Copilot `--deny-tool`/`--excluded-tools`, DeepSeek ephemeral `--patch`, Antigravity scratch-HOME `hooks.json` — fails closed in unconfined mode).
+  - Local HTTP `mcpServers` URLs (`127.0.0.1` / `localhost` / `[::1]`) automatically have their ports added to `network.allowedLoopbackPorts` by `AgentRunner`.
   - Each adapter owns its own auth preparation (`COPILOT_GITHUB_TOKEN` / `gh auth token`, Antigravity OAuth/Keychain into `scratchFiles`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`).
-- **Unified `AgentEvent` stream**: every adapter streams normalized events (`text`, `thinking`, `tool_start`, `tool_end`, `usage`, `error`, `raw`). Progress timeout resets, `FileAgentLogSink`, and tool-call summaries all operate generically over `AgentEvent`.
-- **`AgentRunner`**: hosts multiple named adapters simultaneously (e.g. `claude`, `copilot`, `deepseek`, `antigravity`), with per-adapter `RateLimitGate` by default so a rate limit on one provider does not stall workers on another.
+- **Unified `AgentEvent` stream**: every adapter (including Claude `--output-format stream-json --verbose`) streams normalized events (`text`, `thinking`, `tool_start`, `tool_end`, `usage`, `error`, `raw`). Progress timeout resets, `FileAgentLogSink`, and tool-call summaries all operate generically over `AgentEvent`.
+- **`AgentRunner`**: hosts multiple named adapters simultaneously (e.g. `claude`, `copilot`, `deepseek`, `antigravity`), with per-adapter `RateLimitGate` by default so a rate limit on one provider does not stall workers on another, plus optional `CostEstimator` fallback when an adapter omits provider cost.
 
 ---
 
@@ -38,8 +44,8 @@ CADRE owns scheduling; users own what is scheduled and how it fits in the graph.
 
 ### 4 Composable Primitives
 
-1. **`task`**: leaf work unit (agent invocation or deterministic code). Acquires `slots` (default `1`; `0` for instant in-process glue) from a named `lane` (default `'default'`). Supports unified `retry` (independent `maxAttempts` + `maxInfraRetries`), `timeoutMs`, `runWhen` (`'all-succeeded' | 'any-failed' | 'always'`), and `onError`.
-2. **`branch`**: evaluates `select(ctx)` (zero slots) and splices the chosen case's `GraphNode[]` directly into the global live DAG with a join barrier.
+1. **`task`**: leaf work unit (agent invocation or deterministic code). Acquires `slots` (default `1`; `0` for instant in-process glue) from a named `lane` (default `'default'`). Supports unified `retry` (independent `maxAttempts` + `maxInfraRetries`), `timeoutMs`, `runWhen` (`'all-succeeded' | 'any-failed' | 'always'`; error/cleanup handlers `'any-failed'` and `'always'` require `onFailure: 'continue'`), and `onError`.
+2. **`branch`**: evaluates `select(ctx)` (zero slots) and splices the chosen case's `GraphNode[]` directly into the global live DAG with a join barrier. Returning `undefined` skips the branch; returning an unknown string key throws a `GraphError`.
 3. **`loop`**: bounded iterative subgraph (`while` / `until`, `maxIterations`, `requireConvergence`). Each iteration splices `body(iteration, ctx)` into the global live DAG under `.../iter-k/...` without holding slots between iterations.
 4. **`expand`**: dynamic subgraph expansion returning arbitrary `GraphNode[]` (including nested `loop`s, `branch`es, and weighted sub-DAGs) spliced into the global live DAG. Supports both pure `plan(ctx)` and checkpointed `discover(ctx)` + `build(manifest, ctx)`.
 

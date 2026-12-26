@@ -100,6 +100,7 @@ interface ActiveRun<TContext> {
   checkpointWriteTail: Promise<void>;
   readonly activeTasks: Set<Promise<void>>;
   activeControls: number;
+  batchHoldingControls: number;
   nextDeclarationOrder: number;
   abortReason?: 'cancelled' | 'timed-out';
   firstError?: GraphError;
@@ -305,6 +306,7 @@ export class Scheduler {
       checkpointWriteTail: Promise.resolve(),
       activeTasks: new Set(),
       activeControls: 0,
+      batchHoldingControls: 0,
       nextDeclarationOrder: 0,
       firstError: undefined,
       hadError: false,
@@ -504,7 +506,7 @@ export class Scheduler {
       activeNodes.push({ id: entry.executionPath, dependsOn: deps, weight });
     }
 
-    const analysis = analyzeWeightedDag({ nodes: activeNodes, label: run.graph.id });
+    const analysis = analyzeWeightedDag({ nodes: activeNodes, label: run.graph.id, skipReadyOrder: true });
     for (const entry of run.nodes.values()) {
       const metrics = analysis.plan.nodes.get(entry.executionPath);
       if (!metrics) continue;
@@ -570,11 +572,16 @@ export class Scheduler {
           ? (run.checkpointOutputs[executionPath] as T)
           : undefined,
       status: (id: string): NodeStatus | undefined => {
-        const found = findLexicalPath(id, (p) => run.nodes.has(p));
-        return found !== undefined ? run.nodes.get(found)?.status : undefined;
+        const found = findLexicalPath(
+          id,
+          (p) => run.nodes.has(p) || Object.hasOwn(run.checkpointOutputs, p),
+        );
+        if (found === undefined) return undefined;
+        return run.nodes.get(found)?.status ?? 'completed';
       },
       statusAt: (executionPath: string): NodeStatus | undefined =>
-        run.nodes.get(executionPath)?.status,
+        run.nodes.get(executionPath)?.status
+        ?? (Object.hasOwn(run.checkpointOutputs, executionPath) ? 'completed' : undefined),
       error: (id: string): Error | undefined => {
         const found = findLexicalPath(id, (p) => run.nodes.get(p)?.error !== undefined);
         return found !== undefined ? run.nodes.get(found)?.error : undefined;
@@ -612,77 +619,89 @@ export class Scheduler {
       return;
     }
 
-    const readyTasksByLane = new Map<string, LiveNode<TContext>[]>();
+    // Iteratively resolve skips, checkpoint restorations, zero-slot tasks, and
+    // control nodes without recursive stack growth on large cascades.
+    let progressed = true;
+    while (progressed) {
+      progressed = false;
+      if (run.settled || run.controller.signal.aborted) break;
 
-    for (const entry of run.nodes.values()) {
-      if (entry.status !== 'pending') continue;
-      const depsReady = entry.dependencies.every((id) => this.isDependencySettled(run.nodes.get(id)));
-      if (!depsReady) continue;
+      for (const entry of run.nodes.values()) {
+        if (entry.status !== 'pending') continue;
+        const depsReady = entry.dependencies.every((id) => this.isDependencySettled(run.nodes.get(id)));
+        if (!depsReady) continue;
 
-      const { shouldRun, upstreamFailed } = this.evaluateRunCondition(run, entry);
-      if (!shouldRun) {
-        entry.status = 'skipped';
-        entry.upstreamFailed = upstreamFailed;
-        this.emitEventAsync(run, {
-          type: 'node-skipped',
-          graphId: run.graph.id,
-          nodeId: entry.node.id,
-          nodeKind: entry.node.kind,
-          executionPath: entry.executionPath,
-          attempt: 0,
-          startedAt: new Date().toISOString(),
-          finishedAt: new Date().toISOString(),
-          durationMs: 0,
-          reason: 'run-condition',
-        });
-        this.onChildSettled(run, entry);
-        // Re-scan since skipping a node may immediately unlock `runWhen: 'always' | 'any-failed'` downstream
-        this.scheduleFrontier(run);
-        return;
-      }
-
-      // Already completed in checkpoint
-      if (Object.hasOwn(run.checkpointOutputs, entry.executionPath)) {
-        entry.output = run.checkpointOutputs[entry.executionPath];
-        entry.status = 'completed';
-        this.emitEventAsync(run, {
-          type: 'node-skipped',
-          graphId: run.graph.id,
-          nodeId: entry.node.id,
-          nodeKind: entry.node.kind,
-          executionPath: entry.executionPath,
-          attempt: 0,
-          startedAt: new Date().toISOString(),
-          finishedAt: new Date().toISOString(),
-          durationMs: 0,
-          output: entry.output,
-          reason: 'checkpoint',
-        });
-        this.onChildSettled(run, entry);
-        this.scheduleFrontier(run);
-        return;
-      }
-
-      if (entry.node.kind === 'task') {
-        const slots = entry.node.slots ?? 1;
-        if (slots === 0) {
-          this.launchZeroSlotTask(run, entry);
-        } else if (run.activeControls === 0) {
-          const laneName = entry.node.lane ?? 'default';
-          let list = readyTasksByLane.get(laneName);
-          if (!list) {
-            list = [];
-            readyTasksByLane.set(laneName, list);
-          }
-          list.push(entry);
+        const { shouldRun, upstreamFailed } = this.evaluateRunCondition(run, entry);
+        if (!shouldRun) {
+          entry.status = 'skipped';
+          entry.upstreamFailed = upstreamFailed;
+          this.emitEventAsync(run, {
+            type: 'node-skipped',
+            graphId: run.graph.id,
+            nodeId: entry.node.id,
+            nodeKind: entry.node.kind,
+            executionPath: entry.executionPath,
+            attempt: 0,
+            startedAt: new Date().toISOString(),
+            finishedAt: new Date().toISOString(),
+            durationMs: 0,
+            reason: 'run-condition',
+          });
+          this.onChildSettled(run, entry);
+          progressed = true;
+          continue;
         }
-      } else {
-        this.launchControlNode(run, entry);
+
+        // Already completed in checkpoint
+        if (Object.hasOwn(run.checkpointOutputs, entry.executionPath)) {
+          entry.output = run.checkpointOutputs[entry.executionPath];
+          entry.status = 'completed';
+          this.emitEventAsync(run, {
+            type: 'node-skipped',
+            graphId: run.graph.id,
+            nodeId: entry.node.id,
+            nodeKind: entry.node.kind,
+            executionPath: entry.executionPath,
+            attempt: 0,
+            startedAt: new Date().toISOString(),
+            finishedAt: new Date().toISOString(),
+            durationMs: 0,
+            output: entry.output,
+            reason: 'checkpoint',
+          });
+          this.onChildSettled(run, entry);
+          progressed = true;
+          continue;
+        }
+
+        if (entry.node.kind === 'task') {
+          if ((entry.node.slots ?? 1) === 0) {
+            this.launchZeroSlotTask(run, entry);
+          }
+        } else {
+          this.launchControlNode(run, entry);
+        }
       }
     }
 
-    // Defer slotted task submission while zero-slot control splices are still expanding the frontier
-    if (run.activeControls === 0) {
+    // Defer slotted task submission briefly while fast sibling control splices
+    // expand the frontier in microtasks, without stalling on slow async I/O.
+    if (!run.settled && !run.controller.signal.aborted && run.batchHoldingControls === 0) {
+      const readyTasksByLane = new Map<string, LiveNode<TContext>[]>();
+      for (const entry of run.nodes.values()) {
+        if (entry.status !== 'pending' || entry.node.kind !== 'task') continue;
+        if ((entry.node.slots ?? 1) === 0) continue;
+        const depsReady = entry.dependencies.every((id) => this.isDependencySettled(run.nodes.get(id)));
+        if (!depsReady) continue;
+        const laneName = entry.node.lane ?? 'default';
+        let list = readyTasksByLane.get(laneName);
+        if (!list) {
+          list = [];
+          readyTasksByLane.set(laneName, list);
+        }
+        list.push(entry);
+      }
+
       // Batch-submit all newly ready tasks per lane so the full frontier competes atomically
       for (const [laneName, entries] of readyTasksByLane) {
         const lane = this.getLane(laneName);
@@ -796,6 +815,9 @@ export class Scheduler {
       startedAt,
     });
 
+    let completedValue: unknown;
+    let succeeded = false;
+
     try {
       const outcome = await executeWithRetry(
         async (attempt) => {
@@ -821,7 +843,9 @@ export class Scheduler {
         return;
       }
 
-      await this.completeNode(run, entry, outcome.value, outcome.attempt, startedAt);
+      completedValue = outcome.value;
+      finalAttempt = outcome.attempt;
+      succeeded = true;
     } catch (error) {
       if (run.controller.signal.aborted) {
         await this.emitCancelled(run, entry, finalAttempt, startedAt);
@@ -831,23 +855,47 @@ export class Scheduler {
         try {
           const errObj = error instanceof Error ? error : new Error(String(error));
           const ctx = this.buildTaskContext(run, entry, finalAttempt, run.controller.signal, startedAt);
-          const recovered = await taskNode.onError(ctx, errObj);
-          if (!run.controller.signal.aborted) {
-            await this.completeNode(run, entry, recovered, finalAttempt, startedAt);
+          completedValue = await taskNode.onError(ctx, errObj);
+          if (run.controller.signal.aborted) {
+            await this.emitCancelled(run, entry, finalAttempt, startedAt);
             return;
           }
+          succeeded = true;
         } catch (recoveryError) {
           await this.failNode(run, entry, recoveryError, finalAttempt, startedAt);
           return;
         }
+      } else {
+        await this.failNode(run, entry, error, finalAttempt, startedAt);
+        return;
       }
-      await this.failNode(run, entry, error, finalAttempt, startedAt);
+    }
+
+    if (succeeded) {
+      try {
+        await this.completeNode(run, entry, completedValue, finalAttempt, startedAt);
+      } catch (persistError) {
+        await this.failNode(run, entry, persistError, finalAttempt, startedAt);
+      }
     }
   }
 
   private launchControlNode<TContext>(run: ActiveRun<TContext>, entry: LiveNode<TContext>): void {
     entry.status = 'running';
     run.activeControls += 1;
+    let holdingBatch = true;
+    run.batchHoldingControls += 1;
+    const releaseBatchHold = (reschedule: boolean): void => {
+      if (!holdingBatch) return;
+      holdingBatch = false;
+      run.batchHoldingControls -= 1;
+      if (reschedule && run.batchHoldingControls === 0) {
+        this.scheduleFrontier(run);
+      }
+    };
+    const batchReleaseTimer = setTimeout(() => releaseBatchHold(true), 0);
+    batchReleaseTimer.unref();
+
     const startedAt = new Date().toISOString();
 
     let job!: Promise<void>;
@@ -880,6 +928,8 @@ export class Scheduler {
           await this.failNode(run, entry, err, 1, startedAt);
         }
       } finally {
+        clearTimeout(batchReleaseTimer);
+        releaseBatchHold(false);
         run.activeControls -= 1;
         run.activeTasks.delete(job);
         this.scheduleFrontier(run);
@@ -909,7 +959,16 @@ export class Scheduler {
     }
 
     entry.branchCase = chosen;
-    const caseNodes = chosen !== undefined && Object.hasOwn(node.cases, chosen) ? node.cases[chosen]! : [];
+    if (chosen !== undefined && !Object.hasOwn(node.cases, chosen)) {
+      const validCases = Object.keys(node.cases).join(', ') || 'none';
+      throw new GraphError(
+        `Unknown branch case '${chosen}' for branch '${node.id}' (valid cases: ${validCases})`,
+        run.graph.id,
+        node.id,
+        entry.executionPath,
+      );
+    }
+    const caseNodes = chosen !== undefined ? node.cases[chosen]! : [];
     if (caseNodes.length === 0) {
       const result: BranchResult = { branch: chosen, outputs: {} };
       await this.completeNode(run, entry, result, 1, startedAt);
@@ -967,13 +1026,14 @@ export class Scheduler {
     const saved = run.checkpointDecisions[entry.executionPath] as {
       completedIterations?: number;
       outputs?: Record<string, unknown>[];
+      needsUntilCheck?: boolean;
     } | undefined;
     entry.loopState = {
       iteration: saved?.completedIterations ?? 0,
       outputs: saved?.outputs ? [...saved.outputs] : [],
       converged: false,
     };
-    await this.advanceLoop(run, entry, node, startedAt, false);
+    await this.advanceLoop(run, entry, node, startedAt, Boolean(saved?.needsUntilCheck));
   }
 
   private async advanceLoop<TContext>(
@@ -1005,6 +1065,12 @@ export class Scheduler {
           await this.completeNode(run, entry, result, 1, startedAt);
           return;
         }
+        run.checkpointDecisions[entry.executionPath] = {
+          completedIterations: state.iteration,
+          outputs: state.outputs,
+          needsUntilCheck: false,
+        };
+        await this.persistCheckpoint(run, 'running');
       }
       justFinishedIteration = false;
 
@@ -1072,6 +1138,7 @@ export class Scheduler {
         run.checkpointDecisions[entry.executionPath] = {
           completedIterations: state.iteration,
           outputs: state.outputs,
+          needsUntilCheck: true,
         };
         await this.persistCheckpoint(run, 'running');
         justFinishedIteration = true;
@@ -1097,6 +1164,19 @@ export class Scheduler {
     const failed = children.filter((c) => c.status === 'failed');
 
     run.activeControls += 1;
+    let holdingBatch = true;
+    run.batchHoldingControls += 1;
+    const releaseBatchHold = (reschedule: boolean): void => {
+      if (!holdingBatch) return;
+      holdingBatch = false;
+      run.batchHoldingControls -= 1;
+      if (reschedule && run.batchHoldingControls === 0) {
+        this.scheduleFrontier(run);
+      }
+    };
+    const batchReleaseTimer = setTimeout(() => releaseBatchHold(true), 0);
+    batchReleaseTimer.unref();
+
     const startedAt = new Date().toISOString();
     let job!: Promise<void>;
     job = (async () => {
@@ -1132,6 +1212,7 @@ export class Scheduler {
           run.checkpointDecisions[barrier.executionPath] = {
             completedIterations: loopState.iteration,
             outputs: loopState.outputs,
+            needsUntilCheck: true,
           };
           await this.persistCheckpoint(run, 'running');
           await this.advanceLoop(run, barrier, barrier.node, startedAt, true);
@@ -1141,6 +1222,8 @@ export class Scheduler {
           await this.failNode(run, barrier, err, 1, startedAt);
         }
       } finally {
+        clearTimeout(batchReleaseTimer);
+        releaseBatchHold(false);
         run.activeControls -= 1;
         run.activeTasks.delete(job);
         this.scheduleFrontier(run);
@@ -1272,7 +1355,11 @@ export class Scheduler {
     },
   ): Promise<void> {
     if (params.signal.aborted) return Promise.reject(abortError(params.signal));
-    if (lane.batchDepth === 0 && lane.activeSlots + params.slots <= lane.capacity) {
+    if (
+      lane.batchDepth === 0
+      && lane.waiters.length === 0
+      && lane.activeSlots + params.slots <= lane.capacity
+    ) {
       lane.activeSlots += params.slots;
       return Promise.resolve();
     }
@@ -1304,6 +1391,9 @@ export class Scheduler {
       params.signal.addEventListener('abort', waiter.onAbort, { once: true });
       lane.waiters.push(waiter);
       params.onCreated?.(waiter);
+      if (lane.batchDepth === 0) {
+        this.drainLane(lane);
+      }
     });
   }
 
@@ -1318,12 +1408,15 @@ export class Scheduler {
           i -= 1;
           continue;
         }
-        if (lane.activeSlots + candidate.slots > lane.capacity) continue;
         if (bestIdx === -1 || compareWaiters(candidate, lane.waiters[bestIdx]!, this.compareReady) < 0) {
           bestIdx = i;
         }
       }
       if (bestIdx === -1) break;
+      // Head-of-line reservation: if the highest-priority waiter needs more slots
+      // than currently available, wait for running slots to drain rather than
+      // starving it with lower-priority 1-slot backfill.
+      if (lane.activeSlots + lane.waiters[bestIdx]!.slots > lane.capacity) break;
       const next = lane.waiters.splice(bestIdx, 1)[0]!;
       lane.activeSlots += next.slots;
       next.grant();
@@ -1347,20 +1440,35 @@ export class Scheduler {
     else parentSignal.addEventListener('abort', onParentAbort, { once: true });
 
     let timedOut = false;
-    const timer = setTimeout(() => {
-      if (localController.signal.aborted) return;
-      timedOut = true;
-      localController.abort(new Error(`Task '${nodeId}' timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        if (localController.signal.aborted) return;
+        timedOut = true;
+        const timeoutErr = new GraphTimeoutError(
+          `Task '${nodeId}' timed out after ${timeoutMs}ms`,
+          graphId,
+          nodeId,
+          executionPath,
+        );
+        localController.abort(timeoutErr);
+        reject(timeoutErr);
+      }, timeoutMs);
+    });
+
+    const taskPromise = fn(localController.signal);
+    // Avoid unhandled rejection if the underlying promise rejects after timeout wins.
+    taskPromise.catch(() => undefined);
 
     try {
-      const value = await fn(localController.signal);
+      const value = await Promise.race([taskPromise, timeoutPromise]);
       if (timedOut) {
         throw new GraphTimeoutError(`Task '${nodeId}' timed out after ${timeoutMs}ms`, graphId, nodeId, executionPath);
       }
       return value;
     } catch (error) {
       if (timedOut) {
+        if (error instanceof GraphTimeoutError) throw error;
         throw new GraphTimeoutError(
           `Task '${nodeId}' timed out after ${timeoutMs}ms`,
           graphId,
@@ -1371,7 +1479,7 @@ export class Scheduler {
       }
       throw error;
     } finally {
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       parentSignal.removeEventListener('abort', onParentAbort);
     }
   }
