@@ -8,6 +8,9 @@
  * @module sandbox-docker/docker-driver
  */
 
+import { randomUUID } from 'node:crypto';
+import { lstat } from 'node:fs/promises';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import {
   runProcess,
   SandboxUnavailableError,
@@ -29,6 +32,8 @@ export interface DockerSandboxDriverOptions {
   readonly image: string;
   /** Docker CLI binary (defaults to `'docker'`). */
   readonly dockerCommand?: string;
+  /** Node.js binary invoked inside the container during `Sandbox.verify()` (defaults to `'node'`). */
+  readonly nodeCommand?: string;
   /** Optional container resource limits. */
   readonly resources?: DockerResourceLimits;
   /** Additional extra arguments inserted into `docker run`. */
@@ -37,9 +42,15 @@ export interface DockerSandboxDriverOptions {
   readonly processRunner?: (request: ProcessRunRequest) => Promise<SandboxExecResult>;
 }
 
+function isInsidePath(root: string, candidate: string): boolean {
+  const rel = relative(root, candidate);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
 export class DockerSandboxDriver implements SandboxDriver {
   readonly mechanism = 'docker' as const;
   readonly confined = true;
+  readonly nodeExecutable: string;
 
   private readonly image: string;
   private readonly dockerCommand: string;
@@ -53,6 +64,7 @@ export class DockerSandboxDriver implements SandboxDriver {
     }
     this.image = options.image.trim();
     this.dockerCommand = options.dockerCommand?.trim() || 'docker';
+    this.nodeExecutable = options.nodeCommand?.trim() || 'node';
     this.resources = options.resources;
     this.extraRunArgs = options.extraRunArgs ?? [];
     this.runner = options.processRunner ?? runProcess;
@@ -73,8 +85,14 @@ export class DockerSandboxDriver implements SandboxDriver {
     }
   }
 
-  buildRunArgs(prepared: PreparedSandboxExec): string[] {
+  buildRunArgs(
+    prepared: PreparedSandboxExec,
+    options?: { readonly containerName?: string; readonly nestedReadOnly?: readonly string[] },
+  ): string[] {
     const args: string[] = ['run', '--rm', '--init', '-i'];
+    if (options?.containerName) {
+      args.push('--name', options.containerName);
+    }
     args.push('--network', prepared.request.network.mode === 'none' ? 'none' : 'bridge');
 
     if (this.resources) {
@@ -86,26 +104,52 @@ export class DockerSandboxDriver implements SandboxDriver {
       }
     }
 
-    const mounted = new Set<string>();
+    const mountedRw = new Set<string>();
+    const mountedRo = new Set<string>();
     for (const dir of prepared.requestedWritable) {
-      args.push('-v', `${dir}:${dir}:rw`);
-      mounted.add(dir);
+      const resolved = resolve(dir);
+      if (!mountedRw.has(resolved)) {
+        args.push('-v', `${resolved}:${resolved}:rw`);
+        mountedRw.add(resolved);
+      }
     }
-    if (prepared.scratchDir && !mounted.has(prepared.scratchDir)) {
-      args.push('-v', `${prepared.scratchDir}:${prepared.scratchDir}:rw`);
-      mounted.add(prepared.scratchDir);
+    if (prepared.scratchDir) {
+      const resolvedScratch = resolve(prepared.scratchDir);
+      if (!mountedRw.has(resolvedScratch)) {
+        args.push('-v', `${resolvedScratch}:${resolvedScratch}:rw`);
+        mountedRw.add(resolvedScratch);
+      }
     }
-    for (const ro of prepared.readOnlyPaths) {
-      args.push('-v', `${ro}:${ro}:ro`);
+
+    const readOnlyOverlays = [
+      ...prepared.readOnlyPaths,
+      ...(options?.nestedReadOnly ?? []),
+    ];
+    for (const ro of readOnlyOverlays) {
+      const resolved = resolve(ro);
+      if (!mountedRo.has(resolved)) {
+        args.push('-v', `${resolved}:${resolved}:ro`);
+        mountedRo.add(resolved);
+      }
     }
-    for (const dir of prepared.request.readableRoots ?? []) {
-      if (!mounted.has(dir)) args.push('-v', `${dir}:${dir}:ro`);
+
+    const explicitReads = prepared.explicitReadRoots.length > 0
+      ? prepared.explicitReadRoots
+      : (prepared.request.readableRoots ?? []).map((p) => resolve(p));
+    for (const dir of explicitReads) {
+      const resolved = resolve(dir);
+      if (!mountedRw.has(resolved) && !mountedRo.has(resolved)) {
+        args.push('-v', `${resolved}:${resolved}:ro`);
+        mountedRo.add(resolved);
+      }
     }
 
     args.push('-w', prepared.cwd);
     for (const [key, value] of Object.entries(prepared.env)) {
       if (value !== undefined && key !== 'PATH') {
-        args.push('-e', `${key}=${value}`);
+        // Pass `-e KEY` without `=VALUE` so values are inherited from the docker CLI env
+        // instead of leaking credentials into host process argv / `ps`.
+        args.push('-e', key);
       }
     }
     if (this.extraRunArgs.length > 0) args.push(...this.extraRunArgs);
@@ -115,16 +159,52 @@ export class DockerSandboxDriver implements SandboxDriver {
   }
 
   async exec(prepared: PreparedSandboxExec): Promise<SandboxExecResult> {
-    return this.runner({
+    if (prepared.listeners.length > 0) {
+      throw new SandboxUnavailableError(
+        'DockerSandboxDriver does not support loopback listener handoff',
+      );
+    }
+
+    const nestedCandidates = prepared.strictDenyWriteRoots.filter((denied) =>
+      prepared.requestedWritable.some((w) => denied !== w && isInsidePath(w, denied)),
+    );
+    const nestedReadOnly: string[] = [];
+    for (const candidate of nestedCandidates) {
+      if (await lstat(candidate).then(() => true, () => false)) {
+        nestedReadOnly.push(candidate);
+      }
+    }
+
+    const containerName = `cadre-sbx-${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const childEnv: NodeJS.ProcessEnv = { ...process.env };
+    for (const [key, value] of Object.entries(prepared.env)) {
+      if (value !== undefined && key !== 'PATH') {
+        childEnv[key] = value;
+      }
+    }
+
+    const res = await this.runner({
       command: this.dockerCommand,
-      args: this.buildRunArgs(prepared),
+      args: this.buildRunArgs(prepared, { containerName, nestedReadOnly }),
       cwd: prepared.cwd,
-      env: process.env,
+      env: childEnv,
       stdin: prepared.request.stdin,
       timeout: prepared.request.timeout,
       onOutput: prepared.request.onOutput,
       maxBuffer: prepared.request.maxBuffer,
       signal: prepared.request.signal,
     });
+
+    if (res.timedOut || res.cancelled) {
+      await this.runner({
+        command: this.dockerCommand,
+        args: ['rm', '-f', containerName],
+        cwd: prepared.cwd,
+        env: process.env,
+        timeout: { totalMs: 5_000 },
+      }).catch(() => undefined);
+    }
+
+    return res;
   }
 }

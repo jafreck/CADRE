@@ -39,6 +39,7 @@ export {
   type SandboxMechanism,
   type SandboxExecRequest,
   type SandboxExecResult,
+  type SandboxOutputControls,
   type SandboxProtectedRoots,
   type SandboxOptions,
   type ConfinementCheckResult,

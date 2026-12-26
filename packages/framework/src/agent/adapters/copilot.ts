@@ -561,7 +561,9 @@ export class CopilotAdapter implements AgentAdapter {
         }
       })();
     }
-    return this.cachedGhTokenPromise;
+    const resolved = await this.cachedGhTokenPromise;
+    if (!resolved) this.cachedGhTokenPromise = undefined;
+    return resolved;
   }
 
   private buildCommand(
@@ -614,7 +616,7 @@ export class CopilotAdapter implements AgentAdapter {
 
     const effort = request.effort ?? this.effort;
     if (effort) {
-      args.push(request.effort ? '--reasoning-effort' : '--effort', effort);
+      args.push('--reasoning-effort', effort);
     }
     for (const dir of request.filesystem?.readableRoots ?? []) {
       args.push('--add-dir', dir);
@@ -707,8 +709,15 @@ export class CopilotAdapter implements AgentAdapter {
       this.supportsUsageOutputFile
       && (!runtime.confined || process.platform === 'darwin' || process.platform === 'linux');
 
+    const finish = (response: AgentResponse): AgentResponse => {
+      if (!response.ok && response.error?.kind === 'auth') {
+        this.cachedGhTokenPromise = undefined;
+      }
+      return response;
+    };
+
     if (!canUseReceipt) {
-      return (await runAttempt()).response;
+      return finish((await runAttempt()).response);
     }
 
     const attempt = runtime.confined
@@ -718,9 +727,9 @@ export class CopilotAdapter implements AgentAdapter {
     if (isUnsupportedUsageFileFallback(attempt.response, attempt.sawJsonl)) {
       this.supportsUsageOutputFile = false;
       runtime.logger.warn('Copilot CLI does not support --usage-output-file; retrying without it');
-      return (await runAttempt()).response;
+      return finish((await runAttempt()).response);
     }
-    return attempt.response;
+    return finish(attempt.response);
   }
 }
 

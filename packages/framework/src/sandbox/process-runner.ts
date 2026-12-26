@@ -9,8 +9,9 @@ import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { platform } from 'node:os';
 import { dirname } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { ThreeAxisTimeoutController } from './timeout.js';
-import type { SandboxExecResult, TimeoutAxis, TimeoutPolicy } from './types.js';
+import type { SandboxExecResult, SandboxOutputControls, TimeoutAxis, TimeoutPolicy } from './types.js';
 
 export interface ProcessRunRequest {
   readonly command: string;
@@ -19,7 +20,7 @@ export interface ProcessRunRequest {
   readonly env: NodeJS.ProcessEnv;
   readonly stdin?: string;
   readonly timeout?: TimeoutPolicy;
-  readonly onOutput?: (chunk: string, stream: 'stdout' | 'stderr') => void;
+  readonly onOutput?: (chunk: string, stream: 'stdout' | 'stderr', controls?: SandboxOutputControls) => void;
   readonly maxBuffer?: number;
   readonly signal?: AbortSignal;
   readonly extraFds?: readonly number[];
@@ -302,11 +303,26 @@ export async function runProcess(request: ProcessRunRequest): Promise<SandboxExe
       progressMs: request.timeout?.progressMs,
       totalMs: request.timeout?.totalMs,
       onTimeout: (axis) => {
+        if (settled || cancelled) return;
         timedOut = true;
         timeoutAxis = axis;
         killChildTree();
       },
     });
+
+    const outputControls: SandboxOutputControls = {
+      noteProgress: () => timeoutController.noteProgress(),
+    };
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
+
+    const emitDecoded = (text: string, stream: 'stdout' | 'stderr'): void => {
+      if (!text) return;
+      if (request.timeout?.isProgress?.(text, stream)) {
+        timeoutController.noteProgress();
+      }
+      request.onOutput?.(text, stream, outputControls);
+    };
 
     const appendChunk = (
       chunk: Buffer,
@@ -329,11 +345,12 @@ export async function runProcess(request: ProcessRunRequest): Promise<SandboxExe
       stdoutBytes = appendChunk(chunk, stdoutChunks, stdoutBytes);
       timeoutController.noteActivity();
       if (request.timeout?.isProgress || request.onOutput) {
-        const text = chunk.toString('utf-8');
-        if (request.timeout?.isProgress?.(text, 'stdout')) {
-          timeoutController.noteProgress();
-        }
-        request.onOutput?.(text, 'stdout');
+        emitDecoded(stdoutDecoder.write(chunk), 'stdout');
+      }
+    });
+    stdout.on('end', () => {
+      if (request.timeout?.isProgress || request.onOutput) {
+        emitDecoded(stdoutDecoder.end(), 'stdout');
       }
     });
 
@@ -341,15 +358,17 @@ export async function runProcess(request: ProcessRunRequest): Promise<SandboxExe
       stderrBytes = appendChunk(chunk, stderrChunks, stderrBytes);
       timeoutController.noteActivity();
       if (request.timeout?.isProgress || request.onOutput) {
-        const text = chunk.toString('utf-8');
-        if (request.timeout?.isProgress?.(text, 'stderr')) {
-          timeoutController.noteProgress();
-        }
-        request.onOutput?.(text, 'stderr');
+        emitDecoded(stderrDecoder.write(chunk), 'stderr');
+      }
+    });
+    stderr.on('end', () => {
+      if (request.timeout?.isProgress || request.onOutput) {
+        emitDecoded(stderrDecoder.end(), 'stderr');
       }
     });
 
     const onAbort = (): void => {
+      if (settled || timedOut) return;
       cancelled = true;
       killChildTree();
     };

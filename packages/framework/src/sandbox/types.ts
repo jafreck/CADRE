@@ -36,6 +36,11 @@ export type NetworkPolicy =
 
 export type SandboxMechanism = 'seatbelt' | 'bwrap' | 'appcontainer' | 'docker' | 'direct';
 
+export interface SandboxOutputControls {
+  /** Reset the monotonic progress timeout axis (when `timeout.progressMs` is configured). */
+  noteProgress(): void;
+}
+
 export interface SandboxExecRequest {
   /** Executable path/name or shell command string when `shell` is truthy. */
   readonly command: string;
@@ -73,7 +78,7 @@ export interface SandboxExecRequest {
   /** Monotonic 3-axis timeout policy. */
   readonly timeout?: TimeoutPolicy;
   /** Streaming callback invoked as stdout/stderr chunks arrive. */
-  readonly onOutput?: (chunk: string, stream: 'stdout' | 'stderr') => void;
+  readonly onOutput?: (chunk: string, stream: 'stdout' | 'stderr', controls?: SandboxOutputControls) => void;
   /** Maximum bytes buffered in memory per stream (stdout/stderr). */
   readonly maxBuffer?: number;
   /** Optional abort signal for cooperative cancellation. */
@@ -144,6 +149,8 @@ export interface PreparedSandboxExec {
   readonly targetCommand: string;
   readonly targetArgs: readonly string[];
   readonly readRoots: readonly string[];
+  /** Explicit user/sandbox read-only roots (resolved `readableRoots`, `extraReadRoots`, and `protectedRoots.readOnlyRoots`). */
+  readonly explicitReadRoots: readonly string[];
   readonly writableDirs: readonly string[];
   readonly requestedWritable: readonly string[];
   readonly readOnlyPaths: readonly string[];
@@ -163,6 +170,8 @@ export interface PreparedSandboxExec {
 export interface SandboxDriver {
   readonly mechanism: SandboxMechanism;
   readonly confined: boolean;
+  /** Optional Node.js command/path used inside `Sandbox.verify()` probes (defaults to host `process.execPath`). */
+  readonly nodeExecutable?: string;
   checkAvailable(): Promise<void>;
   exec(prepared: PreparedSandboxExec): Promise<SandboxExecResult>;
 }

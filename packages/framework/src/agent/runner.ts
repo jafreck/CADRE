@@ -8,6 +8,7 @@
 import { randomUUID } from 'node:crypto';
 import { abortableSleep } from '../internal/async.js';
 import type { SandboxExecRequest, SandboxExecResult, SandboxExecutor } from '../sandbox/types.js';
+import type { CostEstimator } from './cost.js';
 import type { AgentLogHandle, AgentLogSink } from './log-sink.js';
 import { RateLimitGate } from './rate-limit-gate.js';
 import {
@@ -20,6 +21,7 @@ import {
   type AgentRunStatus,
   type AgentStreamParser,
   type LoggerLike,
+  type McpServerSpec,
   type PreparedCliInvocation,
 } from './types.js';
 
@@ -29,6 +31,36 @@ const NOOP_LOGGER: LoggerLike = {
   warn: () => undefined,
   error: () => undefined,
 };
+
+function extractMcpLoopbackPorts(
+  mcpServers: Readonly<Record<string, McpServerSpec>> | undefined,
+): number[] {
+  if (!mcpServers) return [];
+  const ports = new Set<number>();
+  for (const spec of Object.values(mcpServers)) {
+    if (spec.transport !== 'http') continue;
+    try {
+      const url = new URL(spec.url);
+      const host = url.hostname.toLowerCase();
+      if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1' && host !== '[::1]') {
+        continue;
+      }
+      const port = url.port
+        ? Number(url.port)
+        : url.protocol === 'https:'
+          ? 443
+          : url.protocol === 'http:'
+            ? 80
+            : 0;
+      if (Number.isInteger(port) && port > 0 && port <= 65535) {
+        ports.add(port);
+      }
+    } catch {
+      // Ignore malformed URLs; adapter/CLI will report them.
+    }
+  }
+  return [...ports];
+}
 
 export interface AgentRunnerOptions {
   /** Map of named adapters available to this runner. */
@@ -49,6 +81,8 @@ export interface AgentRunnerOptions {
   readonly invocationDelayMs?: number;
   /** Optional live log sink consuming normalized `AgentEvent`s. */
   readonly logSink?: AgentLogSink;
+  /** Optional cost estimator used to populate `response.costUsd` when an adapter omits provider cost. */
+  readonly costEstimator?: CostEstimator;
   /** Optional logger. */
   readonly logger?: LoggerLike;
   /** Injectable clock for deterministic tests. */
@@ -65,6 +99,7 @@ export class AgentRunner {
   private readonly sharedGate?: RateLimitGate;
   private readonly invocationDelayMs: number;
   private readonly logSink?: AgentLogSink;
+  private readonly costEstimator?: CostEstimator;
   private readonly logger: LoggerLike;
   private readonly now: () => number;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -87,6 +122,7 @@ export class AgentRunner {
     this.sandbox = options.sandbox;
     this.invocationDelayMs = options.invocationDelayMs ?? 0;
     this.logSink = options.logSink;
+    this.costEstimator = options.costEstimator;
     this.logger = options.logger ?? NOOP_LOGGER;
     this.now = options.now ?? (() => Date.now());
     this.sleep = options.sleep ?? ((ms, signal) => abortableSleep(ms, signal, 'AgentRunner pacing aborted'));
@@ -145,7 +181,31 @@ export class AgentRunner {
     const adapterKey = request.adapter ?? this.defaultAdapterName;
     const adapter = this.getAdapter(adapterKey);
     const gate = this.getRateLimitGate(adapterKey);
-    const queueDelayMs = await this.awaitLaunchGate(gate, request.signal);
+    const waitStartedAt = this.now();
+
+    let queueDelayMs = 0;
+    try {
+      queueDelayMs = await this.awaitLaunchGate(gate, request.signal);
+    } catch (err) {
+      if (request.signal?.aborted) {
+        const elapsed = Math.max(0, Math.round(this.now() - waitStartedAt));
+        return {
+          ok: false,
+          status: 'cancelled',
+          adapter: adapter.name,
+          ...(request.model ? { model: request.model } : adapter.defaultModel ? { model: adapter.defaultModel } : {}),
+          text: '',
+          exitCode: 130,
+          durationMs: 0,
+          ...(elapsed > 0 ? { queueDelayMs: elapsed } : {}),
+          usage: null,
+          toolCalls: [],
+          error: { message: 'Agent invocation cancelled', kind: 'unknown' },
+          stderr: '',
+        };
+      }
+      throw err;
+    }
 
     const invocationId = `${adapterKey ?? adapter.name}-${randomUUID().slice(0, 8)}`;
     const logHandle: AgentLogHandle | undefined = this.logSink
@@ -157,6 +217,8 @@ export class AgentRunner {
       request.onEvent?.(event);
     };
 
+    const mcpLoopbackPorts = extractMcpLoopbackPorts(request.mcpServers);
+
     const runtime: AdapterExecutionContext = {
       confined: this.sandbox.confined,
       logger: this.logger,
@@ -166,17 +228,6 @@ export class AgentRunner {
       ): Promise<{ readonly exec: SandboxExecResult; readonly response: AgentResponse }> => {
         const timeout = prepared.timeout ?? request.timeout;
         const customProgress = timeout?.isProgress;
-        let handledByProgressHook = false;
-
-        const processChunk = (chunk: string, stream: 'stdout' | 'stderr'): boolean => {
-          const events = parser.feed(chunk, stream);
-          let hasProgress = false;
-          for (const event of events) {
-            if (isProgressAgentEvent(event)) hasProgress = true;
-            emitEvent(event);
-          }
-          return customProgress ? customProgress(chunk, stream) : hasProgress;
-        };
 
         const execReq: SandboxExecRequest = {
           command: prepared.command,
@@ -184,7 +235,11 @@ export class AgentRunner {
           cwd: request.cwd,
           network: {
             mode: 'online',
-            ...(prepared.allowLocalLoopback ? { allowLocalLoopback: true } : {}),
+            ...(prepared.allowLocalLoopback
+              ? { allowLocalLoopback: true }
+              : mcpLoopbackPorts.length > 0
+                ? { allowedLoopbackPorts: mcpLoopbackPorts }
+                : {}),
           },
           ...(prepared.stdin !== undefined ? { stdin: prepared.stdin } : {}),
           ...(prepared.env !== undefined ? { env: prepared.env } : {}),
@@ -202,24 +257,21 @@ export class AgentRunner {
           ...(timeout !== undefined
             ? {
                 timeout: {
-                  ...timeout,
-                  ...(timeout.progressMs !== undefined
-                    ? {
-                        isProgress: (chunk: string, stream: 'stdout' | 'stderr') => {
-                          handledByProgressHook = true;
-                          return processChunk(chunk, stream);
-                        },
-                      }
-                    : {}),
+                  ...(timeout.totalMs !== undefined ? { totalMs: timeout.totalMs } : {}),
+                  ...(timeout.inactivityMs !== undefined ? { inactivityMs: timeout.inactivityMs } : {}),
+                  ...(timeout.progressMs !== undefined ? { progressMs: timeout.progressMs } : {}),
                 },
               }
             : {}),
-          onOutput: (chunk, stream) => {
-            if (handledByProgressHook) {
-              handledByProgressHook = false;
-              return;
+          onOutput: (chunk, stream, controls) => {
+            const events = parser.feed(chunk, stream);
+            let hasProgress = false;
+            for (const event of events) {
+              if (isProgressAgentEvent(event)) hasProgress = true;
+              emitEvent(event);
             }
-            processChunk(chunk, stream);
+            const progressed = customProgress ? customProgress(chunk, stream) : hasProgress;
+            if (progressed) controls?.noteProgress();
           },
           ...(request.signal !== undefined ? { signal: request.signal } : {}),
         };
@@ -236,6 +288,10 @@ export class AgentRunner {
               : 'failed';
         const ok = status === 'completed';
 
+        const costUsd = parsed.costUsd !== undefined
+          ? parsed.costUsd
+          : (this.costEstimator && parsed.usage ? this.costEstimator.estimateUsage(parsed.usage).totalCost : undefined);
+
         const response: AgentResponse = {
           ok,
           status,
@@ -247,7 +303,7 @@ export class AgentRunner {
           ...(queueDelayMs > 0 ? { queueDelayMs } : {}),
           ...(execResult.timeoutAxis !== undefined ? { timeoutAxis: execResult.timeoutAxis } : {}),
           usage: parsed.usage,
-          ...(parsed.costUsd !== undefined ? { costUsd: parsed.costUsd } : {}),
+          ...(costUsd !== undefined ? { costUsd } : {}),
           toolCalls: parsed.toolCalls,
           ...(!ok
             ? {
@@ -287,6 +343,7 @@ export class AgentRunner {
   }
 
   private async awaitLaunchGate(gate: RateLimitGate | undefined, signal?: AbortSignal): Promise<number> {
+    if (signal?.aborted) throw signal.reason ?? new Error('AgentRunner pacing aborted');
     let waitedMs = 0;
     if (gate) waitedMs += await gate.waitIfPaused(signal);
     if (this.invocationDelayMs > 0) {

@@ -252,10 +252,11 @@ export async function sanitizeClonedSeedTree(root: string): Promise<boolean> {
 }
 
 export async function hasDisallowedSeedEntries(root: string): Promise<boolean> {
+  const checkPosixDirMode = process.platform !== 'win32';
   try {
     const rootInfo = await lstat(root);
     if (rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) return true;
-    if ((rootInfo.mode & 0o7000) !== 0 || (rootInfo.mode & 0o700) !== 0o700) return true;
+    if ((rootInfo.mode & 0o7000) !== 0 || (checkPosixDirMode && (rootInfo.mode & 0o700) !== 0o700)) return true;
 
     const dirStack: string[] = [root];
     while (dirStack.length > 0) {
@@ -265,7 +266,7 @@ export async function hasDisallowedSeedEntries(root: string): Promise<boolean> {
         const info = await lstat(entryPath);
         if (info.isSymbolicLink() || (info.mode & 0o7000) !== 0) return true;
         if (info.isDirectory()) {
-          if ((info.mode & 0o700) !== 0o700) return true;
+          if (checkPosixDirMode && (info.mode & 0o700) !== 0o700) return true;
           dirStack.push(entryPath);
         } else if (info.isFile()) {
           if (info.nlink > 1) return true;

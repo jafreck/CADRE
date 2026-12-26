@@ -5,15 +5,20 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   buildLinuxBwrapArgs,
+  buildLinuxLoopbackBootstrap,
   buildMacSeatbeltProfile,
   isWindowsSystemRoot,
+  ProcessExecutionError,
   resolveShellCommand,
   Sandbox,
   SandboxPolicyError,
+  SandboxUnavailableError,
   serializeWindowsLauncherConfig,
   stripVSCodeEnv,
   ThreeAxisTimeoutController,
 } from '@cadre-dev/framework/sandbox';
+import { chmod } from 'node:fs/promises';
+import { resolveExecutableRealpath } from '../../src/sandbox/policy.js';
 
 const tempDirs: string[] = [];
 
@@ -212,6 +217,76 @@ describe('Sandbox policy, builders, and process execution', () => {
     await new Promise((r) => setTimeout(r, 110));
     expect(fired).toEqual(['progress']);
     ctrl.dispose();
+  });
+
+  it('streams multi-byte UTF-8 safely, supports noteProgress controls, and resolves executables with spaces', async () => {
+    const dir = await makeTempDir();
+    const sandbox = new Sandbox({ mode: 'disabled', scratchBaseDir: join(dir, 'scratch') });
+
+    // Stream split UTF-8 bytes across separate writes -> StringDecoder avoids U+FFFD
+    const streamed: string[] = [];
+    const utf8Script = [
+      `const buf = Buffer.from('🚀✨', 'utf8');`,
+      `process.stdout.write(buf.subarray(0, 2));`,
+      `setTimeout(() => { process.stdout.write(buf.subarray(2)); }, 20);`,
+    ].join(' ');
+    const utf8Res = await sandbox.exec({
+      command: process.execPath,
+      args: ['-e', utf8Script],
+      cwd: dir,
+      network: { mode: 'none' },
+      onOutput: (chunk, stream) => {
+        if (stream === 'stdout') streamed.push(chunk);
+      },
+    });
+    expect(utf8Res.exitCode).toBe(0);
+    expect(streamed.join('')).toBe('🚀✨');
+
+    // onOutput controls.noteProgress() keeps progress timeout alive
+    const progressRes = await sandbox.exec({
+      command: process.execPath,
+      args: ['-e', 'let i=0; const t=setInterval(()=>{ console.log("tick"); if(++i===3){ clearInterval(t); } }, 50);'],
+      cwd: dir,
+      network: { mode: 'none' },
+      timeout: { progressMs: 110, totalMs: 2_000 },
+      onOutput: (chunk, _stream, controls) => {
+        if (chunk.includes('tick')) controls?.noteProgress();
+      },
+    });
+    expect(progressRes.exitCode).toBe(0);
+    expect(progressRes.timedOut).toBe(false);
+
+    // DirectDriver rejects loopback listener handoff
+    await expect(
+      sandbox.exec({
+        command: process.execPath,
+        args: ['-v'],
+        cwd: dir,
+        network: { mode: 'none', listeners: [{ name: 'rpc' }] },
+      }),
+    ).rejects.toThrow(SandboxUnavailableError);
+
+    // resolveExecutableRealpath handles paths with spaces
+    const spacedDir = join(dir, 'Program Files');
+    await mkdir(spacedDir, { recursive: true });
+    const fakeBin = join(spacedDir, 'my-tool');
+    await writeFile(fakeBin, '#!/bin/sh\necho ok\n');
+    await chmod(fakeBin, 0o755).catch(() => undefined);
+    expect(await resolveExecutableRealpath(fakeBin, [])).toBeDefined();
+
+    // Linux loopback bootstrap + ProcessExecutionError formatting
+    const bootstrap = buildLinuxLoopbackBootstrap([{ name: 'api' }], 'node', ['-v']);
+    expect(bootstrap).toContain('CADRE_LOOPBACK_PORTS');
+    const procErr = new ProcessExecutionError('node', ['-e', 'x'], {
+      exitCode: 124,
+      stdout: '',
+      stderr: 'stuck',
+      durationMs: 500,
+      timedOut: true,
+      timeoutAxis: 'progress',
+      cancelled: false,
+    });
+    expect(procErr.message).toContain('timed out after 500ms (progress)');
   });
 
   it('enforces real OS filesystem & network confinement when available on host', async () => {

@@ -28,7 +28,10 @@
     "build": "node -e \"for (const p of ['dist','tsconfig.tsbuildinfo']) require('node:fs').rmSync(p,{recursive:true,force:true})\" && tsc",
     "typecheck": "tsc --noEmit"
   },
-  "dependencies": {
-    "@cadre-dev/framework": "*"
+  "peerDependencies": {
+    "@cadre-dev/framework": "^0.20.0"
+  },
+  "devDependencies": {
+    "@cadre-dev/framework": "^0.20.0"
   }
 }

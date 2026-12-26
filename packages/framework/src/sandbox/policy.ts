@@ -110,7 +110,7 @@ export async function resolveExecutableRealpath(
   command: string,
   pathDirs: readonly string[],
 ): Promise<string | undefined> {
-  if (!command || command.includes(' ')) return undefined;
+  if (!command) return undefined;
   const exts = process.platform === 'win32' && !extname(command)
     ? (process.env['PATHEXT'] ?? '.COM;.EXE;.BAT;.CMD').split(';').map((e) => e.trim()).filter(Boolean)
     : [''];

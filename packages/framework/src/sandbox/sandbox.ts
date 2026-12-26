@@ -135,9 +135,10 @@ export class Sandbox implements SandboxExecutor {
         });
       });
 
+      const nodeExe = this.driver.nodeExecutable ?? process.execPath;
       const positiveFile = join(allowedDir, 'probe-ok.txt');
       const posRes = await this.exec({
-        command: process.execPath,
+        command: nodeExe,
         args: ['-e', `require('node:fs').writeFileSync(${JSON.stringify(positiveFile)}, 'ok')`],
         cwd: allowedDir,
         network: { mode: 'none' },
@@ -152,7 +153,7 @@ export class Sandbox implements SandboxExecutor {
 
       const forbiddenFile = join(forbiddenDir, 'probe-denied.txt');
       const negFsRes = await this.exec({
-        command: process.execPath,
+        command: nodeExe,
         args: ['-e', `require('node:fs').writeFileSync(${JSON.stringify(forbiddenFile)}, 'nope')`],
         cwd: allowedDir,
         network: { mode: 'none' },
@@ -175,7 +176,7 @@ export class Sandbox implements SandboxExecutor {
         `setTimeout(() => process.exit(43), 3000);`,
       ].join(' ');
       const negNetRes = await this.exec({
-        command: process.execPath,
+        command: nodeExe,
         args: ['-e', netScript],
         cwd: allowedDir,
         network: { mode: 'none' },
@@ -258,6 +259,7 @@ export class Sandbox implements SandboxExecutor {
         targetCommand,
         targetArgs,
         readRoots: [],
+        explicitReadRoots: [],
         writableDirs: requestedWritable,
         requestedWritable,
         readOnlyPaths: [],
@@ -311,6 +313,12 @@ export class Sandbox implements SandboxExecutor {
         && !needsNodePrefix
         && resolvedCmd.toLowerCase() === realNodeExec.toLowerCase();
 
+      const explicitReadRoots = await resolveWithCanonical([
+        ...this.protectedRoots.readOnlyRoots,
+        ...this.extraReadRoots,
+        ...requestedReadable,
+      ]);
+
       const readRoots = await resolveWithCanonical([
         ...SYSTEM_READ_ROOTS,
         ...(needsNodePrefix ? [nodePrefix] : []),
@@ -318,9 +326,7 @@ export class Sandbox implements SandboxExecutor {
         realNodeExec,
         ...(resolvedCmd ? (resolvedCmdIsNode ? [resolvedCmd] : [resolvedCmd, dirname(resolvedCmd)]) : []),
         ...toolchainReadRoots,
-        ...this.protectedRoots.readOnlyRoots,
-        ...this.extraReadRoots,
-        ...requestedReadable,
+        ...explicitReadRoots,
         ...requestedWritable,
         cwd,
       ]);
@@ -344,6 +350,7 @@ export class Sandbox implements SandboxExecutor {
         targetCommand,
         targetArgs,
         readRoots,
+        explicitReadRoots,
         writableDirs,
         requestedWritable,
         readOnlyPaths,

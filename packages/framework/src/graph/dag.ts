@@ -72,8 +72,10 @@ export interface ExactDagAnalysis {
  * Compute exact critical-path metrics and topological / priority-ready orders
  * for a weighted DAG.
  */
-export function analyzeWeightedDag(options: DagPlanOptions): ExactDagAnalysis {
-  const { nodes, label = 'DAG', completed = new Set<string>() } = options;
+export function analyzeWeightedDag(
+  options: DagPlanOptions & { readonly skipReadyOrder?: boolean },
+): ExactDagAnalysis {
+  const { nodes, label = 'DAG', completed = new Set<string>(), skipReadyOrder = false } = options;
 
   const byId = new Map<string, DagNode>();
   const parts = new Map<string, ReturnType<typeof decimalParts>>();
@@ -134,7 +136,6 @@ export function analyzeWeightedDag(options: DagPlanOptions): ExactDagAnalysis {
   };
 
   const topo = topologicalSort(new Set());
-  const readyTopo = topologicalSort(completed);
   const weight = (id: string): number => byId.get(id)!.weight ?? 1;
   const exactWeight = (id: string): bigint => exactWeights.get(id)!;
   const indexById = new Map(topo.map((id, index) => [id, index]));
@@ -198,35 +199,38 @@ export function analyzeWeightedDag(options: DagPlanOptions): ExactDagAnalysis {
     });
   }
 
-  const readyDegrees = new Map(
-    readyTopo.map((id) => [id, (dependencies.get(id) ?? []).filter((dep) => !completed.has(dep)).length]),
-  );
-  const ready = readyTopo.filter((id) => readyDegrees.get(id) === 0);
-  const comparator = (a: string, b: string): number => {
-    const aTail = tails.get(a)!;
-    const bTail = tails.get(b)!;
-    const aWeight = exactWeight(a);
-    const bWeight = exactWeight(b);
-    return (
-      (aTail === bTail ? 0 : aTail < bTail ? 1 : -1)
-      || metrics.get(b)!.remainingSerialSteps - metrics.get(a)!.remainingSerialSteps
-      || metrics.get(b)!.downstreamCount - metrics.get(a)!.downstreamCount
-      || (aWeight === bWeight ? 0 : aWeight < bWeight ? 1 : -1)
-      || compareIds(a, b)
-    );
-  };
-  ready.sort(comparator);
   const readyOrder: string[] = [];
-  while (ready.length > 0) {
-    const id = ready.shift()!;
-    readyOrder.push(id);
-    for (const child of children.get(id) ?? []) {
-      if (!readyDegrees.has(child)) continue;
-      const next = readyDegrees.get(child)! - 1;
-      readyDegrees.set(child, next);
-      if (next === 0) {
-        ready.push(child);
-        ready.sort(comparator);
+  if (!skipReadyOrder) {
+    const readyTopo = topologicalSort(completed);
+    const readyDegrees = new Map(
+      readyTopo.map((id) => [id, (dependencies.get(id) ?? []).filter((dep) => !completed.has(dep)).length]),
+    );
+    const ready = readyTopo.filter((id) => readyDegrees.get(id) === 0);
+    const comparator = (a: string, b: string): number => {
+      const aTail = tails.get(a)!;
+      const bTail = tails.get(b)!;
+      const aWeight = exactWeight(a);
+      const bWeight = exactWeight(b);
+      return (
+        (aTail === bTail ? 0 : aTail < bTail ? 1 : -1)
+        || metrics.get(b)!.remainingSerialSteps - metrics.get(a)!.remainingSerialSteps
+        || metrics.get(b)!.downstreamCount - metrics.get(a)!.downstreamCount
+        || (aWeight === bWeight ? 0 : aWeight < bWeight ? 1 : -1)
+        || compareIds(a, b)
+      );
+    };
+    ready.sort(comparator);
+    while (ready.length > 0) {
+      const id = ready.shift()!;
+      readyOrder.push(id);
+      for (const child of children.get(id) ?? []) {
+        if (!readyDegrees.has(child)) continue;
+        const next = readyDegrees.get(child)! - 1;
+        readyDegrees.set(child, next);
+        if (next === 0) {
+          ready.push(child);
+          ready.sort(comparator);
+        }
       }
     }
   }

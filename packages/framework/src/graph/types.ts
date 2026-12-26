@@ -105,7 +105,12 @@ export interface GraphNodeBase {
   readonly dependsOn?: readonly string[];
   /** Scheduling weight (finite non-negative; default `1`). Drives critical-path priority. */
   readonly weight?: number;
-  /** Dependency satisfaction rule (default: `'all-succeeded'`). */
+  /**
+   * Dependency satisfaction rule (default: `'all-succeeded'`).
+   * Note: `'any-failed'` and `'always'` error/cleanup handlers require
+   * `GraphRunOptions.onFailure = 'continue'` (under `'fail-fast'`, the first
+   * failure aborts the graph immediately).
+   */
   readonly runWhen?: RunCondition;
   readonly metadata?: Readonly<Record<string, unknown>>;
 }
@@ -125,7 +130,10 @@ export interface TaskNode<TContext = Record<string, unknown>, TOutput = unknown>
 
 export interface BranchNode<TContext = Record<string, unknown>> extends GraphNodeBase {
   readonly kind: 'branch';
-  /** Return a case key in `cases`, a boolean (`true` -> `'then'`, `false` -> `'else'`), or `undefined` to skip. */
+  /**
+   * Return a case key in `cases`, a boolean (`true` -> `'then'`, `false` -> `'else'`),
+   * or `undefined` to skip. Returning a string key not present in `cases` throws a `GraphError`.
+   */
   readonly select: (ctx: TaskContext<TContext>) => MaybePromise<string | boolean | undefined>;
   readonly cases: Readonly<Record<string, readonly GraphNode<TContext>[]>>;
 }
