@@ -58,6 +58,8 @@ export {
   type MaybePromise,
   type RunCondition,
   type NodeStatus,
+  type NodeRef,
+  type NodeDependency,
   type GraphRunStatus,
   type RetryEvent,
   type RetryPolicy,
