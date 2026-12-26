@@ -1,0 +1,67 @@
+# CADRE Architecture Reference
+
+CADRE separates execution safety, multi-runtime agent invocation, and graph scheduling into **3 orthogonal layers** inside `@cadre-dev/framework` (zero runtime dependencies), plus 2 optional companion packages (`@cadre-dev/workspace` and `@cadre-dev/sandbox-docker`).
+
+---
+
+## Layer 1: `@cadre-dev/framework/sandbox`
+
+Provides OS-level confinement and subprocess lifecycle management across macOS, Linux, and Windows:
+
+- **`Sandbox`**: validates `writableRoots` against `protectedRoots` (`deniedWriteRoots`, `readOnlyRoots`, `defaultDenyParentRoots`, `namedRoots`), isolates per-invocation scratch `HOME`/`TMPDIR`/`XDG_*`, protects worktree `.git` markers as read-only, and dispatches to a `SandboxDriver`.
+- **Built-in drivers**:
+  - `SeatbeltDriver` (macOS `/usr/bin/sandbox-exec`, SBPL deny-default, scoped `com.apple.sandbox.pty`, loopback listener FD handoff)
+  - `BwrapDriver` (Linux `/usr/bin/bwrap`, unshared namespaces, nested read-only overlays, in-namespace loopback bootstrap)
+  - `AppContainerDriver` (Windows prebuilt Rust `cadre-appcontainer.exe`, unique AppContainer SID, Job Object kill-on-close, mutex-serialized ACLs)
+  - `DirectDriver` (`mode: 'disabled'`, explicit unconfined host execution sharing the same timeout and cancellation semantics)
+- **`runProcess` & `ThreeAxisTimeoutController`**: unified subprocess runner with detached process-group teardown (`SIGTERM` → `SIGKILL` / `taskkill /T /F`), `AbortSignal`, and monotonic `inactivityMs`, `progressMs`, and `totalMs` timeout axes.
+- **Orthogonal `NetworkPolicy`**: `{ mode: 'none', listeners? }` vs `{ mode: 'online', allowedLoopbackPorts?, allowLocalLoopback?, listeners? }`. The sandbox layer contains zero agent-vendor auth logic.
+
+---
+
+## Layer 2: `@cadre-dev/framework/agent`
+
+Encapsulates headless agent CLI differences behind a clean, runtime-agnostic contract:
+
+- **`AgentRequest` / `AgentResponse`**:
+  - Expresses *intent* (`prompt`, `systemPrompt`, `cwd`, `model`, `effort`, semantic `ToolPolicy`, normalized `McpServerSpec`, `filesystem`, `timeout`, `signal`, `onEvent`).
+  - `ToolPolicy` (`{ shell?, write?, delegate?, allow?, deny? }`) is translated natively by each adapter (Claude `--disallowedTools`, Copilot `--deny-tool`/`--excluded-tools`, DeepSeek ephemeral `--patch`, Antigravity scratch-HOME `hooks.json`).
+  - Each adapter owns its own auth preparation (`COPILOT_GITHUB_TOKEN` / `gh auth token`, Antigravity OAuth/Keychain into `scratchFiles`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`).
+- **Unified `AgentEvent` stream**: every adapter streams normalized events (`text`, `thinking`, `tool_start`, `tool_end`, `usage`, `error`, `raw`). Progress timeout resets, `FileAgentLogSink`, and tool-call summaries all operate generically over `AgentEvent`.
+- **`AgentRunner`**: hosts multiple named adapters simultaneously (e.g. `claude`, `copilot`, `deepseek`, `antigravity`), with per-adapter `RateLimitGate` by default so a rate limit on one provider does not stall workers on another.
+
+---
+
+## Layer 3: `@cadre-dev/framework/graph`
+
+CADRE owns scheduling; users own what is scheduled and how it fits in the graph.
+
+### 4 Composable Primitives
+
+1. **`task`**: leaf work unit (agent invocation or deterministic code). Acquires `slots` (default `1`; `0` for instant in-process glue) from a named `lane` (default `'default'`). Supports unified `retry` (independent `maxAttempts` + `maxInfraRetries`), `timeoutMs`, `runWhen` (`'all-succeeded' | 'any-failed' | 'always'`), and `onError`.
+2. **`branch`**: evaluates `select(ctx)` (zero slots) and splices the chosen case's `GraphNode[]` directly into the global live DAG with a join barrier.
+3. **`loop`**: bounded iterative subgraph (`while` / `until`, `maxIterations`, `requireConvergence`). Each iteration splices `body(iteration, ctx)` into the global live DAG under `.../iter-k/...` without holding slots between iterations.
+4. **`expand`**: dynamic subgraph expansion returning arbitrary `GraphNode[]` (including nested `loop`s, `branch`es, and weighted sub-DAGs) spliced into the global live DAG. Supports both pure `plan(ctx)` and checkpointed `discover(ctx)` + `build(manifest, ctx)`.
+
+**Pure combinators** (compile down to the 4 primitives with zero extra AST kinds):
+- `chain(nodes)` — sequentially wires `dependsOn`
+- `forEach({ id, items, build })` — builds an `expand` node over a collection
+- `agentTask({ id, runner, request, ... })` — builds a `task` backed by `AgentRunner.run()` with automatic `AbortSignal` forwarding and transient retry classification
+
+### Weighted Ready-DAG Scheduling
+
+Every node has `weight` (default `1`). Whenever the graph initializes or splices new children via `branch`, `loop`, or `expand`, `Scheduler` recomputes exact-decimal critical-path metrics (`planDag`) across remaining active nodes and ranks ready work in each lane by:
+
+1. Highest `criticalPathTail`
+2. Highest `remainingSerialSteps`
+3. Highest `downstreamCount`
+4. Highest `weight`
+5. Declaration order
+
+Multiple graphs and direct `scheduler.runSlot()` callers can share one `Scheduler` instance (`{ concurrency: N }` or `{ lanes: { agent: 4, verify: 2 } }`).
+
+### Lexical Scoping & Prefix-Tree Checkpointing
+
+- `ctx.output(id)` resolves `id` lexically from current scope upward (including prior completed iterations of an enclosing `loop`).
+- `ctx.outputAt(executionPath)` resolves any exact path.
+- `GraphCheckpoint` stores flat `outputs` and control `decisions` keyed by execution path; `invalidateCheckpoint(snapshot, predicate)` prunes matching subtrees cleanly.

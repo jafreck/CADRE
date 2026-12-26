@@ -1,0 +1,335 @@
+/**
+ * Composable graph primitives and weighted ready-DAG scheduler contracts.
+ *
+ * @module graph/types
+ */
+
+export type MaybePromise<T> = T | Promise<T>;
+
+export type RunCondition = 'all-succeeded' | 'any-failed' | 'always';
+
+export type NodeStatus = 'pending' | 'running' | 'completed' | 'failed' | 'skipped';
+
+export type GraphRunStatus = 'completed' | 'failed' | 'running' | 'cancelled' | 'timed-out';
+
+export interface RetryEvent {
+  readonly attempt: number;
+  readonly infra: boolean;
+  readonly delayMs: number;
+  readonly error: unknown;
+}
+
+export interface RetryPolicy {
+  /** Maximum logical attempts (including the initial attempt). Defaults to `1`. */
+  readonly maxAttempts?: number;
+  /** Independent retry budget for transient/infra failures (does not consume `maxAttempts`). */
+  readonly maxInfraRetries?: number;
+  /** Classifier distinguishing transient/infra errors from logical errors. */
+  readonly isTransient?: (error: unknown) => boolean;
+  /** Backoff strategy between retries (default: `'exponential'`). */
+  readonly backoff?: 'fixed' | 'linear' | 'exponential';
+  /** Base delay in ms (default: `500`). */
+  readonly baseDelayMs?: number;
+  /** Maximum backoff delay in ms (default: `30_000`). */
+  readonly maxDelayMs?: number;
+  /** Optional extractor returning server-hinted retry delay (ms) for an error. */
+  readonly retryAfterMs?: (error: unknown) => number | undefined;
+  /** Optional predicate to stop logical retries early. */
+  readonly shouldRetry?: (error: unknown, attempt: number) => boolean;
+  /** Hook invoked before sleeping for a retry. */
+  readonly onRetry?: (event: RetryEvent) => MaybePromise<void>;
+}
+
+export interface DagNode {
+  readonly id: string;
+  readonly dependsOn?: readonly string[];
+  /** Work cost used for exact critical-path scheduling (defaults to `1`). */
+  readonly weight?: number;
+}
+
+export interface DagNodeMetrics {
+  readonly weight: number;
+  readonly criticalPathTail: number;
+  readonly remainingSerialSteps: number;
+  readonly downstreamIds: readonly string[];
+  readonly downstreamCount: number;
+}
+
+export interface DagPlanOptions {
+  readonly nodes: readonly DagNode[];
+  readonly label?: string;
+  readonly completed?: ReadonlySet<string>;
+}
+
+export interface DagPlan {
+  readonly topologicalOrder: readonly string[];
+  readonly readyOrder: readonly string[];
+  readonly nodes: ReadonlyMap<string, DagNodeMetrics>;
+  readonly maxDependencyDepth: number;
+  readonly maxConcurrentNodes: number;
+  readonly effectiveParallelWidth: number;
+  readonly serializationRatio: number;
+}
+
+export interface TaskContext<TContext = Record<string, unknown>> {
+  readonly graphId: string;
+  readonly nodeId: string;
+  readonly executionPath: string;
+  readonly pathSegments: readonly string[];
+  readonly attempt: number;
+  readonly startedAt: string;
+  readonly signal: AbortSignal;
+  readonly context: TContext;
+  /** Lexical scope lookup: resolves `id` in current scope, then parent scopes. */
+  output<T = unknown>(id: string): T | undefined;
+  /** Exact execution-path lookup. */
+  outputAt<T = unknown>(executionPath: string): T | undefined;
+  /** Lexical scope status lookup. */
+  status(id: string): NodeStatus | undefined;
+  /** Exact execution-path status lookup. */
+  statusAt(executionPath: string): NodeStatus | undefined;
+  /** Lexical scope error lookup (useful in `runWhen: 'any-failed' | 'always'` nodes). */
+  error(id: string): Error | undefined;
+  /** Read consumer-owned checkpoint metadata. */
+  getMetadata<T = unknown>(key: string): T | undefined;
+  /** Mutate consumer-owned checkpoint metadata. */
+  setMetadata(key: string, value: unknown): void;
+  /** Persist the current checkpoint snapshot immediately. */
+  flushCheckpoint(): Promise<void>;
+}
+
+export interface GraphNodeBase {
+  readonly id: string;
+  readonly name?: string;
+  readonly description?: string;
+  readonly dependsOn?: readonly string[];
+  /** Scheduling weight (finite non-negative; default `1`). Drives critical-path priority. */
+  readonly weight?: number;
+  /** Dependency satisfaction rule (default: `'all-succeeded'`). */
+  readonly runWhen?: RunCondition;
+  readonly metadata?: Readonly<Record<string, unknown>>;
+}
+
+export interface TaskNode<TContext = Record<string, unknown>, TOutput = unknown> extends GraphNodeBase {
+  readonly kind: 'task';
+  /** Scheduler concurrency lane (default: `'default'`). */
+  readonly lane?: string;
+  /** Number of lane slots occupied while running (`0` = immediate zero-slot in-process step; default `1`). */
+  readonly slots?: number;
+  readonly timeoutMs?: number;
+  readonly retry?: RetryPolicy;
+  readonly run: (ctx: TaskContext<TContext>) => MaybePromise<TOutput>;
+  /** Optional fallback handler when `run` fails after exhausting retries. */
+  readonly onError?: (ctx: TaskContext<TContext>, error: Error) => MaybePromise<TOutput>;
+}
+
+export interface BranchNode<TContext = Record<string, unknown>> extends GraphNodeBase {
+  readonly kind: 'branch';
+  /** Return a case key in `cases`, a boolean (`true` -> `'then'`, `false` -> `'else'`), or `undefined` to skip. */
+  readonly select: (ctx: TaskContext<TContext>) => MaybePromise<string | boolean | undefined>;
+  readonly cases: Readonly<Record<string, readonly GraphNode<TContext>[]>>;
+}
+
+export interface BranchResult {
+  readonly branch: string | undefined;
+  readonly outputs: Readonly<Record<string, unknown>>;
+}
+
+export type LoopTermination = 'while' | 'until' | 'max-iterations' | 'cancelled';
+
+export interface LoopResult {
+  readonly iterations: number;
+  readonly outputs: readonly Record<string, unknown>[];
+  readonly termination: LoopTermination;
+  readonly converged: boolean;
+  readonly exhausted: boolean;
+  readonly skipped: boolean;
+}
+
+export interface LoopNode<TContext = Record<string, unknown>> extends GraphNodeBase {
+  readonly kind: 'loop';
+  readonly maxIterations: number;
+  /** Checked before each iteration (`iteration` is 0-based). Return `false` to stop. */
+  readonly while?: (ctx: TaskContext<TContext>, iteration: number) => MaybePromise<boolean>;
+  /** Checked after each completed iteration (`iteration` is 1-based count completed). Return `true` to stop. */
+  readonly until?: (ctx: TaskContext<TContext>, iteration: number) => MaybePromise<boolean>;
+  /** Static child nodes or factory invoked per iteration (0-based `iteration`). */
+  readonly body:
+    | readonly GraphNode<TContext>[]
+    | ((iteration: number, ctx: TaskContext<TContext>) => MaybePromise<readonly GraphNode<TContext>[]>);
+  /** Fail the loop node when `maxIterations` is reached without `while`/`until` convergence. */
+  readonly requireConvergence?: boolean;
+}
+
+export interface ExpandPlanNode<TContext = Record<string, unknown>> extends GraphNodeBase {
+  readonly kind: 'expand';
+  readonly plan: (ctx: TaskContext<TContext>) => MaybePromise<readonly GraphNode<TContext>[]>;
+  readonly discover?: undefined;
+  readonly build?: undefined;
+}
+
+export interface ExpandManifestNode<TContext = Record<string, unknown>, TManifest = unknown>
+  extends GraphNodeBase {
+  readonly kind: 'expand';
+  readonly plan?: undefined;
+  /** Discover JSON-serializable manifest data once (persisted in checkpoint before admitting children). */
+  readonly discover: (ctx: TaskContext<TContext>) => MaybePromise<TManifest>;
+  /** Deterministically build child nodes from the committed manifest. */
+  readonly build: (manifest: TManifest, ctx: TaskContext<TContext>) => MaybePromise<readonly GraphNode<TContext>[]>;
+}
+
+export type ExpandNode<TContext = Record<string, unknown>, TManifest = any> =
+  | ExpandPlanNode<TContext>
+  | ExpandManifestNode<TContext, TManifest>;
+
+export type GraphNode<TContext = Record<string, unknown>> =
+  | TaskNode<TContext, any>
+  | BranchNode<TContext>
+  | LoopNode<TContext>
+  | ExpandNode<TContext, any>;
+
+export interface GraphDefinition<TContext = Record<string, unknown>> {
+  readonly id: string;
+  readonly description?: string;
+  readonly nodes: readonly GraphNode<TContext>[];
+}
+
+export interface ReadyTaskInfo {
+  readonly graphId: string;
+  readonly nodeId: string;
+  readonly executionPath: string;
+  readonly lane: string;
+  readonly slots: number;
+  readonly weight: number;
+  readonly metrics: DagNodeMetrics;
+  readonly declarationOrder: number;
+  readonly metadata?: Readonly<Record<string, unknown>>;
+}
+
+export type ReadyTaskComparator = (a: ReadyTaskInfo, b: ReadyTaskInfo) => number;
+
+export interface SchedulerOptions {
+  /** Default concurrency cap when `lanes` is omitted (defaults to `Infinity`). */
+  readonly concurrency?: number;
+  /** Named concurrency lanes (e.g., `{ agent: 4, verify: 2 }`). */
+  readonly lanes?: Readonly<Record<string, number>>;
+  /** Optional custom comparator for ready tasks (negative means `a` runs before `b`). */
+  readonly compareReady?: ReadyTaskComparator;
+}
+
+export interface GraphCheckpoint {
+  readonly graphId: string;
+  readonly status: GraphRunStatus;
+  readonly startedAt: string;
+  readonly updatedAt: string;
+  readonly outputs: Readonly<Record<string, unknown>>;
+  readonly decisions: Readonly<Record<string, unknown>>;
+  readonly metadata?: Readonly<Record<string, unknown>>;
+  readonly error?: string;
+}
+
+export interface GraphCheckpointAdapter {
+  load(graphId: string): MaybePromise<GraphCheckpoint | null>;
+  save(snapshot: GraphCheckpoint): MaybePromise<void>;
+}
+
+export type GraphEventType =
+  | 'node-start'
+  | 'node-complete'
+  | 'node-failed'
+  | 'node-skipped'
+  | 'node-cancelled';
+
+export interface GraphEvent {
+  readonly type: GraphEventType;
+  readonly graphId: string;
+  readonly nodeId: string;
+  readonly nodeKind: GraphNode['kind'];
+  readonly executionPath: string;
+  readonly attempt: number;
+  readonly startedAt: string;
+  readonly finishedAt?: string;
+  readonly durationMs?: number;
+  readonly output?: unknown;
+  readonly error?: GraphError;
+  readonly reason?: 'checkpoint' | 'run-condition' | 'cancelled' | 'timed-out';
+}
+
+export interface GraphRunOptions {
+  readonly checkpoint?: GraphCheckpointAdapter;
+  /** Failure policy: `'fail-fast'` (default) aborts siblings; `'continue'` lets independent branches finish. */
+  readonly onFailure?: 'fail-fast' | 'continue';
+  readonly onEvent?: (event: GraphEvent) => MaybePromise<void>;
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface GraphRunResult<TContext = Record<string, unknown>> {
+  readonly graphId: string;
+  readonly status: GraphRunStatus;
+  /** Map of every completed execution path to its output. */
+  readonly outputs: Readonly<Record<string, unknown>>;
+  /** Map of top-level node IDs to their outputs. */
+  readonly rootOutputs: Readonly<Record<string, unknown>>;
+  /** Final status of every execution path in the graph. */
+  readonly statuses: Readonly<Record<string, NodeStatus>>;
+  readonly context: TContext;
+  readonly startedAt: string;
+  readonly finishedAt: string;
+  readonly error?: GraphError;
+}
+
+export class GraphError extends Error {
+  readonly graphId: string;
+  readonly nodeId: string;
+  readonly executionPath: string;
+
+  constructor(
+    message: string,
+    graphId: string,
+    nodeId: string,
+    executionPath: string,
+    cause?: unknown,
+  ) {
+    super(message, cause !== undefined ? { cause } : undefined);
+    this.name = 'GraphError';
+    this.graphId = graphId;
+    this.nodeId = nodeId;
+    this.executionPath = executionPath;
+  }
+}
+
+export class GraphCycleError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'GraphCycleError';
+  }
+}
+
+export class GraphTimeoutError extends GraphError {
+  constructor(
+    message: string,
+    graphId: string,
+    nodeId: string,
+    executionPath: string,
+    cause?: unknown,
+  ) {
+    super(message, graphId, nodeId, executionPath, cause);
+    this.name = 'GraphTimeoutError';
+  }
+}
+
+export class GraphLoopExhaustionError extends GraphError {
+  readonly result: LoopResult;
+
+  constructor(graphId: string, nodeId: string, executionPath: string, result: LoopResult) {
+    super(
+      `Loop '${nodeId}' exhausted after ${result.iterations} iteration(s) without convergence`,
+      graphId,
+      nodeId,
+      executionPath,
+    );
+    this.name = 'GraphLoopExhaustionError';
+    this.result = result;
+  }
+}

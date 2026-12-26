@@ -1,7 +1,7 @@
 {
   "name": "@cadre-dev/framework",
-  "version": "0.19.11",
-  "description": "Consolidated framework for CADRE agent orchestration",
+  "version": "0.20.0",
+  "description": "Minimal, composable agent orchestration framework: sandboxed execution, multi-runtime adapters, and weighted ready-DAG scheduling",
   "license": "MIT",
   "author": "Jacob Freck",
   "repository": {
@@ -20,43 +20,29 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
-    "./core": {
-      "types": "./dist/core/index.d.ts",
-      "default": "./dist/core/index.js"
+    "./sandbox": {
+      "types": "./dist/sandbox/index.d.ts",
+      "default": "./dist/sandbox/index.js"
     },
-    "./runtime": {
-      "types": "./dist/runtime/index.d.ts",
-      "default": "./dist/runtime/index.js"
+    "./agent": {
+      "types": "./dist/agent/index.d.ts",
+      "default": "./dist/agent/index.js"
     },
-    "./flow": {
-      "types": "./dist/flow/index.d.ts",
-      "default": "./dist/flow/index.js"
-    },
-    "./util/fs": {
-      "types": "./dist/util/fs.d.ts",
-      "default": "./dist/util/fs.js"
-    },
-    "./workspace": {
-      "types": "./dist/workspace/index.d.ts",
-      "default": "./dist/workspace/index.js"
+    "./graph": {
+      "types": "./dist/graph/index.d.ts",
+      "default": "./dist/graph/index.js"
     }
   },
   "typesVersions": {
     "*": {
-      "core": [
-        "dist/core/index.d.ts"
+      "sandbox": [
+        "dist/sandbox/index.d.ts"
       ],
-      "runtime": [
-        "dist/runtime/index.d.ts"
+      "agent": [
+        "dist/agent/index.d.ts"
       ],
-      "flow": [
-        "dist/flow/index.d.ts"
-      ],
-      "util/fs": [
-        "dist/util/fs.d.ts"
-      ],
-      "workspace": [
-        "dist/workspace/index.d.ts"
+      "graph": [
+        "dist/graph/index.d.ts"
       ]
     }
   },
@@ -67,9 +53,5 @@
   "scripts": {
     "build": "node -e \"for (const p of ['dist','tsconfig.tsbuildinfo']) require('node:fs').rmSync(p,{recursive:true,force:true})\" && tsc",
     "typecheck": "tsc -p tsconfig.typecheck.json --noEmit"
-  },
-  "dependencies": {
-    "p-limit": "^7.3.3",
-    "zod": "^4.6.7"
   }
 }

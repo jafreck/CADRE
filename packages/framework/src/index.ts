@@ -1,7 +1,5 @@
-// @cadre-dev/framework — root barrel re-exports all subpaths
+// @cadre-dev/framework — root barrel re-exporting the 3 core layers
 
-export * from './core/index.js';
-export * from './runtime/index.js';
-export * from './flow/index.js';
-export * from './util/fs.js';
-export * from './workspace/index.js';
+export * from './sandbox/index.js';
+export * from './agent/index.js';
+export * from './graph/index.js';
