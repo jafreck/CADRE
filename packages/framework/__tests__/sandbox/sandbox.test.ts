@@ -269,8 +269,11 @@ describe('Sandbox policy, builders, and process execution', () => {
     // resolveExecutableRealpath handles paths with spaces
     const spacedDir = join(dir, 'Program Files');
     await mkdir(spacedDir, { recursive: true });
-    const fakeBin = join(spacedDir, 'my-tool');
-    await writeFile(fakeBin, '#!/bin/sh\necho ok\n');
+    const fakeBin = join(spacedDir, process.platform === 'win32' ? 'my-tool.cmd' : 'my-tool');
+    await writeFile(
+      fakeBin,
+      process.platform === 'win32' ? '@echo off\r\necho ok\r\n' : '#!/bin/sh\necho ok\n',
+    );
     await chmod(fakeBin, 0o755).catch(() => undefined);
     expect(await resolveExecutableRealpath(fakeBin, [])).toBeDefined();
 
