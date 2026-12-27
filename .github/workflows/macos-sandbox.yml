@@ -29,7 +29,7 @@ jobs:
           CADRE_REQUIRE_CONFINEMENT: "1"
         run: npx vitest run --coverage
       - name: Upload coverage to Codecov (macOS)
-        uses: codecov/codecov-action@v7.1.1
+        uses: codecov/codecov-action@v7.2.0
         with:
           use_oidc: true
           files: ./coverage/lcov.info
