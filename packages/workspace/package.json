@@ -1,6 +1,6 @@
 {
   "name": "@cadre-dev/workspace",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Git worktree management and Copy-on-Write (CoW) seed caching for CADRE",
   "license": "MIT",
   "author": "Jacob Freck",

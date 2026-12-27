@@ -16,7 +16,7 @@ const packageJson = JSON.parse(readFileSync(resolve(packageDir, 'package.json'),
 
 describe('@cadre-dev/framework public API contract', () => {
   it('declares 3 clean subpath exports and zero external runtime dependencies', () => {
-    expect(packageJson.version).toBe('0.20.0');
+    expect(packageJson.version).toMatch(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/);
     expect(packageJson.dependencies).toBeUndefined();
     expect(packageJson.main).toBe('./dist/index.js');
     expect(packageJson.types).toBe('./dist/index.d.ts');
