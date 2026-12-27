@@ -25,4 +25,4 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       - name: Run sandbox tests
-        run: npx vitest run packages/framework/__tests__/runtime/sandbox/sandbox.test.ts packages/framework/__tests__/util/cow-fs.test.ts
+        run: npx vitest run packages/framework/__tests__/sandbox/sandbox.test.ts packages/workspace/__tests__/cow-fs.test.ts

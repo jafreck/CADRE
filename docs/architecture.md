@@ -1,0 +1,115 @@
+# CADRE Architecture & API Reference
+
+CADRE separates execution safety, multi-runtime agent invocation, and graph scheduling into **3 orthogonal layers** inside `@cadre-dev/framework` (zero runtime dependencies), plus **2 optional companion packages** (`@cadre-dev/workspace` and `@cadre-dev/sandbox-docker`).
+
+---
+
+## Layer 1: `@cadre-dev/framework/sandbox`
+
+Cross-platform OS confinement and subprocess lifecycle management across macOS, Linux, and Windows.
+
+- **`Sandbox`**: validates `writableRoots` against `protectedRoots` (`deniedWriteRoots`, `readOnlyRoots`, `defaultDenyParentRoots`, `namedRoots`), creates per-invocation scratch `HOME`/`TMPDIR`/`XDG_*` directories (with optional `0o600` `scratchFiles`), protects worktree `.git` markers as read-only, runs confinement probes via `verify()` / `checkHealth()`, and dispatches to a `SandboxDriver`.
+- **Built-in drivers**:
+  - `SeatbeltDriver` — macOS `/usr/bin/sandbox-exec`, deny-default SBPL, scoped `com.apple.sandbox.pty`, loopback listener FD handoff.
+  - `BwrapDriver` — Linux `/usr/bin/bwrap`, unshared namespaces, nested read-only overlays, in-namespace loopback bootstrap.
+  - `AppContainerDriver` — Windows prebuilt Rust `cadre-appcontainer.exe`, unique AppContainer SID, Job Object kill-on-close, mutex-serialized ACLs.
+  - `DirectDriver` — `mode: 'disabled'`, explicit unconfined host execution sharing the same timeout and cancellation semantics.
+- **`runProcess` & `ThreeAxisTimeoutController`**: unified subprocess spawner with detached process-group teardown (`SIGTERM` -> `SIGKILL` / `taskkill /T /F`), `AbortSignal` cancellation, mutually exclusive `timedOut` / `cancelled` flags, `SandboxOutputControls.noteProgress()`, and monotonic `inactivityMs`, `progressMs`, and `totalMs` timeout axes.
+- **Orthogonal `NetworkPolicy`**: `{ mode: 'none', listeners? }` vs `{ mode: 'online', allowedLoopbackPorts?, allowLocalLoopback?, listeners? }`. The sandbox layer contains zero agent-vendor auth logic.
+
+| Driver | `mode: 'none'` | `mode: 'online'` | Loopback listener handoff |
+| --- | --- | --- | --- |
+| `SeatbeltDriver` (macOS) | No outbound network | Outbound TCP `443` + `allowedLoopbackPorts` (or all localhost TCP if `allowLocalLoopback`); `unixSocketDir` scopes `AF_UNIX` | Supported |
+| `BwrapDriver` (Linux) | Unshared network namespace | `--share-net` (shares host network namespace; loopback ports not filtered per port) | Supported |
+| `AppContainerDriver` (Windows) | No network capability | `INTERNET_CLIENT` capability (`allowedLoopbackPorts`, `allowLocalLoopback`, `unixSocketDir` not separately enforced) | Supported |
+| `DockerSandboxDriver` | `--network none` | `--network bridge` | Unsupported (throws `SandboxUnavailableError`) |
+
+---
+
+## Layer 2: `@cadre-dev/framework/agent`
+
+Encapsulates headless agent CLI differences behind a clean, runtime-agnostic contract.
+
+- **`AgentRequest` / `AgentResponse`**: expresses intent (`adapter`, `prompt`, `systemPrompt`, `cwd`, `model`, `effort`, semantic `ToolPolicy`, normalized `McpServerSpec`, `filesystem`, `timeout`, `env`, `onEvent`, `signal`, `tags`, `providerOptions`).
+- **Semantic `ToolPolicy`**: `{ shell?, write?, delegate?, allow?, deny? }` translated natively by each adapter.
+- **Normalized `McpServerSpec`**: `{ transport: 'stdio', command, args?, env?, cwd? }` or `{ transport: 'http', url, headers? }`. Local HTTP MCP URLs (`127.0.0.1`, `localhost`, `[::1]`) automatically have their ports added to `network.allowedLoopbackPorts` by `AgentRunner`.
+- **Unified `AgentEvent` stream**: every adapter streams normalized events (`text`, `thinking`, `tool_start`, `tool_end`, `usage`, `error`, `raw`). Progress timeout resets (`isProgressAgentEvent`), `FileAgentLogSink`, and `toolCalls` summaries all operate generically over `AgentEvent`.
+- **`AgentRunner`**: hosts multiple named adapters simultaneously with per-adapter `RateLimitGate` isolation by default (`'per-adapter'`, shared `RateLimitGate`, explicit map, or `'none'`), optional `invocationDelayMs` pacing, `FileAgentLogSink`, and `CostEstimator` fallback when an adapter omits provider cost.
+
+| Adapter | Factory | Default CLI | Auth & `ToolPolicy` enforcement |
+| --- | --- | --- | --- |
+| `ClaudeAdapter` | `claude(opts?)` | `claude` (`--output-format stream-json --verbose`) | `ANTHROPIC_API_KEY` / `CLAUDE_CODE_OAUTH_TOKEN`; `--disallowedTools`; automatic `stdin` transport for long prompts |
+| `CopilotAdapter` | `copilot(opts?)` | `copilot` (`--output-format json`) | `COPILOT_GITHUB_TOKEN` or cached `gh auth token` (invalidated on auth error); `--deny-tool` / `--excluded-tools` |
+| `DeepSeekAdapter` | `deepseek(opts?)` | `dsh` (`--profile headless --json -`) | `DEEPSEEK_API_KEY`; ephemeral read-only `--patch` for `ToolPolicy`, MCP servers, and model overrides |
+| `AntigravityAdapter` | `antigravity(opts?)` | `agy` (`--output-format stream-json`) | OAuth / Keychain seeded into scratch `HOME` (invalidated on auth error); `PreToolUse` deny hooks in scratch `hooks.json` (fails closed with `SandboxPolicyError` if restrictions or `mcpServers` are requested in unconfined mode) |
+
+---
+
+## Layer 3: `@cadre-dev/framework/graph`
+
+CADRE owns scheduling; users own what is scheduled and how it fits in the graph.
+
+### 4 Composable Primitives & 3 Pure Combinators
+
+1. **`task`**: leaf work unit (agent invocation or deterministic code). Acquires `slots` (default `1`; `0` for instant in-process glue) from a named `lane` (default `'default'`). Supports `retry`, `timeoutMs`, inline `onError`, owner-side `catch`, and read-only fan-in `runWhen`.
+2. **`branch`**: evaluates `select(ctx)` (zero slots) returning a case key, boolean (`true` -> `'then'`, `false` -> `'else'`), or `undefined` to skip, and splices the selected `GraphNode[]` into the live DAG with a join barrier. Unknown string keys throw `GraphError`.
+3. **`loop`**: bounded iterative subgraph (`while`, `until`, `maxIterations`, `requireConvergence`, scoped `onFailure`, `catch`, and `recover`). Each iteration splices `body(iteration, ctx)` under `.../iter-k/...` without holding slots between iterations.
+4. **`expand`**: dynamic subgraph expansion spliced into the live DAG with a join barrier. Supports pure `plan(ctx)` and checkpointed `discover(ctx)` + `build(manifest, ctx)`, plus scoped `onFailure` and `catch`.
+
+Pure combinators compile directly to the 4 primitives with zero extra AST kinds:
+- **`chain(nodes)`** — wires `dependsOn` sequentially across an array of nodes.
+- **`forEach({ id, items, build, ... })`** — builds an `expand` node mapping a collection into child nodes.
+- **`agentTask({ id, runner, request, mapResult?, throwOnFailure?, ... })`** — builds a `task` backed by `AgentRunner.run()`, forwarding `ctx.signal`, throwing `AgentTaskError` on `!response.ok` by default, and wiring transient error classification (`rate-limit` / `transport` + `retryAfterMs`) into `retry`.
+
+### Failure & Recovery Semantics
+
+| Mechanism | Scope | Behavior |
+| --- | --- | --- |
+| `retry` (`maxAttempts`, `maxInfraRetries`) | Single `task` | Independent logical and transient/infra retry budgets with fixed/linear/exponential backoff and `retryAfterMs` support |
+| `onError` | Single `task` | Inline value fallback after retries exhaust (does not re-acquire slots) |
+| `catch` | Any node (`task`, `branch`, `loop`, `expand`) | Owner-side scheduled recovery subgraph spliced under `<path>/catch/...` (releases task slot first); recovers node with catch outputs on success |
+| `loop.recover` | `loop` iteration | Splices recovery subgraph under `.../iter-k/recover/...` on body failure, isolated from siblings; auto-converges once `body` passes cleanly when `until` is omitted; skipped on final exhausted iteration |
+| `onFailure: 'continue'` | Graph run or composite (`branch`, `loop`, `expand`) | Lets sibling nodes finish and aggregates all child failures into `GraphError.causes` for `catch` or `loop.recover` |
+| `runWhen: 'any-failed' \| 'always'` | Any node | Read-only fan-in observation or cleanup; executes under both `'fail-fast'` and `'continue'` without swallowing upstream errors |
+
+### Weighted Ready-DAG Scheduling
+
+Every node has a finite non-negative `weight` (default `1`). Whenever a graph initializes or splices children via `branch`, `loop`, or `expand`, `Scheduler` recomputes exact-decimal critical-path metrics (`planDag`) across active nodes and ranks ready tasks in each lane by:
+
+1. Highest `criticalPathTail`
+2. Highest `remainingSerialSteps`
+3. Highest `downstreamCount`
+4. Highest `weight`
+5. Declaration order
+
+Multi-slot tasks (`slots > 1`) use head-of-line reservation to prevent starvation by lower-priority 1-slot tasks. Multiple graphs and direct `scheduler.runSlot()` / `scheduler.acquireSlot()` callers can share one `Scheduler` instance (`{ concurrency: N }`, `{ lanes: { agent: 4, verify: 2 } }`, and optional custom `compareReady`).
+
+### Typed `NodeRef`, Lexical Scoping & Prefix-Tree Checkpointing
+
+- **Typed `NodeRef`**: every builder (`task`, `agentTask`, `branch`, `loop`, `expand`, `forEach`) returns a `NodeRef<TOutput>` accepted by `dependsOn`, `ctx.output()`, `ctx.status()`, and `ctx.error()`. `ctx.output(ref)` preserves `TOutput | undefined` without manual casts.
+- **Lexical scoping**: `ctx.output(refOrId)` resolves in the current scope upward (including prior completed iterations of an enclosing `loop`). Use `ctx.outputAt(executionPath)` and `ctx.statusAt(executionPath)` for exact paths.
+- **Prefix-tree checkpointing**: `GraphCheckpoint` persists flat `outputs`, control `decisions` (including `expand.discover` manifests, branch picks, and loop iteration boundaries), and consumer `metadata` (`ctx.getMetadata` / `ctx.setMetadata` / `ctx.flushCheckpoint()`). `invalidateCheckpoint(snapshot, predicate)` prunes matching path segments and their descendants cleanly.
+
+---
+
+## Companion Packages
+
+### `@cadre-dev/workspace`
+
+Zero-runtime-dependency Git worktree management and Copy-on-Write (CoW) seed caching:
+
+- **`WorktreeManager`** (implements `AsyncDisposable`):
+  - `acquireDetached(baseCommit, options?)` — disposable detached worktree lease (`WorktreeLease` with `release()`), optionally hydrated with a CoW build cache (`WorkspaceCacheSeedSpec`).
+  - `prepareBranch({ branchName, baseRef?, worktreePath?, resume? })` — persistent branch-backed worktree session.
+  - `withPrivate(commitRef, fn)` — isolated single-commit private Git repository with no refs, alternates, or shared common gitdir, plus `.git` pointer tamper validation.
+  - `commitChanges(worktreePath, message, excludePaths?)`, `remove(worktreePath)`, `dispose()`.
+- **`CowSeedCache`** & helpers (`cloneDirCow`, `hashLockfiles`, `computeCacheSeedKey`, `sanitizeClonedSeedTree`): lockfile-keyed CoW seed promotion and cloning with automatic fallback when the filesystem does not support reflinks.
+
+### `@cadre-dev/sandbox-docker`
+
+Docker container driver plugging directly into `@cadre-dev/framework/sandbox`:
+
+- **`DockerSandboxDriver`** (`SandboxDriver` with `mechanism: 'docker'` and `peerDependencies` on `@cadre-dev/framework@^0.20.0`):
+  - Maps `network.mode` to `--network none` or `--network bridge`, configures container resource limits (`cpuShares`, `memoryMb`, `pidsLimit`, `ulimits`), and binds `writableRoots` (`:rw`), `scratchDir` (`:rw`), `explicitReadRoots` (`:ro`), and nested read-only overlays (`:ro`).
+  - Forwards environment variables via `-e KEY` inherited from the `docker` CLI process environment (preventing secret leakage in host argv / `ps`).
+  - Uses unique `--name` labels and runs `docker rm -f` on timeout or cancellation; sets `nodeExecutable` so `Sandbox.verify()` probes execute inside the container image.

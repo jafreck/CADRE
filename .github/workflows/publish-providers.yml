@@ -22,7 +22,8 @@ jobs:
       fail-fast: false
       matrix:
         workspace:
-          - packages/runtime-provider-docker
+          - packages/sandbox-docker
+          - packages/workspace
     permissions:
       contents: read
       id-token: write # Required for OIDC trusted publishing

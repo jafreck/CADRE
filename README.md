@@ -1,147 +1,454 @@
 <div align="center">
-  <h1>CADRE Framework</h1>
-  <p><strong>Reusable agent orchestration framework and runtime isolation providers</strong></p>
+  <h1>CADRE</h1>
+  <p><strong>Minimal, composable agent orchestration: sandboxed execution, multi-runtime adapters, and weighted ready-DAG scheduling</strong></p>
   <p>
     <a href="https://github.com/jafreck/cadre/actions/workflows/ci.yml"><img src="https://github.com/jafreck/cadre/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <a href="https://www.npmjs.com/package/@cadre-dev/framework"><img src="https://img.shields.io/npm/v/@cadre-dev/framework" alt="npm version" /></a>
-    <a href="https://codecov.io/gh/jafreck/cadre"><img src="https://img.shields.io/codecov/c/github/jafreck/cadre" alt="Coverage" /></a>
+    <a href="https://codecov.io/gh/jafreck/cadre"><img src="https://codecov.io/gh/jafreck/cadre/branch/main/graph/badge.svg" alt="Coverage" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
   </p>
 </div>
 
-# Overview
+**CADRE** (Coordinated Agent Development Runtime Engine) coordinates safe, concurrent execution of heterogeneous agent invocations and deterministic code across macOS, Linux, and Windows.
 
-This repository houses the reusable packages behind **CADRE** (Coordinated Agent Development Runtime Engine):
+- **CADRE owns scheduling; you own the graph.** Define work with 4 composable primitives (`task`, `branch`, `loop`, `expand`) plus thin combinators (`chain`, `forEach`, `agentTask`).
+- **Agents and deterministic steps are first-class peers.** Mix headless coding agents and sandboxed commands in the same DAG, scheduled across named concurrency lanes by weighted critical path.
+- **Zero-dependency core.** `@cadre-dev/framework` ships 3 orthogonal layers (`sandbox`, `agent`, `graph`) with zero external runtime dependencies.
+- **Cross-platform OS confinement.** macOS Seatbelt, Linux `bwrap`, Windows AppContainer + Job Objects, and opt-in Docker.
 
-- **`@cadre-dev/framework`** (`packages/framework/`): generic agent orchestration primitives published under five subpaths:
-  - `@cadre-dev/framework/core`: logging (`Logger`, `LoggerLike`, `RuntimeEvent`) and token cost estimation (`CostEstimator`)
-  - `@cadre-dev/framework/runtime`: agent backends (`CopilotBackend`, `ClaudeBackend`, `DeepSeekHarnessBackend`, `AntigravityBackend`), unified backend descriptor interface, backend factory registry, launcher, retry logic, process utilities, cross-platform sandboxing (macOS Seatbelt, Linux bubblewrap, Windows AppContainer), isolation providers (`HostProvider`, `ProviderRegistry`), command diagnostics, and token tracking
-  - `@cadre-dev/framework/flow`: declarative flow DSL and `FlowRunner` execution engine (`defineFlow`, `step`, `parallel`, `loop`, `conditional`, `gate`, `map`, `fanOut`, `catchError`, `sequence`, `subflow`, `gatedStep`, `planDag`, `PriorityWorkerPool`)
-  - `@cadre-dev/framework/util/fs`: atomic file/JSON write, filesystem helpers, and CoW seed utilities
-  - `@cadre-dev/framework/workspace`: Git worktree pools (`WorktreePool`, `PrivateWorktreePool`, `GitWorktreeProvisioner`) and CoW seed management
-- **`@cadre-dev/runtime-provider-docker`** (`packages/runtime-provider-docker/`): Docker container isolation provider plugin (`DockerProvider`) for `ProviderRegistry`
+## Packages & Installation
 
-The issue-to-PR software factory application (`@cadre-dev/cadre`) built on top of these packages lives in [`jafreck/cadre-factory`](https://github.com/jafreck/cadre-factory).
+Requires **Node.js >= 26**.
 
-## Extension Points
-
-- `@cadre-dev/framework/runtime`: `registerAgentBackendFactory()` for backend plugins
-- `@cadre-dev/framework/runtime`: `ProviderRegistry` for isolation provider registration and capability discovery
-- `@cadre-dev/framework/flow`: composable declarative flow nodes (`defineFlow`, `step`, `parallel`, `loop`, `conditional`, `gate`, `subflow`)
-
-### Ready-node priorities and shared worker slots
-
-With `concurrentNodes: true`, `FlowRunner` admits dependency-ready nodes as soon as their prerequisites finish. Ready nodes keep declaration order by default. Set `priority` on a node for numeric ordering (lower finite values run first; unprioritized nodes follow), or pass `readyNodeComparator(a, b, context)` for domain-specific keys. A negative comparison admits `a` first; ties retain declaration order. The comparator may also be used in sequential flows; explicit priorities recheck readiness after each node.
-
-Use `PriorityWorkerPool` when a flow needs separate admission and execution capacity—for example, to let all ready units enqueue work while bounding expensive nested work globally:
-
-```ts
-const workers = new PriorityWorkerPool({ capacity: 3 });
-const runner = new FlowRunner();
-await runner.run(flow, {}, {
-  concurrentNodes: true,
-  workerPool: workers,
-});
-
-// Inside a node (including a child flow):
-// await ctx.getWorkerPool()?.run(0, () => doExpensiveWork(), ctx.signal);
+```bash
+npm install @cadre-dev/framework
+# Optional companion packages:
+npm install @cadre-dev/workspace @cadre-dev/sandbox-docker
 ```
 
-The pool also supports custom priority keys via `compare`, stable FIFO ties, cancellation, and `lease.yieldTo(nextPriority, signal, onBeforeWait)`. Use `ctx.getWorkerPool<MyPriority>()` for a custom key; the type must match the pool supplied to the runner.
+| Package / Subpath | Purpose |
+| --- | --- |
+| `@cadre-dev/framework/sandbox` | `Sandbox`, `runProcess`, 3-axis timeouts, `NetworkPolicy`, and OS drivers (`SeatbeltDriver`, `BwrapDriver`, `AppContainerDriver`, `DirectDriver`) |
+| `@cadre-dev/framework/agent` | Multi-adapter `AgentRunner` (`claude`, `copilot`, `deepseek`, `antigravity`), semantic `ToolPolicy`, `McpServerSpec`, `AgentEvent` streaming, `RateLimitGate`, `FileAgentLogSink`, `CostEstimator` |
+| `@cadre-dev/framework/graph` | Dynamic weighted ready-DAG `Scheduler` with named lanes, 4 primitives (`task`, `branch`, `loop`, `expand`), combinators (`chain`, `forEach`, `agentTask`), typed `NodeRef`, `planDag`, `executeWithRetry`, and prefix-tree checkpointing |
+| `@cadre-dev/workspace` | `WorktreeManager` (detached leases, branch sessions, single-commit private checkouts) and `CowSeedCache` |
+| `@cadre-dev/sandbox-docker` | `DockerSandboxDriver` plugging into `@cadre-dev/framework/sandbox` |
 
-Call `await ctx.flushCheckpoint()` inside a node to persist current checkpoint metadata before that node completes.
+## Shared Runtime Setup
 
-### Weighted DAG planning
-
-`planDag({ nodes, label?, completed? })` is a pure graph helper in `@cadre-dev/framework/flow`. Each node has `id`, optional `dependsOn`, and a single `weight` (default `1`). It returns lexical topological order, priority-ready order, weighted critical tails, downstream reachability, structural depth and width.
-
-## Example
+All scenarios below share one `Sandbox`, one multi-adapter `AgentRunner`, and one `Scheduler` with named concurrency lanes:
 
 ```ts
-import {
-  FlowRunner,
-  conditional,
-  defineFlow,
-  gate,
-  parallel,
-  step,
-} from '@cadre-dev/framework/flow';
+import { Sandbox } from '@cadre-dev/framework/sandbox';
+import { AgentRunner, claude, copilot, deepseek, antigravity } from '@cadre-dev/framework/agent';
+import { Scheduler } from '@cadre-dev/framework/graph';
 
-type Ticket = {
-  id: string;
-  customerId: string;
-  plan: 'standard' | 'enterprise';
-  severity: 'low' | 'medium' | 'high' | 'urgent';
-  summary: string;
-};
+type RepoCtx = { repoDir: string; goal: string };
 
-const flow = defineFlow<{ ticket: Ticket }>('support-escalation', [
-  step({
-    id: 'intake',
-    run: (ctx) => ctx.context.ticket,
-  }),
-  gate({
-    id: 'urgent-only',
-    evaluate: (ctx) => {
-      const current = ctx.getStepOutput<Ticket>('intake')!;
-      return current.severity === 'high' || current.severity === 'urgent';
-    },
-  }),
-  parallel({
-    id: 'collect-context',
-    concurrency: 2,
-    branches: {
-      customer: [
-        step({
-          id: 'load-customer',
-          run: async (ctx) => ({ id: ctx.getStepOutput<Ticket>('intake')!.customerId }),
-        }),
-      ],
-      history: [
-        step({
-          id: 'load-history',
-          run: async () => [],
-        }),
-      ],
-    },
-  }),
-  conditional({
-    id: 'route-ticket',
-    when: (ctx) => ctx.getStepOutput<Ticket>('intake')!.plan === 'enterprise',
-    then: [
-      step({
-        id: 'page-on-call',
-        run: async (ctx) => ({
-          routedTo: 'pager',
-          context: ctx.getStepOutput('collect-context'),
-        }),
-      }),
-    ],
-    else: [
-      step({
-        id: 'enqueue',
-        run: async (ctx) => ({
-          routedTo: 'queue',
-          context: ctx.getStepOutput('collect-context'),
-        }),
-      }),
-    ],
-  }),
-]);
+const sandbox = new Sandbox({
+  scratchBaseDir: '.cadre/scratch',
+  protectedRoots: { defaultDenyParentRoots: ['.cadre'] },
+});
+await sandbox.verify();
 
-const runner = new FlowRunner<{ ticket: Ticket }>({ concurrency: 2 });
-await runner.run(flow, {
-  ticket: {
-    id: 'SUP-1042',
-    customerId: 'cust_123',
-    plan: 'enterprise',
-    severity: 'urgent',
-    summary: 'Checkout is timing out for all EU users',
+const agents = new AgentRunner({
+  sandbox,
+  adapters: {
+    planner: claude({ model: 'claude-sonnet-4-6' }),
+    coder: deepseek({ profile: 'headless' }),
+    reviewer: antigravity({ mode: 'auto' }),
+    helper: copilot(),
   },
 });
+
+const scheduler = new Scheduler({
+  lanes: { agent: 4, verify: 2 },
+});
+
+async function runChecked(cwd: string, command: string, signal: AbortSignal): Promise<string> {
+  const res = await sandbox.exec({
+    command,
+    shell: true,
+    cwd,
+    network: { mode: 'none' },
+    signal,
+  });
+  if (res.exitCode !== 0) {
+    throw new Error(`${command} failed (${res.exitCode}):\n${res.stderr || res.stdout}`);
+  }
+  return res.stdout;
+}
 ```
 
-For the full DSL reference, see [`docs/flow-dsl.md`](docs/flow-dsl.md).
+## Scenarios
+
+### 1. Agent & Deterministic Pipeline (`chain` + typed `NodeRef`)
+
+Compose agent invocations and deterministic checks in one graph. Pass node references directly to `dependsOn` and `ctx.output(ref)` for full output type inference without casts; `agentTask` wires transient rate-limit/transport retries into `maxInfraRetries` automatically.
+
+```ts
+import { agentTask, chain, defineGraph, task, type TaskContext } from '@cadre-dev/framework/graph';
+
+const implement = agentTask({
+  id: 'implement',
+  lane: 'agent',
+  runner: agents,
+  retry: { maxAttempts: 1, maxInfraRetries: 4 },
+  request: (ctx: TaskContext<RepoCtx>) => ({
+    adapter: 'coder',
+    cwd: ctx.context.repoDir,
+    tools: { shell: true, write: true, delegate: false },
+    prompt: `Implement: ${ctx.context.goal}`,
+  }),
+  mapResult: (res) => ({ summary: res.text, costUsd: res.costUsd ?? 0 }),
+});
+
+const test = task({
+  id: 'test',
+  lane: 'verify',
+  run: (ctx: TaskContext<RepoCtx>) => runChecked(ctx.context.repoDir, 'npm test', ctx.signal),
+});
+
+const report = task({
+  id: 'report',
+  slots: 0,
+  run: (ctx: TaskContext<RepoCtx>) => ({
+    summary: ctx.output(implement)?.summary, // inferred as string | undefined
+    testOutput: ctx.output(test),            // inferred as string | undefined
+  }),
+});
+
+await scheduler.run(defineGraph<RepoCtx>('implement-and-test', chain([implement, test, report])), {
+  repoDir: process.cwd(),
+  goal: 'Add LRU caching to the config loader',
+});
+```
+
+### 2. Fan-Out & Fan-In (`expand` / `forEach`)
+
+An agent plans weighted work units, `expand` fans them out dynamically into the global weighted scheduler (heavier critical-path units run first), and a downstream node fans in all outputs to produce a final review. `discover` persists the manifest in checkpoints so resumes never re-plan.
+
+```ts
+import { agentTask, chain, defineGraph, expand, task, type TaskContext } from '@cadre-dev/framework/graph';
+
+type WorkUnit = { id: string; weight: number; dependsOn?: string[]; prompt: string };
+
+const plan = agentTask({
+  id: 'plan',
+  lane: 'agent',
+  weight: 3,
+  runner: agents,
+  request: (ctx: TaskContext<RepoCtx>) => ({
+    adapter: 'planner',
+    cwd: ctx.context.repoDir,
+    tools: { shell: false, write: false, delegate: false },
+    prompt: `Return JSON WorkUnit[] for: ${ctx.context.goal}`,
+  }),
+  mapResult: (res) => JSON.parse(res.text) as WorkUnit[],
+});
+
+const units = expand<RepoCtx, WorkUnit[]>({
+  id: 'units',
+  dependsOn: [plan],
+  discover: (ctx) => ctx.output(plan) ?? [],
+  build: (manifest) =>
+    manifest.map((unit) =>
+      expand<RepoCtx>({
+        id: unit.id,
+        dependsOn: unit.dependsOn,
+        weight: unit.weight,
+        plan: () =>
+          chain([
+            agentTask({
+              id: 'code',
+              lane: 'agent',
+              weight: unit.weight,
+              runner: agents,
+              request: (ctx: TaskContext<RepoCtx>) => ({
+                adapter: 'coder',
+                cwd: ctx.context.repoDir,
+                prompt: unit.prompt,
+              }),
+            }),
+            task({
+              id: 'check',
+              lane: 'verify',
+              run: (ctx: TaskContext<RepoCtx>) =>
+                runChecked(ctx.context.repoDir, `npm test -- ${unit.id}`, ctx.signal),
+            }),
+          ]),
+      }),
+    ),
+});
+
+const review = agentTask({
+  id: 'review',
+  dependsOn: [units], // fan-in barrier: runs after all expanded units complete
+  lane: 'agent',
+  runner: agents,
+  request: (ctx: TaskContext<RepoCtx>) => ({
+    adapter: 'reviewer',
+    cwd: ctx.context.repoDir,
+    tools: { shell: false, write: false, delegate: false },
+    prompt: `Review completed units:\n${JSON.stringify(ctx.output(units))}`,
+  }),
+});
+
+await scheduler.run(defineGraph<RepoCtx>('fan-out-fan-in', [plan, units, review]), {
+  repoDir: process.cwd(),
+  goal: 'Migrate parser and formatter to streaming API',
+});
+```
+
+### 3. Individual Task Repair (`loop.recover`)
+
+Wrap each unit in its own `loop` with `recover`. When a deterministic check fails, `loop.recover` splices a repair agent into the global queue, re-runs the body, and auto-converges once the body succeeds cleanly — without aborting sibling modules even under default `fail-fast`.
+
+```ts
+import { agentTask, chain, defineGraph, forEach, loop, task, type TaskContext } from '@cadre-dev/framework/graph';
+
+const repairEach = forEach<RepoCtx, string>({
+  id: 'packages',
+  items: ['core', 'cli', 'sdk'],
+  build: (pkg) =>
+    loop<RepoCtx>({
+      id: `verify-${pkg}`,
+      maxIterations: 3,
+      requireConvergence: true,
+      body: () =>
+        chain([
+          task({
+            id: 'build',
+            lane: 'verify',
+            run: (ctx: TaskContext<RepoCtx>) =>
+              runChecked(ctx.context.repoDir, `npm run build -w packages/${pkg}`, ctx.signal),
+          }),
+          task({
+            id: 'test',
+            lane: 'verify',
+            run: (ctx: TaskContext<RepoCtx>) =>
+              runChecked(ctx.context.repoDir, `npm test -w packages/${pkg}`, ctx.signal),
+          }),
+        ]),
+      // Auto-converges once `body` passes cleanly; skipped on the final exhausted iteration
+      recover: (_ctx, err) => [
+        agentTask({
+          id: 'repair',
+          lane: 'agent',
+          runner: agents,
+          request: (ctx: TaskContext<RepoCtx>) => ({
+            adapter: 'coder',
+            cwd: ctx.context.repoDir,
+            prompt: `Fix packages/${pkg}:\n${err.causes.map((c) => c.message).join('\n')}`,
+          }),
+        }),
+      ],
+    }),
+});
+
+await scheduler.run(defineGraph<RepoCtx>('individual-repair', [repairEach]), {
+  repoDir: process.cwd(),
+  goal: 'Keep all workspace packages green',
+});
+```
+
+### 4. Grouped Task Repair (`onFailure: 'continue'` + `loop.recover`)
+
+When sibling checks can fail together and need one coordinated fix, put `expand({ onFailure: 'continue' })` inside a `loop`. All checks finish, their failures aggregate into `err.causes`, and a single repair agent fixes the whole batch before the next verification pass.
+
+```ts
+import { agentTask, defineGraph, expand, loop, task, type TaskContext } from '@cadre-dev/framework/graph';
+
+const groupedRepair = loop<RepoCtx>({
+  id: 'verify-workspace',
+  maxIterations: 3,
+  requireConvergence: true,
+  body: () => [
+    expand<RepoCtx>({
+      id: 'checks',
+      onFailure: 'continue', // let every check finish so all causes fan in together
+      plan: () => [
+        task({
+          id: 'typecheck',
+          lane: 'verify',
+          run: (ctx: TaskContext<RepoCtx>) => runChecked(ctx.context.repoDir, 'npm run typecheck', ctx.signal),
+        }),
+        task({
+          id: 'lint',
+          lane: 'verify',
+          run: (ctx: TaskContext<RepoCtx>) => runChecked(ctx.context.repoDir, 'npm run lint', ctx.signal),
+        }),
+        task({
+          id: 'test',
+          lane: 'verify',
+          run: (ctx: TaskContext<RepoCtx>) => runChecked(ctx.context.repoDir, 'npm test', ctx.signal),
+        }),
+      ],
+    }),
+  ],
+  recover: (_ctx, err) => [
+    agentTask({
+      id: 'joint-repair',
+      lane: 'agent',
+      runner: agents,
+      request: (ctx: TaskContext<RepoCtx>) => ({
+        adapter: 'coder',
+        cwd: ctx.context.repoDir,
+        prompt: `Fix all verification failures together:\n${err.causes.map((c) => `- ${c.nodeId}: ${c.message}`).join('\n')}`,
+      }),
+    }),
+  ],
+});
+
+await scheduler.run(defineGraph<RepoCtx>('grouped-repair', [groupedRepair]), {
+  repoDir: process.cwd(),
+  goal: 'Repair cross-cutting build, lint, and test issues',
+});
+```
+
+### 5. One-Shot Fallback, Branching & Guaranteed Cleanup (`catch`, `branch`, `runWhen`)
+
+- **`catch`** attaches an owner-side recovery subgraph to any node (releasing the failed task's slot before splicing, so it never deadlocks).
+- **`branch`** splices one matching case into the live DAG (`string`, `boolean` -> `'then'`/`'else'`, or `undefined` to skip).
+- **`runWhen: 'always' | 'any-failed'`** runs read-only fan-in observation or cleanup even under default `fail-fast`, without swallowing upstream errors.
+
+```ts
+import { agentTask, branch, defineGraph, task, type TaskContext } from '@cadre-dev/framework/graph';
+
+const draft = agentTask({
+  id: 'draft',
+  lane: 'agent',
+  runner: agents,
+  request: (ctx: TaskContext<RepoCtx>) => ({
+    adapter: 'coder',
+    cwd: ctx.context.repoDir,
+    prompt: `Draft patch for: ${ctx.context.goal}`,
+  }),
+  // Scheduled one-shot fallback onto a different adapter if primary fails
+  catch: (_ctx, err) => [
+    agentTask({
+      id: 'fallback-draft',
+      lane: 'agent',
+      runner: agents,
+      request: (ctx: TaskContext<RepoCtx>) => ({
+        adapter: 'planner',
+        cwd: ctx.context.repoDir,
+        prompt: `Primary draft failed (${err.message}). Draft patch for: ${ctx.context.goal}`,
+      }),
+    }),
+  ],
+});
+
+const diffSize = task({
+  id: 'diff-size',
+  dependsOn: [draft],
+  lane: 'verify',
+  run: async (ctx: TaskContext<RepoCtx>) => {
+    const stat = await runChecked(ctx.context.repoDir, 'git diff --stat', ctx.signal);
+    return stat.split('\n').length;
+  },
+});
+
+const reviewGate = branch<RepoCtx>({
+  id: 'review-gate',
+  dependsOn: [diffSize],
+  select: (ctx) => ((ctx.output(diffSize) ?? 0) > 20 ? 'deep' : 'quick'),
+  cases: {
+    deep: [
+      agentTask({
+        id: 'deep-review',
+        lane: 'agent',
+        runner: agents,
+        request: (ctx: TaskContext<RepoCtx>) => ({
+          adapter: 'reviewer',
+          cwd: ctx.context.repoDir,
+          tools: { shell: false, write: false, delegate: false },
+          prompt: 'Perform a thorough security and architecture review of git diff.',
+        }),
+      }),
+    ],
+    quick: [
+      task({
+        id: 'quick-check',
+        lane: 'verify',
+        run: (ctx: TaskContext<RepoCtx>) => runChecked(ctx.context.repoDir, 'npm test', ctx.signal),
+      }),
+    ],
+  },
+});
+
+const cleanup = task({
+  id: 'cleanup',
+  dependsOn: [draft, reviewGate],
+  runWhen: 'always', // runs even if upstream fails under default fail-fast
+  slots: 0,
+  run: (ctx: TaskContext<RepoCtx>) => ({
+    draftStatus: ctx.status(draft),
+    reviewStatus: ctx.status(reviewGate),
+    error: ctx.error(reviewGate)?.message,
+  }),
+});
+
+await scheduler.run(defineGraph<RepoCtx>('branch-and-cleanup', [draft, diffSize, reviewGate, cleanup]), {
+  repoDir: process.cwd(),
+  goal: 'Refactor auth middleware',
+});
+```
+
+## Checkpointing & Companion Packages
+
+### Prefix-Tree Checkpointing
+
+Pass any `GraphCheckpointAdapter` to `scheduler.run()` to resume completed tasks, `expand.discover` manifests, and `loop.recover` iterations without re-running finished work. Use `invalidateCheckpoint()` to prune specific subtrees before re-running.
+
+```ts
+import { invalidateCheckpoint, type GraphCheckpoint, type GraphCheckpointAdapter } from '@cadre-dev/framework/graph';
+
+let snapshot: GraphCheckpoint | null = null;
+const checkpoint: GraphCheckpointAdapter = {
+  load: () => snapshot,
+  save: (next) => { snapshot = next; },
+};
+
+await scheduler.run(graph, ctx, { checkpoint });
+if (snapshot) {
+  snapshot = invalidateCheckpoint(snapshot, (segment) => segment === 'review');
+}
+```
+
+### Isolated Git Worktrees (`@cadre-dev/workspace`)
+
+```ts
+import { WorktreeManager } from '@cadre-dev/workspace';
+
+await using worktrees = new WorktreeManager({ gitDir: process.cwd(), stateDir: '.cadre/state' });
+const lease = await worktrees.acquireDetached('HEAD');
+try {
+  // Run agents or verification in lease.path with CoW-accelerated checkouts
+} finally {
+  await lease.release();
+}
+```
+
+### Docker Sandbox Driver (`@cadre-dev/sandbox-docker`)
+
+```ts
+import { Sandbox } from '@cadre-dev/framework/sandbox';
+import { DockerSandboxDriver } from '@cadre-dev/sandbox-docker';
+
+const dockerSandbox = new Sandbox({
+  scratchBaseDir: '.cadre/scratch',
+  driver: new DockerSandboxDriver({
+    image: 'node:26-slim',
+    resources: { memoryMb: 2048, pidsLimit: 256 },
+  }),
+});
+await dockerSandbox.verify();
+```
+
+## Documentation
+
+- [Architecture & API Reference](docs/architecture.md) — detailed reference for all 3 core layers (`sandbox`, `agent`, `graph`), platform confinement differences, adapter capabilities, failure/recovery semantics, and companion packages.
 
 ## Development
 
@@ -154,4 +461,4 @@ npm test
 
 ## License
 
-This project is licensed under the [MIT License](LICENSE).
+MIT — see [LICENSE](LICENSE).

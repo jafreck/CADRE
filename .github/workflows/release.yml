@@ -53,13 +53,14 @@ jobs:
             npm version "${BUMP}" --no-git-tag-version -w packages/framework
           fi
           if [ "${TARGET}" = "all" ] || [ "${TARGET}" = "providers" ]; then
-            npm version "${BUMP}" --no-git-tag-version -w packages/runtime-provider-docker
+            npm version "${BUMP}" --no-git-tag-version -w packages/sandbox-docker
+            npm version "${BUMP}" --no-git-tag-version -w packages/workspace
           fi
 
           npm install --package-lock-only
 
           FW_VER=$(node -p "require('./packages/framework/package.json').version")
-          DOCKER_VER=$(node -p "require('./packages/runtime-provider-docker/package.json').version")
+          DOCKER_VER=$(node -p "require('./packages/sandbox-docker/package.json').version")
 
           echo "framework_version=${FW_VER}" >> "$GITHUB_OUTPUT"
           echo "docker_version=${DOCKER_VER}" >> "$GITHUB_OUTPUT"
@@ -103,7 +104,7 @@ jobs:
           | Package | Version |
           |---------|---------|
           | \`@cadre-dev/framework\` | \`${FW_VER}\` |
-          | \`@cadre-dev/runtime-provider-docker\` | \`${DOCKER_VER}\` |
+          | \`@cadre-dev/sandbox-docker\` | \`${DOCKER_VER}\` |
 
           ### Next step after merging
           Publish a GitHub Release tagged \`${LABEL}\` against \`main\` to automatically publish all updated packages to npm via OIDC Trusted Publishing.

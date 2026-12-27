@@ -5,344 +5,166 @@ import { fileURLToPath } from 'node:url';
 
 const testDir = dirname(fileURLToPath(import.meta.url));
 const packageDir = resolve(testDir, '..');
-const packageJsonPath = resolve(packageDir, 'package.json');
-const packageJson = JSON.parse(readFileSync(packageJsonPath, 'utf8')) as {
+const packageJson = JSON.parse(readFileSync(resolve(packageDir, 'package.json'), 'utf8')) as {
+  version: string;
   main?: string;
   types?: string;
   exports?: Record<string, { types?: string; default?: string }>;
   typesVersions?: Record<string, Record<string, string[]>>;
+  dependencies?: Record<string, string>;
 };
 
-const expectedExports: Record<string, { types: string; default: string }> = {
-  '.': {
-    types: './dist/index.d.ts',
-    default: './dist/index.js',
-  },
-  './core': {
-    types: './dist/core/index.d.ts',
-    default: './dist/core/index.js',
-  },
-  './runtime': {
-    types: './dist/runtime/index.d.ts',
-    default: './dist/runtime/index.js',
-  },
-  './flow': {
-    types: './dist/flow/index.d.ts',
-    default: './dist/flow/index.js',
-  },
-  './util/fs': {
-    types: './dist/util/fs.d.ts',
-    default: './dist/util/fs.js',
-  },
-  './workspace': {
-    types: './dist/workspace/index.d.ts',
-    default: './dist/workspace/index.js',
-  },
-};
-
-const expectedTypesVersions = {
-  '*': {
-    core: ['dist/core/index.d.ts'],
-    runtime: ['dist/runtime/index.d.ts'],
-    flow: ['dist/flow/index.d.ts'],
-    'util/fs': ['dist/util/fs.d.ts'],
-    workspace: ['dist/workspace/index.d.ts'],
-  },
-};
-
-describe('framework package contract', () => {
-  it('uses dist artifacts in package metadata and explicit subpath exports', () => {
+describe('@cadre-dev/framework public API contract', () => {
+  it('declares 3 clean subpath exports and zero external runtime dependencies', () => {
+    expect(packageJson.version).toBe('0.20.0');
+    expect(packageJson.dependencies).toBeUndefined();
     expect(packageJson.main).toBe('./dist/index.js');
     expect(packageJson.types).toBe('./dist/index.d.ts');
-    expect(packageJson.exports).toEqual(expectedExports);
-    expect(packageJson.typesVersions).toEqual(expectedTypesVersions);
+    expect(packageJson.exports).toEqual({
+      '.': { types: './dist/index.d.ts', default: './dist/index.js' },
+      './sandbox': { types: './dist/sandbox/index.d.ts', default: './dist/sandbox/index.js' },
+      './agent': { types: './dist/agent/index.d.ts', default: './dist/agent/index.js' },
+      './graph': { types: './dist/graph/index.d.ts', default: './dist/graph/index.js' },
+    });
+    expect(packageJson.typesVersions).toEqual({
+      '*': {
+        sandbox: ['dist/sandbox/index.d.ts'],
+        agent: ['dist/agent/index.d.ts'],
+        graph: ['dist/graph/index.d.ts'],
+      },
+    });
   });
 
-  it('keeps all export targets scoped to dist artifacts', () => {
-    const filesToCheck = [
-      packageJson.main,
-      packageJson.types,
-      ...Object.values(expectedExports).flatMap((entry) => [entry.default, entry.types]),
-    ].filter((value): value is string => Boolean(value));
-
-    for (const relativePath of filesToCheck) {
-      expect(relativePath.startsWith('./dist/')).toBe(true);
-      if (relativePath.endsWith('.d.ts')) {
-        expect(relativePath).toMatch(/^\.\/dist\/.+\.d\.ts$/);
-      } else {
-        expect(relativePath).toMatch(/^\.\/dist\/.+\.js$/);
-      }
-    }
-  });
-
-  it('has built dist artifacts for every declared export target and excludes typecheck-only fixtures', () => {
+  it('produces dist artifacts for every declared export target', () => {
     const distDir = resolve(packageDir, 'dist');
-    if (!existsSync(distDir)) {
-      return;
+    if (!existsSync(distDir)) return;
+    for (const entry of Object.values(packageJson.exports ?? {})) {
+      if (entry.default) expect(existsSync(resolve(packageDir, entry.default))).toBe(true);
+      if (entry.types) expect(existsSync(resolve(packageDir, entry.types))).toBe(true);
     }
-
-    const targets = [
-      packageJson.main,
-      packageJson.types,
-      ...Object.values(expectedExports).flatMap((entry) => [entry.default, entry.types]),
-    ].filter((value): value is string => Boolean(value));
-
-    for (const relativePath of targets) {
-      expect(existsSync(resolve(packageDir, relativePath))).toBe(true);
-    }
-
-    expect(existsSync(resolve(distDir, 'flow/contracts.typecheck.js'))).toBe(false);
-    expect(existsSync(resolve(distDir, 'flow/contracts.typecheck.d.ts'))).toBe(false);
   });
 
-  it('keeps runtime export surface stable across barrel modules', async () => {
+  it('keeps the runtime export surface clean and minimal across all subpaths', async () => {
     const rootApi = await import('../src/index.ts');
-    const coreApi = await import('../src/core/index.ts');
-    const runtimeApi = await import('../src/runtime/index.ts');
-    const flowApi = await import('../src/flow/index.ts');
-    const fsApi = await import('../src/util/fs.ts');
-    const workspaceApi = await import('../src/workspace/index.ts');
+    const sandboxApi = await import('../src/sandbox/index.ts');
+    const agentApi = await import('../src/agent/index.ts');
+    const graphApi = await import('../src/graph/index.ts');
 
-    expect(Object.keys(rootApi).sort()).toEqual([
-      'AgentLauncher',
-      'AgentLogStreamWriter',
-      'CostEstimator',
-      'CowSeedCache',
-      'DEFAULT_AGENT_LOG_TAIL_CHARS',
-      'DEFAULT_INFRA_ERROR_RULES',
-      'DEFAULT_MODEL_PRICING',
-      'FlowCycleError',
-      'FlowExecutionError',
-      'FlowLoopExhaustionError',
-      'FlowRunner',
-      'FlowTimeoutError',
-      'GENERAL_INFRA_ERROR_RULES',
-      'GitWorktreeError',
-      'GitWorktreeProvisioner',
-      'HostProvider',
-      'HostSession',
-      'Logger',
-      'PriorityWorkerPool',
-      'PrivateWorktreePool',
+    expect(Object.keys(sandboxApi).sort()).toEqual([
+      'AppContainerDriver',
+      'BwrapDriver',
+      'DirectDriver',
+      'LOOPBACK_LISTENER_PORTS_ENV',
       'ProcessExecutionError',
-      'ProcessTracker',
-      'ProviderRegistry',
-      'RETRY_ORIGINAL',
-      'RateLimitGate',
-      'RetryExecutor',
+      'Sandbox',
       'SandboxPolicyError',
-      'SandboxProfileSchema',
-      'SandboxService',
       'SandboxUnavailableError',
+      'SeatbeltDriver',
       'ThreeAxisTimeoutController',
-      'TokenTracker',
-      'UNAMBIGUOUS_INFRA_ERROR_RULES',
-      'WorktreePool',
-      '_resetGhTokenCache',
-      '_resetLoginShellEnvCache',
-      'assertCanonicalRealDir',
-      'assertProcessSuccess',
-      'atomicWriteFile',
-      'atomicWriteJSON',
-      'baselineResultsSchema',
+      'WINDOWS_LOOPBACK_HANDLES_ENV',
+      'WINDOWS_LOOPBACK_PORTS_ENV',
       'buildLinuxBwrapArgs',
+      'buildLinuxLoopbackBootstrap',
       'buildMacSeatbeltProfile',
-      'captureBaseline',
-      'catchError',
-      'classifyCommandError',
-      'classifyTransientFailure',
-      'cloneDirCow',
-      'computeCacheSeedKey',
-      'computeRegressions',
-      'conditional',
-      'copyFile',
-      'createAgentBackend',
-      'createCopilotProgressTracker',
-      'createJsonlProgressTracker',
-      'defineFlow',
-      'ensureDir',
-      'ensureValidAgentBackendName',
-      'exec',
-      'execOrThrow',
-      'execShell',
-      'exists',
-      'extractCadreJson',
-      'extractCadreJsonWithError',
-      'extractFailures',
-      'fanOut',
-      'formatAgentOutputStream',
-      'gate',
-      'gatedStep',
-      'getAgentBackendDescriptor',
-      'getAgentBackendOptions',
+      'createPlatformSandboxDriver',
       'getTrackedProcessCount',
-      'hasAgentBackendFactory',
-      'hasDisallowedSeedEntries',
-      'hashLockfiles',
-      'invalidateFlowSnapshot',
       'isProcessGroupAlive',
+      'isWindowsSystemRoot',
       'killAllTrackedProcesses',
-      'killAllTrackedProcessesAsync',
-      'listAgentBackendDescriptors',
-      'listAgentBackendFactories',
-      'loop',
-      'makeTreeRemovable',
-      'map',
-      'normalizeAgentBackendName',
-      'parallel',
-      'parseRetryAfterMs',
-      'planDag',
-      'readAgentLogMetaFiles',
-      'readAgentLogTail',
-      'readJSON',
-      'reconcileTokenUsage',
-      'registerAgentBackendFactory',
-      'registerAgentBackends',
-      'resetAgentBackendFactories',
-      'resolveDirectShellCommand',
-      'resolveLoginShellEnv',
-      'runCliInvocation',
-      'sanitizeClonedSeedTree',
-      'sequence',
-      'spawnProcess',
-      'step',
+      'resolveShellCommand',
+      'resolveWindowsAppContainerLauncher',
+      'runProcess',
+      'serializeWindowsLauncherConfig',
       'stripVSCodeEnv',
-      'subflow',
-      'terminateProcessGroup',
       'trackProcess',
-      'unregisterAgentBackendFactory',
-      'verifyCommand',
-      'writeAgentLog',
+      'windowsAppContainerLauncherPath',
+      'windowsProtectedSystemRoots',
     ]);
 
-    expect(Object.keys(coreApi).sort()).toEqual([
+    expect(Object.keys(agentApi).sort()).toEqual([
+      'AgentRunner',
+      'AntigravityAdapter',
+      'ClaudeAdapter',
+      'CopilotAdapter',
       'CostEstimator',
       'DEFAULT_MODEL_PRICING',
-      'Logger',
-    ]);
-
-    expect(Object.keys(runtimeApi).sort()).toEqual([
-      'AgentLauncher',
-      'AgentLogStreamWriter',
-      'DEFAULT_AGENT_LOG_TAIL_CHARS',
-      'DEFAULT_INFRA_ERROR_RULES',
-      'GENERAL_INFRA_ERROR_RULES',
-      'HostProvider',
-      'HostSession',
-      'ProcessExecutionError',
-      'ProcessTracker',
-      'ProviderRegistry',
-      'RETRY_ORIGINAL',
+      'DeepSeekAdapter',
+      'FileAgentLogSink',
       'RateLimitGate',
-      'RetryExecutor',
-      'SandboxPolicyError',
-      'SandboxProfileSchema',
-      'SandboxService',
-      'SandboxUnavailableError',
-      'ThreeAxisTimeoutController',
-      'TokenTracker',
-      'UNAMBIGUOUS_INFRA_ERROR_RULES',
-      '_resetGhTokenCache',
-      '_resetLoginShellEnvCache',
-      'assertProcessSuccess',
-      'baselineResultsSchema',
-      'buildLinuxBwrapArgs',
-      'buildMacSeatbeltProfile',
-      'captureBaseline',
-      'classifyCommandError',
-      'classifyTransientFailure',
-      'computeRegressions',
-      'createAgentBackend',
-      'createCopilotProgressTracker',
-      'createJsonlProgressTracker',
-      'ensureValidAgentBackendName',
-      'exec',
-      'execOrThrow',
-      'execShell',
-      'extractCadreJson',
-      'extractCadreJsonWithError',
-      'extractFailures',
-      'formatAgentOutputStream',
-      'getAgentBackendDescriptor',
-      'getAgentBackendOptions',
-      'getTrackedProcessCount',
-      'hasAgentBackendFactory',
-      'isProcessGroupAlive',
-      'killAllTrackedProcesses',
-      'killAllTrackedProcessesAsync',
-      'listAgentBackendDescriptors',
-      'listAgentBackendFactories',
-      'normalizeAgentBackendName',
-      'parseRetryAfterMs',
-      'readAgentLogMetaFiles',
-      'readAgentLogTail',
-      'reconcileTokenUsage',
-      'registerAgentBackendFactory',
-      'registerAgentBackends',
-      'resetAgentBackendFactories',
-      'resolveDirectShellCommand',
-      'resolveLoginShellEnv',
-      'runCliInvocation',
-      'spawnProcess',
-      'stripVSCodeEnv',
-      'terminateProcessGroup',
-      'trackProcess',
-      'unregisterAgentBackendFactory',
-      'verifyCommand',
-      'writeAgentLog',
+      'antigravity',
+      'claude',
+      'copilot',
+      'deepseek',
+      'formatAgentEvent',
+      'isProgressAgentEvent',
     ]);
 
-    expect(Object.keys(flowApi).sort()).toEqual([
-      'FlowCycleError',
-      'FlowExecutionError',
-      'FlowLoopExhaustionError',
-      'FlowRunner',
-      'FlowTimeoutError',
-      'PriorityWorkerPool',
-      'catchError',
-      'conditional',
-      'defineFlow',
-      'fanOut',
-      'gate',
-      'gatedStep',
-      'invalidateFlowSnapshot',
+    expect(Object.keys(graphApi).sort()).toEqual([
+      'AgentTaskError',
+      'GraphCycleError',
+      'GraphError',
+      'GraphLoopExhaustionError',
+      'GraphTimeoutError',
+      'Scheduler',
+      'agentTask',
+      'branch',
+      'chain',
+      'defineGraph',
+      'executeWithRetry',
+      'expand',
+      'forEach',
+      'invalidateCheckpoint',
+      'isValidSegment',
       'loop',
-      'map',
-      'parallel',
       'planDag',
-      'sequence',
-      'step',
-      'subflow',
+      'task',
     ]);
 
-    expect(Object.keys(fsApi).sort()).toEqual([
-      'CowSeedCache',
-      'assertCanonicalRealDir',
-      'atomicWriteFile',
-      'atomicWriteJSON',
-      'cloneDirCow',
-      'computeCacheSeedKey',
-      'copyFile',
-      'ensureDir',
-      'exists',
-      'hasDisallowedSeedEntries',
-      'hashLockfiles',
-      'makeTreeRemovable',
-      'readJSON',
-      'sanitizeClonedSeedTree',
-    ]);
-
-    expect(Object.keys(workspaceApi).sort()).toEqual([
-      'CowSeedCache',
-      'GitWorktreeError',
-      'GitWorktreeProvisioner',
-      'PrivateWorktreePool',
-      'WorktreePool',
-      'cloneDirCow',
-      'computeCacheSeedKey',
-      'hashLockfiles',
-      'makeTreeRemovable',
-      'sanitizeClonedSeedTree',
-    ]);
+    const expectedRoot = [
+      'AgentRunner',
+      'AgentTaskError',
+      'AntigravityAdapter',
+      'AppContainerDriver',
+      'BwrapDriver',
+      'ClaudeAdapter',
+      'CopilotAdapter',
+      'CostEstimator',
+      'DEFAULT_MODEL_PRICING',
+      'DeepSeekAdapter',
+      'DirectDriver',
+      'FileAgentLogSink',
+      'GraphCycleError',
+      'GraphError',
+      'GraphLoopExhaustionError',
+      'GraphTimeoutError',
+      'ProcessExecutionError',
+      'RateLimitGate',
+      'Sandbox',
+      'SandboxPolicyError',
+      'SandboxUnavailableError',
+      'Scheduler',
+      'SeatbeltDriver',
+      'ThreeAxisTimeoutController',
+      'agentTask',
+      'antigravity',
+      'branch',
+      'chain',
+      'claude',
+      'copilot',
+      'createPlatformSandboxDriver',
+      'deepseek',
+      'defineGraph',
+      'executeWithRetry',
+      'expand',
+      'forEach',
+      'formatAgentEvent',
+      'invalidateCheckpoint',
+      'isProgressAgentEvent',
+      'loop',
+      'planDag',
+      'runProcess',
+      'task',
+    ];
+    expect(Object.keys(rootApi).sort()).toEqual(expectedRoot);
   });
 });
