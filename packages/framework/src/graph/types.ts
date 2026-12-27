@@ -8,7 +8,17 @@ export type MaybePromise<T> = T | Promise<T>;
 
 export type RunCondition = 'all-succeeded' | 'any-failed' | 'always';
 
+export type FailurePolicy = 'fail-fast' | 'continue';
+
 export type NodeStatus = 'pending' | 'running' | 'completed' | 'failed' | 'skipped';
+
+export interface NodeRef<TOutput = unknown> {
+  readonly id: string;
+  /** @internal Phantom property carrying the node's output type for typed `ctx.output(node)` lookups. */
+  readonly __outputType?: TOutput;
+}
+
+export type NodeDependency = string | NodeRef<any>;
 
 export type GraphRunStatus = 'completed' | 'failed' | 'running' | 'cancelled' | 'timed-out';
 
@@ -80,16 +90,17 @@ export interface TaskContext<TContext = Record<string, unknown>> {
   readonly startedAt: string;
   readonly signal: AbortSignal;
   readonly context: TContext;
-  /** Lexical scope lookup: resolves `id` in current scope, then parent scopes. */
+  /** Lexical scope lookup: resolves a node reference or `id` in current scope, then parent scopes. */
+  output<TOutput>(ref: NodeRef<TOutput>): TOutput | undefined;
   output<T = unknown>(id: string): T | undefined;
   /** Exact execution-path lookup. */
   outputAt<T = unknown>(executionPath: string): T | undefined;
   /** Lexical scope status lookup. */
-  status(id: string): NodeStatus | undefined;
+  status(target: string | NodeRef<any>): NodeStatus | undefined;
   /** Exact execution-path status lookup. */
   statusAt(executionPath: string): NodeStatus | undefined;
   /** Lexical scope error lookup (useful in `runWhen: 'any-failed' | 'always'` nodes). */
-  error(id: string): Error | undefined;
+  error(target: string | NodeRef<any>): Error | undefined;
   /** Read consumer-owned checkpoint metadata. */
   getMetadata<T = unknown>(key: string): T | undefined;
   /** Mutate consumer-owned checkpoint metadata. */
@@ -98,24 +109,35 @@ export interface TaskContext<TContext = Record<string, unknown>> {
   flushCheckpoint(): Promise<void>;
 }
 
-export interface GraphNodeBase {
+export interface GraphNodeBase<TContext = Record<string, unknown>> {
   readonly id: string;
   readonly name?: string;
   readonly description?: string;
-  readonly dependsOn?: readonly string[];
+  readonly dependsOn?: readonly NodeDependency[];
   /** Scheduling weight (finite non-negative; default `1`). Drives critical-path priority. */
   readonly weight?: number;
   /**
-   * Dependency satisfaction rule (default: `'all-succeeded'`).
-   * Note: `'any-failed'` and `'always'` error/cleanup handlers require
-   * `GraphRunOptions.onFailure = 'continue'` (under `'fail-fast'`, the first
-   * failure aborts the graph immediately).
+   * Read-only dependency trigger condition (default: `'all-succeeded'`).
+   * `'any-failed'` and `'always'` handlers run for fan-in observation/cleanup
+   * under both `'continue'` and `'fail-fast'`, and never swallow upstream
+   * failures. Use `catch` or `LoopNode.recover` for scheduled recovery.
    */
   readonly runWhen?: RunCondition;
+  /**
+   * Owner-side scheduled recovery subgraph. When this node fails, the scheduler
+   * splices the returned nodes under `<path>/catch/...` into the global priority
+   * queue. If the catch subgraph completes, this node recovers with its outputs;
+   * if it fails, the error propagates to the parent scope.
+   */
+  readonly catch?: (
+    ctx: TaskContext<TContext>,
+    error: GraphError,
+  ) => MaybePromise<readonly GraphNode<TContext>[]>;
   readonly metadata?: Readonly<Record<string, unknown>>;
 }
 
-export interface TaskNode<TContext = Record<string, unknown>, TOutput = unknown> extends GraphNodeBase {
+export interface TaskNode<TContext = Record<string, unknown>, TOutput = unknown>
+  extends GraphNodeBase<TContext>, NodeRef<TOutput> {
   readonly kind: 'task';
   /** Scheduler concurrency lane (default: `'default'`). */
   readonly lane?: string;
@@ -124,12 +146,15 @@ export interface TaskNode<TContext = Record<string, unknown>, TOutput = unknown>
   readonly timeoutMs?: number;
   readonly retry?: RetryPolicy;
   readonly run: (ctx: TaskContext<TContext>) => MaybePromise<TOutput>;
-  /** Optional fallback handler when `run` fails after exhausting retries. */
+  /** Optional inline value fallback when `run` fails after exhausting retries. */
   readonly onError?: (ctx: TaskContext<TContext>, error: Error) => MaybePromise<TOutput>;
 }
 
-export interface BranchNode<TContext = Record<string, unknown>> extends GraphNodeBase {
+export interface BranchNode<TContext = Record<string, unknown>>
+  extends GraphNodeBase<TContext>, NodeRef<BranchResult> {
   readonly kind: 'branch';
+  /** Sibling failure policy inside the chosen branch case (defaults to enclosing scope's `onFailure`). */
+  readonly onFailure?: FailurePolicy;
   /**
    * Return a case key in `cases`, a boolean (`true` -> `'then'`, `false` -> `'else'`),
    * or `undefined` to skip. Returning a string key not present in `cases` throws a `GraphError`.
@@ -154,31 +179,54 @@ export interface LoopResult {
   readonly skipped: boolean;
 }
 
-export interface LoopNode<TContext = Record<string, unknown>> extends GraphNodeBase {
+export interface LoopNode<TContext = Record<string, unknown>>
+  extends GraphNodeBase<TContext>, NodeRef<LoopResult> {
   readonly kind: 'loop';
   readonly maxIterations: number;
+  /** Sibling failure policy inside each loop iteration (defaults to enclosing scope's `onFailure`). */
+  readonly onFailure?: FailurePolicy;
   /** Checked before each iteration (`iteration` is 0-based). Return `false` to stop. */
   readonly while?: (ctx: TaskContext<TContext>, iteration: number) => MaybePromise<boolean>;
-  /** Checked after each completed iteration (`iteration` is 1-based count completed). Return `true` to stop. */
+  /**
+   * Checked after each completed iteration (`iteration` is 1-based count completed).
+   * Return `true` to stop. When `recover` is configured and `until` is omitted, the
+   * loop automatically converges once an iteration's `body` succeeds cleanly.
+   */
   readonly until?: (ctx: TaskContext<TContext>, iteration: number) => MaybePromise<boolean>;
   /** Static child nodes or factory invoked per iteration (0-based `iteration`). */
   readonly body:
     | readonly GraphNode<TContext>[]
     | ((iteration: number, ctx: TaskContext<TContext>) => MaybePromise<readonly GraphNode<TContext>[]>);
+  /**
+   * Owner-side iteration failure recovery subgraph. When an iteration's `body`
+   * fails, the loop splices these nodes under `.../iter-k/recover/...` into the
+   * global scheduler. If recovery succeeds, the loop advances to the next
+   * iteration; if recovery fails or `maxIterations` is exhausted, the loop fails.
+   */
+  readonly recover?: (
+    ctx: TaskContext<TContext>,
+    error: GraphError,
+    iteration: number,
+  ) => MaybePromise<readonly GraphNode<TContext>[]>;
   /** Fail the loop node when `maxIterations` is reached without `while`/`until` convergence. */
   readonly requireConvergence?: boolean;
 }
 
-export interface ExpandPlanNode<TContext = Record<string, unknown>> extends GraphNodeBase {
+export interface ExpandPlanNode<TContext = Record<string, unknown>>
+  extends GraphNodeBase<TContext>, NodeRef<Record<string, unknown>> {
   readonly kind: 'expand';
+  /** Sibling failure policy for expanded children (defaults to enclosing scope's `onFailure`). */
+  readonly onFailure?: FailurePolicy;
   readonly plan: (ctx: TaskContext<TContext>) => MaybePromise<readonly GraphNode<TContext>[]>;
   readonly discover?: undefined;
   readonly build?: undefined;
 }
 
 export interface ExpandManifestNode<TContext = Record<string, unknown>, TManifest = unknown>
-  extends GraphNodeBase {
+  extends GraphNodeBase<TContext>, NodeRef<Record<string, unknown>> {
   readonly kind: 'expand';
+  /** Sibling failure policy for expanded children (defaults to enclosing scope's `onFailure`). */
+  readonly onFailure?: FailurePolicy;
   readonly plan?: undefined;
   /** Discover JSON-serializable manifest data once (persisted in checkpoint before admitting children). */
   readonly discover: (ctx: TaskContext<TContext>) => MaybePromise<TManifest>;
@@ -266,7 +314,7 @@ export interface GraphEvent {
 export interface GraphRunOptions {
   readonly checkpoint?: GraphCheckpointAdapter;
   /** Failure policy: `'fail-fast'` (default) aborts siblings; `'continue'` lets independent branches finish. */
-  readonly onFailure?: 'fail-fast' | 'continue';
+  readonly onFailure?: FailurePolicy;
   readonly onEvent?: (event: GraphEvent) => MaybePromise<void>;
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
@@ -291,6 +339,8 @@ export class GraphError extends Error {
   readonly graphId: string;
   readonly nodeId: string;
   readonly executionPath: string;
+  /** All child failures that caused a composite barrier (`branch`, `expand`, `loop`) to fail. */
+  readonly causes: readonly GraphError[];
 
   constructor(
     message: string,
@@ -298,12 +348,14 @@ export class GraphError extends Error {
     nodeId: string,
     executionPath: string,
     cause?: unknown,
+    causes?: readonly GraphError[],
   ) {
     super(message, cause !== undefined ? { cause } : undefined);
     this.name = 'GraphError';
     this.graphId = graphId;
     this.nodeId = nodeId;
     this.executionPath = executionPath;
+    this.causes = causes ? [...causes] : cause instanceof GraphError ? [cause] : [];
   }
 }
 
@@ -330,12 +382,21 @@ export class GraphTimeoutError extends GraphError {
 export class GraphLoopExhaustionError extends GraphError {
   readonly result: LoopResult;
 
-  constructor(graphId: string, nodeId: string, executionPath: string, result: LoopResult) {
+  constructor(
+    graphId: string,
+    nodeId: string,
+    executionPath: string,
+    result: LoopResult,
+    cause?: unknown,
+    causes?: readonly GraphError[],
+  ) {
     super(
       `Loop '${nodeId}' exhausted after ${result.iterations} iteration(s) without convergence`,
       graphId,
       nodeId,
       executionPath,
+      cause,
+      causes,
     );
     this.name = 'GraphLoopExhaustionError';
     this.result = result;

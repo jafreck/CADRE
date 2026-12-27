@@ -662,4 +662,398 @@ describe('Weighted Ready-DAG Scheduler', () => {
     expect(tries).toBe(3);
     expect(delays).toEqual([2, 4]);
   });
+
+  it('supports typed NodeRef references in dependsOn, ctx.output, ctx.status, and ctx.error', async () => {
+    const producer = task({
+      id: 'produce',
+      run: () => ({ count: 41, label: 'widgets' }),
+    });
+    const consumer = task({
+      id: 'consume',
+      dependsOn: [producer],
+      run: (ctx) => {
+        const produced = ctx.output(producer);
+        // Compile-time type check: `produced` is inferred as `{ count: number; label: string } | undefined`
+        const nextCount: number = (produced?.count ?? 0) + 1;
+        const label: string = produced?.label ?? '';
+        return { nextCount, label, producerStatus: ctx.status(producer) };
+      },
+    });
+    const branchNode = branch({
+      id: 'decide',
+      dependsOn: [consumer],
+      select: (ctx) => (ctx.output(consumer)?.nextCount === 42 ? 'then' : 'else'),
+      cases: {
+        then: [task({ id: 'yes', run: () => 'ok' })],
+        else: [task({ id: 'no', run: () => 'bad' })],
+      },
+    });
+    const summary = task({
+      id: 'summary',
+      dependsOn: [branchNode],
+      run: (ctx) => {
+        // Compile-time type check: `ctx.output(branchNode)` is inferred as `BranchResult | undefined`
+        const picked: string | undefined = ctx.output(branchNode)?.branch;
+        return { picked };
+      },
+    });
+
+    const res = await new Scheduler().run(
+      defineGraph('typed-refs', chain([producer, consumer, branchNode, summary])),
+      {},
+    );
+    expect(res.status).toBe('completed');
+    expect(res.rootOutputs['consume']).toEqual({
+      nextCount: 42,
+      label: 'widgets',
+      producerStatus: 'completed',
+    });
+    expect(res.rootOutputs['summary']).toEqual({ picked: 'then' });
+  });
+
+  it('supports owner-side loop.recover with scoped isolation and auto-convergence', async () => {
+    const attempts: Record<string, number> = { core: 0, cli: 0 };
+    const repairs: string[] = [];
+    let cliAborted = false;
+    const coreFailedGate = deferred();
+
+    const modules = forEach({
+      id: 'modules',
+      items: ['core', 'cli'],
+      build: (mod) =>
+        loop({
+          id: `fix-${mod}`,
+          maxIterations: 3,
+          requireConvergence: true,
+          body: () =>
+            chain([
+              task({
+                id: 'build',
+                lane: 'verify',
+                run: async (ctx) => {
+                  attempts[mod] = (attempts[mod] ?? 0) + 1;
+                  if (mod === 'cli') {
+                    ctx.signal.addEventListener('abort', () => { cliAborted = true; });
+                    await coreFailedGate.promise;
+                    return 'cli-built';
+                  }
+                  if (attempts[mod] === 1) {
+                    coreFailedGate.resolve();
+                    throw new Error('core-build-err');
+                  }
+                  return `core-built-${attempts[mod]}`;
+                },
+              }),
+              task({
+                id: 'test',
+                lane: 'verify',
+                run: () => {
+                  if (mod === 'core' && attempts[mod] === 2) {
+                    throw new Error('core-test-err');
+                  }
+                  return `${mod}-passed`;
+                },
+              }),
+            ]),
+          // No custom `until` needed: converges automatically once `body` succeeds cleanly!
+          recover: (_ctx, err, iteration) => [
+            task({
+              id: 'repair',
+              lane: 'agent',
+              run: () => {
+                repairs.push(`${mod}:iter-${iteration + 1}:${err.causes.map((c) => c.message).join(',')}`);
+                return 'repaired';
+              },
+            }),
+          ],
+        }),
+    });
+
+    const res = await new Scheduler({ lanes: { verify: 2, agent: 1 } }).run(
+      defineGraph('scoped-repair-loops', [modules]),
+      {},
+    );
+    expect(res.status).toBe('completed');
+    // Failure in `core` must NOT abort sibling `cli` even under default fail-fast!
+    expect(cliAborted).toBe(false);
+    expect(repairs).toEqual([
+      'core:iter-1:core-build-err',
+      'core:iter-2:core-test-err',
+    ]);
+    const out = res.rootOutputs['modules'] as Record<string, LoopResult>;
+    expect(out['fix-core']?.converged).toBe(true);
+    expect(out['fix-core']?.iterations).toBe(3);
+    expect(out['fix-cli']?.converged).toBe(true);
+    expect(out['fix-cli']?.iterations).toBe(1);
+  });
+
+  it('supports fan-in recovery via expand({ onFailure: continue }) + loop.recover with aggregated causes', async () => {
+    const fixedModules = new Set<string>();
+    const seenBatchErrors: string[][] = [];
+
+    const workspaceFix = loop({
+      id: 'fix-workspace',
+      maxIterations: 3,
+      requireConvergence: true,
+      body: () => [
+        expand({
+          id: 'verify-all',
+          onFailure: 'continue',
+          plan: () =>
+            ['modA', 'modB', 'modC'].map((mod) =>
+              task({
+                id: mod,
+                lane: 'verify',
+                run: () => {
+                  if ((mod === 'modA' || mod === 'modC') && !fixedModules.has(mod)) {
+                    throw new Error(`${mod}-broken`);
+                  }
+                  return `${mod}-ok`;
+                },
+              }),
+            ),
+        }),
+      ],
+      recover: (_ctx, err) => [
+        task({
+          id: 'joint-repair',
+          lane: 'agent',
+          run: () => {
+            const messages = err.causes.map((c) => c.message).sort();
+            seenBatchErrors.push(messages);
+            fixedModules.add('modA');
+            fixedModules.add('modC');
+            return { repaired: messages };
+          },
+        }),
+      ],
+    });
+
+    // Graph runs with default fail-fast; inner expand overrides onFailure: 'continue' for fan-in!
+    const res = await new Scheduler({ lanes: { verify: 3, agent: 1 } }).run(
+      defineGraph('fan-in-recovery', [workspaceFix]),
+      {},
+    );
+    expect(res.status).toBe('completed');
+    expect(seenBatchErrors).toEqual([['modA-broken', 'modC-broken']]);
+    const loopOut = res.rootOutputs['fix-workspace'] as LoopResult;
+    expect(loopOut.converged).toBe(true);
+    expect(loopOut.iterations).toBe(2);
+  });
+
+  it('supports owner-side catch subgraphs on task and expand, and enforces exhaustion/failure propagation', async () => {
+    // 1. Task with scheduled `catch` subgraph works even under concurrency: 1 (releases slot before catch runs)
+    const caughtTask = task({
+      id: 'flaky',
+      run: () => { throw new Error('primary-down'); },
+      catch: (_ctx, err) => [
+        task({
+          id: 'fallback',
+          run: () => `fallback-for:${err.message}`,
+        }),
+      ],
+    });
+    const afterCatch = task({
+      id: 'after',
+      dependsOn: [caughtTask],
+      run: (ctx) => ctx.output(caughtTask),
+    });
+    const taskCatchRes = await new Scheduler({ concurrency: 1 }).run(
+      defineGraph('task-catch', [caughtTask, afterCatch]),
+      {},
+    );
+    expect(taskCatchRes.status).toBe('completed');
+    expect(taskCatchRes.rootOutputs['after']).toEqual({ fallback: 'fallback-for:primary-down' });
+
+    // 2. Expand with `onFailure: 'continue'` + `catch` receives all child errors in `err.causes`
+    const caughtExpand = expand({
+      id: 'batch',
+      onFailure: 'continue',
+      plan: () => [
+        task({ id: 'ok', run: () => 'fine' }),
+        task({ id: 'bad1', run: () => { throw new Error('e1'); } }),
+        task({ id: 'bad2', run: () => { throw new Error('e2'); } }),
+      ],
+      catch: (_ctx, err) => [
+        task({
+          id: 'recover-all',
+          run: () => err.causes.map((c) => c.message).sort(),
+        }),
+      ],
+    });
+    const expandCatchRes = await new Scheduler().run(defineGraph('expand-catch', [caughtExpand]), {});
+    expect(expandCatchRes.status).toBe('completed');
+    expect(expandCatchRes.rootOutputs['batch']).toEqual({ 'recover-all': ['e1', 'e2'] });
+
+    // 3. If `catch` itself fails, the error propagates without recursing
+    const brokenCatch = task({
+      id: 'broken',
+      run: () => { throw new Error('first'); },
+      catch: () => [task({ id: 'bad-fallback', run: () => { throw new Error('catch-failed'); } })],
+    });
+    await expect(new Scheduler().run(defineGraph('broken-catch', [brokenCatch]), {})).rejects.toThrow('catch-failed');
+
+    // 4. `loop.recover` skips wasted recovery on the final exhausted iteration and throws GraphLoopExhaustionError with causes
+    let recoverRuns = 0;
+    const exhaustedLoop = loop({
+      id: 'exhausted',
+      maxIterations: 2,
+      requireConvergence: true,
+      body: () => [task({ id: 'verify', run: () => { throw new Error('still-red'); } })],
+      recover: () => [
+        task({
+          id: 'repair',
+          run: () => {
+            recoverRuns += 1;
+            return 'tried';
+          },
+        }),
+      ],
+    });
+    let thrown: unknown;
+    try {
+      await new Scheduler().run(defineGraph('loop-exhaust', [exhaustedLoop]), {});
+    } catch (err) {
+      thrown = err;
+    }
+    expect(thrown).toBeInstanceOf(GraphLoopExhaustionError);
+    expect(recoverRuns).toBe(1); // Only ran after iter-1, NOT wasted after final iter-2!
+    expect((thrown as GraphLoopExhaustionError).causes.map((c) => c.message)).toEqual(['still-red']);
+
+    // 5. If `loop.recover` itself fails, the loop fails immediately
+    const brokenLoopRecover = loop({
+      id: 'broken-recover',
+      maxIterations: 3,
+      body: () => [task({ id: 'verify', run: () => { throw new Error('tests-red'); } })],
+      recover: () => [task({ id: 'repair', run: () => { throw new Error('agent-crashed'); } })],
+    });
+    await expect(new Scheduler().run(defineGraph('broken-loop-recover', [brokenLoopRecover]), {})).rejects.toThrow('agent-crashed');
+  });
+
+  it('checkpoints completed loop.recover iterations and resumes directly at the next iteration', async () => {
+    let saved: GraphCheckpoint | null = null;
+    const adapter: GraphCheckpointAdapter = {
+      load: () => saved,
+      save: (snap) => { saved = snap; },
+    };
+
+    let verifyCalls = 0;
+    let repairCalls = 0;
+    let crashOnIter2 = true;
+
+    const makeGraph = () =>
+      defineGraph('loop-recover-resume', [
+        loop({
+          id: 'fix',
+          maxIterations: 3,
+          requireConvergence: true,
+          body: (iter) => [
+            task({
+              id: 'verify',
+              run: () => {
+                verifyCalls += 1;
+                if (iter === 0) throw new Error('fail-iter-1');
+                if (iter === 1 && crashOnIter2) throw new Error('transient-iter-2');
+                return 'green';
+              },
+            }),
+          ],
+          recover: (_ctx, err, iter) => [
+            task({
+              id: 'repair',
+              run: () => {
+                repairCalls += 1;
+                if (iter === 1 && crashOnIter2) throw new Error('crash-during-iter-2-recover');
+                return `fixed:${err.causes[0]?.message}`;
+              },
+            }),
+          ],
+        }),
+      ]);
+
+    const scheduler = new Scheduler();
+    await expect(scheduler.run(makeGraph(), {}, { checkpoint: adapter })).rejects.toThrow('crash-during-iter-2-recover');
+    expect(verifyCalls).toBe(2); // iter-1 + iter-2
+    expect(repairCalls).toBe(2); // iter-1 repair completed, iter-2 repair crashed
+
+    // Resume: iter-1 (verify + repair) is already checkpointed; resumes directly at iter-2!
+    crashOnIter2 = false;
+    const resumed = await scheduler.run(makeGraph(), {}, { checkpoint: adapter });
+    expect(resumed.status).toBe('completed');
+    expect(verifyCalls).toBe(3); // only iter-2 re-ran and passed
+    expect(repairCalls).toBe(2); // iter-1 repair did NOT re-run
+    expect((resumed.rootOutputs['fix'] as LoopResult).iterations).toBe(2);
+  });
+
+  it('runs runWhen any-failed and always fan-in cleanup handlers under default fail-fast while aborting unrelated siblings', async () => {
+    const gate = deferred();
+    let siblingAborted = false;
+    let onFailRan = false;
+    let alwaysRan = false;
+    let cleanupChildRan = false;
+    let normalDownstreamRan = false;
+
+    const slowSibling = task({
+      id: 'slow-sibling',
+      run: (ctx) =>
+        new Promise<void>((_res, rej) => {
+          gate.resolve();
+          ctx.signal.addEventListener('abort', () => {
+            siblingAborted = true;
+            rej(new Error('aborted'));
+          });
+        }),
+    });
+    const boom = task({
+      id: 'boom',
+      run: async () => {
+        await gate.promise;
+        throw new Error('primary-failure');
+      },
+    });
+    const normalAfter = task({
+      id: 'normal-after',
+      dependsOn: [boom],
+      run: () => {
+        normalDownstreamRan = true;
+      },
+    });
+    const onFail = task({
+      id: 'on-fail',
+      dependsOn: [boom],
+      runWhen: 'any-failed',
+      run: (ctx) => {
+        onFailRan = true;
+        return ctx.error(boom)?.message;
+      },
+    });
+    const alwaysCleanup = expand({
+      id: 'always-cleanup',
+      dependsOn: [slowSibling, boom],
+      runWhen: 'always',
+      plan: () => [
+        task({
+          id: 'teardown',
+          run: () => {
+            cleanupChildRan = true;
+            alwaysRan = true;
+            return 'cleaned';
+          },
+        }),
+      ],
+    });
+
+    await expect(
+      new Scheduler({ concurrency: 2 }).run(
+        defineGraph('fail-fast-cleanup', [slowSibling, boom, normalAfter, onFail, alwaysCleanup]),
+        {},
+      ),
+    ).rejects.toThrow('primary-failure');
+
+    expect(siblingAborted).toBe(true);
+    expect(normalDownstreamRan).toBe(false);
+    expect(onFailRan).toBe(true);
+    expect(alwaysRan).toBe(true);
+    expect(cleanupChildRan).toBe(true);
+  });
 });

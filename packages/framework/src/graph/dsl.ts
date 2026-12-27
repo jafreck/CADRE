@@ -12,10 +12,13 @@ import type {
   BranchNode,
   ExpandManifestNode,
   ExpandPlanNode,
+  FailurePolicy,
   GraphDefinition,
   GraphNode,
+  GraphNodeBase,
   LoopNode,
   MaybePromise,
+  NodeDependency,
   RetryPolicy,
   RunCondition,
   TaskContext,
@@ -31,31 +34,33 @@ export function defineGraph<TContext = Record<string, unknown>>(
 }
 
 export function task<TContext = Record<string, unknown>, TOutput = unknown>(
-  config: Omit<TaskNode<TContext, TOutput>, 'kind'>,
+  config: Omit<TaskNode<TContext, TOutput>, 'kind' | '__outputType'>,
 ): TaskNode<TContext, TOutput> {
   return { kind: 'task', ...config };
 }
 
 export function branch<TContext = Record<string, unknown>>(
-  config: Omit<BranchNode<TContext>, 'kind'>,
+  config: Omit<BranchNode<TContext>, 'kind' | '__outputType'>,
 ): BranchNode<TContext> {
   return { kind: 'branch', ...config };
 }
 
 export function loop<TContext = Record<string, unknown>>(
-  config: Omit<LoopNode<TContext>, 'kind'>,
+  config: Omit<LoopNode<TContext>, 'kind' | '__outputType'>,
 ): LoopNode<TContext> {
   return { kind: 'loop', ...config };
 }
 
 export function expand<TContext = Record<string, unknown>>(
-  config: Omit<ExpandPlanNode<TContext>, 'kind'>,
+  config: Omit<ExpandPlanNode<TContext>, 'kind' | '__outputType'>,
 ): ExpandPlanNode<TContext>;
 export function expand<TContext = Record<string, unknown>, TManifest = unknown>(
-  config: Omit<ExpandManifestNode<TContext, TManifest>, 'kind'>,
+  config: Omit<ExpandManifestNode<TContext, TManifest>, 'kind' | '__outputType'>,
 ): ExpandManifestNode<TContext, TManifest>;
 export function expand<TContext = Record<string, unknown>, TManifest = unknown>(
-  config: Omit<ExpandPlanNode<TContext>, 'kind'> | Omit<ExpandManifestNode<TContext, TManifest>, 'kind'>,
+  config:
+    | Omit<ExpandPlanNode<TContext>, 'kind' | '__outputType'>
+    | Omit<ExpandManifestNode<TContext, TManifest>, 'kind' | '__outputType'>,
 ): ExpandPlanNode<TContext> | ExpandManifestNode<TContext, TManifest> {
   return { kind: 'expand', ...config } as ExpandPlanNode<TContext> | ExpandManifestNode<TContext, TManifest>;
 }
@@ -71,9 +76,10 @@ export function chain<TContext = Record<string, unknown>>(
     if (index === 0) return node;
     const prevId = nodes[index - 1]!.id;
     const existing = node.dependsOn ?? [];
+    const hasPrev = existing.some((dep) => (typeof dep === 'string' ? dep : dep.id) === prevId);
     return {
       ...node,
-      dependsOn: existing.includes(prevId) ? existing : [...existing, prevId],
+      dependsOn: hasPrev ? existing : [...existing, prevId],
     };
   });
 }
@@ -84,9 +90,11 @@ export function chain<TContext = Record<string, unknown>>(
  */
 export function forEach<TContext = Record<string, unknown>, TItem = unknown>(config: {
   readonly id: string;
-  readonly dependsOn?: readonly string[];
+  readonly dependsOn?: readonly NodeDependency[];
   readonly weight?: number;
   readonly runWhen?: RunCondition;
+  readonly onFailure?: FailurePolicy;
+  readonly catch?: GraphNodeBase<TContext>['catch'];
   readonly items: readonly TItem[] | ((ctx: TaskContext<TContext>) => MaybePromise<readonly TItem[]>);
   readonly build: (item: TItem, index: number, ctx: TaskContext<TContext>) => GraphNode<TContext>;
 }): ExpandPlanNode<TContext> {
@@ -95,6 +103,8 @@ export function forEach<TContext = Record<string, unknown>, TItem = unknown>(con
     dependsOn: config.dependsOn,
     weight: config.weight,
     runWhen: config.runWhen,
+    onFailure: config.onFailure,
+    catch: config.catch,
     plan: async (ctx) => {
       const items = typeof config.items === 'function' ? await config.items(ctx) : config.items;
       return items.map((item, idx) => config.build(item, idx, ctx));
@@ -116,9 +126,10 @@ export interface AgentTaskConfig<TContext = Record<string, unknown>, TOutput = A
   readonly id: string;
   readonly name?: string;
   readonly description?: string;
-  readonly dependsOn?: readonly string[];
+  readonly dependsOn?: readonly NodeDependency[];
   readonly weight?: number;
   readonly runWhen?: RunCondition;
+  readonly catch?: GraphNodeBase<TContext>['catch'];
   readonly lane?: string;
   readonly slots?: number;
   readonly timeoutMs?: number;
@@ -159,6 +170,7 @@ export function agentTask<TContext = Record<string, unknown>, TOutput = AgentRes
     dependsOn: config.dependsOn,
     weight: config.weight,
     runWhen: config.runWhen,
+    catch: config.catch,
     lane: config.lane,
     slots: config.slots,
     timeoutMs: config.timeoutMs,
