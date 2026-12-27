@@ -14,6 +14,7 @@ export {
   SandboxPolicyError,
   SandboxUnavailableError,
   type ThreeAxisTimeoutConfig,
+  type InheritedFd,
   type ProcessRunRequest,
   type TimeoutAxis,
   type TimeoutPolicy,

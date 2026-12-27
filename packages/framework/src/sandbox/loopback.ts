@@ -14,16 +14,23 @@ import {
 
 export const LOOPBACK_LISTENER_PORTS_ENV = 'CADRE_LOOPBACK_PORTS';
 
-export interface ActiveLoopbackListener {
+export interface LoopbackListenerHandle extends Disposable {
   readonly name: string;
   readonly port: number;
   readonly fd: number;
-  readonly server: Server;
+  close(): void;
 }
 
-export interface PreparedLoopbackListeners {
-  readonly listeners: readonly ActiveLoopbackListener[];
+export interface LoopbackListenerSet extends Disposable {
+  readonly listeners: readonly LoopbackListenerHandle[];
+  readonly ports: readonly number[];
   readonly environment: Readonly<Record<string, string>>;
+  close(): void;
+}
+
+interface InternalLoopbackListener {
+  readonly handle: LoopbackListenerHandle;
+  readonly server: Server;
 }
 
 function listenerFileDescriptor(server: Server): number {
@@ -46,11 +53,11 @@ function setListenerBlocking(server: Server): boolean {
   return (setBlocking as (blocking: boolean) => number).call(handle, true) === 0;
 }
 
-function clearNonBlockOnListeners(listeners: readonly ActiveLoopbackListener[]): void {
+function clearNonBlockOnListeners(listeners: readonly InternalLoopbackListener[]): void {
   if (listeners.length === 0) return;
   const allCleared = listeners.every(({ server }) => setListenerBlocking(server));
   if (allCleared || process.platform === 'win32') return;
-  const fds = listeners.map(({ fd }) => fd);
+  const fds = listeners.map(({ handle }) => handle.fd);
   spawnSync(
     'python3',
     [
@@ -141,8 +148,13 @@ export function buildLinuxLoopbackBootstrap(
 
 export async function openLoopbackListeners(
   requests: readonly LoopbackListener[],
-): Promise<PreparedLoopbackListeners> {
-  const listeners: ActiveLoopbackListener[] = [];
+): Promise<LoopbackListenerSet> {
+  const internal: InternalLoopbackListener[] = [];
+  const closeAll = (): void => {
+    for (const { handle } of internal) {
+      handle.close();
+    }
+  };
   try {
     for (const request of requests) {
       const server = createServer();
@@ -154,24 +166,43 @@ export async function openLoopbackListeners(
           resolve();
         });
       });
-      const address = server.address();
-      if (address === null || typeof address === 'string') {
-        throw new Error(`Loopback listener ${request.name} has no TCP address`);
+      let port: number;
+      let fd: number;
+      try {
+        const address = server.address();
+        if (address === null || typeof address === 'string') {
+          throw new Error(`Loopback listener ${request.name} has no TCP address`);
+        }
+        port = address.port;
+        fd = listenerFileDescriptor(server);
+      } catch (err) {
+        if (server.listening) server.close();
+        throw err;
       }
-      listeners.push({
-        name: request.name,
-        port: address.port,
-        fd: listenerFileDescriptor(server),
+      const close = (): void => {
+        if (server.listening) server.close();
+      };
+      internal.push({
         server,
+        handle: {
+          name: request.name,
+          port,
+          fd,
+          close,
+          [Symbol.dispose]: close,
+        },
       });
     }
   } catch (error) {
-    closeLoopbackListeners(listeners);
+    closeAll();
     throw error;
   }
-  clearNonBlockOnListeners(listeners);
+  clearNonBlockOnListeners(internal);
+  const listeners = internal.map(({ handle }) => handle);
+  const ports = listeners.map(({ port }) => port);
   return {
     listeners,
+    ports,
     environment: listeners.length === 0
       ? {}
       : {
@@ -181,11 +212,7 @@ export async function openLoopbackListeners(
             Object.fromEntries(listeners.map(({ name, port }) => [name, port])),
           ),
         },
+    close: closeAll,
+    [Symbol.dispose]: closeAll,
   };
-}
-
-export function closeLoopbackListeners(listeners: readonly ActiveLoopbackListener[]): void {
-  for (const { server } of listeners) {
-    if (server.listening) server.close();
-  }
 }

@@ -13,6 +13,18 @@ import { StringDecoder } from 'node:string_decoder';
 import { ThreeAxisTimeoutController } from './timeout.js';
 import type { SandboxExecResult, SandboxOutputControls, TimeoutAxis, TimeoutPolicy } from './types.js';
 
+/**
+ * File descriptor transferred to a spawned child at stdio slot `3 + index`.
+ *
+ * When `[Symbol.dispose]` is present, `runProcess()` invokes it synchronously
+ * immediately after `spawn()` duplicates the FD into the child (and also if
+ * `runProcess()` aborts or fails before spawning), guaranteeing the parent
+ * releases its copy of the descriptor instead of competing with the child.
+ */
+export interface InheritedFd extends Partial<Disposable> {
+  readonly fd: number;
+}
+
 export interface ProcessRunRequest {
   readonly command: string;
   readonly args?: readonly string[];
@@ -23,7 +35,7 @@ export interface ProcessRunRequest {
   readonly onOutput?: (chunk: string, stream: 'stdout' | 'stderr', controls?: SandboxOutputControls) => void;
   readonly maxBuffer?: number;
   readonly signal?: AbortSignal;
-  readonly extraFds?: readonly number[];
+  readonly inheritedFds?: readonly InheritedFd[];
   readonly killGraceMs?: number;
 }
 
@@ -221,8 +233,19 @@ export function killAllTrackedProcesses(): void {
   trackedProcesses.clear();
 }
 
+function collectInheritedFds(fds: readonly InheritedFd[] | undefined): DisposableStack {
+  const stack = new DisposableStack();
+  for (const entry of fds ?? []) {
+    if (typeof entry[Symbol.dispose] === 'function') {
+      stack.use(entry as Disposable);
+    }
+  }
+  return stack;
+}
+
 export async function runProcess(request: ProcessRunRequest): Promise<SandboxExecResult> {
   if (request.signal?.aborted) {
+    collectInheritedFds(request.inheritedFds).dispose();
     return {
       exitCode: 130,
       stdout: '',
@@ -239,21 +262,72 @@ export async function runProcess(request: ProcessRunRequest): Promise<SandboxExe
   const maxBuffer = request.maxBuffer;
 
   return new Promise<SandboxExecResult>((resolvePromise, rejectPromise) => {
+    let hardTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const sendSig = (target: ChildProcess, sig: NodeJS.Signals): void => {
+      const pid = target.pid;
+      if (useProcessGroup && pid !== undefined && pid > 0) {
+        try {
+          process.kill(-pid, sig);
+          return;
+        } catch {
+          // Fall back to direct child kill
+        }
+      }
+      try {
+        target.kill(sig);
+      } catch {
+        // Process already exited
+      }
+    };
+
+    const killChildTree = (target: ChildProcess): void => {
+      sendSig(target, 'SIGTERM');
+      if (!useProcessGroup && target.pid !== undefined && target.pid > 0) {
+        execFile('taskkill', ['/T', '/F', '/PID', String(target.pid)], () => undefined);
+      }
+      if (hardTimer) clearTimeout(hardTimer);
+      hardTimer = setTimeout(() => {
+        sendSig(target, 'SIGKILL');
+      }, killGraceMs);
+      hardTimer.unref();
+    };
+
     const invocation = resolveSpawnInvocation(
       request.command,
       request.args ?? [],
       process.platform,
       request.env['ComSpec'] ?? request.env['COMSPEC'],
     );
-    const stdio: Array<'pipe' | number> = ['pipe', 'pipe', 'pipe', ...(request.extraFds ?? [])];
-    const child = spawn(invocation.executable, invocation.args, {
-      cwd: request.cwd,
-      env: request.env,
-      detached: useProcessGroup,
-      stdio,
-      ...(invocation.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
-    });
+    const stdio: Array<'pipe' | number> = [
+      'pipe',
+      'pipe',
+      'pipe',
+      ...(request.inheritedFds?.map(({ fd }) => fd) ?? []),
+    ];
 
+    let spawned: ChildProcess | undefined;
+    try {
+      using _inherited = collectInheritedFds(request.inheritedFds);
+      spawned = spawn(invocation.executable, invocation.args, {
+        cwd: request.cwd,
+        env: request.env,
+        detached: useProcessGroup,
+        stdio,
+        ...(invocation.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+      });
+    } catch (err) {
+      if (spawned !== undefined) {
+        spawned.on('error', () => undefined);
+        spawned.stdin?.on('error', () => undefined);
+        spawned.stdin?.destroy();
+        killChildTree(spawned);
+      }
+      rejectPromise(err);
+      return;
+    }
+
+    const child = spawned;
     trackProcess(child);
     const stdin = child.stdin!;
     const stdout = child.stdout!;
@@ -267,36 +341,6 @@ export async function runProcess(request: ProcessRunRequest): Promise<SandboxExe
     let timeoutAxis: TimeoutAxis | undefined;
     let cancelled = false;
     let settled = false;
-    let hardTimer: ReturnType<typeof setTimeout> | undefined;
-
-    const sendSig = (sig: NodeJS.Signals): void => {
-      const pid = child.pid;
-      if (useProcessGroup && pid !== undefined && pid > 0) {
-        try {
-          process.kill(-pid, sig);
-          return;
-        } catch {
-          // Fall back to direct child kill
-        }
-      }
-      try {
-        child.kill(sig);
-      } catch {
-        // Process already exited
-      }
-    };
-
-    const killChildTree = (): void => {
-      sendSig('SIGTERM');
-      if (!useProcessGroup && child.pid !== undefined && child.pid > 0) {
-        execFile('taskkill', ['/T', '/F', '/PID', String(child.pid)], () => undefined);
-      }
-      if (hardTimer) clearTimeout(hardTimer);
-      hardTimer = setTimeout(() => {
-        sendSig('SIGKILL');
-      }, killGraceMs);
-      hardTimer.unref();
-    };
 
     const timeoutController = new ThreeAxisTimeoutController({
       inactivityMs: request.timeout?.inactivityMs,
@@ -306,7 +350,7 @@ export async function runProcess(request: ProcessRunRequest): Promise<SandboxExe
         if (settled || cancelled) return;
         timedOut = true;
         timeoutAxis = axis;
-        killChildTree();
+        killChildTree(child);
       },
     });
 
@@ -370,7 +414,7 @@ export async function runProcess(request: ProcessRunRequest): Promise<SandboxExe
     const onAbort = (): void => {
       if (settled || timedOut) return;
       cancelled = true;
-      killChildTree();
+      killChildTree(child);
     };
     request.signal?.addEventListener('abort', onAbort, { once: true });
     if (request.signal?.aborted) {
@@ -402,7 +446,7 @@ export async function runProcess(request: ProcessRunRequest): Promise<SandboxExe
         && child.pid !== undefined
         && isProcessGroupAlive(child.pid)
       ) {
-        sendSig('SIGKILL');
+        sendSig(child, 'SIGKILL');
       }
       cleanupListeners();
       resolvePromise({

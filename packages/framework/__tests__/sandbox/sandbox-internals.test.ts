@@ -39,7 +39,6 @@ import {
 } from '../../src/sandbox/policy.js';
 import { resolveSpawnInvocation, unwrapWindowsCmdWrapper } from '../../src/sandbox/process-runner.js';
 import {
-  closeLoopbackListeners,
   openLoopbackListeners,
   validateLoopbackListeners,
 } from '../../src/sandbox/loopback.js';
@@ -280,17 +279,121 @@ describe('sandbox/process-runner, timeout, and loopback coverage', () => {
     expect(() => validateLoopbackListeners([{ name: 'rpc', host: '0.0.0.0' as '127.0.0.1' }])).toThrow(SandboxPolicyError);
 
     if (process.platform !== 'win32') {
-      const prepared = await openLoopbackListeners([{ name: 'api' }, { name: 'metrics' }]);
-      try {
-        expect(prepared.listeners).toHaveLength(2);
-        expect(prepared.environment['LISTEN_FDS']).toBe('2');
-        expect(prepared.environment['LISTEN_FDNAMES']).toBe('api:metrics');
-        const ports = JSON.parse(prepared.environment[LOOPBACK_LISTENER_PORTS_ENV]!) as Record<string, number>;
-        expect(ports['api']).toBeGreaterThan(0);
-        expect(ports['metrics']).toBeGreaterThan(0);
-      } finally {
-        closeLoopbackListeners(prepared.listeners);
-      }
+      using loopback = await openLoopbackListeners([{ name: 'api' }, { name: 'metrics' }]);
+      expect(loopback.listeners).toHaveLength(2);
+      expect(loopback.ports).toHaveLength(2);
+      expect(loopback.environment['LISTEN_FDS']).toBe('2');
+      expect(loopback.environment['LISTEN_FDNAMES']).toBe('api:metrics');
+      const ports = JSON.parse(loopback.environment[LOOPBACK_LISTENER_PORTS_ENV]!) as Record<string, number>;
+      expect(ports['api']).toBe(loopback.ports[0]);
+      expect(ports['metrics']).toBe(loopback.ports[1]);
+      expect(ports['api']).toBeGreaterThan(0);
+      expect(ports['metrics']).toBeGreaterThan(0);
+      // Explicit close() is idempotent with `using` disposal at block exit
+      loopback.close();
+    }
+  });
+
+  it('disposes runProcess inheritedFds immediately after spawn, on pre-abort, on ENOENT, and on disposer error', async () => {
+    const dir = await makeTempDir();
+
+    // Pre-aborted signal disposes inheritedFds before returning
+    const preAborted = new AbortController();
+    preAborted.abort();
+    let disposedOnAbort = false;
+    const abortRes = await runProcess({
+      command: process.execPath,
+      args: ['-v'],
+      cwd: dir,
+      env: process.env,
+      signal: preAborted.signal,
+      inheritedFds: [
+        {
+          fd: 1,
+          [Symbol.dispose]: () => {
+            disposedOnAbort = true;
+          },
+        },
+      ],
+    });
+    expect(abortRes.cancelled).toBe(true);
+    expect(disposedOnAbort).toBe(true);
+
+    // Async spawn failure (ENOENT) still disposes inheritedFds synchronously
+    let disposedOnEnoent = false;
+    await expect(
+      runProcess({
+        command: join(dir, 'nonexistent-binary-cadre-test'),
+        args: [],
+        cwd: dir,
+        env: process.env,
+        inheritedFds: [
+          {
+            fd: 1,
+            [Symbol.dispose]: () => {
+              disposedOnEnoent = true;
+            },
+          },
+        ],
+      }),
+    ).rejects.toThrow();
+    expect(disposedOnEnoent).toBe(true);
+
+    // If a disposer throws after spawn, remaining FDs are still disposed, child is terminated, and promise rejects
+    let secondDisposed = false;
+    await expect(
+      runProcess({
+        command: process.execPath,
+        args: ['-e', 'setTimeout(() => {}, 10000)'],
+        cwd: dir,
+        env: process.env,
+        inheritedFds: [
+          {
+            fd: 1,
+            [Symbol.dispose]: () => {
+              secondDisposed = true;
+            },
+          },
+          {
+            fd: 1,
+            [Symbol.dispose]: () => {
+              throw new Error('dispose boom');
+            },
+          },
+        ],
+      }),
+    ).rejects.toThrow('dispose boom');
+    expect(secondDisposed).toBe(true);
+
+    // Passing Disposable loopback listeners via inheritedFds closes parent FDs before child output while child keeps FD 3
+    if (process.platform !== 'win32') {
+      using loopback = await openLoopbackListeners([{ name: 'srv', host: '127.0.0.1' }]);
+      let disposedBeforeChildOutput = false;
+      let disposeCalls = 0;
+      const listener = loopback.listeners[0]!;
+      const trackedFd = {
+        fd: listener.fd,
+        [Symbol.dispose]: () => {
+          disposeCalls += 1;
+          listener[Symbol.dispose]();
+        },
+      };
+
+      const res = await runProcess({
+        command: process.execPath,
+        args: ['-e', 'console.log(require("node:fs").fstatSync(3).isSocket())'],
+        cwd: dir,
+        env: { ...process.env, ...loopback.environment },
+        inheritedFds: [trackedFd, { fd: 1 }],
+        onOutput: () => {
+          disposedBeforeChildOutput = disposeCalls === 1;
+        },
+        timeout: { totalMs: 5_000 },
+      });
+      expect(disposeCalls).toBe(1);
+      expect(disposedBeforeChildOutput).toBe(true);
+      expect(res.exitCode, `stderr: ${res.stderr}`).toBe(0);
+      expect(res.stdout.trim()).toBe('true');
     }
   });
 });
@@ -317,6 +420,8 @@ describe('sandbox/drivers, scratch, and toolchain coverage', () => {
     });
     expect(sbplOffline).toContain('(deny network*)');
     expect(sbplOffline).toContain('(remote tcp "localhost:4444")');
+    expect(sbplOffline).toContain('(allow network-inbound (local tcp "localhost:4444"))');
+    expect(sbplOffline).not.toContain('(allow network-bind (local tcp');
     expect(sbplOffline).toContain('(socket-domain AF_UNIX)');
     expect(sbplOffline).toContain('(deny file-link (subpath "/tmp/deny")');
 
@@ -334,6 +439,7 @@ describe('sandbox/drivers, scratch, and toolchain coverage', () => {
     });
     expect(sbplOnlinePorts).toContain('(remote tcp "localhost:3000")');
     expect(sbplOnlinePorts).toContain('(remote tcp "localhost:4000")');
+    expect(sbplOnlinePorts).toContain('(allow network-inbound (local tcp "localhost:4000"))');
     expect(sbplOnlinePorts).not.toContain('99999');
 
     // Linux bwrap online + /dev filtering
