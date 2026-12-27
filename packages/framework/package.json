@@ -1,6 +1,6 @@
 {
   "name": "@cadre-dev/framework",
-  "version": "0.20.0",
+  "version": "0.21.0",
   "description": "Minimal, composable agent orchestration framework: sandboxed execution, multi-runtime adapters, and weighted ready-DAG scheduling",
   "license": "MIT",
   "author": "Jacob Freck",
