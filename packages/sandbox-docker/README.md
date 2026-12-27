@@ -8,7 +8,7 @@ Docker container `SandboxDriver` plugging directly into `@cadre-dev/framework/sa
 
 ## Install
 
-Requires **Node.js >= 26**, Docker, and `@cadre-dev/framework@^0.21.0`.
+Requires **Node.js >= 26**, Docker, and `@cadre-dev/framework@^0.22.0`.
 
 ```bash
 npm install @cadre-dev/framework @cadre-dev/sandbox-docker
