@@ -191,6 +191,10 @@ function createCopilotStreamParser(
 
   let lineBuffer = '';
   let eventCount = 0;
+  let malformedLineCount = 0;
+  let sawResult = false;
+  let resultExitCode: number | undefined;
+  let resultError = false;
   const segments: TextSegment[] = [];
   const messageSegmentsById = new Map<string, Extract<TextSegment, { kind: 'message' }>>();
   const toolCalls: AgentToolCallSummary[] = [];
@@ -232,10 +236,12 @@ function createCopilotStreamParser(
     try {
       raw = JSON.parse(trimmed);
     } catch {
+      malformedLineCount += 1;
       segments.push({ kind: 'raw', text: line });
       return [{ type: 'raw', stream: 'stdout', text: `${line}\n` }];
     }
     if (!isRecord(raw) || typeof raw['type'] !== 'string') {
+      malformedLineCount += 1;
       segments.push({ kind: 'raw', text: line });
       return [{ type: 'raw', stream: 'stdout', text: `${line}\n` }];
     }
@@ -381,6 +387,9 @@ function createCopilotStreamParser(
         if (!data) break;
         const cumulative = parseCumulativeUsage(data, observedModel);
         if (cumulative) {
+          if (cumulative.observedModel && !observedModel) {
+            observedModel = cumulative.observedModel;
+          }
           if (type === 'session.shutdown') {
             shutdownUsage = reconcileTokenUsage(shutdownUsage, cumulative.usage) ?? undefined;
           } else if (
@@ -402,6 +411,18 @@ function createCopilotStreamParser(
         break;
       }
       case 'result': {
+        sawResult = true;
+        const exitCode = readFiniteNumber(raw, ['exitCode', 'exit_code'])
+          ?? (data ? readFiniteNumber(data, ['exitCode', 'exit_code']) : undefined);
+        if (exitCode !== undefined) resultExitCode = exitCode;
+        if (
+          raw['is_error'] === true
+          || data?.['is_error'] === true
+          || raw['status'] === 'error'
+          || data?.['status'] === 'error'
+        ) {
+          resultError = true;
+        }
         const usageSources = [raw['usage'], data?.['usage']].filter(isRecord);
         for (const usageSource of usageSources) {
           const prem = readFiniteNumber(usageSource, ['premiumRequests', 'premium_requests']);
@@ -460,10 +481,16 @@ function createCopilotStreamParser(
           lineBuffer = '';
         }
         const invocationError = isCopilotCliInvocationError(exec.stderr);
-        const ok = exec.exitCode === 0 && !exec.timedOut && !invocationError;
+        const resultFailed = resultError || (resultExitCode !== undefined && resultExitCode !== 0);
+        const malformed = malformedLineCount > 0;
+        const streamComplete = eventCount === 0
+          ? true
+          : sawResult && !resultFailed && !malformed && sessionErrors.length === 0;
+        const ok = exec.exitCode === 0 && !exec.timedOut && !invocationError && streamComplete;
 
         const { models, aggregate } = calls.totals();
-        const resolvedModel = observedModel ?? usageFileResult?.observedModel ?? models.keys().next().value ?? fallbackModel ?? 'unknown';
+        const finalObservedModel = observedModel ?? usageFileResult?.observedModel;
+        const resolvedModel = finalObservedModel ?? models.keys().next().value ?? fallbackModel ?? 'unknown';
         const fallback = buildTokenUsage(aggregate, models, resolvedModel, false, true);
         const stream = reconcileTokenUsage(fallback, reconcileTokenUsage(previousCheckpoint, computeCheckpointUsage()));
         const reported = reconcileTokenUsage(shutdownUsage, terminalUsage && { ...terminalUsage, model: resolvedModel });
@@ -473,30 +500,42 @@ function createCopilotStreamParser(
           ?? parsePlainTextTokenUsage(exec.stdout, exec.stderr, resolvedModel, structuredUsageOnly);
 
         const resolvedPremium = usageFileResult?.premiumRequests ?? premiumRequests ?? checkpointPremiumRequests;
-        const contentParts: string[] = [];
-        for (const seg of segments) {
-          if (seg.kind === 'raw') contentParts.push(seg.text);
-          else {
-            const text = seg.finalText !== undefined ? seg.finalText : seg.deltaText;
-            if (text.length > 0) contentParts.push(text);
+        let finalMessageText: string | undefined;
+        for (let i = segments.length - 1; i >= 0; i -= 1) {
+          const seg = segments[i]!;
+          if (seg.kind !== 'message') continue;
+          const segText = seg.finalText !== undefined ? seg.finalText : seg.deltaText;
+          if (segText.length > 0) {
+            finalMessageText = segText;
+            break;
           }
         }
-        const text = eventCount > 0 ? contentParts.join('\n') : exec.stdout;
+        const text = eventCount > 0 ? (finalMessageText ?? '') : exec.stdout;
         const classified = ok ? undefined : classifyErrorKind(exec.stderr, sessionErrors);
         const sessionErrorMsg = sessionErrors.map((e) => e.message).filter(Boolean).join('; ');
+        const streamErrorMsg = eventCount > 0
+          ? (sessionErrorMsg
+            || (resultFailed
+              ? `Copilot result reported failure${resultExitCode !== undefined ? ` (exit code ${resultExitCode})` : ''}`
+              : !sawResult
+                ? 'Copilot event stream ended without a result event'
+                : malformed
+                  ? 'Copilot event stream contained malformed JSONL output'
+                  : ''))
+          : '';
 
         return {
           ok,
           text,
           ...(eventCount > 0 ? { rawStdout: exec.stdout } : {}),
-          model: observedModel ?? usageFileResult?.observedModel ?? fallbackModel,
+          ...(finalObservedModel ? { model: finalObservedModel } : {}),
           usage,
           toolCalls,
           ...(resolvedPremium !== undefined ? { providerMeta: { premiumRequests: resolvedPremium } } : {}),
           ...(!ok
             ? {
                 error: {
-                  message: exec.stderr.trim() || sessionErrorMsg || `Exit code: ${exec.exitCode}`,
+                  message: exec.stderr.trim() || streamErrorMsg || `Exit code: ${exec.exitCode}`,
                   kind: invocationError ? 'cli' : classified!.kind,
                   ...(classified!.retryAfterMs !== undefined ? { retryAfterMs: classified!.retryAfterMs } : {}),
                 },
@@ -612,13 +651,19 @@ export class CopilotAdapter implements AgentAdapter {
     if (this.allowAllPaths) args.push('--allow-all-paths');
     if (this.noCustomInstructions) args.push('--no-custom-instructions');
     if (this.disableBuiltinMcps) args.push('--disable-builtin-mcps');
-    if (this.contextTier) args.push('--context', this.contextTier);
+    const rawContextTier = request.providerOptions?.['contextTier'];
+    const contextTier = typeof rawContextTier === 'string'
+      ? rawContextTier.trim() || undefined
+      : rawContextTier === null
+        ? undefined
+        : this.contextTier;
+    if (contextTier) args.push('--context', contextTier);
 
     const effort = request.effort ?? this.effort;
     if (effort) {
       args.push('--reasoning-effort', effort);
     }
-    for (const dir of request.filesystem?.readableRoots ?? []) {
+    for (const dir of request.filesystem?.addDirs ?? []) {
       args.push('--add-dir', dir);
     }
     if (model) args.push('--model', model);
@@ -655,13 +700,34 @@ export class CopilotAdapter implements AgentAdapter {
         ? [...(request.filesystem?.writableRoots ?? [request.cwd]), opts.receipt.writableRoot]
         : request.filesystem?.writableRoots;
 
-      // Wrap finalize so receipt JSON is read before final usage reconciliation
+      // Read and reconcile the optional usage receipt inside finalize() so AgentRunner
+      // receives accurate reconciled usage, model, costUsd, and wrapExec results.
       const wrappedParser: AgentStreamParser = {
         feed: (chunk, stream) => streamState.parser.feed(chunk, stream),
-        finalize: (exec) => streamState.parser.finalize(exec),
+        finalize: async (exec) => {
+          let receiptJson: string | undefined;
+          if (opts.receipt) {
+            receiptJson = await opts.receipt.read();
+          } else if (opts.usageFilePath) {
+            try {
+              receiptJson = await readFile(opts.usageFilePath, 'utf-8');
+            } catch {
+              // Optional receipt absent
+            } finally {
+              await unlink(opts.usageFilePath).catch(() => undefined);
+            }
+          }
+          if (receiptJson) {
+            const parsedReceipt = parseCopilotUsageFile(receiptJson, model);
+            if (parsedReceipt) {
+              streamState.setUsageFileResult(parsedReceipt);
+            }
+          }
+          return streamState.parser.finalize(exec);
+        },
       };
 
-      const { exec, response: initialResponse } = await runtime.exec(
+      const { response } = await runtime.exec(
         {
           command: this.cliCommand,
           args: cmd.args,
@@ -672,37 +738,7 @@ export class CopilotAdapter implements AgentAdapter {
         },
         wrappedParser,
       );
-
-      let receiptJson: string | undefined;
-      if (opts.receipt) {
-        receiptJson = await opts.receipt.read();
-      } else if (opts.usageFilePath) {
-        try {
-          receiptJson = await readFile(opts.usageFilePath, 'utf-8');
-        } catch {
-          // Optional receipt absent
-        } finally {
-          await unlink(opts.usageFilePath).catch(() => undefined);
-        }
-      }
-
-      if (receiptJson) {
-        const parsedReceipt = parseCopilotUsageFile(receiptJson, model);
-        if (parsedReceipt) {
-          streamState.setUsageFileResult(parsedReceipt);
-          const reconciled = streamState.parser.finalize(exec);
-          return {
-            sawJsonl: streamState.sawJsonl(),
-            response: {
-              ...initialResponse,
-              usage: reconciled.usage,
-              ...(reconciled.model ? { model: reconciled.model } : {}),
-              ...(reconciled.providerMeta ? { providerMeta: reconciled.providerMeta } : {}),
-            },
-          };
-        }
-      }
-      return { sawJsonl: streamState.sawJsonl(), response: initialResponse };
+      return { sawJsonl: streamState.sawJsonl(), response };
     };
 
     const canUseReceipt =

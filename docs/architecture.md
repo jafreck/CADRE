@@ -30,18 +30,18 @@ Cross-platform OS confinement and subprocess lifecycle management across macOS, 
 
 Encapsulates headless agent CLI differences behind a clean, runtime-agnostic contract.
 
-- **`AgentRequest` / `AgentResponse`**: expresses intent (`adapter`, `prompt`, `systemPrompt`, `cwd`, `model`, `effort`, semantic `ToolPolicy`, normalized `McpServerSpec`, `filesystem`, `timeout`, `env`, `onEvent`, `signal`, `tags`, `providerOptions`).
+- **`AgentRequest` / `AgentResponse`**: expresses intent (`adapter`, `invocationId`, `prompt`, `systemPrompt`, `cwd`, `model`, `effort`, semantic `ToolPolicy`, normalized `McpServerSpec`, `filesystem` with OS-level `writableRoots` / `readableRoots` and agent-exposed `addDirs`, `timeout`, `env`, `onEvent`, `signal`, `tags`, `providerOptions`). `AgentResponse.model` is populated strictly when reported by the backend (`undefined` if unreported).
 - **Semantic `ToolPolicy`**: `{ shell?, write?, delegate?, allow?, deny? }` translated natively by each adapter.
 - **Normalized `McpServerSpec`**: `{ transport: 'stdio', command, args?, env?, cwd? }` or `{ transport: 'http', url, headers? }`. Local HTTP MCP URLs (`127.0.0.1`, `localhost`, `[::1]`) automatically have their ports added to `network.allowedLoopbackPorts` by `AgentRunner`.
 - **Unified `AgentEvent` stream**: every adapter streams normalized events (`text`, `thinking`, `tool_start`, `tool_end`, `usage`, `error`, `raw`). Progress timeout resets (`isProgressAgentEvent`), `FileAgentLogSink`, and `toolCalls` summaries all operate generically over `AgentEvent`.
-- **`AgentRunner`**: hosts multiple named adapters simultaneously with per-adapter `RateLimitGate` isolation by default (`'per-adapter'`, shared `RateLimitGate`, explicit map, or `'none'`), optional `invocationDelayMs` pacing, `FileAgentLogSink`, and `CostEstimator` fallback when an adapter omits provider cost.
+- **`AgentRunner`**: hosts multiple named adapters simultaneously with per-adapter `RateLimitGate` isolation by default (`'per-adapter'`, shared `RateLimitGate`, explicit map, or `'none'`), optional `invocationDelayMs` pacing, around-middleware (`wrapExec`) over every physical subprocess launch, `FileAgentLogSink`, and `CostEstimator` fallback when an adapter omits provider cost.
 
 | Adapter | Factory | Default CLI | Auth & `ToolPolicy` enforcement |
 | --- | --- | --- | --- |
-| `ClaudeAdapter` | `claude(opts?)` | `claude` (`--output-format stream-json --verbose`) | `ANTHROPIC_API_KEY` / `CLAUDE_CODE_OAUTH_TOKEN`; `--disallowedTools`; automatic `stdin` transport for long prompts |
-| `CopilotAdapter` | `copilot(opts?)` | `copilot` (`--output-format json`) | `COPILOT_GITHUB_TOKEN` or cached `gh auth token` (invalidated on auth error); `--deny-tool` / `--excluded-tools` |
+| `ClaudeAdapter` | `claude(opts?)` | `claude` (`--output-format stream-json --verbose`) | `ANTHROPIC_API_KEY` / `CLAUDE_CODE_OAUTH_TOKEN`; `--disallowedTools`; `--tools` via `builtInTools` / `providerOptions.builtInTools`; automatic `stdin` transport for long prompts |
+| `CopilotAdapter` | `copilot(opts?)` | `copilot` (`--output-format json`) | `COPILOT_GITHUB_TOKEN` or cached `gh auth token` (invalidated on auth error); `--deny-tool` / `--excluded-tools`; per-request `--context` via `providerOptions.contextTier` |
 | `DeepSeekAdapter` | `deepseek(opts?)` | `dsh` (`--profile headless --json -`) | `DEEPSEEK_API_KEY`; ephemeral read-only `--patch` for `ToolPolicy`, MCP servers, and model overrides |
-| `AntigravityAdapter` | `antigravity(opts?)` | `agy` (`--output-format stream-json`) | OAuth / Keychain seeded into scratch `HOME` (invalidated on auth error); `PreToolUse` deny hooks in scratch `hooks.json` (fails closed with `SandboxPolicyError` if restrictions or `mcpServers` are requested in unconfined mode) |
+| `AntigravityAdapter` | `antigravity(opts?)` | `agy` (`--output-format stream-json`) | OAuth / Keychain seeded into scratch `HOME` (invalidated on auth error); `PreToolUse` deny hooks in scratch `hooks.json` and `mcp_config.json` (uses an ephemeral isolated `HOME` when `Sandbox` confinement is disabled) |
 
 ---
 
@@ -84,6 +84,13 @@ Every node has a finite non-negative `weight` (default `1`). Whenever a graph in
 
 Multi-slot tasks (`slots > 1`) use head-of-line reservation to prevent starvation by lower-priority 1-slot tasks. Multiple graphs and direct `scheduler.runSlot()` / `scheduler.acquireSlot()` callers can share one `Scheduler` instance (`{ concurrency: N }`, `{ lanes: { agent: 4, verify: 2 } }`, and optional custom `compareReady`).
 
+#### Nested `Scheduler.run()` Graphs: Named Lanes vs `slots: 0`
+
+Whenever possible, compose nested subgraphs with `expand`, `loop`, and `branch` inside a **single** graph so every leaf competes in one global critical-path priority queue. If you invoke nested `scheduler.run()` calls from inside `task` nodes on a shared `Scheduler` (for example, `stages -> units -> tasks -> work`):
+
+- **Avoid `slots: 0` on parent tasks**: while `slots: 0` prevents deadlocking a shared lane at `concurrency: 1`, zero-slot tasks bypass lane capacity and critical-path `weight` ranking — all ready `slots: 0` siblings launch concurrently even at `concurrency: 1`.
+- **Use dedicated named lanes per hierarchy level**: configure `new Scheduler({ lanes: { unit: c, task: c, work: c } })` and assign each level's tasks to its corresponding lane. Because parent and child tasks draw from distinct lanes, deadlock is impossible while critical-path `weight` ordering and concurrency bounds are strictly preserved at every level.
+
 ### Typed `NodeRef`, Lexical Scoping & Prefix-Tree Checkpointing
 
 - **Typed `NodeRef`**: every builder (`task`, `agentTask`, `branch`, `loop`, `expand`, `forEach`) returns a `NodeRef<TOutput>` accepted by `dependsOn`, `ctx.output()`, `ctx.status()`, and `ctx.error()`. `ctx.output(ref)` preserves `TOutput | undefined` without manual casts.
@@ -101,8 +108,9 @@ Zero-runtime-dependency Git worktree management and Copy-on-Write (CoW) seed cac
 - **`WorktreeManager`** (implements `AsyncDisposable`):
   - `acquireDetached(baseCommit, options?)` — disposable detached worktree lease (`WorktreeLease` with `release()`), optionally hydrated with a CoW build cache (`WorkspaceCacheSeedSpec`).
   - `prepareBranch({ branchName, baseRef?, worktreePath?, resume? })` — persistent branch-backed worktree session.
-  - `withPrivate(commitRef, fn)` — isolated single-commit private Git repository with no refs, alternates, or shared common gitdir, plus `.git` pointer tamper validation.
-  - `commitChanges(worktreePath, message, excludePaths?)`, `remove(worktreePath)`, `dispose()`.
+  - `withPrivate(commitRef, fn)` — isolated single-commit private Git repository with no refs, alternates, or shared common gitdir, plus automatic `.git` pointer tamper validation before teardown.
+  - `pruneOrphans(options?)` — crash-recovery cleanup pruning leftover `private-*` and interrupted lease directories under `runWorktreesDir` (preserving active leases, active private checkouts, and resumable `branch-*` sessions by default) and running `git worktree prune`.
+  - `commitChanges(worktreePath, message, excludePaths?)`, `remove(worktreePath)`, `dispose({ removeSeeds? })`.
 - **`CowSeedCache`** & helpers (`cloneDirCow`, `hashLockfiles`, `computeCacheSeedKey`, `sanitizeClonedSeedTree`): lockfile-keyed CoW seed promotion and cloning with automatic fallback when the filesystem does not support reflinks.
 
 ### `@cadre-dev/sandbox-docker`

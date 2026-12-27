@@ -46,6 +46,8 @@ export {
   type AgentError,
   type AgentEvent,
   type AgentFilesystemPolicy,
+  type PhysicalExecContext,
+  type PhysicalExecMiddleware,
   type AgentRequest,
   type AgentRunStatus,
   type AgentToolCallSummary,

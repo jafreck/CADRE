@@ -7,8 +7,8 @@
 
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, rmdir, writeFile } from 'node:fs/promises';
+import { basename, dirname, join, resolve } from 'node:path';
 import { CowSeedCache, cloneDirCow, makeTreeRemovable } from './cow.js';
 import {
   canonicalPath,
@@ -75,6 +75,16 @@ export interface PrivateWorktree {
   readonly path: string;
   readonly usedCowCheckout: boolean;
   validate(): Promise<void>;
+}
+
+export interface PruneOrphansOptions {
+  /** Also remove `branch-*` worktree directories under `runWorktreesDir` (default: `false`, preserving resumable branch sessions). */
+  readonly includeBranches?: boolean;
+}
+
+export interface WorktreeDisposeOptions {
+  /** Also remove persistent CoW seed caches (`checkout-seeds/` and `cache-seeds/`) under `stateDir` (default: `false`). */
+  readonly removeSeeds?: boolean;
 }
 
 const COMMIT_SEED_NAMESPACE = 'commits';
@@ -152,6 +162,7 @@ export class WorktreeManager implements AsyncDisposable {
   private commitSeedCache?: CowSeedCache;
   private buildCache?: CowSeedCache;
   private readonly activeLeases = new Set<string>();
+  private readonly activePrivateDirs = new Set<string>();
 
   constructor(options: WorktreeManagerOptions) {
     this.rawGitDir = resolve(options.gitDir);
@@ -197,6 +208,7 @@ export class WorktreeManager implements AsyncDisposable {
       const stageParent = dirname(seedPath);
       await mkdir(stageParent, { recursive: true, mode: 0o700 });
       const stageDir = join(stageParent, `.stage-${commitSha}-${randomUUID()}`);
+      const tempIndexFile = join(stageParent, `.index-${randomUUID()}`);
       await mkdir(stageDir, { recursive: true, mode: 0o700 });
       try {
         await runGitWithGitDir(gitDir, [
@@ -206,7 +218,7 @@ export class WorktreeManager implements AsyncDisposable {
           commitSha,
           '--',
           '.',
-        ], { GIT_INDEX_FILE: join(stageParent, `.index-${randomUUID()}`) });
+        ], { GIT_INDEX_FILE: tempIndexFile });
         const promoted = await cache.promoteFrom(COMMIT_SEED_NAMESPACE, commitSha, stageDir, {
           skipSanitize: true,
           cloneOptions: { fallbackToCopy: true },
@@ -216,6 +228,7 @@ export class WorktreeManager implements AsyncDisposable {
         }
         return seedPath;
       } finally {
+        await rm(tempIndexFile, { force: true }).catch(() => undefined);
         await safeRemove(stageDir);
       }
     });
@@ -399,6 +412,8 @@ export class WorktreeManager implements AsyncDisposable {
 
     await mkdir(this.runWorktreesDir, { recursive: true, mode: 0o700 });
     const sandboxRoot = await mkdtemp(join(await realpath(this.runWorktreesDir), 'private-'));
+    const privateDirName = basename(sandboxRoot);
+    this.activePrivateDirs.add(privateDirName);
     try {
       const privateGitDir = join(sandboxRoot, 'repo.git');
       const format = commitSha.length === 64 ? 'sha256' : 'sha1';
@@ -430,14 +445,27 @@ export class WorktreeManager implements AsyncDisposable {
         usedCowCheckout,
         validate: async () => {
           const dotGit = join(checkoutPath, '.git');
-          const st = await lstat(dotGit);
-          if (!st.isFile() || (await readFile(dotGit, 'utf8')) !== expectedGitPointer) {
+          let actual: string;
+          try {
+            const st = await lstat(dotGit);
+            if (!st.isFile()) {
+              throw new GitWorktreeError('Private worktree .git pointer was modified', 'validate', null, '');
+            }
+            actual = await readFile(dotGit, 'utf8');
+          } catch (err) {
+            if (err instanceof GitWorktreeError) throw err;
+            throw new GitWorktreeError('Private worktree .git pointer was removed or unreadable', 'validate', null, '');
+          }
+          if (actual !== expectedGitPointer) {
             throw new GitWorktreeError('Private worktree .git pointer was modified', 'validate', null, '');
           }
         },
       };
-      return await fn(wt);
+      const result = await fn(wt);
+      await wt.validate();
+      return result;
     } finally {
+      this.activePrivateDirs.delete(privateDirName);
       await safeRemove(sandboxRoot);
     }
   }
@@ -474,9 +502,53 @@ export class WorktreeManager implements AsyncDisposable {
     await this.removeWorktreeByPath(gitDir, resolve(worktreePath));
   }
 
-  async dispose(): Promise<void> {
-    if (this.activeLeases.size === 0) {
+  /**
+   * Prune orphaned `private-*` and interrupted lease directories left under
+   * `runWorktreesDir` after a prior crash (e.g., `SIGKILL`), then run
+   * `git worktree prune`. Preserves active leases, active private checkouts,
+   * and (by default) resumable `branch-*` directories.
+   */
+  async pruneOrphans(options?: PruneOrphansOptions): Promise<string[]> {
+    let entries: string[];
+    try {
+      entries = await readdir(this.runWorktreesDir);
+    } catch {
+      return [];
+    }
+
+    const removed: string[] = [];
+    for (const name of entries) {
+      if (this.activeLeases.has(name) || this.activePrivateDirs.has(name)) continue;
+      if (!options?.includeBranches && name.startsWith('branch-')) continue;
+      const entryPath = join(this.runWorktreesDir, name);
+      await safeRemove(entryPath);
+      removed.push(entryPath);
+    }
+
+    if (removed.length > 0) {
+      try {
+        const gitDir = await this.getGitDir();
+        await getLock(gitDirLocks, gitDir)(() =>
+          runGitWithGitDir(gitDir, ['worktree', 'prune']).catch(() => undefined),
+        );
+      } catch {
+        // Best-effort git metadata prune
+      }
+      await rmdir(this.runWorktreesDir).catch(() => undefined);
+      await rmdir(dirname(this.runWorktreesDir)).catch(() => undefined);
+    }
+    return removed;
+  }
+
+  async dispose(options?: WorktreeDisposeOptions): Promise<void> {
+    if (this.activeLeases.size === 0 && this.activePrivateDirs.size === 0) {
       await safeRemove(this.runWorktreesDir);
+      await rmdir(dirname(this.runWorktreesDir)).catch(() => undefined);
+      if (options?.removeSeeds) {
+        await safeRemove(join(this.stateDir, 'checkout-seeds'));
+        await safeRemove(join(this.stateDir, 'cache-seeds'));
+      }
+      await rmdir(this.stateDir).catch(() => undefined);
     }
   }
 

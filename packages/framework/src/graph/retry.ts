@@ -49,6 +49,9 @@ export async function executeWithRetry<T>(
     throw new RangeError(`RetryPolicy.maxInfraRetries must be an integer >= 0 (received ${maxInfraRetries})`);
   }
 
+  const sleep = policy?.sleep
+    ?? ((ms: number, sig?: AbortSignal) => abortableSleep(ms, sig, 'Retry backoff aborted'));
+
   let logicalAttempt = 0;
   let infraRetries = 0;
 
@@ -67,7 +70,7 @@ export async function executeWithRetry<T>(
         infraRetries += 1;
         const delayMs = computeBackoffMs(policy, infraRetries - 1, error);
         await policy.onRetry?.({ attempt: infraRetries, infra: true, delayMs, error });
-        if (delayMs > 0) await abortableSleep(delayMs, signal, 'Retry backoff aborted');
+        if (delayMs > 0) await sleep(delayMs, signal);
         continue;
       }
 
@@ -78,7 +81,7 @@ export async function executeWithRetry<T>(
 
       const delayMs = computeBackoffMs(policy!, logicalAttempt - 1, error);
       await policy!.onRetry?.({ attempt: logicalAttempt, infra: false, delayMs, error });
-      if (delayMs > 0) await abortableSleep(delayMs, signal, 'Retry backoff aborted');
+      if (delayMs > 0) await sleep(delayMs, signal);
     }
   }
 }

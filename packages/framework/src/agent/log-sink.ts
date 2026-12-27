@@ -113,7 +113,11 @@ export class FileAgentLogSink implements AgentLogSink {
     };
 
     let chain: Promise<void> = mkdir(this.logDir, { recursive: true })
-      .then(() => atomicWriteJson(metaPath, { ...baseMeta, status: 'running' } satisfies AgentLogMetadata))
+      .then(() => Promise.all([
+        writeFile(logPath, '', { encoding: 'utf-8', flag: 'a' }),
+        atomicWriteJson(metaPath, { ...baseMeta, status: 'running' } satisfies AgentLogMetadata),
+      ]))
+      .then(() => undefined)
       .catch(() => undefined);
 
     await chain;

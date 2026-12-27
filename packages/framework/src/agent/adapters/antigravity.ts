@@ -10,12 +10,12 @@
  */
 
 import { execFile } from 'node:child_process';
-import { readFile, stat } from 'node:fs/promises';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { isRecord } from '../../internal/guards.js';
-import { SandboxPolicyError, type SandboxExecResult } from '../../sandbox/types.js';
+import type { SandboxExecResult } from '../../sandbox/types.js';
 import { classifyErrorKind, parsePlainTextTokenUsage } from '../internal/transient.js';
 import type {
   AdapterExecutionContext,
@@ -357,7 +357,7 @@ function createAntigravityParser(
             ok,
             text,
             rawStdout: exec.stdout,
-            model: observedModel ?? fallbackModel,
+            ...(observedModel ? { model: observedModel } : {}),
             usage,
             ...(providerCostUsd !== undefined ? { costUsd: providerCostUsd } : {}),
             toolCalls,
@@ -379,10 +379,13 @@ function createAntigravityParser(
           if (isRecord(parsed) && ('conversation_id' in parsed || 'response' in parsed || 'status' in parsed)) {
             const status = typeof parsed['status'] === 'string' ? parsed['status'] : undefined;
             const response = typeof parsed['response'] === 'string' ? parsed['response'] : undefined;
+            const jsonObservedModel = typeof parsed['model'] === 'string' && parsed['model'].trim()
+              ? parsed['model'].trim()
+              : undefined;
             const reportedErr = extractError(parsed);
             const isError = Boolean(parsed['error']) || (status !== undefined && !isSuccessStatus(status));
             const ok = exec.exitCode === 0 && !exec.timedOut && !isError;
-            const u = parseAntigravityUsage(parsed['usage'] ?? parsed['stats'], fallbackModel);
+            const u = parseAntigravityUsage(parsed['usage'] ?? parsed['stats'], jsonObservedModel ?? fallbackModel);
             const topCost = readCount(parsed['total_cost_usd'] ?? parsed['totalCostUsd']);
             const costUsd = topCost ?? u.costUsd;
             const errMsg = reportedErr || (status && !isSuccessStatus(status) ? `Antigravity CLI finished with status: ${status}` : undefined) || exec.stderr.trim() || `Exit code: ${exec.exitCode}`;
@@ -391,8 +394,8 @@ function createAntigravityParser(
               ok,
               text: response ?? exec.stdout,
               rawStdout: exec.stdout,
-              model: fallbackModel,
-              usage: u.usage ?? parsePlainTextTokenUsage(exec.stdout, exec.stderr, fallbackModel, structuredUsageOnly),
+              ...(jsonObservedModel ? { model: jsonObservedModel } : {}),
+              usage: u.usage ?? parsePlainTextTokenUsage(exec.stdout, exec.stderr, jsonObservedModel ?? fallbackModel, structuredUsageOnly),
               ...(costUsd !== undefined ? { costUsd } : {}),
               toolCalls: [],
               ...(!ok
@@ -416,7 +419,6 @@ function createAntigravityParser(
       return {
         ok,
         text: exec.stdout,
-        model: fallbackModel,
         usage: parsePlainTextTokenUsage(exec.stdout, exec.stderr, fallbackModel, structuredUsageOnly),
         toolCalls,
         ...(!ok
@@ -566,7 +568,7 @@ export class AntigravityAdapter implements AgentAdapter {
     if (this.disableSlashCommands) args.push('--disable-slash-commands');
     if (this.noServer) args.push('--no-server');
     if (this.printTimeout) args.push('--print-timeout', this.printTimeout);
-    for (const dir of request.filesystem?.readableRoots ?? []) args.push('--add-dir', dir);
+    for (const dir of request.filesystem?.addDirs ?? []) args.push('--add-dir', dir);
 
     const env: Record<string, string | undefined> = {};
     if (process.env['GEMINI_API_KEY']) env['GEMINI_API_KEY'] = process.env['GEMINI_API_KEY'];
@@ -576,8 +578,9 @@ export class AntigravityAdapter implements AgentAdapter {
     const mcpJson = await this.buildMcpJson(request);
     const hooksJson = this.buildHooksJson(request.tools);
     const hasExplicitMcp = request.mcpServers !== undefined && Object.keys(request.mcpServers).length > 0;
+    const needsEphemeralHome = !runtime.confined && (Boolean(hooksJson) || hasExplicitMcp);
 
-    if (runtime.confined) {
+    if (runtime.confined || needsEphemeralHome) {
       if (mcpJson) scratchFiles[ANTIGRAVITY_MCP_CONFIG_REL] = mcpJson;
       if (hooksJson) scratchFiles[ANTIGRAVITY_HOOKS_CONFIG_REL] = hooksJson;
       if (!env['GEMINI_API_KEY']) {
@@ -591,34 +594,43 @@ export class AntigravityAdapter implements AgentAdapter {
           }
         }
       }
-    } else {
-      if (hooksJson) {
-        throw new SandboxPolicyError(
-          'AntigravityAdapter cannot enforce ToolPolicy restrictions when Sandbox confinement is disabled',
-        );
-      }
-      if (hasExplicitMcp) {
-        throw new SandboxPolicyError(
-          'AntigravityAdapter requires Sandbox confinement to inject request.mcpServers via scratch HOME',
-        );
-      }
     }
 
-    const { response } = await runtime.exec(
-      {
-        command: this.cliCommand,
-        args,
-        env,
-        allowLocalLoopback: true,
-        ...(Object.keys(scratchFiles).length > 0 ? { scratchFiles } : {}),
-        timeout,
-      },
-      createAntigravityParser(this.outputFormat, model, this.structuredUsageOnly),
-    );
-    if (!response.ok && response.error?.kind === 'auth') {
-      this.cachedKeychainAuthPromise = undefined;
+    let ephemeralHome: string | undefined;
+    try {
+      if (needsEphemeralHome) {
+        ephemeralHome = await mkdtemp(join(tmpdir(), 'cadre-agy-home-'));
+        for (const [relPath, content] of Object.entries(scratchFiles)) {
+          const destPath = join(ephemeralHome, relPath);
+          await mkdir(dirname(destPath), { recursive: true, mode: 0o700 });
+          await writeFile(destPath, content, { encoding: 'utf-8', mode: 0o600 });
+        }
+        env['HOME'] = ephemeralHome;
+        if (process.platform === 'win32') {
+          env['USERPROFILE'] = ephemeralHome;
+        }
+      }
+
+      const { response } = await runtime.exec(
+        {
+          command: this.cliCommand,
+          args,
+          env,
+          allowLocalLoopback: true,
+          ...(runtime.confined && Object.keys(scratchFiles).length > 0 ? { scratchFiles } : {}),
+          timeout,
+        },
+        createAntigravityParser(this.outputFormat, model, this.structuredUsageOnly),
+      );
+      if (!response.ok && response.error?.kind === 'auth') {
+        this.cachedKeychainAuthPromise = undefined;
+      }
+      return response;
+    } finally {
+      if (ephemeralHome) {
+        await rm(ephemeralHome, { recursive: true, force: true }).catch(() => undefined);
+      }
     }
-    return response;
   }
 }
 

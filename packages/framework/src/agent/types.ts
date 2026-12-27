@@ -93,13 +93,32 @@ export type AgentEvent =
 export interface AgentFilesystemPolicy {
   /** Writable roots granted inside confinement (defaults to `[cwd]`; pass `[]` for read-only). */
   readonly writableRoots?: readonly string[];
-  /** Additional read-only roots granted inside confinement (and forwarded as `--add-dir` where supported). */
+  /** Additional read-only roots granted inside OS confinement only (never forwarded to CLI `--add-dir`). */
   readonly readableRoots?: readonly string[];
+  /** Additional directories exposed to the agent CLI via `--add-dir` (also granted read-only inside confinement). */
+  readonly addDirs?: readonly string[];
 }
+
+export interface PhysicalExecContext {
+  readonly invocationId: string;
+  readonly adapter: string;
+  /** 1-indexed physical subprocess launch count within a single `AgentRunner.run()` call. */
+  readonly attempt: number;
+  readonly request: AgentRequest;
+  readonly command: string;
+  readonly args: readonly string[];
+}
+
+export type PhysicalExecMiddleware = (
+  ctx: PhysicalExecContext,
+  next: () => Promise<AgentResponse>,
+) => Promise<AgentResponse>;
 
 export interface AgentRequest {
   /** Named adapter registered on `AgentRunner` (falls back to `defaultAdapter`). */
   readonly adapter?: string;
+  /** Optional caller-supplied invocation ID used for logs and execution middleware. */
+  readonly invocationId?: string;
   /** Task prompt sent to the agent. */
   readonly prompt: string;
   /** Optional system / role instructions. */
@@ -141,6 +160,7 @@ export interface AgentResponse {
   readonly ok: boolean;
   readonly status: AgentRunStatus;
   readonly adapter: string;
+  /** Model explicitly observed in backend output or usage receipts (`undefined` if unreported). */
   readonly model?: string;
   readonly text: string;
   readonly exitCode: number | null;
@@ -172,6 +192,7 @@ export interface AgentParsedOutput {
   readonly ok: boolean;
   readonly text: string;
   readonly rawStdout?: string;
+  /** Model explicitly reported by the backend (`undefined` if unreported; never echoed from requested/default model). */
   readonly model?: string;
   readonly usage: TokenUsage | null;
   readonly costUsd?: number;
@@ -184,7 +205,7 @@ export interface AgentStreamParser {
   /** Incrementally parse a stdout/stderr chunk into normalized `AgentEvent`s. */
   feed(chunk: string, stream: 'stdout' | 'stderr'): readonly AgentEvent[];
   /** Produce the final parsed output after process exit. */
-  finalize(exec: SandboxExecResult): AgentParsedOutput;
+  finalize(exec: SandboxExecResult): AgentParsedOutput | Promise<AgentParsedOutput>;
 }
 
 export interface AdapterExecutionContext {

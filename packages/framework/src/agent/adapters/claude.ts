@@ -38,6 +38,8 @@ export interface ClaudeAdapterOptions {
   readonly outputFormat?: ClaudeOutputFormat;
   readonly promptTransport?: 'auto' | 'argv' | 'stdin';
   readonly timeoutMs?: number;
+  /** Restrict built-in tools loaded into Claude's tool schema (`--tools`). Pass `[]` to disable all built-ins. */
+  readonly builtInTools?: readonly string[];
   readonly allowedTools?: readonly string[];
   readonly strictMcpConfig?: boolean;
   readonly mcpConfigFormat?: 'bare' | 'wrapped';
@@ -276,14 +278,15 @@ function createClaudeParser(
       const envelope = resultEnvelope ?? parseClaudeJsonEnvelope(exec.stdout, observedModel ?? fallbackModel);
       if (envelope) {
         const ok = exec.exitCode === 0 && !exec.timedOut && envelope.ok;
+        const finalObservedModel = envelope.model ?? observedModel;
         const usage = envelope.usage
-          ?? parsePlainTextTokenUsage(exec.stdout, exec.stderr, observedModel ?? fallbackModel, structuredUsageOnly);
+          ?? parsePlainTextTokenUsage(exec.stdout, exec.stderr, finalObservedModel ?? fallbackModel, structuredUsageOnly);
         const classified = ok ? undefined : classifyErrorKind(exec.stderr, undefined, envelope.errorMessage);
         return {
           ok,
           text: envelope.text ?? (textSegments.length > 0 ? textSegments.join('\n') : exec.stdout),
           rawStdout: exec.stdout,
-          model: envelope.model ?? observedModel ?? fallbackModel,
+          ...(finalObservedModel ? { model: finalObservedModel } : {}),
           usage,
           ...(envelope.costUsd !== undefined ? { costUsd: envelope.costUsd } : {}),
           toolCalls,
@@ -304,7 +307,7 @@ function createClaudeParser(
       return {
         ok,
         text: textSegments.length > 0 ? textSegments.join('\n') : exec.stdout,
-        model: observedModel ?? fallbackModel,
+        ...(observedModel ? { model: observedModel } : {}),
         usage: parsePlainTextTokenUsage(exec.stdout, exec.stderr, observedModel ?? fallbackModel, structuredUsageOnly),
         toolCalls,
         ...(!ok
@@ -330,6 +333,7 @@ export class ClaudeAdapter implements AgentAdapter {
   private readonly outputFormat: ClaudeOutputFormat;
   private readonly promptTransport: 'auto' | 'argv' | 'stdin';
   private readonly defaultTimeoutMs: number;
+  private readonly defaultBuiltInTools?: readonly string[];
   private readonly defaultAllowedTools?: readonly string[];
   private readonly strictMcpConfig: boolean;
   private readonly mcpConfigFormat: 'bare' | 'wrapped';
@@ -343,6 +347,7 @@ export class ClaudeAdapter implements AgentAdapter {
     this.outputFormat = options.outputFormat ?? 'stream-json';
     this.promptTransport = options.promptTransport ?? 'auto';
     this.defaultTimeoutMs = options.timeoutMs ?? 120_000;
+    this.defaultBuiltInTools = options.builtInTools;
     this.defaultAllowedTools = options.allowedTools;
     this.strictMcpConfig = options.strictMcpConfig ?? false;
     this.mcpConfigFormat = options.mcpConfigFormat ?? 'bare';
@@ -373,8 +378,17 @@ export class ClaudeAdapter implements AgentAdapter {
     if (effort) {
       args.push('--effort', effort);
     }
-    for (const dir of request.filesystem?.readableRoots ?? []) {
+    for (const dir of request.filesystem?.addDirs ?? []) {
       args.push('--add-dir', dir);
+    }
+
+    const rawBuiltInTools = request.providerOptions?.['builtInTools'];
+    const builtInTools =
+      Array.isArray(rawBuiltInTools) && rawBuiltInTools.every((v): v is string => typeof v === 'string')
+        ? rawBuiltInTools
+        : this.defaultBuiltInTools;
+    if (builtInTools !== undefined) {
+      args.push('--tools', builtInTools.join(','));
     }
 
     const allowed = request.tools?.allow ?? this.defaultAllowedTools;

@@ -129,6 +129,29 @@ describe('graph/dag, lane-pool, retry, and checkpoint edge cases', () => {
         ac.signal,
       ),
     ).rejects.toThrow('sleep-cancelled');
+
+    // #583: Injectable sleep allows zero-delay deterministic testing of computed backoff delays
+    const sleptMs: number[] = [];
+    let calls = 0;
+    const retried = await executeWithRetry(
+      async () => {
+        calls += 1;
+        if (calls === 1) throw Object.assign(new Error('transient'), { transient: true });
+        if (calls === 2) throw new Error('logical');
+        return 'ok';
+      },
+      {
+        maxAttempts: 2,
+        maxInfraRetries: 2,
+        isTransient: (e) => Boolean((e as { transient?: boolean }).transient),
+        backoff: 'exponential',
+        baseDelayMs: 1_000,
+        maxDelayMs: 10_000,
+        sleep: async (ms) => { sleptMs.push(ms); },
+      },
+    );
+    expect(retried).toEqual({ value: 'ok', attempt: 2, infraRetries: 1 });
+    expect(sleptMs).toEqual([1_000, 1_000]);
   });
 
   it('validates checkpoint segments, cloneJsonData guards, and invalidateCheckpoint options', () => {

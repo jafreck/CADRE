@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -156,7 +156,7 @@ describe('WorktreeManager', () => {
     await manager.dispose();
   });
 
-  it('isolates private repos and detects .git pointer tampering via validate()', async () => {
+  it('isolates private repos, auto-validates .git pointer tampering, prunes orphans, and cleans temp index/dispose dirs (#584)', async () => {
     const root = await makeTempDir();
     const repoDir = join(root, 'repo');
     const stateDir = join(root, 'state');
@@ -170,16 +170,51 @@ describe('WorktreeManager', () => {
     });
     expect(text).toBe('hello\n');
 
-    // Tampering with .git pointer inside private checkout causes validate() to throw GitWorktreeError
+    // No temp .index-* files leaked under checkout-seeds/commits
+    const commitSeedsDir = join(stateDir, 'checkout-seeds', 'commits');
+    const seedEntries = await readdir(commitSeedsDir).catch(() => [] as string[]);
+    expect(seedEntries.some((e) => e.startsWith('.index-'))).toBe(false);
+
+    // Auto-validation detects .git pointer tampering even when callback does NOT call wt.validate()
     await expect(
       manager.withPrivate(headSha, async (wt) => {
         const dotGit = join(wt.path, '.git');
         await rm(dotGit, { force: true });
         await writeFile(dotGit, 'gitdir: /evil\n');
-        await wt.validate();
+        return 'sneaky';
       }),
     ).rejects.toThrow(GitWorktreeError);
 
+    // Auto-validation also throws GitWorktreeError when .git pointer is deleted
+    await expect(
+      manager.withPrivate(headSha, async (wt) => {
+        await rm(join(wt.path, '.git'), { force: true });
+      }),
+    ).rejects.toThrow(GitWorktreeError);
+
+    // Crash-recovery pruneOrphans() removes leftover private-* and orphan leases while preserving active leases and branch-* sessions
+    const activeLease = await manager.acquireDetached(headSha, { leaseId: 'active-lease' });
+    const branchSession = await manager.prepareBranch({ branchName: 'feat/keep-me', baseRef: headSha });
+    const orphanPrivate = join(manager.runWorktreesDir, 'private-crashed-123');
+    const orphanLease = join(manager.runWorktreesDir, 'lease-crashed-456');
+    await mkdir(orphanPrivate, { recursive: true });
+    await mkdir(orphanLease, { recursive: true });
+
+    const pruned = await manager.pruneOrphans();
+    expect(pruned.sort()).toEqual([orphanLease, orphanPrivate].sort());
+    expect(await stat(orphanPrivate).then(() => true, () => false)).toBe(false);
+    expect(await stat(orphanLease).then(() => true, () => false)).toBe(false);
+    expect(await stat(activeLease.path).then(() => true, () => false)).toBe(true);
+    expect(await stat(branchSession.worktreePath).then(() => true, () => false)).toBe(true);
+
+    // Default dispose() preserves seeds; dispose({ removeSeeds: true }) cleans entire stateDir
+    await activeLease.release();
+    await manager.remove(branchSession.worktreePath);
     await manager.dispose();
+    expect(await stat(join(stateDir, 'worktrees')).then(() => true, () => false)).toBe(false);
+    expect(await stat(join(stateDir, 'checkout-seeds')).then(() => true, () => false)).toBe(true);
+
+    await manager.dispose({ removeSeeds: true });
+    expect(await stat(stateDir).then(() => true, () => false)).toBe(false);
   });
 });
