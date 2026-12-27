@@ -145,7 +145,7 @@ describe('Full-stack fake-CLI integration (Graph + AgentRunner + Sandbox + Works
     });
     expect(agyRes.ok).toBe(true);
     expect(agyRes.text).toBe('agy-ok:hooks=true:mcp=true:token=true');
-    expect(agyRes.observedModel).toBe('gemini-3-pro');
+    expect(agyRes.model).toBe('gemini-3-pro');
 
     // Live log sink persisted both .log and .meta.json files for all 4 runs
     const logFiles = await readdir(logDir);

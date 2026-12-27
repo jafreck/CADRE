@@ -30,11 +30,11 @@ Cross-platform OS confinement and subprocess lifecycle management across macOS, 
 
 Encapsulates headless agent CLI differences behind a clean, runtime-agnostic contract.
 
-- **`AgentRequest` / `AgentResponse`**: expresses intent (`adapter`, `invocationId`, `prompt`, `systemPrompt`, `cwd`, `model`, `effort`, semantic `ToolPolicy`, normalized `McpServerSpec`, `filesystem` with `writableRoots` / `readableRoots` / sandbox-only `sandboxReadableRoots`, `timeout`, `env`, `onEvent`, `onExecStart` / `onExecEnd`, `signal`, `tags`, `providerOptions`). `AgentResponse.observedModel` records the model reported by the backend distinct from the requested/default `model`.
+- **`AgentRequest` / `AgentResponse`**: expresses intent (`adapter`, `invocationId`, `prompt`, `systemPrompt`, `cwd`, `model`, `effort`, semantic `ToolPolicy`, normalized `McpServerSpec`, `filesystem` with OS-level `writableRoots` / `readableRoots` and agent-exposed `addDirs`, `timeout`, `env`, `onEvent`, `signal`, `tags`, `providerOptions`). `AgentResponse.model` is populated strictly when reported by the backend (`undefined` if unreported).
 - **Semantic `ToolPolicy`**: `{ shell?, write?, delegate?, allow?, deny? }` translated natively by each adapter.
 - **Normalized `McpServerSpec`**: `{ transport: 'stdio', command, args?, env?, cwd? }` or `{ transport: 'http', url, headers? }`. Local HTTP MCP URLs (`127.0.0.1`, `localhost`, `[::1]`) automatically have their ports added to `network.allowedLoopbackPorts` by `AgentRunner`.
 - **Unified `AgentEvent` stream**: every adapter streams normalized events (`text`, `thinking`, `tool_start`, `tool_end`, `usage`, `error`, `raw`). Progress timeout resets (`isProgressAgentEvent`), `FileAgentLogSink`, and `toolCalls` summaries all operate generically over `AgentEvent`.
-- **`AgentRunner`**: hosts multiple named adapters simultaneously with per-adapter `RateLimitGate` isolation by default (`'per-adapter'`, shared `RateLimitGate`, explicit map, or `'none'`), optional `invocationDelayMs` pacing, physical-launch lifecycle hooks (`onExecStart` / `onExecEnd`), `FileAgentLogSink`, and `CostEstimator` fallback when an adapter omits provider cost.
+- **`AgentRunner`**: hosts multiple named adapters simultaneously with per-adapter `RateLimitGate` isolation by default (`'per-adapter'`, shared `RateLimitGate`, explicit map, or `'none'`), optional `invocationDelayMs` pacing, around-middleware (`wrapExec`) over every physical subprocess launch, `FileAgentLogSink`, and `CostEstimator` fallback when an adapter omits provider cost.
 
 | Adapter | Factory | Default CLI | Auth & `ToolPolicy` enforcement |
 | --- | --- | --- | --- |

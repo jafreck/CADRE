@@ -357,8 +357,7 @@ function createAntigravityParser(
             ok,
             text,
             rawStdout: exec.stdout,
-            ...(observedModel ? { observedModel } : {}),
-            model: observedModel ?? fallbackModel,
+            ...(observedModel ? { model: observedModel } : {}),
             usage,
             ...(providerCostUsd !== undefined ? { costUsd: providerCostUsd } : {}),
             toolCalls,
@@ -395,8 +394,7 @@ function createAntigravityParser(
               ok,
               text: response ?? exec.stdout,
               rawStdout: exec.stdout,
-              ...(jsonObservedModel ? { observedModel: jsonObservedModel } : {}),
-              model: jsonObservedModel ?? fallbackModel,
+              ...(jsonObservedModel ? { model: jsonObservedModel } : {}),
               usage: u.usage ?? parsePlainTextTokenUsage(exec.stdout, exec.stderr, jsonObservedModel ?? fallbackModel, structuredUsageOnly),
               ...(costUsd !== undefined ? { costUsd } : {}),
               toolCalls: [],
@@ -421,7 +419,6 @@ function createAntigravityParser(
       return {
         ok,
         text: exec.stdout,
-        model: fallbackModel,
         usage: parsePlainTextTokenUsage(exec.stdout, exec.stderr, fallbackModel, structuredUsageOnly),
         toolCalls,
         ...(!ok
@@ -571,7 +568,7 @@ export class AntigravityAdapter implements AgentAdapter {
     if (this.disableSlashCommands) args.push('--disable-slash-commands');
     if (this.noServer) args.push('--no-server');
     if (this.printTimeout) args.push('--print-timeout', this.printTimeout);
-    for (const dir of request.filesystem?.readableRoots ?? []) args.push('--add-dir', dir);
+    for (const dir of request.filesystem?.addDirs ?? []) args.push('--add-dir', dir);
 
     const env: Record<string, string | undefined> = {};
     if (process.env['GEMINI_API_KEY']) env['GEMINI_API_KEY'] = process.env['GEMINI_API_KEY'];

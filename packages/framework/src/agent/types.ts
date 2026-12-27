@@ -93,13 +93,13 @@ export type AgentEvent =
 export interface AgentFilesystemPolicy {
   /** Writable roots granted inside confinement (defaults to `[cwd]`; pass `[]` for read-only). */
   readonly writableRoots?: readonly string[];
-  /** Additional read-only roots granted inside confinement and forwarded as `--add-dir` where supported. */
-  readonly readableRoots?: readonly string[];
   /** Additional read-only roots granted inside OS confinement only (never forwarded to CLI `--add-dir`). */
-  readonly sandboxReadableRoots?: readonly string[];
+  readonly readableRoots?: readonly string[];
+  /** Additional directories exposed to the agent CLI via `--add-dir` (also granted read-only inside confinement). */
+  readonly addDirs?: readonly string[];
 }
 
-export interface PhysicalExecStartEvent {
+export interface PhysicalExecContext {
   readonly invocationId: string;
   readonly adapter: string;
   /** 1-indexed physical subprocess launch count within a single `AgentRunner.run()` call. */
@@ -109,16 +109,15 @@ export interface PhysicalExecStartEvent {
   readonly args: readonly string[];
 }
 
-export interface PhysicalExecEndEvent extends PhysicalExecStartEvent {
-  readonly exec?: SandboxExecResult;
-  readonly response?: AgentResponse;
-  readonly error?: unknown;
-}
+export type PhysicalExecMiddleware = (
+  ctx: PhysicalExecContext,
+  next: () => Promise<AgentResponse>,
+) => Promise<AgentResponse>;
 
 export interface AgentRequest {
   /** Named adapter registered on `AgentRunner` (falls back to `defaultAdapter`). */
   readonly adapter?: string;
-  /** Optional caller-supplied invocation ID used for logs and execution hooks. */
+  /** Optional caller-supplied invocation ID used for logs and execution middleware. */
   readonly invocationId?: string;
   /** Task prompt sent to the agent. */
   readonly prompt: string;
@@ -142,16 +141,6 @@ export interface AgentRequest {
   readonly env?: Readonly<Record<string, string | undefined>>;
   /** Unified live event listener across all agent backends. */
   readonly onEvent?: (event: AgentEvent) => void;
-  /**
-   * Optional lifecycle hook invoked before each physical `sandbox.exec()` call
-   * (including adapter-internal retries). Throwing aborts the launch before spawning.
-   */
-  readonly onExecStart?: (event: PhysicalExecStartEvent) => void | Promise<void>;
-  /**
-   * Optional lifecycle hook invoked after each physical `sandbox.exec()` call
-   * settles (with `exec`/`response` or `error`).
-   */
-  readonly onExecEnd?: (event: PhysicalExecEndEvent) => void | Promise<void>;
   /** Cancellation signal. */
   readonly signal?: AbortSignal;
   /** Opaque consumer metadata forwarded to logs and telemetry (e.g., `{ taskId, stage }`). */
@@ -171,10 +160,8 @@ export interface AgentResponse {
   readonly ok: boolean;
   readonly status: AgentRunStatus;
   readonly adapter: string;
-  /** Effective model (observed from backend when available, otherwise requested/default model). */
-  readonly model?: string;
   /** Model explicitly observed in backend output or usage receipts (`undefined` if unreported). */
-  readonly observedModel?: string;
+  readonly model?: string;
   readonly text: string;
   readonly exitCode: number | null;
   readonly durationMs: number;
@@ -205,9 +192,8 @@ export interface AgentParsedOutput {
   readonly ok: boolean;
   readonly text: string;
   readonly rawStdout?: string;
+  /** Model explicitly reported by the backend (`undefined` if unreported; never echoed from requested/default model). */
   readonly model?: string;
-  /** Model explicitly reported by the backend (never echoed from requested/default model). */
-  readonly observedModel?: string;
   readonly usage: TokenUsage | null;
   readonly costUsd?: number;
   readonly toolCalls: readonly AgentToolCallSummary[];

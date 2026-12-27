@@ -528,8 +528,7 @@ function createCopilotStreamParser(
           ok,
           text,
           ...(eventCount > 0 ? { rawStdout: exec.stdout } : {}),
-          ...(finalObservedModel ? { observedModel: finalObservedModel } : {}),
-          model: finalObservedModel ?? fallbackModel,
+          ...(finalObservedModel ? { model: finalObservedModel } : {}),
           usage,
           toolCalls,
           ...(resolvedPremium !== undefined ? { providerMeta: { premiumRequests: resolvedPremium } } : {}),
@@ -664,7 +663,7 @@ export class CopilotAdapter implements AgentAdapter {
     if (effort) {
       args.push('--reasoning-effort', effort);
     }
-    for (const dir of request.filesystem?.readableRoots ?? []) {
+    for (const dir of request.filesystem?.addDirs ?? []) {
       args.push('--add-dir', dir);
     }
     if (model) args.push('--model', model);
@@ -702,7 +701,7 @@ export class CopilotAdapter implements AgentAdapter {
         : request.filesystem?.writableRoots;
 
       // Read and reconcile the optional usage receipt inside finalize() so AgentRunner
-      // receives accurate reconciled usage, observedModel, costUsd, and onExecEnd payloads.
+      // receives accurate reconciled usage, model, costUsd, and wrapExec results.
       const wrappedParser: AgentStreamParser = {
         feed: (chunk, stream) => streamState.parser.feed(chunk, stream),
         finalize: async (exec) => {

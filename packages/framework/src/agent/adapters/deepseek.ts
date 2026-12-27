@@ -269,7 +269,6 @@ function createDshStreamParser(
         return {
           ok,
           text: exec.stdout,
-          model: fallbackModel,
           usage: parsePlainTextTokenUsage(exec.stdout, exec.stderr, fallbackModel, structuredUsageOnly),
           toolCalls,
           ...(!ok
@@ -315,8 +314,7 @@ function createDshStreamParser(
         ok,
         text: finalText ?? textSegments.join('\n'),
         rawStdout: exec.stdout,
-        ...(observedModel ? { observedModel } : {}),
-        model: resolvedModel,
+        ...(observedModel ? { model: observedModel } : {}),
         usage,
         toolCalls,
         ...(!ok
@@ -445,7 +443,7 @@ export class DeepSeekAdapter implements AgentAdapter {
       args.push('--json');
       if (this.permissionMode) args.push('--permission-mode', this.permissionMode);
       args.push('--approval-policy', this.approvalPolicy);
-      for (const dir of request.filesystem?.readableRoots ?? []) args.push('--add-dir', dir);
+      for (const dir of request.filesystem?.addDirs ?? []) args.push('--add-dir', dir);
       args.push('-');
 
       const { response } = await runtime.exec(

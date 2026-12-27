@@ -118,12 +118,12 @@ describe('AgentRunner configuration, pacing, init, and error handling', () => {
     expect(r2.ok).toBe(true);
     expect(r2.queueDelayMs).toBeGreaterThanOrEqual(50);
 
-    // Pre-aborted signal returns cancelled without invoking adapter
+    // Pre-aborted signal returns cancelled without invoking adapter (model is undefined because backend never ran)
     const ac = new AbortController();
     ac.abort();
     const cancelled = await runner.run({ adapter: 'a', cwd: process.cwd(), prompt: 'x', signal: ac.signal });
     expect(cancelled.status).toBe('cancelled');
-    expect(cancelled.model).toBe('m-a');
+    expect(cancelled.model).toBeUndefined();
 
     // Adapter throw propagates cleanly
     await expect(runner.run({ adapter: 'b', cwd: process.cwd(), prompt: 'x' })).rejects.toThrow('adapter exploded');
@@ -205,7 +205,7 @@ describe('Adapter edge cases (Claude, Copilot, DeepSeek, Antigravity)', () => {
     const r1 = await runner.run({
       cwd: process.cwd(),
       prompt: 'x'.repeat(17_000), // exceeds LONG_PROMPT_STDIN_THRESHOLD -> stdin transport
-      filesystem: { readableRoots: ['/tmp'] },
+      filesystem: { addDirs: ['/tmp'] },
       providerOptions: { strictMcpConfig: true },
       mcpServers: {
         s1: { transport: 'stdio', command: 'srv', args: ['--a'], env: { K: '1' }, cwd: '/tmp' },
@@ -436,7 +436,7 @@ describe('Adapter edge cases (Claude, Copilot, DeepSeek, Antigravity)', () => {
       cwd: dir,
       prompt: 'check',
       systemPrompt: 'rules',
-      filesystem: { readableRoots: ['/tmp'] },
+      filesystem: { addDirs: ['/tmp'] },
       mcpServers: {
         extra: { transport: 'stdio', command: 'mcp-x', args: ['--v'] },
       },
@@ -593,7 +593,6 @@ describe('Open-issue regressions (#579-#582)', () => {
 
     expect(res.ok).toBe(true);
     expect(res.text).toBe('Single-turn answer');
-    expect(res.observedModel).toBe('deepseek-chat');
     expect(res.model).toBe('deepseek-chat');
     expect(events.some((e) => e.type === 'text' && e.text === 'Single-turn answer')).toBe(true);
 
@@ -618,7 +617,7 @@ describe('Open-issue regressions (#579-#582)', () => {
     expect((await stat(join(logDir, 'empty-log-580.log'))).isFile()).toBe(true);
   });
 
-  it('#581: supports sandboxReadableRoots, onExecStart/onExecEnd hooks (including Copilot fallback retry & launch gating), invocationId, and observedModel', async () => {
+  it('#581: separates filesystem readableRoots vs addDirs, supports wrapExec middleware (including Copilot fallback retry, launch gating & short-circuit), invocationId, and strictly observed model', async () => {
     const dir = await makeTempDir('cadre-581-');
     let attemptNum = 0;
     const { sandbox, requests } = createChunkingSandbox(() => {
@@ -635,13 +634,17 @@ describe('Open-issue regressions (#579-#582)', () => {
       };
     }, false);
 
-    const hookLog: string[] = [];
+    const ledger: string[] = [];
     const runner = new AgentRunner({
       sandbox,
       adapters: { copilot: copilot({ model: 'requested-default', resolveAuthToken: async () => undefined }) },
       rateLimitGate: 'none',
-      onExecStart: (ev) => { hookLog.push(`runner-start:${ev.invocationId}:${ev.attempt}`); },
-      onExecEnd: (ev) => { hookLog.push(`runner-end:${ev.invocationId}:${ev.attempt}:${ev.response?.ok}`); },
+      wrapExec: async (ctx, next) => {
+        ledger.push(`start:${ctx.invocationId}:${ctx.attempt}`);
+        const response = await next();
+        ledger.push(`end:${ctx.invocationId}:${ctx.attempt}:${response.ok}`);
+        return response;
+      },
     });
 
     const res = await runner.run({
@@ -649,36 +652,29 @@ describe('Open-issue regressions (#579-#582)', () => {
       invocationId: 'inv-581',
       prompt: 'hi',
       filesystem: {
-        readableRoots: ['/exposed-dir'],
-        sandboxReadableRoots: ['/sandbox-only-toolchain'],
+        readableRoots: ['/sandbox-only-toolchain'],
+        addDirs: ['/exposed-dir'],
       },
-      onExecStart: (ev) => { hookLog.push(`req-start:${ev.attempt}`); },
-      onExecEnd: (ev) => { hookLog.push(`req-end:${ev.attempt}:${ev.response?.ok}`); },
     });
 
     expect(res.ok).toBe(true);
-    // model falls back to requested/default, while observedModel is undefined when backend didn't report one
-    expect(res.model).toBe('requested-default');
-    expect(res.observedModel).toBeUndefined();
+    // model is strictly observed from the backend (undefined when unreported, never echoes requested/default)
+    expect(res.model).toBeUndefined();
 
-    // sandboxReadableRoots is passed to sandbox.exec(), NOT forwarded as --add-dir
-    expect(requests[0]?.readableRoots).toEqual(['/exposed-dir', '/sandbox-only-toolchain']);
+    // readableRoots is sandbox-only; addDirs is both sandbox-readable and forwarded to --add-dir
+    expect(requests[0]?.readableRoots).toEqual(['/sandbox-only-toolchain', '/exposed-dir']);
     expect(requests[0]?.args).toContain('/exposed-dir');
     expect(requests[0]?.args).not.toContain('/sandbox-only-toolchain');
 
-    // Both physical launches (initial attempt + fallback retry) triggered hooks in order
-    expect(hookLog).toEqual([
-      'runner-start:inv-581:1',
-      'req-start:1',
-      'runner-end:inv-581:1:false',
-      'req-end:1:false',
-      'runner-start:inv-581:2',
-      'req-start:2',
-      'runner-end:inv-581:2:true',
-      'req-end:2:true',
+    // Both physical launches (initial attempt + fallback retry) flow through wrapExec in order
+    expect(ledger).toEqual([
+      'start:inv-581:1',
+      'end:inv-581:1:false',
+      'start:inv-581:2',
+      'end:inv-581:2:true',
     ]);
 
-    // Throwing in onExecStart gates the launch BEFORE sandbox.exec() is called
+    // Throwing in wrapExec before next() gates the launch BEFORE sandbox.exec() is called
     let execCalled = false;
     const gatedSandbox: SandboxExecutor = {
       confined: false,
@@ -690,18 +686,40 @@ describe('Open-issue regressions (#579-#582)', () => {
         return { exitCode: 0, stdout: '', stderr: '', durationMs: 0, timedOut: false, cancelled: false };
       },
     };
-    const gatedRunner = new AgentRunner({ sandbox: gatedSandbox, adapters: { claude: claude() }, rateLimitGate: 'none' });
-    await expect(
-      gatedRunner.run({
-        cwd: dir,
-        prompt: 'blocked',
-        onExecStart: () => { throw new Error('budget exhausted'); },
-      }),
-    ).rejects.toThrow('budget exhausted');
+    const gatedRunner = new AgentRunner({
+      sandbox: gatedSandbox,
+      adapters: { claude: claude() },
+      rateLimitGate: 'none',
+      wrapExec: async () => { throw new Error('budget exhausted'); },
+    });
+    await expect(gatedRunner.run({ cwd: dir, prompt: 'blocked' })).rejects.toThrow('budget exhausted');
     expect(execCalled).toBe(false);
 
-    // When sandbox.exec() throws, onExecEnd receives error
-    const errors: unknown[] = [];
+    // Short-circuiting wrapExec can return a synthetic AgentResponse without calling next()
+    const cachedRunner = new AgentRunner({
+      sandbox: gatedSandbox,
+      adapters: { claude: claude() },
+      rateLimitGate: 'none',
+      wrapExec: async (ctx) => ({
+        ok: true,
+        status: 'completed',
+        adapter: ctx.adapter,
+        model: 'cached-model',
+        text: 'from-cache',
+        exitCode: 0,
+        durationMs: 0,
+        usage: null,
+        toolCalls: [],
+        stderr: '',
+      }),
+    });
+    const cachedRes = await cachedRunner.run({ cwd: dir, prompt: 'cached' });
+    expect(cachedRes.text).toBe('from-cache');
+    expect(cachedRes.model).toBe('cached-model');
+    expect(execCalled).toBe(false);
+
+    // When sandbox.exec() throws inside next(), wrapExec catches/observes it via standard try/catch
+    const caughtErrors: unknown[] = [];
     const throwingSandbox: SandboxExecutor = {
       ...gatedSandbox,
       exec: async () => { throw new Error('spawn failed'); },
@@ -710,10 +728,17 @@ describe('Open-issue regressions (#579-#582)', () => {
       sandbox: throwingSandbox,
       adapters: { claude: claude() },
       rateLimitGate: 'none',
-      onExecEnd: (ev) => { errors.push(ev.error); },
+      wrapExec: async (_ctx, next) => {
+        try {
+          return await next();
+        } catch (err) {
+          caughtErrors.push(err);
+          throw err;
+        }
+      },
     });
     await expect(errRunner.run({ cwd: dir, prompt: 'boom' })).rejects.toThrow('spawn failed');
-    expect((errors[0] as Error).message).toBe('spawn failed');
+    expect((caughtErrors[0] as Error).message).toBe('spawn failed');
   });
 
   it('#582: supports Claude --tools (builtInTools) and per-request Copilot contextTier override', async () => {
@@ -729,7 +754,7 @@ describe('Open-issue regressions (#579-#582)', () => {
     });
 
     const c1 = await claudeRunner.run({ cwd: process.cwd(), prompt: 'default tools' });
-    expect(c1.observedModel).toBe('claude-sonnet-4-6');
+    expect(c1.model).toBe('claude-sonnet-4-6');
     expect(claudeReqs[0]?.args).toContain('--tools');
     expect(claudeReqs[0]?.args![claudeReqs[0]!.args!.indexOf('--tools') + 1]).toBe('Read,Grep');
 

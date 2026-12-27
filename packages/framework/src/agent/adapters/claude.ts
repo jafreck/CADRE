@@ -286,8 +286,7 @@ function createClaudeParser(
           ok,
           text: envelope.text ?? (textSegments.length > 0 ? textSegments.join('\n') : exec.stdout),
           rawStdout: exec.stdout,
-          ...(finalObservedModel ? { observedModel: finalObservedModel } : {}),
-          model: finalObservedModel ?? fallbackModel,
+          ...(finalObservedModel ? { model: finalObservedModel } : {}),
           usage,
           ...(envelope.costUsd !== undefined ? { costUsd: envelope.costUsd } : {}),
           toolCalls,
@@ -308,8 +307,7 @@ function createClaudeParser(
       return {
         ok,
         text: textSegments.length > 0 ? textSegments.join('\n') : exec.stdout,
-        ...(observedModel ? { observedModel } : {}),
-        model: observedModel ?? fallbackModel,
+        ...(observedModel ? { model: observedModel } : {}),
         usage: parsePlainTextTokenUsage(exec.stdout, exec.stderr, observedModel ?? fallbackModel, structuredUsageOnly),
         toolCalls,
         ...(!ok
@@ -380,7 +378,7 @@ export class ClaudeAdapter implements AgentAdapter {
     if (effort) {
       args.push('--effort', effort);
     }
-    for (const dir of request.filesystem?.readableRoots ?? []) {
+    for (const dir of request.filesystem?.addDirs ?? []) {
       args.push('--add-dir', dir);
     }
 
