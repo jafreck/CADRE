@@ -119,6 +119,11 @@ export class AppContainerDriver implements SandboxDriver {
   readonly confined = true;
 
   async checkAvailable(): Promise<void> {
+    if (process.platform !== 'win32') {
+      throw new SandboxUnavailableError(
+        `AppContainer confinement is only available on Windows (current platform: ${process.platform})`,
+      );
+    }
     await resolveWindowsAppContainerLauncher();
   }
 
