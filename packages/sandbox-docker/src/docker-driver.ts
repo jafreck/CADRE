@@ -196,15 +196,27 @@ export class DockerSandboxDriver implements SandboxDriver {
     });
 
     if (res.timedOut || res.cancelled) {
-      await this.runner({
-        command: this.dockerCommand,
-        args: ['rm', '-f', containerName],
-        cwd: prepared.cwd,
-        env: process.env,
-        timeout: { totalMs: 5_000 },
-      }).catch(() => undefined);
+      await this.removeContainer(containerName, prepared.cwd);
     }
 
     return res;
+  }
+
+  private async removeContainer(containerName: string, cwd: string): Promise<void> {
+    const deadline = Date.now() + 5_000;
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const rmRes = await this.runner({
+        command: this.dockerCommand,
+        args: ['rm', '-f', containerName],
+        cwd,
+        env: process.env,
+        timeout: { totalMs: 5_000 },
+      }).catch(() => undefined);
+      if (!rmRes || rmRes.exitCode === 0) return;
+      const stderr = rmRes.stderr.toLowerCase();
+      if (stderr.includes('no such container')) return;
+      if (!stderr.includes('already in progress') || Date.now() >= deadline) return;
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 100));
+    }
   }
 }

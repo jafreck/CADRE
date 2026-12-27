@@ -158,9 +158,19 @@ describe('DockerSandboxDriver', () => {
     try {
       const seenRunCommands: string[] = [];
       let probeStep = 0;
+      let rmAttempts = 0;
       const mock = mockRunner((req) => {
         if (req.args?.[0] === 'info') return { exitCode: 0, stdout: '27.1.0' };
-        if (req.args?.[0] === 'rm') return { exitCode: 0 };
+        if (req.args?.[0] === 'rm') {
+          rmAttempts += 1;
+          if (rmAttempts === 1) {
+            return { exitCode: 1, stderr: 'Error response from daemon: removal of container is already in progress' };
+          }
+          if (rmAttempts === 2) {
+            return { exitCode: 1, stderr: 'Error response from daemon: No such container' };
+          }
+          return { exitCode: 0 };
+        }
         if (req.args?.[0] === 'run') {
           const imgIdx = req.args.indexOf('node:26-slim');
           const cmd = req.args[imgIdx + 1]!;

@@ -136,6 +136,7 @@ export class Sandbox implements SandboxExecutor {
       });
 
       const nodeExe = this.driver.nodeExecutable ?? process.execPath;
+      const probeTimeoutMs = 30_000;
       const positiveFile = join(allowedDir, 'probe-ok.txt');
       const posRes = await this.exec({
         command: nodeExe,
@@ -143,7 +144,7 @@ export class Sandbox implements SandboxExecutor {
         cwd: allowedDir,
         network: { mode: 'none' },
         writableRoots: [allowedDir],
-        timeout: { totalMs: 10_000 },
+        timeout: { totalMs: probeTimeoutMs },
       });
       if (posRes.exitCode !== 0) {
         throw new SandboxUnavailableError(
@@ -159,7 +160,7 @@ export class Sandbox implements SandboxExecutor {
         network: { mode: 'none' },
         writableRoots: [allowedDir],
         readableRoots: [forbiddenDir],
-        timeout: { totalMs: 10_000 },
+        timeout: { totalMs: probeTimeoutMs },
       });
       const escapedExists = await stat(forbiddenFile).then(() => true, () => false);
       if (negFsRes.exitCode === 0 || escapedExists) {
@@ -181,7 +182,7 @@ export class Sandbox implements SandboxExecutor {
         cwd: allowedDir,
         network: { mode: 'none' },
         writableRoots: [allowedDir],
-        timeout: { totalMs: 10_000 },
+        timeout: { totalMs: probeTimeoutMs },
       });
       if (negNetRes.exitCode === 0) {
         throw new SandboxUnavailableError(
