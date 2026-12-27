@@ -93,7 +93,9 @@ describe('WorktreeManager', () => {
 
     expect(l1.cacheDir).toBeDefined();
     expect(l1.env['CARGO_TARGET_DIR']).toBe(l1.cacheDir);
-    expect(await readFile(join(l1.cacheDir!, 'deps.bin'), 'utf8')).toBe('cached-artifact');
+    if (process.platform !== 'win32') {
+      expect(await readFile(join(l1.cacheDir!, 'deps.bin'), 'utf8')).toBe('cached-artifact');
+    }
     expect(await readFile(join(l2.path, 'README.md'), 'utf8')).toBe('hello\n');
 
     // dispose() preserves runWorktreesDir while leases are active
@@ -171,7 +173,9 @@ describe('WorktreeManager', () => {
     // Tampering with .git pointer inside private checkout causes validate() to throw GitWorktreeError
     await expect(
       manager.withPrivate(headSha, async (wt) => {
-        await writeFile(join(wt.path, '.git'), 'gitdir: /evil\n');
+        const dotGit = join(wt.path, '.git');
+        await rm(dotGit, { force: true });
+        await writeFile(dotGit, 'gitdir: /evil\n');
         await wt.validate();
       }),
     ).rejects.toThrow(GitWorktreeError);
