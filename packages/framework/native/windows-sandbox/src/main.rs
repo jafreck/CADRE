@@ -1,3 +1,157 @@
+mod shared {
+    use std::collections::BTreeMap;
+    use std::fs;
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct Config {
+        pub profile_name: String,
+        pub executable: String,
+        pub cwd: String,
+        pub online: bool,
+        pub args: Vec<String>,
+        pub env: BTreeMap<String, String>,
+        pub read_roots: Vec<String>,
+        pub list_roots: Vec<String>,
+        pub writable_roots: Vec<String>,
+        pub deny_write_roots: Vec<String>,
+        pub listeners: Vec<String>,
+    }
+
+    pub fn decode_base64(input: &str) -> Result<String, String> {
+        let mut out = Vec::with_capacity(input.len() * 3 / 4);
+        let mut buf: u32 = 0;
+        let mut bits: u32 = 0;
+        for b in input.bytes() {
+            let val = match b {
+                b'A'..=b'Z' => (b - b'A') as u32,
+                b'a'..=b'z' => (b - b'a' + 26) as u32,
+                b'0'..=b'9' => (b - b'0' + 52) as u32,
+                b'+' => 62,
+                b'/' => 63,
+                b'=' => break,
+                b' ' | b'\t' | b'\r' | b'\n' => continue,
+                _ => return Err(format!("Invalid base64 byte: {}", b)),
+            };
+            buf = (buf << 6) | val;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push(((buf >> bits) & 0xFF) as u8);
+            }
+        }
+        String::from_utf8(out).map_err(|e| format!("Invalid UTF-8 in config: {}", e))
+    }
+
+    pub fn parse_config_str(content: &str) -> Result<Config, String> {
+        let mut cfg = Config {
+            profile_name: String::new(),
+            executable: String::new(),
+            cwd: String::new(),
+            online: false,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            read_roots: Vec::new(),
+            list_roots: Vec::new(),
+            writable_roots: Vec::new(),
+            deny_write_roots: Vec::new(),
+            listeners: Vec::new(),
+        };
+        for raw_line in content.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Some((key, rest)) = line.split_once(' ') else {
+                continue;
+            };
+            match key {
+                "PROFILE" => cfg.profile_name = decode_base64(rest)?,
+                "EXE" => cfg.executable = decode_base64(rest)?,
+                "CWD" => cfg.cwd = decode_base64(rest)?,
+                "ONLINE" => cfg.online = rest == "1",
+                "ARG" => cfg.args.push(decode_base64(rest)?),
+                "READ" => cfg.read_roots.push(decode_base64(rest)?),
+                "LIST" => cfg.list_roots.push(decode_base64(rest)?),
+                "WRITE" => cfg.writable_roots.push(decode_base64(rest)?),
+                "DENY" => cfg.deny_write_roots.push(decode_base64(rest)?),
+                "LISTENER" => cfg.listeners.push(decode_base64(rest)?),
+                "ENV" => {
+                    if let Some((k, v)) = rest.split_once(' ') {
+                        cfg.env.insert(decode_base64(k)?, decode_base64(v)?);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(cfg)
+    }
+
+    pub fn parse_config(path: &str) -> Result<Config, String> {
+        let content = fs::read_to_string(path).map_err(|e| format!("Failed to read config: {}", e))?;
+        parse_config_str(&content)
+    }
+
+    pub fn quote_arg(arg: &str) -> String {
+        if !arg.is_empty() && !arg.chars().any(|c| matches!(c, ' ' | '\t' | '\n' | '\x0B' | '"')) {
+            return arg.to_string();
+        }
+        let mut out = String::with_capacity(arg.len() + 2);
+        out.push('"');
+        let mut backslashes = 0usize;
+        for c in arg.chars() {
+            if c == '\\' {
+                backslashes += 1;
+            } else if c == '"' {
+                out.extend(std::iter::repeat('\\').take(backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            } else {
+                out.extend(std::iter::repeat('\\').take(backslashes));
+                backslashes = 0;
+                out.push(c);
+            }
+        }
+        out.extend(std::iter::repeat('\\').take(backslashes * 2));
+        out.push('"');
+        out
+    }
+
+    pub fn env_get_ci(env: &BTreeMap<String, String>, target: &str) -> Option<String> {
+        env.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(target))
+            .map(|(_, v)| v.clone())
+    }
+
+    pub fn json_string(value: &str) -> String {
+        let mut out = String::with_capacity(value.len() + 2);
+        out.push('"');
+        for c in value.chars() {
+            match c {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                '\x08' => out.push_str("\\b"),
+                '\x0C' => out.push_str("\\f"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    }
+
+    pub fn is_strictly_inside_any(candidate: &str, roots: &[String]) -> bool {
+        let norm = candidate.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+        roots.iter().any(|root| {
+            let mut prefix = root.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+            prefix.push('\\');
+            norm.starts_with(&prefix)
+        })
+    }
+}
+
 #[cfg(not(windows))]
 fn main() {
     eprintln!("cadre-appcontainer is only supported on Windows");
@@ -6,9 +160,11 @@ fn main() {
 
 #[cfg(windows)]
 mod win {
+    use super::shared::{
+        env_get_ci, is_strictly_inside_any, json_string, parse_config, quote_arg, Config,
+    };
     use std::collections::BTreeMap;
     use std::ffi::{OsStr, OsString};
-    use std::fs;
     use std::mem::{size_of, zeroed};
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::Path;
@@ -76,20 +232,6 @@ mod win {
     const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
     const ACCESS_DENIED_ACE_TYPE: u8 = 1;
     const INHERIT_ONLY_ACE: u8 = 0x08;
-
-    struct Config {
-        profile_name: String,
-        executable: String,
-        cwd: String,
-        online: bool,
-        args: Vec<String>,
-        env: BTreeMap<String, String>,
-        read_roots: Vec<String>,
-        list_roots: Vec<String>,
-        writable_roots: Vec<String>,
-        deny_write_roots: Vec<String>,
-        listeners: Vec<String>,
-    }
 
     struct SavedAcl {
         path: String,
@@ -188,107 +330,6 @@ mod win {
         OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
     }
 
-    fn decode_base64(input: &str) -> Result<String, String> {
-        let mut out = Vec::with_capacity(input.len() * 3 / 4);
-        let mut buf: u32 = 0;
-        let mut bits: u32 = 0;
-        for b in input.bytes() {
-            let val = match b {
-                b'A'..=b'Z' => (b - b'A') as u32,
-                b'a'..=b'z' => (b - b'a' + 26) as u32,
-                b'0'..=b'9' => (b - b'0' + 52) as u32,
-                b'+' => 62,
-                b'/' => 63,
-                b'=' => break,
-                b' ' | b'\t' | b'\r' | b'\n' => continue,
-                _ => return Err(format!("Invalid base64 byte: {}", b)),
-            };
-            buf = (buf << 6) | val;
-            bits += 6;
-            if bits >= 8 {
-                bits -= 8;
-                out.push(((buf >> bits) & 0xFF) as u8);
-            }
-        }
-        String::from_utf8(out).map_err(|e| format!("Invalid UTF-8 in config: {}", e))
-    }
-
-    fn parse_config(path: &str) -> Result<Config, String> {
-        let content = fs::read_to_string(path).map_err(|e| format!("Failed to read config: {}", e))?;
-        let mut cfg = Config {
-            profile_name: String::new(),
-            executable: String::new(),
-            cwd: String::new(),
-            online: false,
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            read_roots: Vec::new(),
-            list_roots: Vec::new(),
-            writable_roots: Vec::new(),
-            deny_write_roots: Vec::new(),
-            listeners: Vec::new(),
-        };
-        for raw_line in content.lines() {
-            let line = raw_line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let Some((key, rest)) = line.split_once(' ') else {
-                continue;
-            };
-            match key {
-                "PROFILE" => cfg.profile_name = decode_base64(rest)?,
-                "EXE" => cfg.executable = decode_base64(rest)?,
-                "CWD" => cfg.cwd = decode_base64(rest)?,
-                "ONLINE" => cfg.online = rest == "1",
-                "ARG" => cfg.args.push(decode_base64(rest)?),
-                "READ" => cfg.read_roots.push(decode_base64(rest)?),
-                "LIST" => cfg.list_roots.push(decode_base64(rest)?),
-                "WRITE" => cfg.writable_roots.push(decode_base64(rest)?),
-                "DENY" => cfg.deny_write_roots.push(decode_base64(rest)?),
-                "LISTENER" => cfg.listeners.push(decode_base64(rest)?),
-                "ENV" => {
-                    if let Some((k, v)) = rest.split_once(' ') {
-                        cfg.env.insert(decode_base64(k)?, decode_base64(v)?);
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(cfg)
-    }
-
-    fn quote_arg(arg: &str) -> String {
-        if !arg.is_empty() && !arg.chars().any(|c| matches!(c, ' ' | '\t' | '\n' | '\x0B' | '"')) {
-            return arg.to_string();
-        }
-        let mut out = String::with_capacity(arg.len() + 2);
-        out.push('"');
-        let mut backslashes = 0usize;
-        for c in arg.chars() {
-            if c == '\\' {
-                backslashes += 1;
-            } else if c == '"' {
-                out.extend(std::iter::repeat('\\').take(backslashes * 2 + 1));
-                out.push('"');
-                backslashes = 0;
-            } else {
-                out.extend(std::iter::repeat('\\').take(backslashes));
-                backslashes = 0;
-                out.push(c);
-            }
-        }
-        out.extend(std::iter::repeat('\\').take(backslashes * 2));
-        out.push('"');
-        out
-    }
-
-    fn env_get_ci(env: &BTreeMap<String, String>, target: &str) -> Option<String> {
-        env.iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(target))
-            .map(|(_, v)| v.clone())
-    }
-
     fn resolve_executable(executable: &str, env: &BTreeMap<String, String>) -> String {
         let p = Path::new(executable);
         if p.is_absolute() {
@@ -336,35 +377,6 @@ mod win {
         }
         block.push(0);
         block
-    }
-
-    fn json_string(value: &str) -> String {
-        let mut out = String::with_capacity(value.len() + 2);
-        out.push('"');
-        for c in value.chars() {
-            match c {
-                '\\' => out.push_str("\\\\"),
-                '"' => out.push_str("\\\""),
-                '\x08' => out.push_str("\\b"),
-                '\x0C' => out.push_str("\\f"),
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-                c => out.push(c),
-            }
-        }
-        out.push('"');
-        out
-    }
-
-    fn is_strictly_inside_any(candidate: &str, roots: &[String]) -> bool {
-        let norm = candidate.trim_end_matches(['\\', '/']).to_ascii_lowercase();
-        roots.iter().any(|root| {
-            let mut prefix = root.trim_end_matches(['\\', '/']).to_ascii_lowercase();
-            prefix.push('\\');
-            norm.starts_with(&prefix)
-        })
     }
 
     fn make_ea(sid: PSID, access_mode: ACCESS_MODE, permissions: u32, inheritance: u32) -> EXPLICIT_ACCESS_W {
@@ -1251,5 +1263,122 @@ fn main() {
             eprintln!("{}", err);
             std::process::exit(125);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shared::{
+        decode_base64, env_get_ci, is_strictly_inside_any, json_string, parse_config,
+        parse_config_str, quote_arg,
+    };
+    use std::collections::BTreeMap;
+
+    fn b64(s: &str) -> String {
+        const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let bytes = s.as_bytes();
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(n & 0x3F) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn decode_base64_handles_ascii_utf8_whitespace_and_errors() {
+        assert_eq!(decode_base64(&b64("")).unwrap(), "");
+        assert_eq!(decode_base64(&b64("hello world")).unwrap(), "hello world");
+        assert_eq!(decode_base64(&b64("C:\\Program Files\\Node 🚀")).unwrap(), "C:\\Program Files\\Node 🚀");
+        assert_eq!(decode_base64(" aGVs bG8= \n").unwrap(), "hello");
+        assert!(decode_base64("abc$def").unwrap_err().contains("Invalid base64 byte"));
+        // 0xFF 0xFE is not valid UTF-8
+        assert!(decode_base64("//4=").unwrap_err().contains("Invalid UTF-8"));
+    }
+
+    #[test]
+    fn parse_config_str_parses_all_directives_and_rejects_bad_base64() {
+        let raw = format!(
+            "\nPROFILE {}\nEXE {}\nCWD {}\nONLINE 1\nARG {}\nARG {}\nENV {} {}\nREAD {}\nLIST {}\nWRITE {}\nDENY {}\nLISTENER {}\nUNKNOWN ignored\nNO_SPACE_LINE\n",
+            b64("cadre.sandbox.1"),
+            b64("C:\\node.exe"),
+            b64("C:\\work"),
+            b64("-e"),
+            b64("console.log('hi')"),
+            b64("FOO"),
+            b64("bar=baz"),
+            b64("C:\\read"),
+            b64("C:\\list"),
+            b64("C:\\work"),
+            b64("C:\\work\\.git"),
+            b64("rpc"),
+        );
+        let cfg = parse_config_str(&raw).unwrap();
+        assert_eq!(cfg.profile_name, "cadre.sandbox.1");
+        assert_eq!(cfg.executable, "C:\\node.exe");
+        assert_eq!(cfg.cwd, "C:\\work");
+        assert!(cfg.online);
+        assert_eq!(cfg.args, vec!["-e", "console.log('hi')"]);
+        assert_eq!(cfg.env.get("FOO").map(String::as_str), Some("bar=baz"));
+        assert_eq!(cfg.read_roots, vec!["C:\\read"]);
+        assert_eq!(cfg.list_roots, vec!["C:\\list"]);
+        assert_eq!(cfg.writable_roots, vec!["C:\\work"]);
+        assert_eq!(cfg.deny_write_roots, vec!["C:\\work\\.git"]);
+        assert_eq!(cfg.listeners, vec!["rpc"]);
+
+        assert!(parse_config_str("PROFILE @@@").is_err());
+        assert!(parse_config("/nonexistent/cadre-test-config.cfg").is_err());
+    }
+
+    #[test]
+    fn quote_arg_follows_windows_createprocess_escaping_rules() {
+        assert_eq!(quote_arg("plain"), "plain");
+        assert_eq!(quote_arg(""), "\"\"");
+        assert_eq!(quote_arg("hello world"), "\"hello world\"");
+        assert_eq!(quote_arg("a\"b"), "\"a\\\"b\"");
+        assert_eq!(quote_arg("path\\"), "path\\");
+        assert_eq!(quote_arg("path with spaces\\"), "\"path with spaces\\\\\"");
+        assert_eq!(quote_arg("a\\\"b"), "\"a\\\\\\\"b\"");
+    }
+
+    #[test]
+    fn env_get_ci_matches_case_insensitively() {
+        let mut env = BTreeMap::new();
+        env.insert("Path".to_string(), "C:\\Windows".to_string());
+        assert_eq!(env_get_ci(&env, "PATH").as_deref(), Some("C:\\Windows"));
+        assert_eq!(env_get_ci(&env, "path").as_deref(), Some("C:\\Windows"));
+        assert_eq!(env_get_ci(&env, "MISSING"), None);
+    }
+
+    #[test]
+    fn json_string_escapes_quotes_backslashes_and_control_chars() {
+        assert_eq!(json_string("abc"), "\"abc\"");
+        assert_eq!(json_string("a\"b\\c\n\r\t\x08\x0C\x01"), "\"a\\\"b\\\\c\\n\\r\\t\\b\\f\\u0001\"");
+    }
+
+    #[test]
+    fn is_strictly_inside_any_enforces_path_boundaries_case_insensitively() {
+        let roots = vec!["C:\\Work\\Tree\\".to_string(), "D:\\Data".to_string()];
+        assert!(is_strictly_inside_any("c:\\work\\tree\\.git", &roots));
+        assert!(is_strictly_inside_any("C:\\Work\\Tree\\sub\\file.txt", &roots));
+        // Exact match is NOT strictly inside
+        assert!(!is_strictly_inside_any("C:\\Work\\Tree", &roots));
+        // Sibling with shared prefix must NOT match
+        assert!(!is_strictly_inside_any("C:\\Work\\Tree2\\file.txt", &roots));
+        assert!(!is_strictly_inside_any("E:\\Other", &roots));
     }
 }

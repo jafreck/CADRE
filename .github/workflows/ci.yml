@@ -42,28 +42,49 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: packages/framework/native/windows-sandbox -> target
-      - name: Build Windows AppContainer helper
+      - name: Test and build Windows AppContainer helper
         if: matrix.os == 'windows-latest'
         shell: bash
         run: |
+          cargo test --manifest-path packages/framework/native/windows-sandbox/Cargo.toml
           cargo build --release --manifest-path packages/framework/native/windows-sandbox/Cargo.toml --target x86_64-pc-windows-msvc
           mkdir -p packages/framework/bin/win32-x64
           cp packages/framework/native/windows-sandbox/target/x86_64-pc-windows-msvc/release/cadre-appcontainer.exe packages/framework/bin/win32-x64/cadre-appcontainer.exe
       - run: npm ci --strict-peer-deps --legacy-peer-deps=false
       - run: npm run typecheck
       - run: npm run build
-      - name: Run sandbox tests
-        if: matrix.os != 'ubuntu-latest'
-        run: npx vitest run packages/framework/__tests__/sandbox/sandbox.test.ts packages/workspace/__tests__/cow-fs.test.ts
-      - name: Run full test suite with coverage
+      - name: Run full test suite with coverage (Linux)
         if: matrix.os == 'ubuntu-latest'
+        env:
+          CADRE_REQUIRE_CONFINEMENT: "1"
         run: npx vitest run --coverage
-      - name: Upload coverage to Codecov
+      - name: Run full test suite with coverage (Windows)
+        if: matrix.os == 'windows-latest'
+        env:
+          CADRE_REQUIRE_CONFINEMENT: "1"
+        run: npx vitest run --coverage
+      - name: Run real Docker sandbox E2E tests (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          CADRE_E2E_DOCKER: "1"
+        run: |
+          docker pull node:26-slim
+          npm run test:docker
+      - name: Upload coverage to Codecov (Linux)
         if: matrix.os == 'ubuntu-latest'
         uses: codecov/codecov-action@v7.1.1
         with:
           use_oidc: true
           files: ./coverage/lcov.info
+          flags: linux
+          fail_ci_if_error: false
+      - name: Upload coverage to Codecov (Windows)
+        if: matrix.os == 'windows-latest'
+        uses: codecov/codecov-action@v7.1.1
+        with:
+          use_oidc: true
+          files: ./coverage/lcov.info
+          flags: windows
           fail_ci_if_error: false
 
   build-and-test:

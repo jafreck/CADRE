@@ -450,14 +450,29 @@ await dockerSandbox.verify();
 
 - [Architecture & API Reference](docs/architecture.md) — detailed reference for all 3 core layers (`sandbox`, `agent`, `graph`), platform confinement differences, adapter capabilities, failure/recovery semantics, and companion packages.
 
-## Development
+## Development & Testing
 
 ```bash
 npm install
 npm run typecheck
 npm run build
-npm test
+npm test                  # unit, contract, fake-CLI full-stack, and OS confinement suites
+npm run test:coverage     # full suite with enforced V8 coverage thresholds
+npm run test:rust         # Rust unit tests for Windows AppContainer helper
+npm run test:docker       # real Docker container E2E (requires Docker daemon)
 ```
+
+Set `CADRE_REQUIRE_CONFINEMENT=1` (enabled in CI) to fail instead of skipping when host OS confinement preflight fails.
+
+### Local Live-Agent Testing (Opt-In, Never Run in CI)
+
+```bash
+npm run test:live                                    # auto-detect installed CLIs on PATH
+CADRE_LIVE_ADAPTERS=claude,copilot npm run test:live # run specific adapters (fails if missing)
+CADRE_LIVE_RECORD=1 npm run test:live                # save redacted transcripts for parser fixtures
+```
+
+Overrides: `CADRE_LIVE_<ADAPTER>_BIN`, `CADRE_LIVE_<ADAPTER>_MODEL`, `CADRE_LIVE_SANDBOX_MODE=confined|disabled`.
 
 ## License
 

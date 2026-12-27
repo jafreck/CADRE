@@ -1,0 +1,426 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  AppContainerDriver,
+  buildLinuxBwrapArgs,
+  buildMacSeatbeltProfile,
+  createPlatformSandboxDriver,
+  DirectDriver,
+  getTrackedProcessCount,
+  isWindowsSystemRoot,
+  killAllTrackedProcesses,
+  LOOPBACK_LISTENER_PORTS_ENV,
+  ProcessExecutionError,
+  resolveShellCommand,
+  resolveWindowsAppContainerLauncher,
+  runProcess,
+  Sandbox,
+  SandboxPolicyError,
+  SandboxUnavailableError,
+  serializeWindowsLauncherConfig,
+  ThreeAxisTimeoutController,
+  windowsAppContainerLauncherPath,
+  windowsProtectedSystemRoots,
+} from '@cadre-dev/framework/sandbox';
+import {
+  assertWritableRootsSafe,
+  createProtectedRootSets,
+  isInside,
+  isPathInside,
+  pathsOverlap,
+  resolveCanonicalMaybeMissing,
+  resolveExecutableRealpath,
+  resolveWithCanonical,
+  validateScratchFiles,
+  validateUnixSocketDir,
+} from '../../src/sandbox/policy.js';
+import { resolveSpawnInvocation, unwrapWindowsCmdWrapper } from '../../src/sandbox/process-runner.js';
+import {
+  closeLoopbackListeners,
+  openLoopbackListeners,
+  validateLoopbackListeners,
+} from '../../src/sandbox/loopback.js';
+import {
+  buildConfinedEnv,
+  cleanupInvocationScratch,
+  createInvocationScratch,
+  makeTreeRemovable,
+  seedScratchFiles,
+} from '../../src/sandbox/scratch.js';
+import { configureConfinedToolchain } from '../../src/sandbox/toolchain.js';
+
+const tempDirs: string[] = [];
+async function makeTempDir(prefix = 'cadre-sbx-unit-'): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    await makeTreeRemovable(dir);
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+describe('sandbox/policy unit & branch coverage', () => {
+  it('validates path containment, overlap, and canonicalization including missing descendants', async () => {
+    const dir = await makeTempDir();
+    expect(isInside(dir, dir)).toBe(true);
+    expect(isInside(dir, join(dir, 'sub'))).toBe(true);
+    expect(isInside(dir, `${dir}-sibling`)).toBe(false);
+    expect(isPathInside(dir, join(dir, 'child'))).toBe(true);
+    expect(pathsOverlap(dir, join(dir, 'a'))).toBe(true);
+    expect(pathsOverlap(join(dir, 'a'), join(dir, 'b'))).toBe(false);
+
+    // Root '/' is never returned, relative or missing entries are skipped
+    const canon = await resolveWithCanonical(['', 'relative/path', '/', join(dir, 'nonexistent'), dir]);
+    expect(canon.some((p) => p === '/')).toBe(false);
+    expect(canon.length).toBeGreaterThan(0);
+
+    // resolveCanonicalMaybeMissing resolves through missing tail segments
+    const missingNested = join(dir, 'does', 'not', 'exist.txt');
+    const variants = await resolveCanonicalMaybeMissing(missingNested);
+    expect(variants.some((v) => v.endsWith(join('does', 'not', 'exist.txt')))).toBe(true);
+  });
+
+  it('rejects all unsafe scratchFiles paths and validates unixSocketDir constraints', async () => {
+    expect(validateScratchFiles(undefined)).toEqual([]);
+    expect(validateScratchFiles({ '.cfg/a.json': '{}' })).toEqual([['.cfg/a.json', '{}']]);
+
+    for (const bad of ['', '/etc/passwd', '\\win\\abs', 'C:\\escape', 'a/../b', 'bad\0name', '.']) {
+      expect(() => validateScratchFiles({ [bad]: 'x' })).toThrow(SandboxPolicyError);
+    }
+
+    const dir = await makeTempDir();
+    const work = join(dir, 'work');
+    const sockDir = join(work, 'sock');
+    const outsideDir = join(dir, 'outside');
+    const filePath = join(work, 'file.txt');
+    await mkdir(sockDir, { recursive: true });
+    await mkdir(outsideDir, { recursive: true });
+    await writeFile(filePath, 'x');
+
+    expect(await validateUnixSocketDir(undefined, [work])).toBeUndefined();
+    await expect(validateUnixSocketDir(join(work, 'missing'), [work])).rejects.toThrow(SandboxPolicyError);
+    await expect(validateUnixSocketDir(filePath, [work])).rejects.toThrow(SandboxPolicyError);
+    await expect(validateUnixSocketDir(outsideDir, [work])).rejects.toThrow(SandboxPolicyError);
+    await expect(validateUnixSocketDir(work, [work])).rejects.toThrow(SandboxPolicyError);
+    expect(await validateUnixSocketDir(sockDir, [work])).toBeDefined();
+  });
+
+  it('validates protected roots and Sandbox mutator methods', async () => {
+    const dir = await makeTempDir();
+    const roDir = join(dir, 'ro');
+    const denyDir = join(dir, 'deny');
+    const parentDir = join(dir, 'parent');
+    const childDir = join(parentDir, 'child');
+    await mkdir(roDir, { recursive: true });
+    await mkdir(denyDir, { recursive: true });
+    await mkdir(childDir, { recursive: true });
+
+    const sets = createProtectedRootSets({
+      readOnlyRoots: [roDir],
+      deniedWriteRoots: [denyDir],
+      defaultDenyParentRoots: [parentDir],
+      namedRoots: { auth: denyDir },
+    });
+    await expect(assertWritableRootsSafe([roDir], sets)).rejects.toThrow(SandboxPolicyError);
+    await expect(assertWritableRootsSafe([denyDir], sets)).rejects.toThrow(/auth/);
+    await expect(assertWritableRootsSafe([dir], sets)).rejects.toThrow(SandboxPolicyError);
+    await expect(assertWritableRootsSafe([childDir], sets)).resolves.toBeUndefined();
+
+    // Sandbox mutators + resolveExecutableRealpath edge cases
+    const sandbox = new Sandbox({
+      mode: 'disabled',
+      scratchBaseDir: join(dir, 'scratch'),
+      allowedLoopbackPorts: [8080, -1, 0, 70000, 1.5],
+      extraPath: ['~/bin'],
+    });
+    sandbox.addAllowedLoopbackPort(9000);
+    sandbox.addReadOnlyRoot(roDir);
+    sandbox.addDeniedWriteRoot(denyDir);
+    sandbox.addDefaultDenyParentRoot(parentDir);
+
+    await expect(
+      sandbox.exec({ command: process.execPath, args: ['-v'], cwd: dir, network: { mode: 'none' }, writableRoots: [roDir] }),
+    ).rejects.toThrow(SandboxPolicyError);
+
+    expect(await resolveExecutableRealpath('', [])).toBeUndefined();
+    expect(await resolveExecutableRealpath('definitely-missing-binary-xyz', [dir])).toBeUndefined();
+  });
+});
+
+describe('sandbox/process-runner, timeout, and loopback coverage', () => {
+  it('handles Windows .cmd unwrapping, spawn invocation, and shell command resolution cross-platform', async () => {
+    const dir = await makeTempDir();
+    const validCmd = join(dir, 'tool.cmd');
+    await writeFile(validCmd, '@echo off\r\n"%~dp0node.exe" "%dp0%cli.js" %*\r\n', 'utf8');
+    const unwrapped = unwrapWindowsCmdWrapper(validCmd, ['--flag', 'val']);
+    expect(unwrapped).toEqual({
+      executable: `${dir}\\node.exe`,
+      args: [`${dir}\\cli.js`, '--flag', 'val'],
+    });
+
+    const complexCmd = join(dir, 'complex.cmd');
+    await writeFile(complexCmd, '@echo off\r\nset X=1\r\necho hi\r\n', 'utf8');
+    expect(unwrapWindowsCmdWrapper(complexCmd, [])).toBeUndefined();
+    expect(unwrapWindowsCmdWrapper(join(dir, 'missing.cmd'), [])).toBeUndefined();
+
+    // resolveSpawnInvocation branches
+    expect(resolveSpawnInvocation('node', ['-v'], 'linux')).toEqual({
+      executable: 'node',
+      args: ['-v'],
+      windowsVerbatimArguments: false,
+    });
+    expect(resolveSpawnInvocation('C:\\Windows\\System32\\cmd.exe', ['/d', '/s', '/c', 'echo hi'], 'win32')).toEqual({
+      executable: 'C:\\Windows\\System32\\cmd.exe',
+      args: ['/d', '/s', '/c', '"echo hi"'],
+      windowsVerbatimArguments: true,
+    });
+    const winUnwrapped = resolveSpawnInvocation(validCmd, ['--ok'], 'win32', 'C:\\cmd.exe');
+    expect(winUnwrapped.windowsVerbatimArguments).toBe(false);
+    expect(winUnwrapped.args.at(-1)).toBe('--ok');
+
+    const winFallback = resolveSpawnInvocation(complexCmd, ['arg with space', 'a"b', ''], 'win32', 'C:\\cmd.exe');
+    expect(winFallback.executable).toBe('C:\\cmd.exe');
+    expect(winFallback.windowsVerbatimArguments).toBe(true);
+    expect(winFallback.args[3]).toContain('""');
+
+    expect(resolveSpawnInvocation('node.exe', ['-v'], 'win32').windowsVerbatimArguments).toBe(false);
+
+    // resolveShellCommand branches
+    expect(resolveShellCommand('echo 1', 'win32', 'C:\\cmd.exe')).toEqual({
+      command: 'C:\\cmd.exe',
+      args: ['/d', '/s', '/c', 'echo 1'],
+    });
+    expect(resolveShellCommand('Write-Host 1', 'win32', undefined, 'pwsh.exe')).toEqual({
+      command: 'pwsh.exe',
+      args: ['-NoProfile', '-Command', 'Write-Host 1'],
+    });
+    expect(resolveShellCommand('echo 1', 'darwin', undefined, '/bin/bash')).toEqual({
+      command: '/bin/bash',
+      args: ['-c', 'echo 1'],
+    });
+  });
+
+  it('caps stdout/stderr with maxBuffer, supports isProgress callback, killAllTrackedProcesses, and ProcessExecutionError variants', async () => {
+    const dir = await makeTempDir();
+    const res = await runProcess({
+      command: process.execPath,
+      args: ['-e', 'process.stdout.write("0123456789ABCDEF"); process.stderr.write("abcdefghij");'],
+      cwd: dir,
+      env: process.env,
+      maxBuffer: 6,
+      timeout: {
+        progressMs: 500,
+        isProgress: (chunk) => chunk.length > 0,
+      },
+    });
+    expect(res.exitCode).toBe(0);
+    expect(res.stdout).toBe('012345');
+    expect(res.stderr).toBe('abcdef');
+
+    // killAllTrackedProcesses terminates running tracked processes cleanly
+    const hanging = runProcess({
+      command: process.execPath,
+      args: ['-e', 'console.log("UP"); setTimeout(() => {}, 10000)'],
+      cwd: dir,
+      env: process.env,
+      onOutput: (chunk) => {
+        if (chunk.includes('UP')) {
+          expect(getTrackedProcessCount()).toBeGreaterThan(0);
+          killAllTrackedProcesses();
+        }
+      },
+    });
+    const hangRes = await hanging;
+    expect(hangRes.exitCode).not.toBe(0);
+
+    // ProcessExecutionError message branches
+    const cancelledErr = new ProcessExecutionError('cmd', [], {
+      exitCode: 130, stdout: '', stderr: '', durationMs: 5, timedOut: false, cancelled: true,
+    });
+    expect(cancelledErr.message).toContain('cancelled');
+
+    const signalErr = new ProcessExecutionError('cmd', ['-x'], {
+      exitCode: 1, stdout: '', stderr: 'fatal', durationMs: 5, timedOut: false, cancelled: false, signal: 'SIGKILL',
+    });
+    expect(signalErr.message).toContain('terminated by signal SIGKILL');
+    expect(signalErr.message).toContain('fatal');
+
+    const exitErr = new ProcessExecutionError('cmd', [], {
+      exitCode: 2, stdout: '', stderr: '', durationMs: 5, timedOut: false, cancelled: false,
+    });
+    expect(exitErr.message).toContain('exited with code 2');
+  });
+
+  it('validates ThreeAxisTimeoutController total axis, triggeredAxis(), and loopback listeners', async () => {
+    const fired: string[] = [];
+    const ctrl = new ThreeAxisTimeoutController({
+      totalMs: 40,
+      onTimeout: (axis) => fired.push(axis),
+    });
+    expect(ctrl.triggeredAxis).toBeUndefined();
+    await new Promise((r) => setTimeout(r, 70));
+    expect(fired).toEqual(['total']);
+    expect(ctrl.triggeredAxis).toBe('total');
+    ctrl.noteActivity();
+    ctrl.noteProgress();
+    ctrl.dispose();
+
+    // Loopback listener validation + real POSIX open/close (Windows uses native WinSock handles in AppContainer)
+    expect(() => validateLoopbackListeners([])).not.toThrow();
+    expect(() => validateLoopbackListeners([{ name: '1bad' }])).toThrow(SandboxPolicyError);
+    expect(() => validateLoopbackListeners([{ name: 'dup' }, { name: 'dup' }])).toThrow(SandboxPolicyError);
+    expect(() => validateLoopbackListeners([{ name: 'rpc', host: '0.0.0.0' as '127.0.0.1' }])).toThrow(SandboxPolicyError);
+
+    if (process.platform !== 'win32') {
+      const prepared = await openLoopbackListeners([{ name: 'api' }, { name: 'metrics' }]);
+      try {
+        expect(prepared.listeners).toHaveLength(2);
+        expect(prepared.environment['LISTEN_FDS']).toBe('2');
+        expect(prepared.environment['LISTEN_FDNAMES']).toBe('api:metrics');
+        const ports = JSON.parse(prepared.environment[LOOPBACK_LISTENER_PORTS_ENV]!) as Record<string, number>;
+        expect(ports['api']).toBeGreaterThan(0);
+        expect(ports['metrics']).toBeGreaterThan(0);
+      } finally {
+        closeLoopbackListeners(prepared.listeners);
+      }
+    }
+  });
+});
+
+describe('sandbox/drivers, scratch, and toolchain coverage', () => {
+  it('covers platform driver selection, driver spec builders, DirectDriver, and AppContainer launcher checks', async () => {
+    expect(createPlatformSandboxDriver('darwin').mechanism).toBe('seatbelt');
+    expect(createPlatformSandboxDriver('linux').mechanism).toBe('bwrap');
+    expect(createPlatformSandboxDriver('win32').mechanism).toBe('appcontainer');
+    expect(() => createPlatformSandboxDriver('freebsd')).toThrow(SandboxUnavailableError);
+
+    // Seatbelt offline with listener ports + unixSocketDir + strictDenyWriteRoots
+    const sbplOffline = buildMacSeatbeltProfile({
+      network: { mode: 'none' },
+      readRoots: ['/usr'],
+      writableDirs: ['/tmp/w'],
+      strictDenyWriteRoots: ['/tmp/deny'],
+      defaultDenyParentRoots: [],
+      readOnlyPaths: ['/tmp/w/.git'],
+      allowedLoopbackPorts: [8080, 0, -5],
+      allowLocalLoopback: false,
+      unixSocketDir: '/tmp/w/sock',
+      loopbackListenerPorts: [4444],
+    });
+    expect(sbplOffline).toContain('(deny network*)');
+    expect(sbplOffline).toContain('(remote tcp "localhost:4444")');
+    expect(sbplOffline).toContain('(socket-domain AF_UNIX)');
+    expect(sbplOffline).toContain('(deny file-link (subpath "/tmp/deny")');
+
+    // Seatbelt online without allowLocalLoopback (specific ports only)
+    const sbplOnlinePorts = buildMacSeatbeltProfile({
+      network: { mode: 'online' },
+      readRoots: [],
+      writableDirs: ['/tmp/w'],
+      strictDenyWriteRoots: [],
+      defaultDenyParentRoots: [],
+      readOnlyPaths: [],
+      allowedLoopbackPorts: [3000, 99999],
+      allowLocalLoopback: false,
+      loopbackListenerPorts: [4000],
+    });
+    expect(sbplOnlinePorts).toContain('(remote tcp "localhost:3000")');
+    expect(sbplOnlinePorts).toContain('(remote tcp "localhost:4000")');
+    expect(sbplOnlinePorts).not.toContain('99999');
+
+    // Linux bwrap online + /dev filtering
+    const bwrapOnline = buildLinuxBwrapArgs({
+      online: true,
+      cwd: '/tmp/w',
+      readRoots: ['/usr', '/dev/null'],
+      writableDirs: ['/tmp/w'],
+      readOnlyPaths: ['/tmp/w/.git'],
+    });
+    expect(bwrapOnline).toContain('--share-net');
+    expect(bwrapOnline).not.toContain('/dev/null');
+
+    // Windows AppContainer helpers
+    expect(windowsProtectedSystemRoots({ SystemRoot: 'D:\\Win', ProgramFiles: 'D:\\PF' })).toContain('D:\\Win');
+    expect(isWindowsSystemRoot('D:\\Win\\System32', { SystemRoot: 'D:\\Win' })).toBe(true);
+    expect(isWindowsSystemRoot('C:\\Work\\repo')).toBe(false);
+    expect(windowsAppContainerLauncherPath(import.meta.url, 'x64')).toContain('cadre-appcontainer.exe');
+    await expect(resolveWindowsAppContainerLauncher('arm64')).rejects.toThrow(SandboxUnavailableError);
+    if (process.platform !== 'win32') {
+      await expect(resolveWindowsAppContainerLauncher('x64')).rejects.toThrow(SandboxUnavailableError);
+      await expect(new AppContainerDriver().checkAvailable()).rejects.toThrow(SandboxUnavailableError);
+    } else {
+      await expect(new AppContainerDriver().checkAvailable()).resolves.toBeUndefined();
+    }
+
+    const serialized = serializeWindowsLauncherConfig({
+      profileName: 'p1',
+      executable: 'C:\\node.exe',
+      args: ['-e', '1'],
+      cwd: 'C:\\w',
+      env: { K: 'V' },
+      readRoots: ['C:\\r'],
+      listRoots: ['C:\\l'],
+      writableRoots: ['C:\\w'],
+      denyWriteRoots: ['C:\\w\\.git'],
+      online: true,
+      loopbackListeners: [{ name: 'rpc' }],
+    });
+    expect(serialized).toContain('ONLINE 1');
+    expect(serialized).toContain('LIST ');
+    expect(serialized).toContain('LISTENER ');
+
+    // DirectDriver with shell + env unset
+    const dir = await makeTempDir();
+    const direct = new DirectDriver();
+    await expect(direct.checkAvailable()).resolves.toBeUndefined();
+    const sbx = new Sandbox({ driver: direct, scratchBaseDir: join(dir, 'scratch') });
+    const shRes = await sbx.exec({
+      command: 'echo shell-ok',
+      shell: true,
+      cwd: dir,
+      network: { mode: 'none' },
+      env: { UNSET_ME: undefined, KEEP_ME: 'yes' },
+    });
+    expect(shRes.exitCode).toBe(0);
+    expect(shRes.stdout.trim()).toBe('shell-ok');
+  });
+
+  it('manages invocation scratch, read-only cleanup, confined env, and toolchain setup', async () => {
+    const dir = await makeTempDir();
+    const scratch = await createInvocationScratch(dir);
+    await seedScratchFiles(scratch.homeDir, [['nested/secret.txt', 'data']]);
+    expect(await readFile(join(scratch.homeDir, 'nested/secret.txt'), 'utf8')).toBe('data');
+
+    const env = buildConfinedEnv(scratch, ['/custom/bin'], {
+      CUSTOM: '1',
+      NODE_V8_COVERAGE: '/strip',
+      LANG: undefined,
+    });
+    expect(env['HOME']).toBe(scratch.homeDir);
+    expect(env['CUSTOM']).toBe('1');
+    expect(env['NODE_V8_COVERAGE']).toBeUndefined();
+    expect(env['LANG']).toBeUndefined();
+    expect(env['PATH']).toContain('/custom/bin');
+
+    // configureConfinedToolchain runs cleanly both online & offline
+    const extraReads: string[] = [];
+    await configureConfinedToolchain(env, scratch.cargoHomeDir, extraReads, false);
+
+    // makeTreeRemovable handles single read-only file, symlink, and missing paths
+    const roFile = join(scratch.tmpDir, 'ro.txt');
+    await writeFile(roFile, 'x');
+    await chmod(roFile, 0o444);
+    if (process.platform !== 'win32') {
+      await symlink(roFile, join(scratch.tmpDir, 'sym.txt'));
+    }
+    await makeTreeRemovable(join(dir, 'nonexistent-path'));
+    await cleanupInvocationScratch(scratch.invocationDir);
+  });
+});

@@ -1,6 +1,5 @@
 import { describe, expect, it, afterEach } from 'vitest';
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:net';
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -17,7 +16,6 @@ import {
   stripVSCodeEnv,
   ThreeAxisTimeoutController,
 } from '@cadre-dev/framework/sandbox';
-import { chmod } from 'node:fs/promises';
 import { resolveExecutableRealpath } from '../../src/sandbox/policy.js';
 
 const tempDirs: string[] = [];
@@ -290,77 +288,5 @@ describe('Sandbox policy, builders, and process execution', () => {
       cancelled: false,
     });
     expect(procErr.message).toContain('timed out after 500ms (progress)');
-  });
-
-  it('enforces real OS filesystem & network confinement when available on host', async () => {
-    const dir = await makeTempDir();
-    const scratchDir = join(dir, 'scratch');
-    const allowedDir = join(dir, 'allowed');
-    const forbiddenDir = join(dir, 'forbidden');
-    await mkdir(allowedDir, { recursive: true });
-    await mkdir(forbiddenDir, { recursive: true });
-    await writeFile(join(allowedDir, '.git'), 'gitdir: /somewhere\n');
-
-    const sandbox = new Sandbox({ scratchBaseDir: scratchDir });
-    const health = await sandbox.checkHealth();
-    if (!health.ok) {
-      // Host lacks sandbox binary or kernel permission (e.g., restricted container)
-      return;
-    }
-
-    expect(health.confined).toBe(true);
-
-    // Scratch files seeded into private HOME and isolated from host HOME
-    const scratchCheck = await sandbox.exec({
-      command: process.execPath,
-      args: ['-e', 'const fs=require("node:fs"); const p=require("node:path"); console.log(fs.readFileSync(p.join(process.env.HOME, ".cfg/token"), "utf8"))'],
-      cwd: allowedDir,
-      network: { mode: 'none' },
-      writableRoots: [allowedDir],
-      scratchFiles: { '.cfg/token': 'secret-seed' },
-    });
-    expect(scratchCheck.exitCode).toBe(0);
-    expect(scratchCheck.stdout.trim()).toBe('secret-seed');
-
-    // .git marker inside writable root remains unwritable
-    const gitMutate = await sandbox.exec({
-      command: process.execPath,
-      args: ['-e', `require("node:fs").writeFileSync(${JSON.stringify(join(allowedDir, '.git'))}, "hacked")`],
-      cwd: allowedDir,
-      network: { mode: 'none' },
-      writableRoots: [allowedDir],
-    });
-    expect(gitMutate.exitCode).not.toBe(0);
-    expect(await readFile(join(allowedDir, '.git'), 'utf8')).toBe('gitdir: /somewhere\n');
-
-    // Negative write outside writable root fails
-    const escapedPath = join(forbiddenDir, 'escape.txt');
-    const negWrite = await sandbox.exec({
-      command: process.execPath,
-      args: ['-e', `require("node:fs").writeFileSync(${JSON.stringify(escapedPath)}, "bad")`],
-      cwd: allowedDir,
-      network: { mode: 'none' },
-      writableRoots: [allowedDir],
-      readableRoots: [forbiddenDir],
-    });
-    expect(negWrite.exitCode).not.toBe(0);
-    expect(await stat(escapedPath).then(() => true, () => false)).toBe(false);
-
-    // Offline network fails to connect to local server
-    const server = createServer((s) => s.destroy());
-    await new Promise<void>((res) => server.listen(0, '127.0.0.1', () => res()));
-    const port = (server.address() as { port: number }).port;
-    try {
-      const negNet = await sandbox.exec({
-        command: process.execPath,
-        args: ['-e', `const net=require("node:net"); const s=net.connect({host:"127.0.0.1",port:${port}}); s.on("connect",()=>process.exit(0)); s.on("error",()=>process.exit(42)); setTimeout(()=>process.exit(43),2000);`],
-        cwd: allowedDir,
-        network: { mode: 'none' },
-        writableRoots: [allowedDir],
-      });
-      expect(negNet.exitCode).not.toBe(0);
-    } finally {
-      await new Promise<void>((res) => server.close(() => res()));
-    }
   });
 });
