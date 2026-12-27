@@ -136,7 +136,7 @@ export function parsePlainTextTokenUsage(
   structuredUsageOnly = false,
 ): TokenUsage | null {
   if (structuredUsageOnly) return null;
-  const combined = stdout + stderr;
+  const combined = `${stdout}\n${stderr}`;
   const patterns = [
     /total[_\s]?tokens?[:\s]+(\d[\d,]*)/i,
     /tokens?[_\s]?used[:\s]+(\d[\d,]*)/i,

@@ -1,0 +1,426 @@
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import {
+  chmod,
+  link,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  LOOPBACK_LISTENER_PORTS_ENV,
+  Sandbox,
+  SandboxUnavailableError,
+  type ConfinementCheckResult,
+  type PreparedSandboxExec,
+  type SandboxDriver,
+  type SandboxExecResult,
+} from '@cadre-dev/framework/sandbox';
+
+const REQUIRE_CONFINEMENT = process.env['CADRE_REQUIRE_CONFINEMENT'] === '1';
+
+const tempDirs: string[] = [];
+async function makeTempDir(prefix = 'cadre-confine-test-'): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+describe('Sandbox.verify() negative detection (driver-independent)', () => {
+  it('fails verify() when a driver leaks writes outside writableRoots', async () => {
+    const dir = await makeTempDir();
+    let step = 0;
+    const leakyFsDriver: SandboxDriver = {
+      mechanism: 'seatbelt',
+      confined: true,
+      checkAvailable: async () => undefined,
+      exec: async (): Promise<SandboxExecResult> => {
+        step += 1;
+        // Step 1: positive write passes; Step 2: negative write ALSO exits 0 (leak!)
+        return {
+          exitCode: 0,
+          stdout: '',
+          stderr: '',
+          durationMs: 1,
+          timedOut: false,
+          cancelled: false,
+        };
+      },
+    };
+    const sandbox = new Sandbox({ driver: leakyFsDriver, scratchBaseDir: join(dir, 'scratch') });
+    await expect(sandbox.verify()).rejects.toThrow(/wrote outside allowed writableRoots/);
+    expect(step).toBe(2);
+
+    const health = await sandbox.checkHealth();
+    expect(health.ok).toBe(false);
+    expect(health.reason).toContain('wrote outside allowed writableRoots');
+  });
+
+  it('fails verify() when positive write fails or offline process connects to network', async () => {
+    const dir = await makeTempDir();
+    const brokenPositiveDriver: SandboxDriver = {
+      mechanism: 'bwrap',
+      confined: true,
+      checkAvailable: async () => undefined,
+      exec: async (): Promise<SandboxExecResult> => ({
+        exitCode: 1,
+        stdout: '',
+        stderr: 'permission denied',
+        durationMs: 1,
+        timedOut: false,
+        cancelled: false,
+      }),
+    };
+    await expect(
+      new Sandbox({ driver: brokenPositiveDriver, scratchBaseDir: join(dir, 'scratch1') }).verify(),
+    ).rejects.toThrow(/positive write failed/);
+
+    let call = 0;
+    const leakyNetDriver: SandboxDriver = {
+      mechanism: 'bwrap',
+      confined: true,
+      checkAvailable: async () => undefined,
+      exec: async (_p: PreparedSandboxExec): Promise<SandboxExecResult> => {
+        call += 1;
+        // 1: positive write succeeds; 2: negative write denied; 3: offline network succeeds (leak!)
+        const exitCode = call === 2 ? 1 : 0;
+        return { exitCode, stdout: '', stderr: '', durationMs: 1, timedOut: false, cancelled: false };
+      },
+    };
+    await expect(
+      new Sandbox({ driver: leakyNetDriver, scratchBaseDir: join(dir, 'scratch2') }).verify(),
+    ).rejects.toThrow(/offline process opened a network connection/);
+    expect(call).toBe(3);
+  });
+
+  it('returns ok immediately for unconfined DirectDriver', async () => {
+    const dir = await makeTempDir();
+    const sandbox = new Sandbox({ mode: 'disabled', scratchBaseDir: join(dir, 'scratch') });
+    const res = await sandbox.verify();
+    expect(res).toMatchObject({ ok: true, confined: false, mechanism: 'direct' });
+  });
+
+  it('surfaces checkAvailable() failure cleanly in checkHealth()', async () => {
+    const dir = await makeTempDir();
+    const unavailable: SandboxDriver = {
+      mechanism: 'bwrap',
+      confined: true,
+      checkAvailable: async () => {
+        throw new SandboxUnavailableError('bwrap binary missing');
+      },
+      exec: async () => {
+        throw new Error('should not be called');
+      },
+    };
+    const health = await new Sandbox({ driver: unavailable, scratchBaseDir: join(dir, 'scratch') }).checkHealth();
+    expect(health.ok).toBe(false);
+    expect(health.reason).toContain('bwrap binary missing');
+  });
+});
+
+describe('Real OS confinement invariants', () => {
+  let preflightDir = '';
+  let hostHealth: ConfinementCheckResult = {
+    ok: false,
+    confined: false,
+    platform: process.platform,
+    mechanism: 'direct',
+    reason: 'not checked',
+  };
+
+  beforeAll(async () => {
+    preflightDir = await mkdtemp(join(tmpdir(), 'cadre-confine-preflight-'));
+    tempDirs.push(preflightDir);
+    const sandbox = new Sandbox({ scratchBaseDir: join(preflightDir, 'scratch') });
+    hostHealth = await sandbox.checkHealth();
+    if (!hostHealth.ok && REQUIRE_CONFINEMENT) {
+      throw new Error(
+        `CADRE_REQUIRE_CONFINEMENT=1 is set, but real OS confinement preflight failed (${hostHealth.mechanism}): ${hostHealth.reason ?? 'unknown'}`,
+      );
+    }
+  });
+
+  function skipUnlessConfined(ctx: { skip: () => void }): boolean {
+    if (!hostHealth.ok) {
+      ctx.skip();
+      return true;
+    }
+    return false;
+  }
+
+  it('isolates scratch HOME, seeds 0o600 scratchFiles, strips NODE_V8_COVERAGE, and cleans read-only files', async (ctx) => {
+    if (skipUnlessConfined(ctx)) return;
+    const dir = await makeTempDir();
+    const scratchBase = join(dir, 'scratch');
+    const work = join(dir, 'work');
+    await mkdir(work, { recursive: true });
+
+    const sandbox = new Sandbox({ scratchBaseDir: scratchBase });
+    const res = await sandbox.exec({
+      command: process.execPath,
+      args: [
+        '-e',
+        [
+          'const fs = require("node:fs");',
+          'const path = require("node:path");',
+          'const tokenPath = path.join(process.env.HOME, ".cfg", "token");',
+          'const token = fs.readFileSync(tokenPath, "utf8");',
+          'const roDir = path.join(process.env.TMPDIR, "readonly-cache");',
+          'fs.mkdirSync(roDir, { recursive: true });',
+          'fs.writeFileSync(path.join(roDir, "f.txt"), "data");',
+          'fs.chmodSync(path.join(roDir, "f.txt"), 0o444);',
+          'fs.chmodSync(roDir, 0o555);',
+          'console.log(JSON.stringify({ token, v8: process.env.NODE_V8_COVERAGE ?? null, unset: process.env.REMOVED_VAR ?? null }));',
+        ].join(' '),
+      ],
+      cwd: work,
+      network: { mode: 'none' },
+      writableRoots: [work],
+      env: { NODE_V8_COVERAGE: '/should/strip', REMOVED_VAR: undefined },
+      scratchFiles: { '.cfg/token': 'secret-seed' },
+    });
+
+    expect(res.exitCode).toBe(0);
+    expect(JSON.parse(res.stdout.trim())).toEqual({
+      token: 'secret-seed',
+      v8: null,
+      unset: null,
+    });
+    // Per-invocation scratch directory must be completely removed even with read-only files
+    const remaining = await readdir(scratchBase).catch(() => [] as string[]);
+    expect(remaining).toEqual([]);
+  });
+
+  it('denies writes to .git markers, outside writableRoots, and deniedWriteRoots', async (ctx) => {
+    if (skipUnlessConfined(ctx)) return;
+    const dir = await makeTempDir();
+    const work = join(dir, 'work');
+    const forbidden = join(dir, 'forbidden');
+    const protectedDir = join(dir, 'protected');
+    await mkdir(work, { recursive: true });
+    await mkdir(forbidden, { recursive: true });
+    await mkdir(protectedDir, { recursive: true });
+    await writeFile(join(work, '.git'), 'gitdir: /somewhere\n');
+    await writeFile(join(protectedDir, 'guard.txt'), 'original\n');
+
+    const sandbox = new Sandbox({
+      scratchBaseDir: join(dir, 'scratch'),
+      protectedRoots: { deniedWriteRoots: [protectedDir] },
+    });
+
+    // 1. .git marker inside writable root is read-only
+    const gitRes = await sandbox.exec({
+      command: process.execPath,
+      args: ['-e', `require("node:fs").writeFileSync(${JSON.stringify(join(work, '.git'))}, "hacked")`],
+      cwd: work,
+      network: { mode: 'none' },
+      writableRoots: [work],
+    });
+    expect(gitRes.exitCode).not.toBe(0);
+    expect(await readFile(join(work, '.git'), 'utf8')).toBe('gitdir: /somewhere\n');
+
+    // 2. Write outside writableRoots (even when readable) is denied
+    const outsideFile = join(forbidden, 'escape.txt');
+    const outRes = await sandbox.exec({
+      command: process.execPath,
+      args: ['-e', `require("node:fs").writeFileSync(${JSON.stringify(outsideFile)}, "bad")`],
+      cwd: work,
+      network: { mode: 'none' },
+      writableRoots: [work],
+      readableRoots: [forbidden],
+    });
+    expect(outRes.exitCode).not.toBe(0);
+    expect(await stat(outsideFile).then(() => true, () => false)).toBe(false);
+
+    // 3. Explicit deniedWriteRoots cannot be mutated even when readable
+    const deniedRes = await sandbox.exec({
+      command: process.execPath,
+      args: ['-e', `require("node:fs").writeFileSync(${JSON.stringify(join(protectedDir, 'guard.txt'))}, "tampered")`],
+      cwd: work,
+      network: { mode: 'none' },
+      writableRoots: [work],
+      readableRoots: [protectedDir],
+    });
+    expect(deniedRes.exitCode).not.toBe(0);
+    expect(await readFile(join(protectedDir, 'guard.txt'), 'utf8')).toBe('original\n');
+  });
+
+  it('enforces hard-link confinement on POSIX (allowed in writableRoots, denied to protected paths)', async (ctx) => {
+    if (skipUnlessConfined(ctx) || process.platform === 'win32') return;
+    const dir = await makeTempDir();
+    const work = join(dir, 'work');
+    const protectedDir = join(dir, 'protected');
+    await mkdir(work, { recursive: true });
+    await mkdir(protectedDir, { recursive: true });
+    await writeFile(join(work, 'src.txt'), 'hello');
+    await writeFile(join(protectedDir, 'secret.txt'), 'secret');
+
+    const sandbox = new Sandbox({ scratchBaseDir: join(dir, 'scratch') });
+
+    const allowedLink = await sandbox.exec({
+      command: process.execPath,
+      args: ['-e', `require("node:fs").linkSync(${JSON.stringify(join(work, 'src.txt'))}, ${JSON.stringify(join(work, 'dst.txt'))})`],
+      cwd: work,
+      network: { mode: 'none' },
+      writableRoots: [work],
+    });
+    expect(allowedLink.exitCode).toBe(0);
+    expect(await readFile(join(work, 'dst.txt'), 'utf8')).toBe('hello');
+
+    const deniedLink = await sandbox.exec({
+      command: process.execPath,
+      args: ['-e', `require("node:fs").linkSync(${JSON.stringify(join(work, 'src.txt'))}, ${JSON.stringify(join(protectedDir, 'link.txt'))})`],
+      cwd: work,
+      network: { mode: 'none' },
+      writableRoots: [work],
+      readableRoots: [protectedDir],
+    });
+    expect(deniedLink.exitCode).not.toBe(0);
+    expect(await stat(join(protectedDir, 'link.txt')).then(() => true, () => false)).toBe(false);
+  });
+
+  it('blocks offline TCP and enforces online allowedLoopbackPorts', async (ctx) => {
+    if (skipUnlessConfined(ctx)) return;
+    const dir = await makeTempDir();
+    const work = join(dir, 'work');
+    await mkdir(work, { recursive: true });
+
+    const server1 = createServer((s) => {
+      s.write('PONG1');
+      s.end();
+    });
+    const server2 = createServer((s) => {
+      s.write('PONG2');
+      s.end();
+    });
+    await new Promise<void>((r) => server1.listen(0, '127.0.0.1', () => r()));
+    await new Promise<void>((r) => server2.listen(0, '127.0.0.1', () => r()));
+    const port1 = (server1.address() as { port: number }).port;
+    const port2 = (server2.address() as { port: number }).port;
+
+    const connectScript = (port: number) =>
+      `const net=require("node:net"); const s=net.connect({host:"127.0.0.1",port:${port}}); let out=""; s.on("data",d=>out+=d); s.on("end",()=>{console.log(out);process.exit(0);}); s.on("error",()=>process.exit(42)); setTimeout(()=>process.exit(43),2000);`;
+
+    try {
+      const sandbox = new Sandbox({ scratchBaseDir: join(dir, 'scratch') });
+
+      // Offline: cannot reach port1
+      const offline = await sandbox.exec({
+        command: process.execPath,
+        args: ['-e', connectScript(port1)],
+        cwd: work,
+        network: { mode: 'none' },
+        writableRoots: [work],
+      });
+      expect(offline.exitCode).not.toBe(0);
+
+      // Online with port1 allowed: reaches port1 on POSIX (Windows AppContainer isolates host loopback)
+      if (process.platform !== 'win32') {
+        const onlineAllowed = await sandbox.exec({
+          command: process.execPath,
+          args: ['-e', connectScript(port1)],
+          cwd: work,
+          network: { mode: 'online', allowedLoopbackPorts: [port1] },
+          writableRoots: [work],
+        });
+        expect(onlineAllowed.exitCode).toBe(0);
+        expect(onlineAllowed.stdout.trim()).toBe('PONG1');
+      }
+
+      // On macOS Seatbelt, non-allowed port2 is still denied
+      if (process.platform === 'darwin') {
+        const onlineDenied = await sandbox.exec({
+          command: process.execPath,
+          args: ['-e', connectScript(port2)],
+          cwd: work,
+          network: { mode: 'online', allowedLoopbackPorts: [port1] },
+          writableRoots: [work],
+        });
+        expect(onlineDenied.exitCode).not.toBe(0);
+      }
+    } finally {
+      await new Promise<void>((r) => server1.close(() => r()));
+      await new Promise<void>((r) => server2.close(() => r()));
+    }
+  });
+
+  it('hands off confined loopback listeners to offline subprocesses', async (ctx) => {
+    if (skipUnlessConfined(ctx)) return;
+    const dir = await makeTempDir();
+    const work = join(dir, 'work');
+    await mkdir(work, { recursive: true });
+
+    const sandbox = new Sandbox({ scratchBaseDir: join(dir, 'scratch') });
+    const res = await sandbox.exec({
+      command: process.execPath,
+      args: [
+        '-e',
+        `console.log(JSON.stringify({ ports: JSON.parse(process.env[${JSON.stringify(LOOPBACK_LISTENER_PORTS_ENV)}] || "{}"), fds: process.env.LISTEN_FDS || null, names: process.env.LISTEN_FDNAMES || null }))`,
+      ],
+      cwd: work,
+      network: { mode: 'none', listeners: [{ name: 'rpc' }] },
+      writableRoots: [work],
+    });
+
+    expect(res.exitCode).toBe(0);
+    const parsed = JSON.parse(res.stdout.trim()) as {
+      ports: Record<string, number>;
+      fds: string | null;
+      names: string | null;
+    };
+    expect(parsed.ports['rpc']).toBeGreaterThan(0);
+    if (process.platform !== 'win32') {
+      expect(parsed.fds).toBe('1');
+      expect(parsed.names).toBe('rpc');
+    }
+  });
+
+  it('scopes confined Unix domain sockets inside unixSocketDir on POSIX', async (ctx) => {
+    if (skipUnlessConfined(ctx) || process.platform === 'win32') return;
+    const dir = await makeTempDir();
+    const work = join(dir, 'work');
+    const sockDir = join(work, 'sock');
+    await mkdir(sockDir, { recursive: true });
+
+    const sandbox = new Sandbox({ scratchBaseDir: join(dir, 'scratch') });
+    const sockPath = join(sockDir, 'ipc.sock');
+    const res = await sandbox.exec({
+      command: process.execPath,
+      args: [
+        '-e',
+        [
+          'const net = require("node:net");',
+          `const p = ${JSON.stringify(sockPath)};`,
+          'const srv = net.createServer(c => { c.end("UNIX_OK"); });',
+          'srv.listen(p, () => {',
+          '  const cli = net.connect(p);',
+          '  let data = "";',
+          '  cli.on("data", d => data += d);',
+          '  cli.on("end", () => { console.log(data); srv.close(() => process.exit(0)); });',
+          '});',
+        ].join(' '),
+      ],
+      cwd: work,
+      network: { mode: 'none' },
+      writableRoots: [work],
+      unixSocketDir: sockDir,
+    });
+
+    expect(res.exitCode).toBe(0);
+    expect(res.stdout.trim()).toBe('UNIX_OK');
+  });
+});

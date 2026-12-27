@@ -21,7 +21,11 @@
     "typecheck": "npm run build --workspaces --if-present && npm run typecheck --workspaces --if-present",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:run": "vitest run"
+    "test:run": "vitest run",
+    "test:coverage": "vitest run --coverage",
+    "test:docker": "CADRE_E2E_DOCKER=1 vitest run packages/sandbox-docker/__tests__/docker-e2e.test.ts",
+    "test:rust": "cargo test --manifest-path packages/framework/native/windows-sandbox/Cargo.toml",
+    "test:live": "CADRE_LIVE_AGENTS=1 vitest run --config vitest.live.config.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

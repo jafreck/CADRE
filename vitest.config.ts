@@ -20,16 +20,34 @@ export default defineConfig({
       '**/node_modules/**',
       '**/dist/**',
       '**/.cadre/**',
+      'tests/live/**',
     ],
     coverage: {
       provider: 'v8',
       reporter: ['lcov', 'text'],
+      include: [
+        'packages/*/src/**/*.ts',
+      ],
       exclude: [
         '**/node_modules/**',
         '**/dist/**',
         '**/.cadre/**',
         '**/tests/**',
+        '**/__tests__/**',
       ],
+      thresholds: process.platform === 'win32'
+        ? {
+            lines: 89,
+            statements: 86,
+            functions: 85,
+            branches: 78,
+          }
+        : {
+            lines: 90,
+            statements: 88,
+            functions: 86,
+            branches: 78,
+          },
     },
   },
 });
