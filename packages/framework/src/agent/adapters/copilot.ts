@@ -66,6 +66,8 @@ export interface CopilotAdapterOptions {
   readonly excludedToolsFormat?: 'repeated' | 'csv';
   readonly structuredUsageOnly?: boolean;
   readonly extraArgs?: readonly string[];
+  /** Default environment variables merged onto resolved auth env (`undefined` unsets); overridden by `request.env`. */
+  readonly env?: Readonly<Record<string, string | undefined>>;
   /** Optional auth token resolver override (defaults to `COPILOT_GITHUB_TOKEN` -> `gh auth token`). */
   readonly resolveAuthToken?: () => Promise<string | undefined>;
 }
@@ -563,6 +565,7 @@ export class CopilotAdapter implements AgentAdapter {
   private readonly excludedToolsFormat: 'repeated' | 'csv';
   private readonly structuredUsageOnly: boolean;
   private readonly extraArgs: readonly string[];
+  private readonly defaultEnv?: Readonly<Record<string, string | undefined>>;
   private readonly resolveAuthTokenOverride?: () => Promise<string | undefined>;
   private cachedGhTokenPromise?: Promise<string | undefined>;
   private supportsUsageOutputFile = true;
@@ -581,6 +584,7 @@ export class CopilotAdapter implements AgentAdapter {
     this.excludedToolsFormat = options.excludedToolsFormat ?? 'repeated';
     this.structuredUsageOnly = options.structuredUsageOnly ?? false;
     this.extraArgs = options.extraArgs ?? [];
+    this.defaultEnv = options.env ? { ...options.env } : undefined;
     this.resolveAuthTokenOverride = options.resolveAuthToken;
   }
 
@@ -681,12 +685,14 @@ export class CopilotAdapter implements AgentAdapter {
     const timeout = request.timeout ?? { totalMs: this.defaultTimeoutMs };
 
     const env: Record<string, string | undefined> = {};
-    const hasExplicitToken = request.env !== undefined
-      && Object.prototype.hasOwnProperty.call(request.env, 'COPILOT_GITHUB_TOKEN');
+    const hasExplicitToken =
+      (this.defaultEnv !== undefined && Object.prototype.hasOwnProperty.call(this.defaultEnv, 'COPILOT_GITHUB_TOKEN'))
+      || (request.env !== undefined && Object.prototype.hasOwnProperty.call(request.env, 'COPILOT_GITHUB_TOKEN'));
     if (!hasExplicitToken) {
       const token = await this.resolveAuthToken();
       if (token) env['COPILOT_GITHUB_TOKEN'] = token;
     }
+    if (this.defaultEnv) Object.assign(env, this.defaultEnv);
     if (request.env) Object.assign(env, request.env);
 
     const runAttempt = async (opts: {

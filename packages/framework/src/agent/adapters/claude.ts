@@ -45,6 +45,8 @@ export interface ClaudeAdapterOptions {
   readonly mcpConfigFormat?: 'bare' | 'wrapped';
   readonly structuredUsageOnly?: boolean;
   readonly extraArgs?: readonly string[];
+  /** Default environment variables merged onto auth env vars (`undefined` unsets); overridden by `request.env`. */
+  readonly env?: Readonly<Record<string, string | undefined>>;
 }
 
 const LONG_PROMPT_STDIN_THRESHOLD = 16_384;
@@ -339,6 +341,7 @@ export class ClaudeAdapter implements AgentAdapter {
   private readonly mcpConfigFormat: 'bare' | 'wrapped';
   private readonly structuredUsageOnly: boolean;
   private readonly extraArgs: readonly string[];
+  private readonly defaultEnv?: Readonly<Record<string, string | undefined>>;
 
   constructor(options: ClaudeAdapterOptions = {}) {
     this.cliCommand = options.cliCommand?.trim() || 'claude';
@@ -353,6 +356,7 @@ export class ClaudeAdapter implements AgentAdapter {
     this.mcpConfigFormat = options.mcpConfigFormat ?? 'bare';
     this.structuredUsageOnly = options.structuredUsageOnly ?? false;
     this.extraArgs = options.extraArgs ?? [];
+    this.defaultEnv = options.env ? { ...options.env } : undefined;
   }
 
   private buildEnv(request: AgentRequest): Record<string, string | undefined> {
@@ -360,6 +364,7 @@ export class ClaudeAdapter implements AgentAdapter {
     for (const key of CLAUDE_AUTH_ENV_KEYS) {
       if (process.env[key]) env[key] = process.env[key];
     }
+    if (this.defaultEnv) Object.assign(env, this.defaultEnv);
     if (request.env) Object.assign(env, request.env);
     return env;
   }
