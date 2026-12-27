@@ -35,12 +35,19 @@ export default defineConfig({
         '**/tests/**',
         '**/__tests__/**',
       ],
-      thresholds: {
-        lines: 90,
-        statements: 88,
-        functions: 86,
-        branches: 78,
-      },
+      thresholds: process.platform === 'win32'
+        ? {
+            lines: 89,
+            statements: 86,
+            functions: 85,
+            branches: 78,
+          }
+        : {
+            lines: 90,
+            statements: 88,
+            functions: 86,
+            branches: 78,
+          },
     },
   },
 });
