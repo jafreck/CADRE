@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { existsSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -352,8 +353,13 @@ describe('sandbox/drivers, scratch, and toolchain coverage', () => {
     expect(isWindowsSystemRoot('C:\\Work\\repo')).toBe(false);
     expect(windowsAppContainerLauncherPath(import.meta.url, 'x64')).toContain('cadre-appcontainer.exe');
     await expect(resolveWindowsAppContainerLauncher('arm64')).rejects.toThrow(SandboxUnavailableError);
-    if (process.platform !== 'win32') {
+    const bundledX64Launcher = windowsAppContainerLauncherPath(undefined, 'x64');
+    if (existsSync(bundledX64Launcher)) {
+      await expect(resolveWindowsAppContainerLauncher('x64')).resolves.toBe(bundledX64Launcher);
+    } else {
       await expect(resolveWindowsAppContainerLauncher('x64')).rejects.toThrow(SandboxUnavailableError);
+    }
+    if (process.platform !== 'win32') {
       await expect(new AppContainerDriver().checkAvailable()).rejects.toThrow(SandboxUnavailableError);
     } else {
       await expect(new AppContainerDriver().checkAvailable()).resolves.toBeUndefined();
