@@ -161,10 +161,11 @@ fn main() {
 #[cfg(windows)]
 mod win {
     use super::shared::{
-        env_get_ci, is_strictly_inside_any, json_string, parse_config, quote_arg, Config,
+        env_get_ci, is_strictly_inside_any, json_string, parse_config, quote_arg,
     };
     use std::collections::BTreeMap;
     use std::ffi::{OsStr, OsString};
+    use std::fs;
     use std::mem::{size_of, zeroed};
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::Path;

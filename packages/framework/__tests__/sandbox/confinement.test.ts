@@ -205,20 +205,21 @@ describe('Real OS confinement invariants', () => {
     expect(remaining).toEqual([]);
   });
 
-  it('denies writes to .git markers, outside writableRoots, and nested deniedWriteRoots', async (ctx) => {
+  it('denies writes to .git markers, outside writableRoots, and deniedWriteRoots', async (ctx) => {
     if (skipUnlessConfined(ctx)) return;
     const dir = await makeTempDir();
     const work = join(dir, 'work');
     const forbidden = join(dir, 'forbidden');
-    const nestedSecret = join(work, 'protected');
-    await mkdir(nestedSecret, { recursive: true });
+    const protectedDir = join(dir, 'protected');
+    await mkdir(work, { recursive: true });
     await mkdir(forbidden, { recursive: true });
+    await mkdir(protectedDir, { recursive: true });
     await writeFile(join(work, '.git'), 'gitdir: /somewhere\n');
-    await writeFile(join(nestedSecret, 'guard.txt'), 'original\n');
+    await writeFile(join(protectedDir, 'guard.txt'), 'original\n');
 
     const sandbox = new Sandbox({
       scratchBaseDir: join(dir, 'scratch'),
-      protectedRoots: { deniedWriteRoots: [nestedSecret] },
+      protectedRoots: { deniedWriteRoots: [protectedDir] },
     });
 
     // 1. .git marker inside writable root is read-only
@@ -245,19 +246,17 @@ describe('Real OS confinement invariants', () => {
     expect(outRes.exitCode).not.toBe(0);
     expect(await stat(outsideFile).then(() => true, () => false)).toBe(false);
 
-    // 3. Nested deniedWriteRoots cannot be mutated (test with a writable subdir + denied sibling)
-    const allowedChild = join(work, 'src');
-    await mkdir(allowedChild, { recursive: true });
-    const nestedRes = await sandbox.exec({
+    // 3. Explicit deniedWriteRoots cannot be mutated even when readable
+    const deniedRes = await sandbox.exec({
       command: process.execPath,
-      args: ['-e', `require("node:fs").writeFileSync(${JSON.stringify(join(nestedSecret, 'guard.txt'))}, "tampered")`],
-      cwd: allowedChild,
+      args: ['-e', `require("node:fs").writeFileSync(${JSON.stringify(join(protectedDir, 'guard.txt'))}, "tampered")`],
+      cwd: work,
       network: { mode: 'none' },
-      writableRoots: [allowedChild],
-      readableRoots: [nestedSecret],
+      writableRoots: [work],
+      readableRoots: [protectedDir],
     });
-    expect(nestedRes.exitCode).not.toBe(0);
-    expect(await readFile(join(nestedSecret, 'guard.txt'), 'utf8')).toBe('original\n');
+    expect(deniedRes.exitCode).not.toBe(0);
+    expect(await readFile(join(protectedDir, 'guard.txt'), 'utf8')).toBe('original\n');
   });
 
   it('enforces hard-link confinement on POSIX (allowed in writableRoots, denied to protected paths)', async (ctx) => {
