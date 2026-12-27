@@ -22,6 +22,8 @@ import {
   type AgentStreamParser,
   type LoggerLike,
   type McpServerSpec,
+  type PhysicalExecEndEvent,
+  type PhysicalExecStartEvent,
   type PreparedCliInvocation,
 } from './types.js';
 
@@ -83,6 +85,15 @@ export interface AgentRunnerOptions {
   readonly logSink?: AgentLogSink;
   /** Optional cost estimator used to populate `response.costUsd` when an adapter omits provider cost. */
   readonly costEstimator?: CostEstimator;
+  /**
+   * Optional lifecycle hook invoked before every physical `sandbox.exec()` call
+   * (including adapter-internal fallback retries). Throwing aborts the launch.
+   */
+  readonly onExecStart?: (event: PhysicalExecStartEvent) => void | Promise<void>;
+  /**
+   * Optional lifecycle hook invoked after every physical `sandbox.exec()` call settles.
+   */
+  readonly onExecEnd?: (event: PhysicalExecEndEvent) => void | Promise<void>;
   /** Optional logger. */
   readonly logger?: LoggerLike;
   /** Injectable clock for deterministic tests. */
@@ -100,6 +111,8 @@ export class AgentRunner {
   private readonly invocationDelayMs: number;
   private readonly logSink?: AgentLogSink;
   private readonly costEstimator?: CostEstimator;
+  private readonly onExecStart?: (event: PhysicalExecStartEvent) => void | Promise<void>;
+  private readonly onExecEnd?: (event: PhysicalExecEndEvent) => void | Promise<void>;
   private readonly logger: LoggerLike;
   private readonly now: () => number;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -123,6 +136,8 @@ export class AgentRunner {
     this.invocationDelayMs = options.invocationDelayMs ?? 0;
     this.logSink = options.logSink;
     this.costEstimator = options.costEstimator;
+    this.onExecStart = options.onExecStart;
+    this.onExecEnd = options.onExecEnd;
     this.logger = options.logger ?? NOOP_LOGGER;
     this.now = options.now ?? (() => Date.now());
     this.sleep = options.sleep ?? ((ms, signal) => abortableSleep(ms, signal, 'AgentRunner pacing aborted'));
@@ -207,7 +222,7 @@ export class AgentRunner {
       throw err;
     }
 
-    const invocationId = `${adapterKey ?? adapter.name}-${randomUUID().slice(0, 8)}`;
+    const invocationId = request.invocationId?.trim() || `${adapterKey ?? adapter.name}-${randomUUID().slice(0, 8)}`;
     const logHandle: AgentLogHandle | undefined = this.logSink
       ? await this.logSink.start(invocationId, adapter.name, request)
       : undefined;
@@ -218,6 +233,7 @@ export class AgentRunner {
     };
 
     const mcpLoopbackPorts = extractMcpLoopbackPorts(request.mcpServers);
+    let physicalAttempt = 0;
 
     const runtime: AdapterExecutionContext = {
       confined: this.sandbox.confined,
@@ -226,8 +242,30 @@ export class AgentRunner {
         prepared: PreparedCliInvocation,
         parser: AgentStreamParser,
       ): Promise<{ readonly exec: SandboxExecResult; readonly response: AgentResponse }> => {
+        physicalAttempt += 1;
+        const startEvent: PhysicalExecStartEvent = {
+          invocationId,
+          adapter: adapter.name,
+          attempt: physicalAttempt,
+          request,
+          command: prepared.command,
+          args: prepared.args,
+        };
+        await this.onExecStart?.(startEvent);
+        await request.onExecStart?.(startEvent);
+
         const timeout = prepared.timeout ?? request.timeout;
         const customProgress = timeout?.isProgress;
+        let sawStdoutChunk = false;
+        let sawStderrChunk = false;
+
+        const mergedReadableRoots = [
+          ...new Set([
+            ...(request.filesystem?.readableRoots ?? []),
+            ...(request.filesystem?.sandboxReadableRoots ?? []),
+            ...(prepared.readableRoots ?? []),
+          ]),
+        ];
 
         const execReq: SandboxExecRequest = {
           command: prepared.command,
@@ -248,11 +286,7 @@ export class AgentRunner {
             : request.filesystem?.writableRoots !== undefined
               ? { writableRoots: request.filesystem.writableRoots }
               : {}),
-          ...(prepared.readableRoots !== undefined
-            ? { readableRoots: prepared.readableRoots }
-            : request.filesystem?.readableRoots !== undefined
-              ? { readableRoots: request.filesystem.readableRoots }
-              : {}),
+          ...(mergedReadableRoots.length > 0 ? { readableRoots: mergedReadableRoots } : {}),
           ...(prepared.scratchFiles !== undefined ? { scratchFiles: prepared.scratchFiles } : {}),
           ...(timeout !== undefined
             ? {
@@ -264,6 +298,10 @@ export class AgentRunner {
               }
             : {}),
           onOutput: (chunk, stream, controls) => {
+            if (chunk.length > 0) {
+              if (stream === 'stdout') sawStdoutChunk = true;
+              else sawStderrChunk = true;
+            }
             const events = parser.feed(chunk, stream);
             let hasProgress = false;
             for (const event of events) {
@@ -276,8 +314,30 @@ export class AgentRunner {
           ...(request.signal !== undefined ? { signal: request.signal } : {}),
         };
 
-        const execResult = await this.sandbox.exec(execReq);
-        const parsed = parser.finalize(execResult);
+        let execResult: SandboxExecResult;
+        try {
+          execResult = await this.sandbox.exec(execReq);
+        } catch (err) {
+          const endErrEvent: PhysicalExecEndEvent = { ...startEvent, error: err };
+          await this.onExecEnd?.(endErrEvent);
+          await request.onExecEnd?.(endErrEvent);
+          throw err;
+        }
+
+        // Fallback feed for SandboxExecutor implementations that return buffered stdout/stderr
+        // without invoking the streaming onOutput callback.
+        if (!sawStdoutChunk && execResult.stdout.length > 0) {
+          for (const event of parser.feed(execResult.stdout, 'stdout')) {
+            emitEvent(event);
+          }
+        }
+        if (!sawStderrChunk && execResult.stderr.length > 0) {
+          for (const event of parser.feed(execResult.stderr, 'stderr')) {
+            emitEvent(event);
+          }
+        }
+
+        const parsed = await parser.finalize(execResult);
         const cancelled = execResult.cancelled || request.signal?.aborted === true;
         const status: AgentRunStatus = cancelled
           ? 'cancelled'
@@ -292,11 +352,14 @@ export class AgentRunner {
           ? parsed.costUsd
           : (this.costEstimator && parsed.usage ? this.costEstimator.estimateUsage(parsed.usage).totalCost : undefined);
 
+        const resolvedModel = parsed.observedModel ?? parsed.model ?? request.model ?? adapter.defaultModel;
+
         const response: AgentResponse = {
           ok,
           status,
           adapter: adapter.name,
-          ...(parsed.model ? { model: parsed.model } : request.model ? { model: request.model } : adapter.defaultModel ? { model: adapter.defaultModel } : {}),
+          ...(resolvedModel ? { model: resolvedModel } : {}),
+          ...(parsed.observedModel ? { observedModel: parsed.observedModel } : {}),
           text: parsed.text,
           exitCode: execResult.exitCode,
           durationMs: execResult.durationMs,
@@ -319,6 +382,11 @@ export class AgentRunner {
           ...(parsed.rawStdout !== undefined ? { rawStdout: parsed.rawStdout } : {}),
           ...(parsed.providerMeta !== undefined ? { providerMeta: parsed.providerMeta } : {}),
         };
+
+        const endEvent: PhysicalExecEndEvent = { ...startEvent, exec: execResult, response };
+        await this.onExecEnd?.(endEvent);
+        await request.onExecEnd?.(endEvent);
+
         return { exec: execResult, response };
       },
     };

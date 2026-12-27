@@ -93,13 +93,33 @@ export type AgentEvent =
 export interface AgentFilesystemPolicy {
   /** Writable roots granted inside confinement (defaults to `[cwd]`; pass `[]` for read-only). */
   readonly writableRoots?: readonly string[];
-  /** Additional read-only roots granted inside confinement (and forwarded as `--add-dir` where supported). */
+  /** Additional read-only roots granted inside confinement and forwarded as `--add-dir` where supported. */
   readonly readableRoots?: readonly string[];
+  /** Additional read-only roots granted inside OS confinement only (never forwarded to CLI `--add-dir`). */
+  readonly sandboxReadableRoots?: readonly string[];
+}
+
+export interface PhysicalExecStartEvent {
+  readonly invocationId: string;
+  readonly adapter: string;
+  /** 1-indexed physical subprocess launch count within a single `AgentRunner.run()` call. */
+  readonly attempt: number;
+  readonly request: AgentRequest;
+  readonly command: string;
+  readonly args: readonly string[];
+}
+
+export interface PhysicalExecEndEvent extends PhysicalExecStartEvent {
+  readonly exec?: SandboxExecResult;
+  readonly response?: AgentResponse;
+  readonly error?: unknown;
 }
 
 export interface AgentRequest {
   /** Named adapter registered on `AgentRunner` (falls back to `defaultAdapter`). */
   readonly adapter?: string;
+  /** Optional caller-supplied invocation ID used for logs and execution hooks. */
+  readonly invocationId?: string;
   /** Task prompt sent to the agent. */
   readonly prompt: string;
   /** Optional system / role instructions. */
@@ -122,6 +142,16 @@ export interface AgentRequest {
   readonly env?: Readonly<Record<string, string | undefined>>;
   /** Unified live event listener across all agent backends. */
   readonly onEvent?: (event: AgentEvent) => void;
+  /**
+   * Optional lifecycle hook invoked before each physical `sandbox.exec()` call
+   * (including adapter-internal retries). Throwing aborts the launch before spawning.
+   */
+  readonly onExecStart?: (event: PhysicalExecStartEvent) => void | Promise<void>;
+  /**
+   * Optional lifecycle hook invoked after each physical `sandbox.exec()` call
+   * settles (with `exec`/`response` or `error`).
+   */
+  readonly onExecEnd?: (event: PhysicalExecEndEvent) => void | Promise<void>;
   /** Cancellation signal. */
   readonly signal?: AbortSignal;
   /** Opaque consumer metadata forwarded to logs and telemetry (e.g., `{ taskId, stage }`). */
@@ -141,7 +171,10 @@ export interface AgentResponse {
   readonly ok: boolean;
   readonly status: AgentRunStatus;
   readonly adapter: string;
+  /** Effective model (observed from backend when available, otherwise requested/default model). */
   readonly model?: string;
+  /** Model explicitly observed in backend output or usage receipts (`undefined` if unreported). */
+  readonly observedModel?: string;
   readonly text: string;
   readonly exitCode: number | null;
   readonly durationMs: number;
@@ -173,6 +206,8 @@ export interface AgentParsedOutput {
   readonly text: string;
   readonly rawStdout?: string;
   readonly model?: string;
+  /** Model explicitly reported by the backend (never echoed from requested/default model). */
+  readonly observedModel?: string;
   readonly usage: TokenUsage | null;
   readonly costUsd?: number;
   readonly toolCalls: readonly AgentToolCallSummary[];
@@ -184,7 +219,7 @@ export interface AgentStreamParser {
   /** Incrementally parse a stdout/stderr chunk into normalized `AgentEvent`s. */
   feed(chunk: string, stream: 'stdout' | 'stderr'): readonly AgentEvent[];
   /** Produce the final parsed output after process exit. */
-  finalize(exec: SandboxExecResult): AgentParsedOutput;
+  finalize(exec: SandboxExecResult): AgentParsedOutput | Promise<AgentParsedOutput>;
 }
 
 export interface AdapterExecutionContext {

@@ -113,6 +113,7 @@ function createDshStreamParser(
   const toolNameById = new Map<string, string>();
   const errorEvents: string[] = [];
   let finalText: string | undefined;
+  let observedModel: string | undefined;
   let sawFinal = false;
   let turnKind: string | undefined;
   let turnErrorMsg: string | undefined;
@@ -145,6 +146,12 @@ function createDshStreamParser(
     const out: AgentEvent[] = [];
 
     switch (type) {
+      case 'session': {
+        if (typeof parsed['model'] === 'string' && parsed['model'].trim()) {
+          observedModel = parsed['model'].trim();
+        }
+        break;
+      }
       case 'text': {
         if (typeof parsed['text'] === 'string' && parsed['text'].length > 0) {
           textSegments.push(parsed['text']);
@@ -205,7 +212,15 @@ function createDshStreamParser(
       }
       case 'final': {
         sawFinal = true;
-        if (typeof parsed['text'] === 'string') finalText = parsed['text'];
+        if (typeof parsed['model'] === 'string' && parsed['model'].trim()) {
+          observedModel = parsed['model'].trim();
+        }
+        if (typeof parsed['text'] === 'string') {
+          finalText = parsed['text'];
+          if (parsed['text'].length > 0 && textSegments.length === 0) {
+            out.push({ type: 'text', text: parsed['text'] });
+          }
+        }
         const reason = isRecord(parsed['reason']) ? parsed['reason'] : undefined;
         turnKind = typeof reason?.['kind'] === 'string' ? reason['kind'] : undefined;
         const reasonErr = isRecord(reason?.['error']) ? reason['error'] : undefined;
@@ -275,6 +290,7 @@ function createDshStreamParser(
         && turnKind === 'completed'
         && errorEvents.length === 0;
 
+      const resolvedModel = observedModel ?? fallbackModel;
       const usage: TokenUsage | null = usageSteps > 0
         ? {
             input: input + cacheRead + cacheWrite,
@@ -282,7 +298,7 @@ function createDshStreamParser(
             output,
             ...(cacheObserved ? { cachedInput: cacheRead, cacheWriteInput: cacheWrite } : {}),
             ...(reasoningObserved ? { reasoning } : {}),
-            model: fallbackModel?.trim() || 'unknown',
+            model: resolvedModel?.trim() || 'unknown',
             status: usageComplete && usageSteps === stepEnds ? 'complete' : 'partial',
           }
         : null;
@@ -299,7 +315,8 @@ function createDshStreamParser(
         ok,
         text: finalText ?? textSegments.join('\n'),
         rawStdout: exec.stdout,
-        model: fallbackModel,
+        ...(observedModel ? { observedModel } : {}),
+        model: resolvedModel,
         usage,
         toolCalls,
         ...(!ok
@@ -431,18 +448,13 @@ export class DeepSeekAdapter implements AgentAdapter {
       for (const dir of request.filesystem?.readableRoots ?? []) args.push('--add-dir', dir);
       args.push('-');
 
-      const readableRoots = [
-        ...(request.filesystem?.readableRoots ?? []),
-        ...(patchDir ? [patchDir] : []),
-      ];
-
       const { response } = await runtime.exec(
         {
           command: this.cliCommand,
           args,
           stdin,
           env,
-          ...(readableRoots.length > 0 ? { readableRoots } : {}),
+          ...(patchDir ? { readableRoots: [patchDir] } : {}),
           timeout,
         },
         createDshStreamParser(model, this.structuredUsageOnly),

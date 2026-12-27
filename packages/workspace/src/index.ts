@@ -10,6 +10,8 @@ export {
   type BranchWorktreeOptions,
   type BranchWorktreeSession,
   type PrivateWorktree,
+  type PruneOrphansOptions,
+  type WorktreeDisposeOptions,
 } from './worktree-manager.js';
 
 export {

@@ -3,7 +3,6 @@ import { mkdir, mkdtemp, readdir, readFile, rm, symlink, unlink, writeFile } fro
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  SandboxPolicyError,
   type SandboxExecRequest,
   type SandboxExecResult,
   type SandboxExecutor,
@@ -443,6 +442,7 @@ describe('Multi-runtime AgentRunner & adapters', () => {
         }),
         JSON.stringify({ type: 'assistant.usage', id: 'e2', data: { requestId: 'r2', model: 'gpt-5', inputTokens: 50, outputTokens: 10 } }),
         JSON.stringify({ type: 'assistant.message', data: { messageId: 'm1', content: 'Fixed!' } }),
+        JSON.stringify({ type: 'result', exitCode: 0 }),
       ].join('\n') + '\n';
       return { exitCode: 0, stdout };
     }, false);
@@ -487,22 +487,48 @@ describe('Multi-runtime AgentRunner & adapters', () => {
     }
   });
 
-  it('fails closed on unconfined Antigravity tool/MCP restrictions, parses json mode, and handles DeepSeek errors & workspace MCP', async () => {
+  it('supports unconfined Antigravity tool/MCP via ephemeral HOME, parses json mode, and handles DeepSeek errors & workspace MCP', async () => {
     const dir = await makeTempDir();
-    const { sandbox: unconfined } = createMockSandbox(() => ({ exitCode: 0, stdout: '{}' }), false);
-    const agyUnconfined = new AgentRunner({ sandbox: unconfined, adapters: { agy: antigravity() } });
+    let seenHooks = '';
+    let seenMcp = '';
+    let seenToken = '';
+    let seenHome = '';
+    const { sandbox: unconfined } = createMockSandbox(async (req) => {
+      seenHome = req.env?.['HOME'] ?? '';
+      if (seenHome) {
+        seenHooks = await readFile(join(seenHome, '.gemini/config/hooks.json'), 'utf8').catch(() => '');
+        seenMcp = await readFile(join(seenHome, '.gemini/config/mcp_config.json'), 'utf8').catch(() => '');
+        seenToken = await readFile(join(seenHome, '.gemini/antigravity-cli/antigravity-oauth-token-unified'), 'utf8').catch(() => '');
+      }
+      return {
+        exitCode: 0,
+        stdout: `${JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'unconfined-ok' } })}\n`,
+      };
+    }, false);
+    const agyUnconfined = new AgentRunner({
+      sandbox: unconfined,
+      adapters: {
+        agy: antigravity({
+          resolveAuth: async () => ({ unifiedSession: true, tokenJson: '{"access":"ephemeral"}' }),
+        }),
+      },
+    });
 
-    await expect(
-      agyUnconfined.run({ cwd: dir, prompt: 'no tools', tools: { shell: false } }),
-    ).rejects.toThrow(SandboxPolicyError);
-
-    await expect(
-      agyUnconfined.run({
-        cwd: dir,
-        prompt: 'with mcp',
-        mcpServers: { kb: { transport: 'http', url: 'http://127.0.0.1:9000' } },
-      }),
-    ).rejects.toThrow(SandboxPolicyError);
+    const unconfinedRes = await agyUnconfined.run({
+      cwd: dir,
+      prompt: 'no tools',
+      tools: { shell: false, delegate: false },
+      mcpServers: { kb: { transport: 'http', url: 'http://127.0.0.1:9000' } },
+    });
+    expect(unconfinedRes.ok).toBe(true);
+    expect(unconfinedRes.text).toBe('unconfined-ok');
+    expect(seenHome).toContain('cadre-agy-home-');
+    expect(seenHooks).toContain('run_command');
+    expect(seenHooks).toContain('invoke_subagent');
+    expect(seenMcp).toContain('http://127.0.0.1:9000');
+    expect(seenToken).toBe('{"access":"ephemeral"}');
+    // Ephemeral HOME cleaned up in finally
+    await expect(readdir(seenHome)).rejects.toThrow();
 
     // Antigravity --output-format json mode
     const { sandbox: confined } = createMockSandbox(() => ({

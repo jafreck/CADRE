@@ -318,6 +318,7 @@ describe('Adapter edge cases (Claude, Copilot, DeepSeek, Antigravity)', () => {
         JSON.stringify({ type: 'assistant.message', data: { content: 'full-anon' } }),
         JSON.stringify({ type: 'assistant.tool_call', data: { toolCallId: 'c1', toolName: 'edit' } }),
         JSON.stringify({ type: 'assistant.tool_call_result', data: { toolCallId: 'c1', success: false, error: 'denied' } }),
+        JSON.stringify({ type: 'result', exitCode: 0 }),
       ].join('\n') + '\n';
       return { exitCode: 0, stdout };
     }, true);
@@ -480,5 +481,294 @@ describe('Adapter edge cases (Claude, Copilot, DeepSeek, Antigravity)', () => {
     }).run({ cwd: dir, prompt: 'json err' });
     expect(r3.ok).toBe(false);
     expect(r3.error?.message).toContain('json mode boom');
+  });
+});
+
+describe('Open-issue regressions (#579-#582)', () => {
+  it('#579: CopilotAdapter fails closed on incomplete, errored, or malformed JSONL streams and returns only the final assistant message', async () => {
+    const runCopilotStream = async (stdout: string, exitCode = 0) => {
+      const { sandbox } = createChunkingSandbox(() => ({ exitCode, stdout }), false);
+      const runner = new AgentRunner({
+        sandbox,
+        adapters: { copilot: copilot({ resolveAuthToken: async () => undefined }) },
+        rateLimitGate: 'none',
+      });
+      return runner.run({ cwd: process.cwd(), prompt: 'go' });
+    };
+
+    // 1. Missing terminal result event -> fails closed
+    const missingResult = await runCopilotStream(
+      `${JSON.stringify({ type: 'assistant.message', data: { content: 'partial' } })}\n`,
+    );
+    expect(missingResult.ok).toBe(false);
+    expect(missingResult.status).toBe('failed');
+    expect(missingResult.error?.message).toMatch(/without a result event/i);
+
+    // 2. Non-zero result exitCode -> fails closed (both top-level and data.exitCode)
+    const nonZeroTop = await runCopilotStream([
+      JSON.stringify({ type: 'assistant.message', data: { content: 'nope' } }),
+      JSON.stringify({ type: 'result', exitCode: 1 }),
+    ].join('\n') + '\n');
+    expect(nonZeroTop.ok).toBe(false);
+    expect(nonZeroTop.error?.message).toContain('exit code 1');
+
+    const nonZeroData = await runCopilotStream([
+      JSON.stringify({ type: 'assistant.message', data: { content: 'nope' } }),
+      JSON.stringify({ type: 'result', data: { exitCode: 2 } }),
+    ].join('\n') + '\n');
+    expect(nonZeroData.ok).toBe(false);
+    expect(nonZeroData.error?.message).toContain('exit code 2');
+
+    // 3. Truncated/malformed JSONL line after result -> fails closed
+    const truncated = await runCopilotStream([
+      JSON.stringify({ type: 'assistant.message', data: { content: 'ok' } }),
+      JSON.stringify({ type: 'result', exitCode: 0 }),
+      '{"type":',
+    ].join('\n'));
+    expect(truncated.ok).toBe(false);
+    expect(truncated.error?.message).toMatch(/malformed JSONL/i);
+
+    // 4. session.error even when result has exitCode: 0 -> fails closed
+    const withSessionErr = await runCopilotStream([
+      JSON.stringify({ type: 'assistant.message', data: { content: 'ok' } }),
+      JSON.stringify({ type: 'session.error', data: { message: 'backend hiccup' } }),
+      JSON.stringify({ type: 'result', exitCode: 0 }),
+    ].join('\n') + '\n');
+    expect(withSessionErr.ok).toBe(false);
+    expect(withSessionErr.error?.message).toContain('backend hiccup');
+
+    // 5. Multiple assistant.message events -> returns ONLY the final terminal assistant message
+    const multiMsg = await runCopilotStream([
+      JSON.stringify({ type: 'assistant.message', data: { messageId: 'm1', content: 'Working on it...' } }),
+      JSON.stringify({ type: 'tool.execution_start', data: { toolCallId: 't1', toolName: 'view' } }),
+      JSON.stringify({ type: 'tool.execution_complete', data: { toolCallId: 't1', success: true } }),
+      JSON.stringify({ type: 'assistant.message', data: { messageId: 'm2', content: '{"verdict":"pass"}' } }),
+      JSON.stringify({ type: 'result', exitCode: 0 }),
+    ].join('\n') + '\n');
+    expect(multiMsg.ok).toBe(true);
+    expect(multiMsg.text).toBe('{"verdict":"pass"}');
+    expect(JSON.parse(multiMsg.text)).toEqual({ verdict: 'pass' });
+  });
+
+  it('#580: parses stdout/stderr when SandboxExecutor does not call onOutput, emits DeepSeek final text, and touches FileAgentLogSink .log', async () => {
+    const dir = await makeTempDir('cadre-580-');
+    const logDir = join(dir, 'logs');
+    const { FileAgentLogSink } = await import('@cadre-dev/framework/agent');
+    const { readFile, stat } = await import('node:fs/promises');
+
+    // Non-streaming SandboxExecutor (never invokes req.onOutput)
+    const bufferedSandbox: SandboxExecutor = {
+      confined: false,
+      mechanism: 'direct',
+      verify: async () => ({ ok: true, confined: false, platform: process.platform, mechanism: 'direct' }),
+      checkHealth: async () => ({ ok: true, confined: false, platform: process.platform, mechanism: 'direct' }),
+      exec: async (): Promise<SandboxExecResult> => ({
+        exitCode: 0,
+        stdout: [
+          JSON.stringify({ type: 'session', model: 'deepseek-chat' }),
+          JSON.stringify({ type: 'status', phase: 'step_end', usage: { inputTokens: 10, outputTokens: 5 } }),
+          JSON.stringify({ type: 'final', text: 'Single-turn answer', reason: { kind: 'completed' } }),
+        ].join('\n') + '\n',
+        stderr: '',
+        durationMs: 7,
+        timedOut: false,
+        cancelled: false,
+      }),
+    };
+
+    const events: AgentEvent[] = [];
+    const runner = new AgentRunner({
+      sandbox: bufferedSandbox,
+      adapters: { dsh: deepseek({ model: 'deepseek-reasoner' }) },
+      logSink: new FileAgentLogSink(logDir),
+      rateLimitGate: 'none',
+    });
+
+    const res = await runner.run({
+      cwd: dir,
+      invocationId: 'custom-run-580',
+      prompt: 'say hi',
+      onEvent: (e) => events.push(e),
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.text).toBe('Single-turn answer');
+    expect(res.observedModel).toBe('deepseek-chat');
+    expect(res.model).toBe('deepseek-chat');
+    expect(events.some((e) => e.type === 'text' && e.text === 'Single-turn answer')).toBe(true);
+
+    // FileAgentLogSink used caller invocationId and wrote both .meta.json and .log
+    const meta = JSON.parse(await readFile(join(logDir, 'custom-run-580.meta.json'), 'utf8')) as { id: string; logFile: string };
+    expect(meta.id).toBe('custom-run-580');
+    expect(meta.logFile).toBe('custom-run-580.log');
+    expect(await readFile(join(logDir, 'custom-run-580.log'), 'utf8')).toContain('Single-turn answer');
+
+    // Even when an invocation produces zero displayable events, <id>.log still exists on disk
+    const emptySandbox: SandboxExecutor = {
+      ...bufferedSandbox,
+      exec: async () => ({ exitCode: 0, stdout: '', stderr: '', durationMs: 1, timedOut: false, cancelled: false }),
+    };
+    const emptyRunner = new AgentRunner({
+      sandbox: emptySandbox,
+      adapters: { claude: claude() },
+      logSink: new FileAgentLogSink(logDir),
+      rateLimitGate: 'none',
+    });
+    await emptyRunner.run({ cwd: dir, invocationId: 'empty-log-580', prompt: 'quiet' });
+    expect((await stat(join(logDir, 'empty-log-580.log'))).isFile()).toBe(true);
+  });
+
+  it('#581: supports sandboxReadableRoots, onExecStart/onExecEnd hooks (including Copilot fallback retry & launch gating), invocationId, and observedModel', async () => {
+    const dir = await makeTempDir('cadre-581-');
+    let attemptNum = 0;
+    const { sandbox, requests } = createChunkingSandbox(() => {
+      attemptNum += 1;
+      if (attemptNum === 1) {
+        return { exitCode: 1, stderr: "error: unknown option '--usage-output-file'" };
+      }
+      return {
+        exitCode: 0,
+        stdout: [
+          JSON.stringify({ type: 'assistant.message', data: { content: 'done' } }),
+          JSON.stringify({ type: 'result', exitCode: 0 }),
+        ].join('\n') + '\n',
+      };
+    }, false);
+
+    const hookLog: string[] = [];
+    const runner = new AgentRunner({
+      sandbox,
+      adapters: { copilot: copilot({ model: 'requested-default', resolveAuthToken: async () => undefined }) },
+      rateLimitGate: 'none',
+      onExecStart: (ev) => { hookLog.push(`runner-start:${ev.invocationId}:${ev.attempt}`); },
+      onExecEnd: (ev) => { hookLog.push(`runner-end:${ev.invocationId}:${ev.attempt}:${ev.response?.ok}`); },
+    });
+
+    const res = await runner.run({
+      cwd: dir,
+      invocationId: 'inv-581',
+      prompt: 'hi',
+      filesystem: {
+        readableRoots: ['/exposed-dir'],
+        sandboxReadableRoots: ['/sandbox-only-toolchain'],
+      },
+      onExecStart: (ev) => { hookLog.push(`req-start:${ev.attempt}`); },
+      onExecEnd: (ev) => { hookLog.push(`req-end:${ev.attempt}:${ev.response?.ok}`); },
+    });
+
+    expect(res.ok).toBe(true);
+    // model falls back to requested/default, while observedModel is undefined when backend didn't report one
+    expect(res.model).toBe('requested-default');
+    expect(res.observedModel).toBeUndefined();
+
+    // sandboxReadableRoots is passed to sandbox.exec(), NOT forwarded as --add-dir
+    expect(requests[0]?.readableRoots).toEqual(['/exposed-dir', '/sandbox-only-toolchain']);
+    expect(requests[0]?.args).toContain('/exposed-dir');
+    expect(requests[0]?.args).not.toContain('/sandbox-only-toolchain');
+
+    // Both physical launches (initial attempt + fallback retry) triggered hooks in order
+    expect(hookLog).toEqual([
+      'runner-start:inv-581:1',
+      'req-start:1',
+      'runner-end:inv-581:1:false',
+      'req-end:1:false',
+      'runner-start:inv-581:2',
+      'req-start:2',
+      'runner-end:inv-581:2:true',
+      'req-end:2:true',
+    ]);
+
+    // Throwing in onExecStart gates the launch BEFORE sandbox.exec() is called
+    let execCalled = false;
+    const gatedSandbox: SandboxExecutor = {
+      confined: false,
+      mechanism: 'direct',
+      verify: async () => ({ ok: true, confined: false, platform: process.platform, mechanism: 'direct' }),
+      checkHealth: async () => ({ ok: true, confined: false, platform: process.platform, mechanism: 'direct' }),
+      exec: async () => {
+        execCalled = true;
+        return { exitCode: 0, stdout: '', stderr: '', durationMs: 0, timedOut: false, cancelled: false };
+      },
+    };
+    const gatedRunner = new AgentRunner({ sandbox: gatedSandbox, adapters: { claude: claude() }, rateLimitGate: 'none' });
+    await expect(
+      gatedRunner.run({
+        cwd: dir,
+        prompt: 'blocked',
+        onExecStart: () => { throw new Error('budget exhausted'); },
+      }),
+    ).rejects.toThrow('budget exhausted');
+    expect(execCalled).toBe(false);
+
+    // When sandbox.exec() throws, onExecEnd receives error
+    const errors: unknown[] = [];
+    const throwingSandbox: SandboxExecutor = {
+      ...gatedSandbox,
+      exec: async () => { throw new Error('spawn failed'); },
+    };
+    const errRunner = new AgentRunner({
+      sandbox: throwingSandbox,
+      adapters: { claude: claude() },
+      rateLimitGate: 'none',
+      onExecEnd: (ev) => { errors.push(ev.error); },
+    });
+    await expect(errRunner.run({ cwd: dir, prompt: 'boom' })).rejects.toThrow('spawn failed');
+    expect((errors[0] as Error).message).toBe('spawn failed');
+  });
+
+  it('#582: supports Claude --tools (builtInTools) and per-request Copilot contextTier override', async () => {
+    // 1. Claude --tools via options and per-request providerOptions (including empty [] to disable built-ins)
+    const { sandbox: claudeSbx, requests: claudeReqs } = createChunkingSandbox(() => ({
+      exitCode: 0,
+      stdout: JSON.stringify({ type: 'result', subtype: 'success', result: 'ok', model: 'claude-sonnet-4-6' }),
+    }));
+    const claudeRunner = new AgentRunner({
+      sandbox: claudeSbx,
+      adapters: { claude: claude({ builtInTools: ['Read', 'Grep'] }) },
+      rateLimitGate: 'none',
+    });
+
+    const c1 = await claudeRunner.run({ cwd: process.cwd(), prompt: 'default tools' });
+    expect(c1.observedModel).toBe('claude-sonnet-4-6');
+    expect(claudeReqs[0]?.args).toContain('--tools');
+    expect(claudeReqs[0]?.args![claudeReqs[0]!.args!.indexOf('--tools') + 1]).toBe('Read,Grep');
+
+    await claudeRunner.run({
+      cwd: process.cwd(),
+      prompt: 'no built-in tools',
+      providerOptions: { builtInTools: [] },
+    });
+    expect(claudeReqs[1]?.args![claudeReqs[1]!.args!.indexOf('--tools') + 1]).toBe('');
+
+    // 2. Copilot per-request contextTier override and explicit clearing
+    const { sandbox: copilotSbx, requests: copilotReqs } = createChunkingSandbox(() => ({
+      exitCode: 0,
+      stdout: [
+        JSON.stringify({ type: 'assistant.message', data: { content: 'ok', model: 'gpt-5' } }),
+        JSON.stringify({ type: 'result', exitCode: 0 }),
+      ].join('\n') + '\n',
+    }), false);
+    const copilotRunner = new AgentRunner({
+      sandbox: copilotSbx,
+      adapters: { copilot: copilot({ contextTier: 'standard', resolveAuthToken: async () => undefined }) },
+      rateLimitGate: 'none',
+    });
+
+    await copilotRunner.run({ cwd: process.cwd(), prompt: 'default' });
+    expect(copilotReqs[0]?.args![copilotReqs[0]!.args!.indexOf('--context') + 1]).toBe('standard');
+
+    await copilotRunner.run({
+      cwd: process.cwd(),
+      prompt: 'long',
+      providerOptions: { contextTier: 'long_context' },
+    });
+    expect(copilotReqs[1]?.args![copilotReqs[1]!.args!.indexOf('--context') + 1]).toBe('long_context');
+
+    await copilotRunner.run({
+      cwd: process.cwd(),
+      prompt: 'cleared',
+      providerOptions: { contextTier: null },
+    });
+    expect(copilotReqs[2]?.args).not.toContain('--context');
   });
 });

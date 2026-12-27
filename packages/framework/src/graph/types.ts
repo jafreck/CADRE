@@ -48,6 +48,8 @@ export interface RetryPolicy {
   readonly shouldRetry?: (error: unknown, attempt: number) => boolean;
   /** Hook invoked before sleeping for a retry. */
   readonly onRetry?: (event: RetryEvent) => MaybePromise<void>;
+  /** Injectable sleep for deterministic, zero-delay unit testing. */
+  readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
 export interface DagNode {
@@ -141,7 +143,14 @@ export interface TaskNode<TContext = Record<string, unknown>, TOutput = unknown>
   readonly kind: 'task';
   /** Scheduler concurrency lane (default: `'default'`). */
   readonly lane?: string;
-  /** Number of lane slots occupied while running (`0` = immediate zero-slot in-process step; default `1`). */
+  /**
+   * Number of lane slots occupied while running (default `1`).
+   * Pass `0` only for instant in-process glue: zero-slot tasks bypass lane
+   * capacity and critical-path `weight` ordering (all ready `slots: 0` siblings
+   * launch concurrently even at `concurrency: 1`). For nested `scheduler.run()`
+   * hierarchies, configure dedicated named `lanes` per level (or compose with
+   * `expand`/`loop`/`branch` in a single graph) instead of `slots: 0`.
+   */
   readonly slots?: number;
   readonly timeoutMs?: number;
   readonly retry?: RetryPolicy;
@@ -267,7 +276,12 @@ export type ReadyTaskComparator = (a: ReadyTaskInfo, b: ReadyTaskInfo) => number
 export interface SchedulerOptions {
   /** Default concurrency cap when `lanes` is omitted (defaults to `Infinity`). */
   readonly concurrency?: number;
-  /** Named concurrency lanes (e.g., `{ agent: 4, verify: 2 }`). */
+  /**
+   * Named concurrency lanes (e.g., `{ agent: 4, verify: 2 }`).
+   * When nesting separate `scheduler.run()` calls on a shared `Scheduler`, assign
+   * each hierarchy level its own lane (e.g., `{ unit: c, task: c, work: c }`) to
+   * avoid deadlock while preserving exact critical-path `weight` ordering.
+   */
   readonly lanes?: Readonly<Record<string, number>>;
   /** Optional custom comparator for ready tasks (negative means `a` runs before `b`). */
   readonly compareReady?: ReadyTaskComparator;

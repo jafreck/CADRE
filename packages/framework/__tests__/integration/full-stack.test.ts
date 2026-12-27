@@ -124,10 +124,33 @@ describe('Full-stack fake-CLI integration (Graph + AgentRunner + Sandbox + Works
     expect(dshRes.text).toContain('stdin=Patch bug');
     expect(dshRes.usage).toMatchObject({ input: 100, freshInput: 90, cachedInput: 10, output: 25, reasoning: 5, status: 'complete' });
 
-    // Live log sink persisted both .log and .meta.json files for all 3 runs
+    // 4. Antigravity unconfined parity: ephemeral isolated HOME seeds hooks, MCP, and auth token
+    const agyBin = await createFakeCliShim(binDir, 'fake-agy-unconfined');
+    const agyRunner = new AgentRunner({
+      sandbox,
+      adapters: {
+        antigravity: antigravity({
+          cliCommand: agyBin,
+          resolveAuth: async () => ({ unifiedSession: true, tokenJson: '{"access":"ok"}' }),
+        }),
+      },
+      logSink: new FileAgentLogSink(logDir),
+    });
+    const agyRes = await agyRunner.run({
+      cwd: dir,
+      prompt: 'Check unconfined',
+      tools: { shell: false },
+      mcpServers: { local: { transport: 'http', url: 'http://127.0.0.1:9123/mcp' } },
+      env: { FAKE_CLI_MODE: 'antigravity' },
+    });
+    expect(agyRes.ok).toBe(true);
+    expect(agyRes.text).toBe('agy-ok:hooks=true:mcp=true:token=true');
+    expect(agyRes.observedModel).toBe('gemini-3-pro');
+
+    // Live log sink persisted both .log and .meta.json files for all 4 runs
     const logFiles = await readdir(logDir);
-    expect(logFiles.filter((f) => f.endsWith('.log')).length).toBe(3);
-    expect(logFiles.filter((f) => f.endsWith('.meta.json')).length).toBe(3);
+    expect(logFiles.filter((f) => f.endsWith('.log')).length).toBe(4);
+    expect(logFiles.filter((f) => f.endsWith('.meta.json')).length).toBe(4);
   });
 
   it('connects to a real local HTTP MCP server through AgentRunner loopback port extraction', async (ctx) => {
