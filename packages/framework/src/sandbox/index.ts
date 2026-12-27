@@ -10,6 +10,7 @@ export {
   getTrackedProcessCount,
   isProcessGroupAlive,
   ProcessExecutionError,
+  type InheritedFd,
   type ProcessRunRequest,
 } from './process-runner.js';
 export { ThreeAxisTimeoutController, type ThreeAxisTimeoutConfig } from './timeout.js';

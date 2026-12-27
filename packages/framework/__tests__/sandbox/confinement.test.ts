@@ -389,6 +389,72 @@ describe('Real OS confinement invariants', () => {
     }
   });
 
+  it('serves multiple sequential TCP connections on inherited loopback listener FDs without parent stealing them', async (ctx) => {
+    if (skipUnlessConfined(ctx) || process.platform === 'win32') return;
+    const dir = await makeTempDir();
+    const work = join(dir, 'work');
+    await mkdir(work, { recursive: true });
+
+    const sandbox = new Sandbox({ scratchBaseDir: join(dir, 'scratch') });
+    const script = [
+      'const net = require("node:net");',
+      `const ports = JSON.parse(process.env[${JSON.stringify(LOOPBACK_LISTENER_PORTS_ENV)}] || "{}");`,
+      'const port = ports.srv;',
+      'if (!port) { console.error("missing srv port"); process.exit(2); }',
+      'const srv = net.createServer((sock) => {',
+      '  let buf = "";',
+      '  sock.on("data", (d) => {',
+      '    buf += d.toString("utf8");',
+      '    if (buf.includes("\\n")) sock.end("echo:" + buf.trim() + "\\n");',
+      '  });',
+      '});',
+      'function roundTrip(msg) {',
+      '  return new Promise((resolve, reject) => {',
+      '    const cli = net.connect({ host: "127.0.0.1", port });',
+      '    let out = "";',
+      '    const timer = setTimeout(() => { cli.destroy(); reject(new Error("timeout waiting for " + msg)); }, 2000);',
+      '    cli.on("connect", () => cli.write(msg + "\\n"));',
+      '    cli.on("data", (d) => { out += d.toString("utf8"); });',
+      '    cli.on("end", () => { clearTimeout(timer); resolve(out.trim()); });',
+      '    cli.on("error", (err) => { clearTimeout(timer); reject(err); });',
+      '  });',
+      '}',
+      'srv.on("error", (err) => { console.error(err); process.exit(3); });',
+      'srv.listen({ fd: 3 }, async () => {',
+      '  try {',
+      '    const results = [];',
+      '    for (let i = 0; i < 5; i++) {',
+      '      await new Promise((r) => setTimeout(r, 15));',
+      '      results.push(await roundTrip("req-" + i));',
+      '    }',
+      '    console.log(JSON.stringify(results));',
+      '    srv.close(() => process.exit(0));',
+      '  } catch (err) {',
+      '    console.error(String(err && err.message || err));',
+      '    srv.close(() => process.exit(4));',
+      '  }',
+      '});',
+    ].join('\n');
+
+    const res = await sandbox.exec({
+      command: process.execPath,
+      args: ['-e', script],
+      cwd: work,
+      network: { mode: 'none', listeners: [{ name: 'srv', host: '127.0.0.1' }] },
+      writableRoots: [work],
+      timeout: { totalMs: 10_000 },
+    });
+
+    expect(res.exitCode, `stderr: ${res.stderr}`).toBe(0);
+    expect(JSON.parse(res.stdout.trim())).toEqual([
+      'echo:req-0',
+      'echo:req-1',
+      'echo:req-2',
+      'echo:req-3',
+      'echo:req-4',
+    ]);
+  });
+
   it('scopes confined Unix domain sockets inside unixSocketDir on POSIX', async (ctx) => {
     if (skipUnlessConfined(ctx) || process.platform === 'win32') return;
     const dir = await makeTempDir();

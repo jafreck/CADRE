@@ -6,7 +6,7 @@
 
 import { constants } from 'node:fs';
 import { access } from 'node:fs/promises';
-import { closeLoopbackListeners, openLoopbackListeners } from '../loopback.js';
+import { openLoopbackListeners } from '../loopback.js';
 import { runProcess } from '../process-runner.js';
 import {
   SandboxUnavailableError,
@@ -65,18 +65,18 @@ export function buildMacSeatbeltProfile(input: MacSeatbeltProfileInput): string 
     rules.push(`(deny file-link ${subpathList(denySubpaths)})`);
   }
 
+  const isValidPort = (port: number): boolean =>
+    Number.isInteger(port) && port > 0 && port <= 65535;
+  const listenerPorts = (input.loopbackListenerPorts ?? []).filter(isValidPort);
+
   if (input.network.mode === 'online') {
-    const validPorts = input.allowedLoopbackPorts.filter(
-      (port) => Number.isInteger(port) && port > 0 && port <= 65535,
-    );
-    const listenerPorts = (input.loopbackListenerPorts ?? []).filter(
-      (port) => Number.isInteger(port) && port > 0 && port <= 65535,
-    );
+    const validPorts = input.allowedLoopbackPorts.filter(isValidPort);
+    const outboundPorts = [...new Set([...validPorts, ...listenerPorts])];
     const outboundTargets = [
       '(remote tcp "*:443")',
       ...(input.allowLocalLoopback
         ? ['(remote tcp "localhost:*")']
-        : [...validPorts, ...listenerPorts].map((port) => `(remote tcp "localhost:${port}")`)),
+        : outboundPorts.map((port) => `(remote tcp "localhost:${port}")`)),
       '(literal "/private/var/run/mDNSResponder")',
     ];
     rules.push(
@@ -86,17 +86,17 @@ export function buildMacSeatbeltProfile(input: MacSeatbeltProfileInput): string 
             '(allow network-bind (local tcp "localhost:*"))',
             '(allow network-inbound (local tcp "localhost:*"))',
           ]
-        : []),
+        : listenerPorts.length > 0
+          ? [`(allow network-inbound ${listenerPorts.map((port) => `(local tcp "localhost:${port}")`).join(' ')})`]
+          : []),
       '(allow mach-lookup (global-name "com.apple.dnssd.service") (global-name "com.apple.trustd.agent") (global-name "com.apple.SecurityServer"))',
     );
   } else {
     rules.push('(deny network*)');
-    const listenerPorts = (input.loopbackListenerPorts ?? []).filter(
-      (port) => Number.isInteger(port) && port > 0 && port <= 65535,
-    );
     if (listenerPorts.length > 0) {
       rules.push(
         `(allow network-outbound ${listenerPorts.map((port) => `(remote tcp "localhost:${port}")`).join(' ')})`,
+        `(allow network-inbound ${listenerPorts.map((port) => `(local tcp "localhost:${port}")`).join(' ')})`,
       );
     }
   }
@@ -126,35 +126,30 @@ export class SeatbeltDriver implements SandboxDriver {
   }
 
   async exec(prepared: PreparedSandboxExec): Promise<SandboxExecResult> {
-    const opened = await openLoopbackListeners(prepared.listeners);
-    const env: NodeJS.ProcessEnv = { ...prepared.env, ...opened.environment };
-    try {
-      const sbpl = buildMacSeatbeltProfile({
-        network: prepared.request.network,
-        readRoots: prepared.readRoots,
-        writableDirs: prepared.writableDirs,
-        strictDenyWriteRoots: prepared.strictDenyWriteRoots,
-        defaultDenyParentRoots: prepared.defaultDenyParentRoots,
-        readOnlyPaths: prepared.readOnlyPaths,
-        allowedLoopbackPorts: prepared.allowedLoopbackPorts,
-        allowLocalLoopback: prepared.allowLocalLoopback,
-        unixSocketDir: prepared.unixSocketDir,
-        loopbackListenerPorts: opened.listeners.map(({ port }) => port),
-      });
-      return await runProcess({
-        command: '/usr/bin/sandbox-exec',
-        args: ['-p', sbpl, prepared.targetCommand, ...prepared.targetArgs],
-        cwd: prepared.cwd,
-        env,
-        stdin: prepared.request.stdin,
-        timeout: prepared.request.timeout,
-        onOutput: prepared.request.onOutput,
-        maxBuffer: prepared.request.maxBuffer,
-        signal: prepared.request.signal,
-        extraFds: opened.listeners.map(({ fd }) => fd),
-      });
-    } finally {
-      closeLoopbackListeners(opened.listeners);
-    }
+    using loopback = await openLoopbackListeners(prepared.listeners);
+    const sbpl = buildMacSeatbeltProfile({
+      network: prepared.request.network,
+      readRoots: prepared.readRoots,
+      writableDirs: prepared.writableDirs,
+      strictDenyWriteRoots: prepared.strictDenyWriteRoots,
+      defaultDenyParentRoots: prepared.defaultDenyParentRoots,
+      readOnlyPaths: prepared.readOnlyPaths,
+      allowedLoopbackPorts: prepared.allowedLoopbackPorts,
+      allowLocalLoopback: prepared.allowLocalLoopback,
+      unixSocketDir: prepared.unixSocketDir,
+      loopbackListenerPorts: loopback.ports,
+    });
+    return await runProcess({
+      command: '/usr/bin/sandbox-exec',
+      args: ['-p', sbpl, prepared.targetCommand, ...prepared.targetArgs],
+      cwd: prepared.cwd,
+      env: { ...prepared.env, ...loopback.environment },
+      stdin: prepared.request.stdin,
+      timeout: prepared.request.timeout,
+      onOutput: prepared.request.onOutput,
+      maxBuffer: prepared.request.maxBuffer,
+      signal: prepared.request.signal,
+      inheritedFds: loopback.listeners,
+    });
   }
 }
