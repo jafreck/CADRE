@@ -128,6 +128,11 @@ export class AppContainerDriver implements SandboxDriver {
   }
 
   async exec(prepared: PreparedSandboxExec): Promise<SandboxExecResult> {
+    if (prepared.request.network.mode === 'loopback') {
+      throw new SandboxUnavailableError(
+        'AppContainer confinement does not support isolated loopback network mode',
+      );
+    }
     const launcherExe = await resolveWindowsAppContainerLauncher();
     const configPath = join(prepared.invocationDir, 'launcher.cfg');
     const writableLower = new Set(prepared.writableDirs.map((p) => p.toLowerCase()));

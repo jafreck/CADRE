@@ -442,6 +442,25 @@ describe('sandbox/drivers, scratch, and toolchain coverage', () => {
     expect(sbplOnlinePorts).toContain('(allow network-inbound (local tcp "localhost:4000"))');
     expect(sbplOnlinePorts).not.toContain('99999');
 
+    // Seatbelt isolated loopback mode: deny all network except localhost ip bind/inbound/outbound
+    const sbplLoopback = buildMacSeatbeltProfile({
+      network: { mode: 'loopback' },
+      readRoots: ['/usr'],
+      writableDirs: ['/tmp/w'],
+      strictDenyWriteRoots: [],
+      defaultDenyParentRoots: [],
+      readOnlyPaths: [],
+      allowedLoopbackPorts: [8080],
+      allowLocalLoopback: false,
+    });
+    expect(sbplLoopback).toContain('(deny network*)');
+    expect(sbplLoopback).toContain('(allow network-bind (local ip "localhost:*"))');
+    expect(sbplLoopback).toContain('(allow network-inbound (local ip "localhost:*"))');
+    expect(sbplLoopback).toContain('(allow network-outbound (remote ip "localhost:*"))');
+    expect(sbplLoopback).not.toContain('*:443');
+    expect(sbplLoopback).not.toContain('mDNSResponder');
+    expect(sbplLoopback).not.toContain('com.apple.dnssd.service');
+
     // Linux bwrap online + /dev filtering
     const bwrapOnline = buildLinuxBwrapArgs({
       online: true,
@@ -452,6 +471,42 @@ describe('sandbox/drivers, scratch, and toolchain coverage', () => {
     });
     expect(bwrapOnline).toContain('--share-net');
     expect(bwrapOnline).not.toContain('/dev/null');
+
+    // Linux bwrap isolated loopback (online: false keeps --unshare-all without --share-net)
+    const bwrapLoopback = buildLinuxBwrapArgs({
+      online: false,
+      cwd: '/tmp/w',
+      readRoots: ['/usr'],
+      writableDirs: ['/tmp/w'],
+      readOnlyPaths: [],
+    });
+    expect(bwrapLoopback).toContain('--unshare-all');
+    expect(bwrapLoopback).not.toContain('--share-net');
+
+    // AppContainer explicitly rejects isolated loopback mode
+    await expect(
+      new AppContainerDriver().exec({
+        request: { command: 'node', args: ['-v'], cwd: '/tmp/w', network: { mode: 'loopback' } },
+        cwd: '/tmp/w',
+        targetCommand: 'node',
+        targetArgs: ['-v'],
+        readRoots: [],
+        explicitReadRoots: [],
+        writableDirs: ['/tmp/w'],
+        requestedWritable: ['/tmp/w'],
+        readOnlyPaths: [],
+        strictDenyWriteRoots: [],
+        defaultDenyParentRoots: [],
+        env: {},
+        extraPath: [],
+        invocationDir: '/tmp/inv',
+        scratchDir: '/tmp/inv/s',
+        homeDir: '/tmp/inv/s/home',
+        allowedLoopbackPorts: [],
+        allowLocalLoopback: false,
+        listeners: [],
+      }),
+    ).rejects.toThrow(SandboxUnavailableError);
 
     // Windows AppContainer helpers
     expect(windowsProtectedSystemRoots({ SystemRoot: 'D:\\Win', ProgramFiles: 'D:\\PF' })).toContain('D:\\Win');
@@ -488,7 +543,7 @@ describe('sandbox/drivers, scratch, and toolchain coverage', () => {
     expect(serialized).toContain('LIST ');
     expect(serialized).toContain('LISTENER ');
 
-    // DirectDriver with shell + env unset
+    // DirectDriver with shell + env unset + loopback mode
     const dir = await makeTempDir();
     const direct = new DirectDriver();
     await expect(direct.checkAvailable()).resolves.toBeUndefined();
@@ -502,6 +557,45 @@ describe('sandbox/drivers, scratch, and toolchain coverage', () => {
     });
     expect(shRes.exitCode).toBe(0);
     expect(shRes.stdout.trim()).toBe('shell-ok');
+
+    // Sandbox passes empty listeners and offline loopback flags for mode: 'loopback'
+    let capturedLoopback: {
+      listeners: readonly unknown[];
+      allowedLoopbackPorts: readonly number[];
+      allowLocalLoopback: boolean;
+      mode: string;
+    } | undefined;
+    const captureSandbox = new Sandbox({
+      driver: {
+        mechanism: 'bwrap',
+        confined: true,
+        checkAvailable: async () => undefined,
+        exec: async (prepared) => {
+          capturedLoopback = {
+            listeners: prepared.listeners,
+            allowedLoopbackPorts: prepared.allowedLoopbackPorts,
+            allowLocalLoopback: prepared.allowLocalLoopback,
+            mode: prepared.request.network.mode,
+          };
+          return { exitCode: 0, stdout: '', stderr: '', durationMs: 1, timedOut: false, cancelled: false };
+        },
+      },
+      scratchBaseDir: join(dir, 'scratch-capture'),
+      allowedLoopbackPorts: [8080],
+    });
+    await captureSandbox.exec({
+      command: process.execPath,
+      args: ['-v'],
+      cwd: dir,
+      network: { mode: 'loopback' },
+      writableRoots: [dir],
+    });
+    expect(capturedLoopback).toEqual({
+      listeners: [],
+      allowedLoopbackPorts: [],
+      allowLocalLoopback: false,
+      mode: 'loopback',
+    });
   });
 
   it('manages invocation scratch, read-only cleanup, confined env, and toolchain setup', async () => {

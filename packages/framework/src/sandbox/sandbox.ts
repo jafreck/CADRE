@@ -227,7 +227,7 @@ export class Sandbox implements SandboxExecutor {
     const cwd = resolve(request.cwd);
     const requestedWritable = (request.writableRoots ?? [cwd]).map((p) => resolve(p));
     const requestedReadable = (request.readableRoots ?? []).map((p) => resolve(p));
-    const listeners = request.network.listeners ?? [];
+    const listeners = request.network.mode === 'loopback' ? [] : (request.network.listeners ?? []);
     validateLoopbackListeners(listeners);
     const scratchFileEntries = validateScratchFiles(request.scratchFiles);
     const unixSocketDir = await validateUnixSocketDir(request.unixSocketDir, requestedWritable);
@@ -245,10 +245,12 @@ export class Sandbox implements SandboxExecutor {
     const targetCommand = resolvedShell ? resolvedShell.command : request.command;
     const targetArgs = resolvedShell ? [...resolvedShell.args] : [...(request.args ?? [])];
 
-    const allowedLoopbackPorts = [...new Set([
-      ...this.allowedLoopbackPorts,
-      ...(request.network.mode === 'online' ? (request.network.allowedLoopbackPorts ?? []) : []),
-    ])];
+    const allowedLoopbackPorts = request.network.mode === 'online'
+      ? [...new Set([
+          ...this.allowedLoopbackPorts,
+          ...(request.network.allowedLoopbackPorts ?? []),
+        ])]
+      : [];
     const allowLocalLoopback = request.network.mode === 'online'
       && request.network.allowLocalLoopback === true;
 

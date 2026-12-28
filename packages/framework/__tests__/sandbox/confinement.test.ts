@@ -358,6 +358,81 @@ describe('Real OS confinement invariants', () => {
     }
   });
 
+  it('allows self-contained loopback servers while blocking non-loopback network under mode: loopback', async (ctx) => {
+    if (skipUnlessConfined(ctx) || process.platform === 'win32') return;
+    const dir = await makeTempDir();
+    const work = join(dir, 'work');
+    await mkdir(work, { recursive: true });
+
+    const sandbox = new Sandbox({ mode: 'auto', scratchBaseDir: join(dir, 'scratch') });
+
+    const loopbackScript = [
+      'const http = require("node:http");',
+      'const net = require("node:net");',
+      'const dgram = require("node:dgram");',
+      'async function checkHttp() {',
+      '  return new Promise((resolve, reject) => {',
+      '    const srv = http.createServer((_req, res) => { res.end("LOOPBACK_HTTP_OK"); });',
+      '    srv.on("error", reject);',
+      '    srv.listen(0, "127.0.0.1", () => {',
+      '      const { port } = srv.address();',
+      '      http.get({ host: "127.0.0.1", port }, (res) => {',
+      '        let body = "";',
+      '        res.on("data", (c) => { body += c; });',
+      '        res.on("end", () => { srv.close(() => resolve(body)); });',
+      '      }).on("error", (err) => { srv.close(() => reject(err)); });',
+      '    });',
+      '  });',
+      '}',
+      'async function checkExternalTcpBlocked() {',
+      '  return new Promise((resolve) => {',
+      '    const sock = net.connect({ host: "192.0.2.1", port: 80 });',
+      '    const timer = setTimeout(() => { sock.destroy(); resolve({ blocked: true, code: "TIMEOUT" }); }, 1500);',
+      '    sock.on("connect", () => { clearTimeout(timer); sock.destroy(); resolve({ blocked: false }); });',
+      '    sock.on("error", (err) => { clearTimeout(timer); resolve({ blocked: true, code: err.code }); });',
+      '  });',
+      '}',
+      'async function checkExternalUdpBlocked() {',
+      '  return new Promise((resolve) => {',
+      '    const sock = dgram.createSocket("udp4");',
+      '    sock.send("hi", 53, "8.8.8.8", (err) => {',
+      '      sock.close();',
+      '      resolve(err ? { blocked: true, code: err.code } : { blocked: false });',
+      '    });',
+      '  });',
+      '}',
+      '(async () => {',
+      '  const httpBody = await checkHttp();',
+      '  const extTcp = await checkExternalTcpBlocked();',
+      '  const extUdp = await checkExternalUdpBlocked();',
+      '  console.log(JSON.stringify({ httpBody, extTcp, extUdp }));',
+      '})().catch((err) => { console.error(err); process.exit(1); });',
+    ].join('\n');
+
+    const res = await sandbox.exec({
+      command: process.execPath,
+      args: ['-e', loopbackScript],
+      cwd: work,
+      network: { mode: 'loopback' },
+      writableRoots: [work],
+      timeout: { totalMs: 10_000 },
+    });
+
+    expect(res.exitCode, `stderr: ${res.stderr}`).toBe(0);
+    const parsed = JSON.parse(res.stdout.trim()) as {
+      httpBody: string;
+      extTcp: { blocked: boolean; code?: string };
+      extUdp: { blocked: boolean; code?: string };
+    };
+    expect(parsed.httpBody).toBe('LOOPBACK_HTTP_OK');
+    expect(parsed.extTcp.blocked).toBe(true);
+    expect(parsed.extUdp.blocked).toBe(true);
+    if (process.platform === 'darwin') {
+      expect(parsed.extTcp.code).toBe('EPERM');
+      expect(parsed.extUdp.code).toBe('EPERM');
+    }
+  });
+
   it('hands off confined loopback listeners to offline subprocesses', async (ctx) => {
     if (skipUnlessConfined(ctx)) return;
     const dir = await makeTempDir();

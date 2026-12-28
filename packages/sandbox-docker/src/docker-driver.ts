@@ -93,7 +93,7 @@ export class DockerSandboxDriver implements SandboxDriver {
     if (options?.containerName) {
       args.push('--name', options.containerName);
     }
-    args.push('--network', prepared.request.network.mode === 'none' ? 'none' : 'bridge');
+    args.push('--network', prepared.request.network.mode === 'online' ? 'bridge' : 'none');
 
     if (this.resources) {
       if (this.resources.cpuShares !== undefined) args.push('--cpu-shares', String(this.resources.cpuShares));

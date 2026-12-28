@@ -91,6 +91,13 @@ export function buildMacSeatbeltProfile(input: MacSeatbeltProfileInput): string 
           : []),
       '(allow mach-lookup (global-name "com.apple.dnssd.service") (global-name "com.apple.trustd.agent") (global-name "com.apple.SecurityServer"))',
     );
+  } else if (input.network.mode === 'loopback') {
+    rules.push(
+      '(deny network*)',
+      '(allow network-bind (local ip "localhost:*"))',
+      '(allow network-inbound (local ip "localhost:*"))',
+      '(allow network-outbound (remote ip "localhost:*"))',
+    );
   } else {
     rules.push('(deny network*)');
     if (listenerPorts.length > 0) {
