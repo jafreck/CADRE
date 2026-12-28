@@ -615,76 +615,30 @@ describe('sandbox/drivers, scratch, and toolchain coverage', () => {
     expect(bootstrap).toContain('8020');
     expect(bootstrap).toContain('3900');
 
-    if (process.platform !== 'win32') {
-      const dir = await makeTempDir();
-      const echoServer = createServer((sock) => {
-        sock.on('data', (chunk) => {
-          sock.end(`ECHO:${chunk.toString('utf8')}`);
-        });
-      });
-      await new Promise<void>((res) => echoServer.listen(0, '127.0.0.1', () => res()));
-      const hostPort = (echoServer.address() as { port: number }).port;
-      const socketDir = join(dir, 'fwd-sockets');
-      try {
-        await using forwarders = await openHostPortForwarders([hostPort], socketDir);
-        expect(forwarders.ports).toEqual([hostPort]);
-        const reply = await new Promise<string>((resolve, reject) => {
-          const client = connect(join(socketDir, `fwd-${hostPort}.sock`));
-          let buf = '';
-          client.on('connect', () => client.write('ping'));
-          client.on('data', (d) => { buf += d.toString('utf8'); });
-          client.on('end', () => resolve(buf));
-          client.on('error', reject);
-        });
-        expect(reply).toBe('ECHO:ping');
-      } finally {
-        await new Promise<void>((res) => echoServer.close(() => res()));
-      }
-    }
-  });
-
-  it('supports Sandbox.spawn() lifecycle and rejects drivers without spawn()', async () => {
     const dir = await makeTempDir();
-    const directSandbox = new Sandbox({ mode: 'disabled', scratchBaseDir: join(dir, 'scratch') });
-    await using handle = await directSandbox.spawn({
-      command: process.execPath,
-      args: ['-e', 'console.log("READY"); setInterval(() => {}, 1000);'],
-      cwd: dir,
-      network: { mode: 'none' },
-      stdio: 'pipe',
-    });
-    const line = await new Promise<string>((resolve, reject) => {
-      let buf = '';
-      handle.child.stdout?.on('data', (chunk: Buffer) => {
-        buf += chunk.toString('utf8');
-        if (buf.includes('\n')) resolve(buf.trim());
+    const echoServer = createServer((sock) => {
+      sock.on('data', (chunk) => {
+        sock.end(`ECHO:${chunk.toString('utf8')}`);
       });
-      handle.child.once('error', reject);
     });
-    expect(line).toBe('READY');
-    await handle.dispose();
-    const exit = await handle.exitPromise;
-    expect(exit.signal !== null || exit.exitCode !== null).toBe(true);
-
-    const noSpawnSandbox = new Sandbox({
-      driver: {
-        mechanism: 'docker',
-        confined: true,
-        checkAvailable: async () => undefined,
-        exec: async () => ({
-          exitCode: 0, stdout: '', stderr: '', durationMs: 1, timedOut: false, cancelled: false,
-        }),
-      },
-      scratchBaseDir: join(dir, 'scratch2'),
-    });
-    await expect(
-      noSpawnSandbox.spawn({
-        command: process.execPath,
-        args: ['-v'],
-        cwd: dir,
-        network: { mode: 'none' },
-      }),
-    ).rejects.toThrow(SandboxUnavailableError);
+    await new Promise<void>((res) => echoServer.listen(0, '127.0.0.1', () => res()));
+    const hostPort = (echoServer.address() as { port: number }).port;
+    const socketDir = join(dir, 'fwd-sockets');
+    try {
+      await using forwarders = await openHostPortForwarders([hostPort], socketDir);
+      expect(forwarders.ports).toEqual([hostPort]);
+      const reply = await new Promise<string>((resolve, reject) => {
+        const client = connect(join(socketDir, `fwd-${hostPort}.sock`));
+        let buf = '';
+        client.on('connect', () => client.write('ping'));
+        client.on('data', (d) => { buf += d.toString('utf8'); });
+        client.on('end', () => resolve(buf));
+        client.on('error', reject);
+      });
+      expect(reply).toBe('ECHO:ping');
+    } finally {
+      await new Promise<void>((res) => echoServer.close(() => res()));
+    }
   });
 
   it('manages invocation scratch, read-only cleanup, confined env, and toolchain setup', async () => {

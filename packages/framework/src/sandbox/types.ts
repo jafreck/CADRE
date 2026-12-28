@@ -4,8 +4,6 @@
  * @module sandbox/types
  */
 
-import type { ChildProcess } from 'node:child_process';
-
 export type TimeoutAxis = 'inactivity' | 'progress' | 'total';
 
 export interface TimeoutPolicy {
@@ -145,53 +143,12 @@ export interface ConfinementCheckResult {
   readonly reason?: string;
 }
 
-export type SandboxSpawnStdio =
-  | 'pipe'
-  | 'inherit'
-  | readonly ('pipe' | 'inherit' | 'ignore')[];
-
-export interface SandboxSpawnRequest {
-  /** Executable path/name or shell command string when `shell` is truthy. */
-  readonly command: string;
-  /** Arguments passed directly to the executable (ignored when `shell` is truthy). */
-  readonly args?: readonly string[];
-  /** Controls shell execution (`false`/omitted = direct, `true` = platform shell, string = explicit shell). */
-  readonly shell?: boolean | string;
-  /** Working directory for the spawned process. */
-  readonly cwd: string;
-  /** Orthogonal network policy (`none`, `loopback`, or `online`). */
-  readonly network: NetworkPolicy;
-  /** Explicit writable directory roots allowed inside confinement (defaults to `[cwd]`). */
-  readonly writableRoots?: readonly string[];
-  /** Explicit read-only directory roots allowed inside confinement. */
-  readonly readableRoots?: readonly string[];
-  /** Unix directory below a writable root granted for AF_UNIX socket bind/connect. */
-  readonly unixSocketDir?: string;
-  /** Additional environment variables merged onto the confined baseline (`undefined` unsets). */
-  readonly env?: Readonly<Record<string, string | undefined>>;
-  /** Relative-path files seeded into the per-invocation scratch `HOME` directory. */
-  readonly scratchFiles?: Readonly<Record<string, string>>;
-  /** Standard I/O configuration for the spawned child (defaults to `'pipe'`). */
-  readonly stdio?: SandboxSpawnStdio;
-}
-
-export interface SandboxSpawnHandle extends AsyncDisposable {
-  readonly child: ChildProcess;
-  readonly exitPromise: Promise<{
-    readonly exitCode: number | null;
-    readonly signal: NodeJS.Signals | null;
-  }>;
-  kill(signal?: NodeJS.Signals): void;
-  dispose(): Promise<void>;
-}
-
 export interface SandboxExecutor {
   readonly confined: boolean;
   readonly mechanism: SandboxMechanism;
   verify(): Promise<ConfinementCheckResult>;
   checkHealth(): Promise<ConfinementCheckResult>;
   exec(request: SandboxExecRequest): Promise<SandboxExecResult>;
-  spawn?(request: SandboxSpawnRequest): Promise<SandboxSpawnHandle>;
 }
 
 /** Fully validated, resolved execution context handed to a `SandboxDriver`. */
@@ -227,10 +184,6 @@ export interface SandboxDriver {
   readonly nodeExecutable?: string;
   checkAvailable(): Promise<void>;
   exec(prepared: PreparedSandboxExec): Promise<SandboxExecResult>;
-  spawn?(
-    prepared: PreparedSandboxExec,
-    options?: { readonly stdio?: SandboxSpawnStdio },
-  ): Promise<SandboxSpawnHandle>;
 }
 
 export interface MacSeatbeltProfileInput {

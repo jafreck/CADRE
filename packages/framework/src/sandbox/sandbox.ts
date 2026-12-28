@@ -41,15 +41,12 @@ import { configureConfinedToolchain } from './toolchain.js';
 import {
   SandboxUnavailableError,
   type ConfinementCheckResult,
-  type PreparedSandboxExec,
   type SandboxDriver,
   type SandboxExecRequest,
   type SandboxExecResult,
   type SandboxExecutor,
   type SandboxMechanism,
   type SandboxOptions,
-  type SandboxSpawnHandle,
-  type SandboxSpawnRequest,
 } from './types.js';
 
 export function createPlatformSandboxDriver(
@@ -215,10 +212,18 @@ export class Sandbox implements SandboxExecutor {
     }
   }
 
-  private async prepareExecution(request: SandboxExecRequest): Promise<{
-    readonly prepared: PreparedSandboxExec;
-    readonly cleanup: () => Promise<void>;
-  }> {
+  async exec(request: SandboxExecRequest): Promise<SandboxExecResult> {
+    if (request.signal?.aborted) {
+      return {
+        exitCode: 130,
+        stdout: '',
+        stderr: 'Aborted before start',
+        durationMs: 0,
+        timedOut: false,
+        cancelled: true,
+      };
+    }
+
     const cwd = resolve(request.cwd);
     const requestedWritable = (request.writableRoots ?? [cwd]).map((p) => resolve(p));
     const requestedReadable = (request.readableRoots ?? []).map((p) => resolve(p));
@@ -254,42 +259,33 @@ export class Sandbox implements SandboxExecutor {
 
     if (!this.confined) {
       await this.driver.checkAvailable();
-      return {
-        prepared: {
-          request,
-          cwd,
-          targetCommand,
-          targetArgs,
-          readRoots: [],
-          explicitReadRoots: [],
-          writableDirs: requestedWritable,
-          requestedWritable,
-          readOnlyPaths: [],
-          strictDenyWriteRoots: [],
-          defaultDenyParentRoots: [],
-          env: {},
-          extraPath: this.extraPath,
-          invocationDir: '',
-          scratchDir: '',
-          homeDir: '',
-          allowedLoopbackPorts,
-          allowLocalLoopback,
-          forwardHostPorts,
-          unixSocketDir,
-          listeners,
-        },
-        cleanup: async () => undefined,
-      };
+      return this.driver.exec({
+        request,
+        cwd,
+        targetCommand,
+        targetArgs,
+        readRoots: [],
+        explicitReadRoots: [],
+        writableDirs: requestedWritable,
+        requestedWritable,
+        readOnlyPaths: [],
+        strictDenyWriteRoots: [],
+        defaultDenyParentRoots: [],
+        env: {},
+        extraPath: this.extraPath,
+        invocationDir: '',
+        scratchDir: '',
+        homeDir: '',
+        allowedLoopbackPorts,
+        allowLocalLoopback,
+        forwardHostPorts,
+        unixSocketDir,
+        listeners,
+      });
     }
 
     await this.driver.checkAvailable();
     const scratch = await createInvocationScratch(this.scratchBaseDir);
-    let cleaned = false;
-    const cleanup = async (): Promise<void> => {
-      if (cleaned) return;
-      cleaned = true;
-      await cleanupInvocationScratch(scratch.invocationDir);
-    };
 
     try {
       const writableDirs = await expandCanonicalDirs([...requestedWritable, scratch.scratchDir]);
@@ -355,84 +351,31 @@ export class Sandbox implements SandboxExecutor {
         }
       }
 
-      return {
-        prepared: {
-          request,
-          cwd,
-          targetCommand,
-          targetArgs,
-          readRoots,
-          explicitReadRoots,
-          writableDirs,
-          requestedWritable,
-          readOnlyPaths,
-          strictDenyWriteRoots: [...strictDenySet],
-          defaultDenyParentRoots: [...defaultDenySet],
-          env,
-          extraPath: this.extraPath,
-          invocationDir: scratch.invocationDir,
-          scratchDir: scratch.scratchDir,
-          homeDir: scratch.homeDir,
-          allowedLoopbackPorts,
-          allowLocalLoopback,
-          forwardHostPorts,
-          unixSocketDir,
-          listeners,
-        },
-        cleanup,
-      };
-    } catch (error) {
-      await cleanup();
-      throw error;
-    }
-  }
-
-  async exec(request: SandboxExecRequest): Promise<SandboxExecResult> {
-    if (request.signal?.aborted) {
-      return {
-        exitCode: 130,
-        stdout: '',
-        stderr: 'Aborted before start',
-        durationMs: 0,
-        timedOut: false,
-        cancelled: true,
-      };
-    }
-
-    const { prepared, cleanup } = await this.prepareExecution(request);
-    try {
-      return await this.driver.exec(prepared);
+      return await this.driver.exec({
+        request,
+        cwd,
+        targetCommand,
+        targetArgs,
+        readRoots,
+        explicitReadRoots,
+        writableDirs,
+        requestedWritable,
+        readOnlyPaths,
+        strictDenyWriteRoots: [...strictDenySet],
+        defaultDenyParentRoots: [...defaultDenySet],
+        env,
+        extraPath: this.extraPath,
+        invocationDir: scratch.invocationDir,
+        scratchDir: scratch.scratchDir,
+        homeDir: scratch.homeDir,
+        allowedLoopbackPorts,
+        allowLocalLoopback,
+        forwardHostPorts,
+        unixSocketDir,
+        listeners,
+      });
     } finally {
-      await cleanup();
-    }
-  }
-
-  async spawn(request: SandboxSpawnRequest): Promise<SandboxSpawnHandle> {
-    if (!this.driver.spawn) {
-      throw new SandboxUnavailableError(
-        `Sandbox driver ${this.mechanism} does not support long-running spawn()`,
-      );
-    }
-    const { prepared, cleanup } = await this.prepareExecution(request);
-    try {
-      const handle = await this.driver.spawn(prepared, { stdio: request.stdio });
-      const dispose = async (): Promise<void> => {
-        try {
-          await handle.dispose();
-        } finally {
-          await cleanup();
-        }
-      };
-      return {
-        child: handle.child,
-        exitPromise: handle.exitPromise,
-        kill: (signal) => handle.kill(signal),
-        dispose,
-        [Symbol.asyncDispose]: dispose,
-      };
-    } catch (error) {
-      await cleanup();
-      throw error;
+      await cleanupInvocationScratch(scratch.invocationDir);
     }
   }
 }

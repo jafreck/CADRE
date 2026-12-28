@@ -8,14 +8,12 @@
  */
 
 import { delimiter } from 'node:path';
-import { runProcess, spawnManagedProcess, stripVSCodeEnv } from '../process-runner.js';
+import { runProcess, stripVSCodeEnv } from '../process-runner.js';
 import {
   SandboxUnavailableError,
   type PreparedSandboxExec,
   type SandboxDriver,
   type SandboxExecResult,
-  type SandboxSpawnHandle,
-  type SandboxSpawnStdio,
 } from '../types.js';
 
 export class DirectDriver implements SandboxDriver {
@@ -26,7 +24,7 @@ export class DirectDriver implements SandboxDriver {
     // Always available on the host.
   }
 
-  private buildEnv(prepared: PreparedSandboxExec): NodeJS.ProcessEnv {
+  async exec(prepared: PreparedSandboxExec): Promise<SandboxExecResult> {
     if (prepared.listeners.length > 0) {
       throw new SandboxUnavailableError('Loopback listener handoff requires OS confinement');
     }
@@ -42,11 +40,7 @@ export class DirectDriver implements SandboxDriver {
       }
     }
     delete env['NODE_V8_COVERAGE'];
-    return env;
-  }
 
-  async exec(prepared: PreparedSandboxExec): Promise<SandboxExecResult> {
-    const env = this.buildEnv(prepared);
     return runProcess({
       command: prepared.targetCommand,
       args: prepared.targetArgs,
@@ -57,20 +51,6 @@ export class DirectDriver implements SandboxDriver {
       onOutput: prepared.request.onOutput,
       maxBuffer: prepared.request.maxBuffer,
       signal: prepared.request.signal,
-    });
-  }
-
-  async spawn(
-    prepared: PreparedSandboxExec,
-    options?: { readonly stdio?: SandboxSpawnStdio },
-  ): Promise<SandboxSpawnHandle> {
-    const env = this.buildEnv(prepared);
-    return spawnManagedProcess({
-      command: prepared.targetCommand,
-      args: prepared.targetArgs,
-      cwd: prepared.cwd,
-      env,
-      stdio: options?.stdio,
     });
   }
 }

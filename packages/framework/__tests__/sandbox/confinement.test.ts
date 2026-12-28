@@ -622,48 +622,4 @@ describe('Real OS confinement invariants', () => {
       await new Promise<void>((resolve) => hostService.close(() => resolve()));
     }
   });
-
-  it('confines long-running daemons via Sandbox.spawn() and cleans up scratch on dispose', async (ctx) => {
-    if (skipUnlessConfined(ctx) || process.platform === 'win32') return;
-    const dir = await makeTempDir();
-    const scratchBase = join(dir, 'scratch');
-    const work = join(dir, 'work');
-    const forbidden = join(dir, 'forbidden');
-    await mkdir(work, { recursive: true });
-    await mkdir(forbidden, { recursive: true });
-
-    const sandbox = new Sandbox({ mode: 'auto', scratchBaseDir: scratchBase });
-    const handle = await sandbox.spawn({
-      command: process.execPath,
-      args: [
-        '-e',
-        [
-          'const fs = require("node:fs");',
-          `let escaped = false;`,
-          `try { fs.writeFileSync(${JSON.stringify(join(forbidden, 'bad.txt'))}, "nope"); escaped = true; } catch {}`,
-          `console.log(JSON.stringify({ escaped }));`,
-          `setInterval(() => {}, 1000);`,
-        ].join('\n'),
-      ],
-      cwd: work,
-      network: { mode: 'loopback' },
-      writableRoots: [work],
-      readableRoots: [forbidden],
-    });
-    try {
-      const line = await new Promise<string>((resolve, reject) => {
-        let out = '';
-        handle.child.stdout?.on('data', (chunk: Buffer) => {
-          out += chunk.toString('utf8');
-          if (out.includes('\n')) resolve(out.trim());
-        });
-        handle.child.once('error', reject);
-      });
-      expect(JSON.parse(line)).toEqual({ escaped: false });
-    } finally {
-      await handle.dispose();
-    }
-    expect(await stat(join(forbidden, 'bad.txt')).then(() => true, () => false)).toBe(false);
-    expect(await readdir(scratchBase).catch(() => [] as string[])).toEqual([]);
-  });
 });

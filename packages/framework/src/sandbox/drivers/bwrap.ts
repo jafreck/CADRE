@@ -14,15 +14,13 @@ import {
   type HostPortForwarderSet,
 } from '../loopback.js';
 import { isInside, isPathInside } from '../policy.js';
-import { runProcess, spawnManagedProcess } from '../process-runner.js';
+import { runProcess } from '../process-runner.js';
 import {
   SandboxUnavailableError,
   type LinuxBwrapArgsInput,
   type PreparedSandboxExec,
   type SandboxDriver,
   type SandboxExecResult,
-  type SandboxSpawnHandle,
-  type SandboxSpawnStdio,
 } from '../types.js';
 
 export function buildLinuxBwrapArgs(input: LinuxBwrapArgsInput): string[] {
@@ -66,10 +64,7 @@ export class BwrapDriver implements SandboxDriver {
     }
   }
 
-  private async prepareLaunch(prepared: PreparedSandboxExec): Promise<{
-    readonly args: string[];
-    readonly forwarders?: HostPortForwarderSet;
-  }> {
+  async exec(prepared: PreparedSandboxExec): Promise<SandboxExecResult> {
     const nestedReadOnly = [...new Set([
       ...prepared.readOnlyPaths,
       ...prepared.strictDenyWriteRoots.filter((denied) =>
@@ -119,18 +114,10 @@ export class BwrapDriver implements SandboxDriver {
       readOnlyPaths: existingReadOnly,
     });
 
-    return {
-      args: [...bwrapArgs, bwrapCmd, ...bwrapTargetArgs],
-      forwarders,
-    };
-  }
-
-  async exec(prepared: PreparedSandboxExec): Promise<SandboxExecResult> {
-    const launch = await this.prepareLaunch(prepared);
     try {
       return await runProcess({
         command: '/usr/bin/bwrap',
-        args: launch.args,
+        args: [...bwrapArgs, bwrapCmd, ...bwrapTargetArgs],
         cwd: prepared.cwd,
         env: prepared.env,
         stdin: prepared.request.stdin,
@@ -140,29 +127,7 @@ export class BwrapDriver implements SandboxDriver {
         signal: prepared.request.signal,
       });
     } finally {
-      await launch.forwarders?.close();
-    }
-  }
-
-  async spawn(
-    prepared: PreparedSandboxExec,
-    options?: { readonly stdio?: SandboxSpawnStdio },
-  ): Promise<SandboxSpawnHandle> {
-    const launch = await this.prepareLaunch(prepared);
-    try {
-      return spawnManagedProcess({
-        command: '/usr/bin/bwrap',
-        args: launch.args,
-        cwd: prepared.cwd,
-        env: prepared.env,
-        stdio: options?.stdio,
-        onDispose: async () => {
-          await launch.forwarders?.close();
-        },
-      });
-    } catch (error) {
-      await launch.forwarders?.close();
-      throw error;
+      await forwarders?.close();
     }
   }
 }
