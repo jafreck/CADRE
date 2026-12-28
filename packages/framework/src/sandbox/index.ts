@@ -32,9 +32,6 @@ export {
   LOOPBACK_LISTENER_PORTS_ENV,
   buildLinuxLoopbackBootstrap,
   buildLinuxHostPortForwardBootstrap,
-  openHostPortForwarders,
-  validateForwardHostPorts,
-  type HostPortForwarderSet,
 } from './loopback.js';
 
 export {

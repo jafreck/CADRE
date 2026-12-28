@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   AppContainerDriver,
+  BwrapDriver,
   buildLinuxBwrapArgs,
   buildMacSeatbeltProfile,
   createPlatformSandboxDriver,
@@ -487,10 +488,41 @@ describe('sandbox/drivers, scratch, and toolchain coverage', () => {
     expect(bwrapLoopback).toContain('--unshare-all');
     expect(bwrapLoopback).not.toContain('--share-net');
 
-    // AppContainer explicitly rejects isolated loopback mode
+    // AppContainer explicitly rejects isolated loopback mode (with or without forwardHostPorts)
+    for (const network of [
+      { mode: 'loopback' as const },
+      { mode: 'loopback' as const, forwardHostPorts: [8020] },
+    ]) {
+      await expect(
+        new AppContainerDriver().exec({
+          request: { command: 'node', args: ['-v'], cwd: '/tmp/w', network },
+          cwd: '/tmp/w',
+          targetCommand: 'node',
+          targetArgs: ['-v'],
+          readRoots: [],
+          explicitReadRoots: [],
+          writableDirs: ['/tmp/w'],
+          requestedWritable: ['/tmp/w'],
+          readOnlyPaths: [],
+          strictDenyWriteRoots: [],
+          defaultDenyParentRoots: [],
+          env: {},
+          extraPath: [],
+          invocationDir: '/tmp/inv',
+          scratchDir: '/tmp/inv/s',
+          homeDir: '/tmp/inv/s/home',
+          allowedLoopbackPorts: [],
+          allowLocalLoopback: false,
+          forwardHostPorts: network.forwardHostPorts ?? [],
+          listeners: [],
+        }),
+      ).rejects.toThrow(SandboxUnavailableError);
+    }
+
+    // BwrapDriver rejects combining forwardHostPorts with loopback listeners
     await expect(
-      new AppContainerDriver().exec({
-        request: { command: 'node', args: ['-v'], cwd: '/tmp/w', network: { mode: 'loopback' } },
+      new BwrapDriver().exec({
+        request: { command: 'node', args: ['-v'], cwd: '/tmp/w', network: { mode: 'loopback', forwardHostPorts: [8020] } },
         cwd: '/tmp/w',
         targetCommand: 'node',
         targetArgs: ['-v'],
@@ -508,7 +540,8 @@ describe('sandbox/drivers, scratch, and toolchain coverage', () => {
         homeDir: '/tmp/inv/s/home',
         allowedLoopbackPorts: [],
         allowLocalLoopback: false,
-        listeners: [],
+        forwardHostPorts: [8020],
+        listeners: [{ name: 'rpc' }],
       }),
     ).rejects.toThrow(SandboxUnavailableError);
 
@@ -602,7 +635,7 @@ describe('sandbox/drivers, scratch, and toolchain coverage', () => {
     });
   });
 
-  it('validates forwardHostPorts, bridges TCP over Unix sockets, and builds Linux forwarder bootstrap', async () => {
+  it('validates forwardHostPorts, bridges TCP over Unix sockets (including half-close and large payloads), and builds Linux forwarder bootstrap', async () => {
     expect(validateForwardHostPorts(undefined)).toEqual([]);
     expect(validateForwardHostPorts([])).toEqual([]);
     expect(validateForwardHostPorts([9000, 8080, 9000])).toEqual([9000, 8080]);
@@ -610,34 +643,84 @@ describe('sandbox/drivers, scratch, and toolchain coverage', () => {
       expect(() => validateForwardHostPorts([bad])).toThrow(SandboxPolicyError);
     }
 
-    const bootstrap = buildLinuxHostPortForwardBootstrap('/tmp/fwd', [8020, 3900], 'node', ['-v']);
-    expect(bootstrap).toContain('fwd-');
+    const bootstrap = buildLinuxHostPortForwardBootstrap('/tmp/cf-abc', [8020, 3900], 'node', ['-v']);
+    expect(bootstrap).toContain("p' + port + '.sock");
+    expect(bootstrap).toContain('allowHalfOpen: true');
     expect(bootstrap).toContain('8020');
     expect(bootstrap).toContain('3900');
 
+    if (process.platform === 'win32') {
+      await expect(openHostPortForwarders([8020])).rejects.toThrow(SandboxUnavailableError);
+      return;
+    }
+
     const dir = await makeTempDir();
-    const echoServer = createServer((sock) => {
+    const payloadSize = 256 * 1024;
+    const largePayload = 'A'.repeat(payloadSize);
+    const halfCloseServer = createServer({ allowHalfOpen: true }, (sock) => {
+      let req = '';
       sock.on('data', (chunk) => {
-        sock.end(`ECHO:${chunk.toString('utf8')}`);
+        req += chunk.toString('utf8');
+      });
+      // Wait for client FIN (half-close) before replying with a large buffered payload
+      sock.on('end', () => {
+        sock.end(`${req}:${largePayload}`);
       });
     });
-    await new Promise<void>((res) => echoServer.listen(0, '127.0.0.1', () => res()));
-    const hostPort = (echoServer.address() as { port: number }).port;
-    const socketDir = join(dir, 'fwd-sockets');
+    await new Promise<void>((res) => halfCloseServer.listen(0, '127.0.0.1', () => res()));
+    const hostPort = (halfCloseServer.address() as { port: number }).port;
+    let allocatedSocketDir = '';
     try {
-      await using forwarders = await openHostPortForwarders([hostPort], socketDir);
-      expect(forwarders.ports).toEqual([hostPort]);
-      const reply = await new Promise<string>((resolve, reject) => {
-        const client = connect(forwarders.socketPaths[hostPort]!);
-        let buf = '';
-        client.on('connect', () => client.write('ping'));
-        client.on('data', (d) => { buf += d.toString('utf8'); });
-        client.on('end', () => resolve(buf));
-        client.on('error', reject);
-      });
-      expect(reply).toBe('ECHO:ping');
+      {
+        await using forwarders = await openHostPortForwarders([hostPort]);
+        allocatedSocketDir = forwarders.socketDir;
+        expect(forwarders.ports).toEqual([hostPort]);
+        expect(Buffer.byteLength(forwarders.socketPaths[hostPort]!, 'utf8')).toBeLessThanOrEqual(103);
+
+        const reply = await new Promise<string>((resolve, reject) => {
+          const client = connect({ path: forwarders.socketPaths[hostPort]!, allowHalfOpen: true });
+          const chunks: Buffer[] = [];
+          client.on('connect', () => client.end('PING'));
+          client.on('data', (d) => chunks.push(d));
+          client.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+          client.on('error', reject);
+        });
+        expect(reply.length).toBe(`PING:`.length + payloadSize);
+        expect(reply.startsWith('PING:AAAA')).toBe(true);
+        expect(reply.endsWith('AAAA')).toBe(true);
+      }
+      // Owned short socket directory is removed on dispose
+      expect(existsSync(allocatedSocketDir)).toBe(false);
+
+      // Explicit short socketDir cleans up socket files while preserving caller dir,
+      // and upstream ECONNREFUSED tears down the bridged client cleanly
+      const closedSrv = createServer();
+      await new Promise<void>((res) => closedSrv.listen(0, '127.0.0.1', () => res()));
+      const unusedPort = (closedSrv.address() as { port: number }).port;
+      await new Promise<void>((res) => closedSrv.close(() => res()));
+
+      const explicitDir = join('/tmp', `cf-exp-${process.pid}-${Date.now()}`);
+      try {
+        {
+          await using explicitFwd = await openHostPortForwarders([unusedPort], explicitDir);
+          await new Promise<void>((resolve) => {
+            const cli = connect(explicitFwd.socketPaths[unusedPort]!);
+            cli.on('close', () => resolve());
+            cli.on('error', () => undefined);
+          });
+        }
+        expect(existsSync(explicitDir)).toBe(true);
+        expect(existsSync(join(explicitDir, `p${unusedPort}.sock`))).toBe(false);
+      } finally {
+        await rm(explicitDir, { recursive: true, force: true });
+      }
+
+      // Explicit socketDir exceeding sun_path limit fails fast with SandboxPolicyError
+      await expect(
+        openHostPortForwarders([hostPort], join(dir, 'a'.repeat(120))),
+      ).rejects.toThrow(SandboxPolicyError);
     } finally {
-      await new Promise<void>((res) => echoServer.close(() => res()));
+      await new Promise<void>((res) => halfCloseServer.close(() => res()));
     }
   });
 

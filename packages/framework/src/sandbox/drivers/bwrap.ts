@@ -6,12 +6,10 @@
 
 import { constants } from 'node:fs';
 import { access, lstat } from 'node:fs/promises';
-import { join } from 'node:path';
 import {
   buildLinuxHostPortForwardBootstrap,
   buildLinuxLoopbackBootstrap,
   openHostPortForwarders,
-  type HostPortForwarderSet,
 } from '../loopback.js';
 import { isInside, isPathInside } from '../policy.js';
 import { runProcess } from '../process-runner.js';
@@ -79,20 +77,25 @@ export class BwrapDriver implements SandboxDriver {
     }
 
     const forwardPorts = prepared.forwardHostPorts ?? [];
-    let forwarders: HostPortForwarderSet | undefined;
-    let writableDirs = prepared.writableDirs;
+    if (forwardPorts.length > 0 && prepared.listeners.length > 0) {
+      throw new SandboxUnavailableError(
+        'BwrapDriver cannot combine loopback listeners and forwardHostPorts in one invocation',
+      );
+    }
+
+    await using forwarders = forwardPorts.length > 0
+      ? await openHostPortForwarders(forwardPorts)
+      : undefined;
+
     let bwrapCmd = prepared.targetCommand;
     let bwrapTargetArgs: readonly string[] = prepared.targetArgs;
-
-    if (forwardPorts.length > 0) {
-      const socketDir = join(prepared.invocationDir, 'fwd-sockets');
-      forwarders = await openHostPortForwarders(forwardPorts, socketDir);
-      writableDirs = [...prepared.writableDirs, socketDir];
+    if (forwarders) {
+      existingReadOnly.push(forwarders.socketDir);
       bwrapCmd = process.execPath;
       bwrapTargetArgs = [
         '-e',
         buildLinuxHostPortForwardBootstrap(
-          socketDir,
+          forwarders.socketDir,
           forwarders.ports,
           prepared.targetCommand,
           prepared.targetArgs,
@@ -110,24 +113,20 @@ export class BwrapDriver implements SandboxDriver {
       online: prepared.request.network.mode === 'online',
       cwd: prepared.cwd,
       readRoots: prepared.readRoots,
-      writableDirs,
+      writableDirs: prepared.writableDirs,
       readOnlyPaths: existingReadOnly,
     });
 
-    try {
-      return await runProcess({
-        command: '/usr/bin/bwrap',
-        args: [...bwrapArgs, bwrapCmd, ...bwrapTargetArgs],
-        cwd: prepared.cwd,
-        env: prepared.env,
-        stdin: prepared.request.stdin,
-        timeout: prepared.request.timeout,
-        onOutput: prepared.request.onOutput,
-        maxBuffer: prepared.request.maxBuffer,
-        signal: prepared.request.signal,
-      });
-    } finally {
-      await forwarders?.close();
-    }
+    return await runProcess({
+      command: '/usr/bin/bwrap',
+      args: [...bwrapArgs, bwrapCmd, ...bwrapTargetArgs],
+      cwd: prepared.cwd,
+      env: prepared.env,
+      stdin: prepared.request.stdin,
+      timeout: prepared.request.timeout,
+      onOutput: prepared.request.onOutput,
+      maxBuffer: prepared.request.maxBuffer,
+      signal: prepared.request.signal,
+    });
   }
 }

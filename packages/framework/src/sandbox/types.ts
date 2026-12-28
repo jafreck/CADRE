@@ -33,6 +33,16 @@ export type NetworkPolicy =
        * Specific host `127.0.0.1` TCP ports bridged into the confined loopback
        * environment (e.g., host-managed service endpoints) while all external
        * network traffic remains blocked.
+       *
+       * Platform semantics:
+       * - Linux (`BwrapDriver`): bridges only these declared ports into the
+       *   isolated network namespace (`127.0.0.1`, unprivileged ports `>= 1024`
+       *   under `--cap-drop ALL`); unforwarded host loopback ports remain unreachable.
+       * - macOS (`SeatbeltDriver`): Seatbelt lacks network namespaces, so
+       *   `mode: 'loopback'` permits all `localhost:*` traffic (`forwardHostPorts`
+       *   is not an enforcement boundary on macOS).
+       * - Windows (`AppContainerDriver`) and `DockerSandboxDriver`: rejected with
+       *   `SandboxUnavailableError`.
        */
       readonly forwardHostPorts?: readonly number[];
     }
