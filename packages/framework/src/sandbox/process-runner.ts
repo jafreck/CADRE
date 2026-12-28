@@ -11,7 +11,14 @@ import { platform } from 'node:os';
 import { dirname } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { ThreeAxisTimeoutController } from './timeout.js';
-import type { SandboxExecResult, SandboxOutputControls, TimeoutAxis, TimeoutPolicy } from './types.js';
+import type {
+  SandboxExecResult,
+  SandboxOutputControls,
+  SandboxSpawnHandle,
+  SandboxSpawnStdio,
+  TimeoutAxis,
+  TimeoutPolicy,
+} from './types.js';
 
 /**
  * File descriptor transferred to a spawned child at stdio slot `3 + index`.
@@ -241,6 +248,145 @@ function collectInheritedFds(fds: readonly InheritedFd[] | undefined): Disposabl
     }
   }
   return stack;
+}
+
+export interface ProcessSpawnRequest {
+  readonly command: string;
+  readonly args?: readonly string[];
+  readonly cwd: string;
+  readonly env: NodeJS.ProcessEnv;
+  readonly stdio?: SandboxSpawnStdio;
+  readonly inheritedFds?: readonly InheritedFd[];
+  readonly killGraceMs?: number;
+  readonly onDispose?: () => Promise<void> | void;
+}
+
+export function spawnManagedProcess(request: ProcessSpawnRequest): SandboxSpawnHandle {
+  const useProcessGroup = process.platform !== 'win32';
+  const killGraceMs = request.killGraceMs ?? 1500;
+  const invocation = resolveSpawnInvocation(
+    request.command,
+    request.args ?? [],
+    process.platform,
+    request.env['ComSpec'] ?? request.env['COMSPEC'],
+  );
+  const baseStdio: ('pipe' | 'inherit' | 'ignore')[] = Array.isArray(request.stdio)
+    ? [...request.stdio]
+    : request.stdio === 'inherit'
+      ? ['inherit', 'inherit', 'inherit']
+      : ['pipe', 'pipe', 'pipe'];
+  const stdio: Array<'pipe' | 'inherit' | 'ignore' | number> = [
+    ...baseStdio,
+    ...(request.inheritedFds?.map(({ fd }) => fd) ?? []),
+  ];
+
+  const sendSig = (target: ChildProcess, sig: NodeJS.Signals): void => {
+    const pid = target.pid;
+    if (useProcessGroup && pid !== undefined && pid > 0) {
+      try {
+        process.kill(-pid, sig);
+        return;
+      } catch {
+        // Fall back to direct child kill
+      }
+    }
+    try {
+      target.kill(sig);
+    } catch {
+      // Already exited
+    }
+  };
+
+  let child: ChildProcess | undefined;
+  try {
+    using _inherited = collectInheritedFds(request.inheritedFds);
+    child = spawn(invocation.executable, invocation.args, {
+      cwd: request.cwd,
+      env: request.env,
+      detached: useProcessGroup,
+      stdio,
+      ...(invocation.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+    });
+  } catch (err) {
+    if (child !== undefined) {
+      child.on('error', () => undefined);
+      sendSig(child, 'SIGKILL');
+    }
+    throw err;
+  }
+
+  const proc = child;
+  trackProcess(proc);
+
+  let exited = false;
+  const exitPromise = new Promise<{ readonly exitCode: number | null; readonly signal: NodeJS.Signals | null }>(
+    (resolveExit) => {
+      proc.once('close', (exitCode, signal) => {
+        exited = true;
+        resolveExit({ exitCode, signal });
+      });
+      proc.once('error', () => {
+        exited = true;
+        resolveExit({ exitCode: null, signal: null });
+      });
+    },
+  );
+
+  const kill = (signal: NodeJS.Signals = 'SIGTERM'): void => {
+    if (exited) return;
+    sendSig(proc, signal);
+    if (!useProcessGroup && signal === 'SIGKILL' && proc.pid !== undefined && proc.pid > 0) {
+      execFile('taskkill', ['/T', '/F', '/PID', String(proc.pid)], () => undefined);
+    }
+  };
+
+  let disposePromise: Promise<void> | undefined;
+  const dispose = (): Promise<void> => {
+    if (disposePromise) return disposePromise;
+    disposePromise = (async () => {
+      try {
+        if (!exited) {
+          sendSig(proc, 'SIGTERM');
+          if (!useProcessGroup && proc.pid !== undefined && proc.pid > 0) {
+            execFile('taskkill', ['/T', '/F', '/PID', String(proc.pid)], () => undefined);
+          }
+          let hardTimer: ReturnType<typeof setTimeout> | undefined;
+          await Promise.race([
+            exitPromise,
+            new Promise<void>((resolveWait) => {
+              hardTimer = setTimeout(() => {
+                if (!exited) sendSig(proc, 'SIGKILL');
+                resolveWait();
+              }, killGraceMs);
+              hardTimer.unref();
+            }),
+          ]);
+          if (hardTimer) clearTimeout(hardTimer);
+          await Promise.race([
+            exitPromise,
+            new Promise<void>((resolveWait) => {
+              const finalTimer = setTimeout(resolveWait, 500);
+              finalTimer.unref();
+            }),
+          ]);
+        }
+        if (useProcessGroup && proc.pid !== undefined && isProcessGroupAlive(proc.pid)) {
+          sendSig(proc, 'SIGKILL');
+        }
+      } finally {
+        await request.onDispose?.();
+      }
+    })();
+    return disposePromise;
+  };
+
+  return {
+    child: proc,
+    exitPromise,
+    kill,
+    dispose,
+    [Symbol.asyncDispose]: dispose,
+  };
 }
 
 export async function runProcess(request: ProcessRunRequest): Promise<SandboxExecResult> {

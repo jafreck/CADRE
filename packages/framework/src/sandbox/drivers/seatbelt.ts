@@ -7,13 +7,15 @@
 import { constants } from 'node:fs';
 import { access } from 'node:fs/promises';
 import { openLoopbackListeners } from '../loopback.js';
-import { runProcess } from '../process-runner.js';
+import { runProcess, spawnManagedProcess } from '../process-runner.js';
 import {
   SandboxUnavailableError,
   type MacSeatbeltProfileInput,
   type PreparedSandboxExec,
   type SandboxDriver,
   type SandboxExecResult,
+  type SandboxSpawnHandle,
+  type SandboxSpawnStdio,
 } from '../types.js';
 
 export function buildMacSeatbeltProfile(input: MacSeatbeltProfileInput): string {
@@ -158,5 +160,40 @@ export class SeatbeltDriver implements SandboxDriver {
       signal: prepared.request.signal,
       inheritedFds: loopback.listeners,
     });
+  }
+
+  async spawn(
+    prepared: PreparedSandboxExec,
+    options?: { readonly stdio?: SandboxSpawnStdio },
+  ): Promise<SandboxSpawnHandle> {
+    const loopback = await openLoopbackListeners(prepared.listeners);
+    const sbpl = buildMacSeatbeltProfile({
+      network: prepared.request.network,
+      readRoots: prepared.readRoots,
+      writableDirs: prepared.writableDirs,
+      strictDenyWriteRoots: prepared.strictDenyWriteRoots,
+      defaultDenyParentRoots: prepared.defaultDenyParentRoots,
+      readOnlyPaths: prepared.readOnlyPaths,
+      allowedLoopbackPorts: prepared.allowedLoopbackPorts,
+      allowLocalLoopback: prepared.allowLocalLoopback,
+      unixSocketDir: prepared.unixSocketDir,
+      loopbackListenerPorts: loopback.ports,
+    });
+    try {
+      return spawnManagedProcess({
+        command: '/usr/bin/sandbox-exec',
+        args: ['-p', sbpl, prepared.targetCommand, ...prepared.targetArgs],
+        cwd: prepared.cwd,
+        env: { ...prepared.env, ...loopback.environment },
+        stdio: options?.stdio,
+        inheritedFds: loopback.listeners,
+        onDispose: () => {
+          loopback.close();
+        },
+      });
+    } catch (error) {
+      loopback.close();
+      throw error;
+    }
   }
 }

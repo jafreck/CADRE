@@ -564,4 +564,106 @@ describe('Real OS confinement invariants', () => {
     expect(res.exitCode).toBe(0);
     expect(res.stdout.trim()).toBe('UNIX_OK');
   });
+
+  it('bridges forwardHostPorts into confined mode: loopback while keeping external network blocked', async (ctx) => {
+    if (skipUnlessConfined(ctx) || process.platform === 'win32') return;
+    const dir = await makeTempDir();
+    const work = join(dir, 'work');
+    await mkdir(work, { recursive: true });
+
+    const hostService = createServer((sock) => {
+      sock.end('HOST_SERVICE_OK');
+    });
+    await new Promise<void>((resolve) => hostService.listen(0, '127.0.0.1', () => resolve()));
+    const hostPort = (hostService.address() as { port: number }).port;
+
+    try {
+      const sandbox = new Sandbox({ mode: 'auto', scratchBaseDir: join(dir, 'scratch') });
+      const script = [
+        'const net = require("node:net");',
+        `async function hitHost() {`,
+        `  return new Promise((resolve, reject) => {`,
+        `    const s = net.connect({ host: "127.0.0.1", port: ${hostPort} });`,
+        `    let out = "";`,
+        `    s.on("data", (d) => { out += d.toString("utf8"); });`,
+        `    s.on("end", () => resolve(out));`,
+        `    s.on("error", reject);`,
+        `  });`,
+        `}`,
+        `async function hitExt() {`,
+        `  return new Promise((resolve) => {`,
+        `    const s = net.connect({ host: "192.0.2.1", port: 80 });`,
+        `    const t = setTimeout(() => { s.destroy(); resolve(true); }, 1500);`,
+        `    s.on("connect", () => { clearTimeout(t); s.destroy(); resolve(false); });`,
+        `    s.on("error", () => { clearTimeout(t); resolve(true); });`,
+        `  });`,
+        `}`,
+        `(async () => {`,
+        `  const body = await hitHost();`,
+        `  const extBlocked = await hitExt();`,
+        `  console.log(JSON.stringify({ body, extBlocked }));`,
+        `})().catch((err) => { console.error(err); process.exit(1); });`,
+      ].join('\n');
+
+      const res = await sandbox.exec({
+        command: process.execPath,
+        args: ['-e', script],
+        cwd: work,
+        network: { mode: 'loopback', forwardHostPorts: [hostPort] },
+        writableRoots: [work],
+        timeout: { totalMs: 10_000 },
+      });
+      expect(res.exitCode, `stderr: ${res.stderr}`).toBe(0);
+      expect(JSON.parse(res.stdout.trim())).toEqual({
+        body: 'HOST_SERVICE_OK',
+        extBlocked: true,
+      });
+    } finally {
+      await new Promise<void>((resolve) => hostService.close(() => resolve()));
+    }
+  });
+
+  it('confines long-running daemons via Sandbox.spawn() and cleans up scratch on dispose', async (ctx) => {
+    if (skipUnlessConfined(ctx) || process.platform === 'win32') return;
+    const dir = await makeTempDir();
+    const scratchBase = join(dir, 'scratch');
+    const work = join(dir, 'work');
+    const forbidden = join(dir, 'forbidden');
+    await mkdir(work, { recursive: true });
+    await mkdir(forbidden, { recursive: true });
+
+    const sandbox = new Sandbox({ mode: 'auto', scratchBaseDir: scratchBase });
+    const handle = await sandbox.spawn({
+      command: process.execPath,
+      args: [
+        '-e',
+        [
+          'const fs = require("node:fs");',
+          `let escaped = false;`,
+          `try { fs.writeFileSync(${JSON.stringify(join(forbidden, 'bad.txt'))}, "nope"); escaped = true; } catch {}`,
+          `console.log(JSON.stringify({ escaped }));`,
+          `setInterval(() => {}, 1000);`,
+        ].join('\n'),
+      ],
+      cwd: work,
+      network: { mode: 'loopback' },
+      writableRoots: [work],
+      readableRoots: [forbidden],
+    });
+    try {
+      const line = await new Promise<string>((resolve, reject) => {
+        let out = '';
+        handle.child.stdout?.on('data', (chunk: Buffer) => {
+          out += chunk.toString('utf8');
+          if (out.includes('\n')) resolve(out.trim());
+        });
+        handle.child.once('error', reject);
+      });
+      expect(JSON.parse(line)).toEqual({ escaped: false });
+    } finally {
+      await handle.dispose();
+    }
+    expect(await stat(join(forbidden, 'bad.txt')).then(() => true, () => false)).toBe(false);
+    expect(await readdir(scratchBase).catch(() => [] as string[])).toEqual([]);
+  });
 });

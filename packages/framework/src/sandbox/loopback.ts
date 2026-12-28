@@ -5,7 +5,9 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { createServer, type Server } from 'node:net';
+import { chmod, mkdir, rm } from 'node:fs/promises';
+import { connect, createServer, type Server, type Socket } from 'node:net';
+import { join } from 'node:path';
 import {
   SandboxPolicyError,
   SandboxUnavailableError,
@@ -13,6 +15,12 @@ import {
 } from './types.js';
 
 export const LOOPBACK_LISTENER_PORTS_ENV = 'CADRE_LOOPBACK_PORTS';
+
+export interface HostPortForwarderSet extends AsyncDisposable {
+  readonly socketDir: string;
+  readonly ports: readonly number[];
+  close(): Promise<void>;
+}
 
 export interface LoopbackListenerHandle extends Disposable {
   readonly name: string;
@@ -67,6 +75,182 @@ function clearNonBlockOnListeners(listeners: readonly InternalLoopbackListener[]
     ],
     { stdio: ['ignore', 'ignore', 'ignore', ...fds] },
   );
+}
+
+export function validateForwardHostPorts(
+  ports: readonly number[] | undefined,
+): readonly number[] {
+  if (!ports || ports.length === 0) return [];
+  const unique: number[] = [];
+  const seen = new Set<number>();
+  for (const port of ports) {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new SandboxPolicyError(`Invalid forwardHostPorts entry: ${String(port)}`);
+    }
+    if (!seen.has(port)) {
+      seen.add(port);
+      unique.push(port);
+    }
+  }
+  return unique;
+}
+
+export async function openHostPortForwarders(
+  ports: readonly number[],
+  socketDir: string,
+): Promise<HostPortForwarderSet> {
+  const validated = validateForwardHostPorts(ports);
+  await mkdir(socketDir, { recursive: true, mode: 0o700 });
+
+  const servers: Server[] = [];
+  const socketPaths: string[] = [];
+  const activeSockets = new Set<Socket>();
+  let closed = false;
+
+  const close = async (): Promise<void> => {
+    if (closed) return;
+    closed = true;
+    for (const sock of activeSockets) {
+      sock.destroy();
+    }
+    activeSockets.clear();
+    await Promise.all(
+      servers.map(
+        (srv) =>
+          new Promise<void>((resolve) => {
+            if (!srv.listening) {
+              resolve();
+              return;
+            }
+            srv.close(() => resolve());
+          }),
+      ),
+    );
+    await Promise.all(socketPaths.map((p) => rm(p, { force: true }).catch(() => undefined)));
+  };
+
+  try {
+    for (const port of validated) {
+      const sockPath = join(socketDir, `fwd-${port}.sock`);
+      const server = createServer((client) => {
+        activeSockets.add(client);
+        const upstream = connect({ host: '127.0.0.1', port });
+        activeSockets.add(upstream);
+
+        const tearDown = (): void => {
+          activeSockets.delete(client);
+          activeSockets.delete(upstream);
+          if (!client.destroyed) client.destroy();
+          if (!upstream.destroyed) upstream.destroy();
+        };
+
+        client.on('error', tearDown);
+        upstream.on('error', tearDown);
+        client.on('close', () => {
+          activeSockets.delete(client);
+          if (!upstream.destroyed) upstream.end();
+        });
+        upstream.on('close', () => {
+          activeSockets.delete(upstream);
+          if (!client.destroyed) client.end();
+        });
+
+        client.pipe(upstream);
+        upstream.pipe(client);
+      });
+
+      await new Promise<void>((resolve, reject) => {
+        const failed = (error: Error): void => reject(error);
+        server.once('error', failed);
+        server.listen(sockPath, () => {
+          server.off('error', failed);
+          resolve();
+        });
+      });
+      await chmod(sockPath, 0o600).catch(() => undefined);
+      servers.push(server);
+      socketPaths.push(sockPath);
+    }
+  } catch (error) {
+    await close();
+    throw error;
+  }
+
+  return {
+    socketDir,
+    ports: validated,
+    close,
+    [Symbol.asyncDispose]: close,
+  };
+}
+
+export function buildLinuxHostPortForwardBootstrap(
+  socketDir: string,
+  ports: readonly number[],
+  targetCmd: string,
+  targetArgs: readonly string[],
+): string {
+  const dir = JSON.stringify(socketDir);
+  const portList = JSON.stringify(ports);
+  const cmd = JSON.stringify(targetCmd);
+  const args = JSON.stringify(targetArgs);
+  return [
+    `const net = require('node:net');`,
+    `const path = require('node:path');`,
+    `const cp = require('node:child_process');`,
+    `const socketDir = ${dir};`,
+    `const ports = ${portList};`,
+    `(async () => {`,
+    `  const servers = [];`,
+    `  const sockets = new Set();`,
+    `  const shutdown = () => {`,
+    `    for (const s of sockets) s.destroy();`,
+    `    sockets.clear();`,
+    `    for (const srv of servers) { if (srv.listening) srv.close(); }`,
+    `  };`,
+    `  try {`,
+    `    for (const port of ports) {`,
+    `      const sockPath = path.join(socketDir, 'fwd-' + port + '.sock');`,
+    `      const srv = net.createServer((client) => {`,
+    `        sockets.add(client);`,
+    `        const upstream = net.connect(sockPath);`,
+    `        sockets.add(upstream);`,
+    `        const tearDown = () => {`,
+    `          sockets.delete(client); sockets.delete(upstream);`,
+    `          if (!client.destroyed) client.destroy();`,
+    `          if (!upstream.destroyed) upstream.destroy();`,
+    `        };`,
+    `        client.on('error', tearDown);`,
+    `        upstream.on('error', tearDown);`,
+    `        client.on('close', () => { sockets.delete(client); if (!upstream.destroyed) upstream.end(); });`,
+    `        upstream.on('close', () => { sockets.delete(upstream); if (!client.destroyed) client.end(); });`,
+    `        client.pipe(upstream);`,
+    `        upstream.pipe(client);`,
+    `      });`,
+    `      await new Promise((res, rej) => { srv.once('error', rej); srv.listen(port, '127.0.0.1', res); });`,
+    `      servers.push(srv);`,
+    `    }`,
+    `    const child = cp.spawn(${cmd}, ${args}, {`,
+    `      cwd: process.cwd(),`,
+    `      env: process.env,`,
+    `      stdio: 'inherit',`,
+    `    });`,
+    `    for (const sig of ['SIGTERM', 'SIGINT']) {`,
+    `      process.on(sig, () => { try { child.kill(sig); } catch {} });`,
+    `    }`,
+    `    child.on('error', (err) => { shutdown(); process.stderr.write(String(err.message) + '\\n'); process.exit(127); });`,
+    `    child.on('exit', (code, signal) => {`,
+    `      shutdown();`,
+    `      if (signal) process.kill(process.pid, signal);`,
+    `      else process.exit(code == null ? 1 : code);`,
+    `    });`,
+    `  } catch (err) {`,
+    `    shutdown();`,
+    `    process.stderr.write(String(err && err.message || err) + '\\n');`,
+    `    process.exit(125);`,
+    `  }`,
+    `})();`,
+  ].join('\n');
 }
 
 export function validateLoopbackListeners(requests: readonly LoopbackListener[]): void {

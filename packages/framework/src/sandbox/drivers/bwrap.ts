@@ -6,15 +6,23 @@
 
 import { constants } from 'node:fs';
 import { access, lstat } from 'node:fs/promises';
-import { buildLinuxLoopbackBootstrap } from '../loopback.js';
+import { join } from 'node:path';
+import {
+  buildLinuxHostPortForwardBootstrap,
+  buildLinuxLoopbackBootstrap,
+  openHostPortForwarders,
+  type HostPortForwarderSet,
+} from '../loopback.js';
 import { isInside, isPathInside } from '../policy.js';
-import { runProcess } from '../process-runner.js';
+import { runProcess, spawnManagedProcess } from '../process-runner.js';
 import {
   SandboxUnavailableError,
   type LinuxBwrapArgsInput,
   type PreparedSandboxExec,
   type SandboxDriver,
   type SandboxExecResult,
+  type SandboxSpawnHandle,
+  type SandboxSpawnStdio,
 } from '../types.js';
 
 export function buildLinuxBwrapArgs(input: LinuxBwrapArgsInput): string[] {
@@ -58,7 +66,10 @@ export class BwrapDriver implements SandboxDriver {
     }
   }
 
-  async exec(prepared: PreparedSandboxExec): Promise<SandboxExecResult> {
+  private async prepareLaunch(prepared: PreparedSandboxExec): Promise<{
+    readonly args: string[];
+    readonly forwarders?: HostPortForwarderSet;
+  }> {
     const nestedReadOnly = [...new Set([
       ...prepared.readOnlyPaths,
       ...prepared.strictDenyWriteRoots.filter((denied) =>
@@ -72,28 +83,86 @@ export class BwrapDriver implements SandboxDriver {
       }
     }
 
-    const bwrapCmd = prepared.listeners.length > 0 ? process.execPath : prepared.targetCommand;
-    const bwrapTargetArgs = prepared.listeners.length > 0
-      ? ['-e', buildLinuxLoopbackBootstrap(prepared.listeners, prepared.targetCommand, prepared.targetArgs)]
-      : prepared.targetArgs;
+    const forwardPorts = prepared.forwardHostPorts ?? [];
+    let forwarders: HostPortForwarderSet | undefined;
+    let writableDirs = prepared.writableDirs;
+    let bwrapCmd = prepared.targetCommand;
+    let bwrapTargetArgs: readonly string[] = prepared.targetArgs;
+
+    if (forwardPorts.length > 0) {
+      const socketDir = join(prepared.invocationDir, 'fwd-sockets');
+      forwarders = await openHostPortForwarders(forwardPorts, socketDir);
+      writableDirs = [...prepared.writableDirs, socketDir];
+      bwrapCmd = process.execPath;
+      bwrapTargetArgs = [
+        '-e',
+        buildLinuxHostPortForwardBootstrap(
+          socketDir,
+          forwarders.ports,
+          prepared.targetCommand,
+          prepared.targetArgs,
+        ),
+      ];
+    } else if (prepared.listeners.length > 0) {
+      bwrapCmd = process.execPath;
+      bwrapTargetArgs = [
+        '-e',
+        buildLinuxLoopbackBootstrap(prepared.listeners, prepared.targetCommand, prepared.targetArgs),
+      ];
+    }
+
     const bwrapArgs = buildLinuxBwrapArgs({
       online: prepared.request.network.mode === 'online',
       cwd: prepared.cwd,
       readRoots: prepared.readRoots,
-      writableDirs: prepared.writableDirs,
+      writableDirs,
       readOnlyPaths: existingReadOnly,
     });
 
-    return runProcess({
-      command: '/usr/bin/bwrap',
+    return {
       args: [...bwrapArgs, bwrapCmd, ...bwrapTargetArgs],
-      cwd: prepared.cwd,
-      env: prepared.env,
-      stdin: prepared.request.stdin,
-      timeout: prepared.request.timeout,
-      onOutput: prepared.request.onOutput,
-      maxBuffer: prepared.request.maxBuffer,
-      signal: prepared.request.signal,
-    });
+      forwarders,
+    };
+  }
+
+  async exec(prepared: PreparedSandboxExec): Promise<SandboxExecResult> {
+    const launch = await this.prepareLaunch(prepared);
+    try {
+      return await runProcess({
+        command: '/usr/bin/bwrap',
+        args: launch.args,
+        cwd: prepared.cwd,
+        env: prepared.env,
+        stdin: prepared.request.stdin,
+        timeout: prepared.request.timeout,
+        onOutput: prepared.request.onOutput,
+        maxBuffer: prepared.request.maxBuffer,
+        signal: prepared.request.signal,
+      });
+    } finally {
+      await launch.forwarders?.close();
+    }
+  }
+
+  async spawn(
+    prepared: PreparedSandboxExec,
+    options?: { readonly stdio?: SandboxSpawnStdio },
+  ): Promise<SandboxSpawnHandle> {
+    const launch = await this.prepareLaunch(prepared);
+    try {
+      return spawnManagedProcess({
+        command: '/usr/bin/bwrap',
+        args: launch.args,
+        cwd: prepared.cwd,
+        env: prepared.env,
+        stdio: options?.stdio,
+        onDispose: async () => {
+          await launch.forwarders?.close();
+        },
+      });
+    } catch (error) {
+      await launch.forwarders?.close();
+      throw error;
+    }
   }
 }
