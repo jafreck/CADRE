@@ -581,6 +581,7 @@ describe('Real OS confinement invariants', () => {
     const payloadSize = 256 * 1024;
     const payload = 'H'.repeat(payloadSize);
     const hostService = createServer({ allowHalfOpen: true }, (sock) => {
+      sock.on('error', () => undefined);
       let req = '';
       sock.on('data', (chunk) => {
         req += chunk.toString('utf8');
@@ -590,6 +591,7 @@ describe('Real OS confinement invariants', () => {
       });
     });
     const unforwardedService = createServer((sock) => {
+      sock.on('error', () => undefined);
       sock.end('UNFORWARDED');
     });
     await new Promise<void>((resolve) => hostService.listen(0, '127.0.0.1', () => resolve()));

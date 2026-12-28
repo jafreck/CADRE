@@ -34,6 +34,12 @@ export default defineConfig({
         '**/.cadre/**',
         '**/tests/**',
         '**/__tests__/**',
+        ...(process.platform === 'win32'
+          ? [
+              'packages/framework/src/sandbox/drivers/bwrap.ts',
+              'packages/framework/src/sandbox/drivers/bwrap-*.ts',
+            ]
+          : []),
       ],
       thresholds: process.platform === 'win32'
         ? {

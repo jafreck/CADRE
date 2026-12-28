@@ -64,7 +64,6 @@ describe('@cadre-dev/framework public API contract', () => {
       'WINDOWS_LOOPBACK_HANDLES_ENV',
       'WINDOWS_LOOPBACK_PORTS_ENV',
       'buildLinuxBwrapArgs',
-      'buildLinuxHostPortForwardBootstrap',
       'buildLinuxLoopbackBootstrap',
       'buildMacSeatbeltProfile',
       'createPlatformSandboxDriver',

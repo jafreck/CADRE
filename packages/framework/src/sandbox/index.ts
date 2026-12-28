@@ -28,11 +28,7 @@ export {
   type WindowsAppContainerConfig,
 } from './drivers/appcontainer.js';
 export { DirectDriver } from './drivers/direct.js';
-export {
-  LOOPBACK_LISTENER_PORTS_ENV,
-  buildLinuxLoopbackBootstrap,
-  buildLinuxHostPortForwardBootstrap,
-} from './loopback.js';
+export { LOOPBACK_LISTENER_PORTS_ENV, buildLinuxLoopbackBootstrap } from './loopback.js';
 
 export {
   SandboxPolicyError,

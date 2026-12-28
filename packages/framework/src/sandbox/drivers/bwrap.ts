@@ -5,12 +5,8 @@
  */
 
 import { constants } from 'node:fs';
-import { access, lstat } from 'node:fs/promises';
-import {
-  buildLinuxHostPortForwardBootstrap,
-  buildLinuxLoopbackBootstrap,
-  openHostPortForwarders,
-} from '../loopback.js';
+import { access, lstat, realpath } from 'node:fs/promises';
+import { buildLinuxLoopbackBootstrap } from '../loopback.js';
 import { isInside, isPathInside } from '../policy.js';
 import { runProcess } from '../process-runner.js';
 import {
@@ -20,6 +16,11 @@ import {
   type SandboxDriver,
   type SandboxExecResult,
 } from '../types.js';
+import {
+  buildBwrapForwardBootstrapArgs,
+  openHostPortForwarders,
+  resolveBwrapForwardBootstrapPath,
+} from './bwrap-forward.js';
 
 export function buildLinuxBwrapArgs(input: LinuxBwrapArgsInput): string[] {
   const args: string[] = [
@@ -90,17 +91,16 @@ export class BwrapDriver implements SandboxDriver {
     let bwrapCmd = prepared.targetCommand;
     let bwrapTargetArgs: readonly string[] = prepared.targetArgs;
     if (forwarders) {
-      existingReadOnly.push(forwarders.socketDir);
+      const bootstrapPath = await realpath(resolveBwrapForwardBootstrapPath());
+      existingReadOnly.push(forwarders.socketDir, bootstrapPath);
       bwrapCmd = process.execPath;
-      bwrapTargetArgs = [
-        '-e',
-        buildLinuxHostPortForwardBootstrap(
-          forwarders.socketDir,
-          forwarders.ports,
-          prepared.targetCommand,
-          prepared.targetArgs,
-        ),
-      ];
+      bwrapTargetArgs = buildBwrapForwardBootstrapArgs(
+        bootstrapPath,
+        forwarders.socketDir,
+        forwarders.ports,
+        prepared.targetCommand,
+        prepared.targetArgs,
+      );
     } else if (prepared.listeners.length > 0) {
       bwrapCmd = process.execPath;
       bwrapTargetArgs = [

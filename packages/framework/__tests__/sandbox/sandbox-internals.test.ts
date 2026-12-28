@@ -40,12 +40,19 @@ import {
 } from '../../src/sandbox/policy.js';
 import { resolveSpawnInvocation, unwrapWindowsCmdWrapper } from '../../src/sandbox/process-runner.js';
 import {
-  buildLinuxHostPortForwardBootstrap,
-  openHostPortForwarders,
   openLoopbackListeners,
   validateForwardHostPorts,
   validateLoopbackListeners,
 } from '../../src/sandbox/loopback.js';
+import {
+  buildBwrapForwardBootstrapArgs,
+  openHostPortForwarders,
+  resolveBwrapForwardBootstrapPath,
+} from '../../src/sandbox/drivers/bwrap-forward.js';
+import {
+  parseHostPortForwardBootstrapArgs,
+  startLocalTcpBridges,
+} from '../../src/sandbox/drivers/bwrap-forward-bootstrap.js';
 import { connect, createServer } from 'node:net';
 import {
   buildConfinedEnv,
@@ -635,7 +642,7 @@ describe('sandbox/drivers, scratch, and toolchain coverage', () => {
     });
   });
 
-  it('validates forwardHostPorts, bridges TCP over Unix sockets (including half-close and large payloads), and builds Linux forwarder bootstrap', async () => {
+  it('validates forwardHostPorts, bridges TCP over Unix sockets (including half-close and large payloads), and resolves the typed bwrap forward bootstrap', async () => {
     expect(validateForwardHostPorts(undefined)).toEqual([]);
     expect(validateForwardHostPorts([])).toEqual([]);
     expect(validateForwardHostPorts([9000, 8080, 9000])).toEqual([9000, 8080]);
@@ -643,11 +650,17 @@ describe('sandbox/drivers, scratch, and toolchain coverage', () => {
       expect(() => validateForwardHostPorts([bad])).toThrow(SandboxPolicyError);
     }
 
-    const bootstrap = buildLinuxHostPortForwardBootstrap('/tmp/cf-abc', [8020, 3900], 'node', ['-v']);
-    expect(bootstrap).toContain("p' + port + '.sock");
-    expect(bootstrap).toContain('allowHalfOpen: true');
-    expect(bootstrap).toContain('8020');
-    expect(bootstrap).toContain('3900');
+    const bootstrapPath = resolveBwrapForwardBootstrapPath();
+    expect(existsSync(bootstrapPath)).toBe(true);
+    const bootstrapArgs = buildBwrapForwardBootstrapArgs(bootstrapPath, '/tmp/cf-abc', [8020, 3900], 'node', ['-v']);
+    expect(parseHostPortForwardBootstrapArgs(bootstrapArgs.slice(1))).toEqual({
+      socketDir: '/tmp/cf-abc',
+      ports: [8020, 3900],
+      targetCommand: 'node',
+      targetArgs: ['-v'],
+    });
+    expect(() => parseHostPortForwardBootstrapArgs(['/tmp/cf-abc', '8020'])).toThrow();
+    expect(() => parseHostPortForwardBootstrapArgs(['/tmp/cf-abc', '0', '--', 'node'])).toThrow();
 
     if (process.platform === 'win32') {
       await expect(openHostPortForwarders([8020])).rejects.toThrow(SandboxUnavailableError);
@@ -677,17 +690,26 @@ describe('sandbox/drivers, scratch, and toolchain coverage', () => {
         expect(forwarders.ports).toEqual([hostPort]);
         expect(Buffer.byteLength(forwarders.socketPaths[hostPort]!, 'utf8')).toBeLessThanOrEqual(103);
 
-        const reply = await new Promise<string>((resolve, reject) => {
-          const client = connect({ path: forwarders.socketPaths[hostPort]!, allowHalfOpen: true });
-          const chunks: Buffer[] = [];
-          client.on('connect', () => client.end('PING'));
-          client.on('data', (d) => chunks.push(d));
-          client.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-          client.on('error', reject);
+        // Exercise the full two-hop TCP -> Unix socket -> TCP bridge (guest bootstrap + host forwarder)
+        const localBridges = await startLocalTcpBridges(forwarders.socketDir, [hostPort], {
+          ephemeralListen: true,
         });
-        expect(reply.length).toBe(`PING:`.length + payloadSize);
-        expect(reply.startsWith('PING:AAAA')).toBe(true);
-        expect(reply.endsWith('AAAA')).toBe(true);
+        try {
+          const bridgedPort = localBridges.boundPorts[hostPort]!;
+          const reply = await new Promise<string>((resolve, reject) => {
+            const client = connect({ host: '127.0.0.1', port: bridgedPort, allowHalfOpen: true });
+            const chunks: Buffer[] = [];
+            client.on('connect', () => client.end('PING'));
+            client.on('data', (d) => chunks.push(d));
+            client.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+            client.on('error', reject);
+          });
+          expect(reply.length).toBe(`PING:`.length + payloadSize);
+          expect(reply.startsWith('PING:AAAA')).toBe(true);
+          expect(reply.endsWith('AAAA')).toBe(true);
+        } finally {
+          localBridges.close();
+        }
       }
       // Owned short socket directory is removed on dispose
       expect(existsSync(allocatedSocketDir)).toBe(false);
@@ -714,6 +736,16 @@ describe('sandbox/drivers, scratch, and toolchain coverage', () => {
       } finally {
         await rm(explicitDir, { recursive: true, force: true });
       }
+
+      // Direct CLI invocation of bwrap-forward-bootstrap.ts fails cleanly (exit 125) on bad args
+      const badCli = await runProcess({
+        command: process.execPath,
+        args: [bootstrapPath, '/tmp/cf-bad', '0', '--', process.execPath, '-v'],
+        cwd: dir,
+        env: process.env,
+      });
+      expect(badCli.exitCode).toBe(125);
+      expect(badCli.stderr).toContain('Invalid forwarded port');
 
       // Explicit socketDir exceeding sun_path limit fails fast with SandboxPolicyError
       await expect(
