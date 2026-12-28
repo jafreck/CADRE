@@ -117,7 +117,7 @@ Zero-runtime-dependency Git worktree management and Copy-on-Write (CoW) seed cac
 
 Docker container driver plugging directly into `@cadre-dev/framework/sandbox`:
 
-- **`DockerSandboxDriver`** (`SandboxDriver` with `mechanism: 'docker'` and `peerDependencies` on `@cadre-dev/framework@^0.22.0`):
+- **`DockerSandboxDriver`** (`SandboxDriver` with `mechanism: 'docker'` and `peerDependencies` on `@cadre-dev/framework@^0.23.0`):
   - Maps `network.mode` to `--network none` or `--network bridge`, configures container resource limits (`cpuShares`, `memoryMb`, `pidsLimit`, `ulimits`), and binds `writableRoots` (`:rw`), `scratchDir` (`:rw`), `explicitReadRoots` (`:ro`), and nested read-only overlays (`:ro`).
   - Forwards environment variables via `-e KEY` inherited from the `docker` CLI process environment (preventing secret leakage in host argv / `ps`).
   - Uses unique `--name` labels and runs `docker rm -f` on timeout or cancellation; sets `nodeExecutable` so `Sandbox.verify()` probes execute inside the container image.
