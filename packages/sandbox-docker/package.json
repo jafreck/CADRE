@@ -1,6 +1,6 @@
 {
   "name": "@cadre-dev/sandbox-docker",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Docker container SandboxDriver for @cadre-dev/framework",
   "license": "MIT",
   "author": "Jacob Freck",
@@ -29,9 +29,9 @@
     "typecheck": "tsc --noEmit"
   },
   "peerDependencies": {
-    "@cadre-dev/framework": "^0.22.0"
+    "@cadre-dev/framework": "^0.23.0"
   },
   "devDependencies": {
-    "@cadre-dev/framework": "^0.22.0"
+    "@cadre-dev/framework": "^0.23.0"
   }
 }
