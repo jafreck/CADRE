@@ -19,6 +19,7 @@ export const LOOPBACK_LISTENER_PORTS_ENV = 'CADRE_LOOPBACK_PORTS';
 export interface HostPortForwarderSet extends AsyncDisposable {
   readonly socketDir: string;
   readonly ports: readonly number[];
+  readonly socketPaths: Readonly<Record<number, string>>;
   close(): Promise<void>;
 }
 
@@ -100,76 +101,68 @@ export async function openHostPortForwarders(
   socketDir: string,
 ): Promise<HostPortForwarderSet> {
   const validated = validateForwardHostPorts(ports);
-  await mkdir(socketDir, { recursive: true, mode: 0o700 });
+  const isWin = process.platform === 'win32';
+  if (!isWin) {
+    await mkdir(socketDir, { recursive: true, mode: 0o700 });
+  }
 
   const servers: Server[] = [];
-  const socketPaths: string[] = [];
+  const socketPaths: Record<number, string> = {};
+  const unlinkPaths: string[] = [];
   const activeSockets = new Set<Socket>();
   let closed = false;
 
   const close = async (): Promise<void> => {
     if (closed) return;
     closed = true;
-    for (const sock of activeSockets) {
-      sock.destroy();
-    }
+    for (const sock of activeSockets) sock.destroy();
     activeSockets.clear();
-    await Promise.all(
-      servers.map(
-        (srv) =>
-          new Promise<void>((resolve) => {
-            if (!srv.listening) {
-              resolve();
-              return;
-            }
-            srv.close(() => resolve());
-          }),
-      ),
-    );
-    await Promise.all(socketPaths.map((p) => rm(p, { force: true }).catch(() => undefined)));
+    for (const srv of servers) {
+      if (srv.listening) {
+        await new Promise<void>((resolve) => srv.close(() => resolve()));
+      }
+    }
+    for (const p of unlinkPaths) {
+      await rm(p, { force: true }).catch(() => undefined);
+    }
   };
 
   try {
     for (const port of validated) {
-      const sockPath = join(socketDir, `fwd-${port}.sock`);
+      const sockPath = isWin
+        ? `\\\\.\\pipe\\cadre-fwd-${process.pid}-${Date.now()}-${port}`
+        : join(socketDir, `fwd-${port}.sock`);
       const server = createServer((client) => {
-        activeSockets.add(client);
         const upstream = connect({ host: '127.0.0.1', port });
+        activeSockets.add(client);
         activeSockets.add(upstream);
-
         const tearDown = (): void => {
           activeSockets.delete(client);
           activeSockets.delete(upstream);
-          if (!client.destroyed) client.destroy();
-          if (!upstream.destroyed) upstream.destroy();
+          client.destroy();
+          upstream.destroy();
         };
-
         client.on('error', tearDown);
         upstream.on('error', tearDown);
-        client.on('close', () => {
-          activeSockets.delete(client);
-          if (!upstream.destroyed) upstream.end();
-        });
-        upstream.on('close', () => {
-          activeSockets.delete(upstream);
-          if (!client.destroyed) client.end();
-        });
-
+        client.on('close', tearDown);
+        upstream.on('close', tearDown);
         client.pipe(upstream);
         upstream.pipe(client);
       });
 
       await new Promise<void>((resolve, reject) => {
-        const failed = (error: Error): void => reject(error);
-        server.once('error', failed);
+        server.once('error', reject);
         server.listen(sockPath, () => {
-          server.off('error', failed);
+          server.off('error', reject);
           resolve();
         });
       });
-      await chmod(sockPath, 0o600).catch(() => undefined);
+      if (!isWin) {
+        await chmod(sockPath, 0o600).catch(() => undefined);
+        unlinkPaths.push(sockPath);
+      }
       servers.push(server);
-      socketPaths.push(sockPath);
+      socketPaths[port] = sockPath;
     }
   } catch (error) {
     await close();
@@ -179,6 +172,7 @@ export async function openHostPortForwarders(
   return {
     socketDir,
     ports: validated,
+    socketPaths,
     close,
     [Symbol.asyncDispose]: close,
   };
