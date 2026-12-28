@@ -5,7 +5,7 @@
  */
 
 import { constants } from 'node:fs';
-import { access, lstat } from 'node:fs/promises';
+import { access, lstat, realpath } from 'node:fs/promises';
 import { buildLinuxLoopbackBootstrap } from '../loopback.js';
 import { isInside, isPathInside } from '../policy.js';
 import { runProcess } from '../process-runner.js';
@@ -16,6 +16,11 @@ import {
   type SandboxDriver,
   type SandboxExecResult,
 } from '../types.js';
+import {
+  buildBwrapForwardBootstrapArgs,
+  openHostPortForwarders,
+  resolveBwrapForwardBootstrapPath,
+} from './bwrap-forward.js';
 
 export function buildLinuxBwrapArgs(input: LinuxBwrapArgsInput): string[] {
   const args: string[] = [
@@ -72,10 +77,38 @@ export class BwrapDriver implements SandboxDriver {
       }
     }
 
-    const bwrapCmd = prepared.listeners.length > 0 ? process.execPath : prepared.targetCommand;
-    const bwrapTargetArgs = prepared.listeners.length > 0
-      ? ['-e', buildLinuxLoopbackBootstrap(prepared.listeners, prepared.targetCommand, prepared.targetArgs)]
-      : prepared.targetArgs;
+    const forwardPorts = prepared.forwardHostPorts ?? [];
+    if (forwardPorts.length > 0 && prepared.listeners.length > 0) {
+      throw new SandboxUnavailableError(
+        'BwrapDriver cannot combine loopback listeners and forwardHostPorts in one invocation',
+      );
+    }
+
+    await using forwarders = forwardPorts.length > 0
+      ? await openHostPortForwarders(forwardPorts)
+      : undefined;
+
+    let bwrapCmd = prepared.targetCommand;
+    let bwrapTargetArgs: readonly string[] = prepared.targetArgs;
+    if (forwarders) {
+      const bootstrapPath = await realpath(resolveBwrapForwardBootstrapPath());
+      existingReadOnly.push(forwarders.socketDir, bootstrapPath);
+      bwrapCmd = process.execPath;
+      bwrapTargetArgs = buildBwrapForwardBootstrapArgs(
+        bootstrapPath,
+        forwarders.socketDir,
+        forwarders.ports,
+        prepared.targetCommand,
+        prepared.targetArgs,
+      );
+    } else if (prepared.listeners.length > 0) {
+      bwrapCmd = process.execPath;
+      bwrapTargetArgs = [
+        '-e',
+        buildLinuxLoopbackBootstrap(prepared.listeners, prepared.targetCommand, prepared.targetArgs),
+      ];
+    }
+
     const bwrapArgs = buildLinuxBwrapArgs({
       online: prepared.request.network.mode === 'online',
       cwd: prepared.cwd,
@@ -84,7 +117,7 @@ export class BwrapDriver implements SandboxDriver {
       readOnlyPaths: existingReadOnly,
     });
 
-    return runProcess({
+    return await runProcess({
       command: '/usr/bin/bwrap',
       args: [...bwrapArgs, bwrapCmd, ...bwrapTargetArgs],
       cwd: prepared.cwd,

@@ -15,14 +15,14 @@ Cross-platform OS confinement and subprocess lifecycle management across macOS, 
   - `AppContainerDriver` — Windows prebuilt Rust `cadre-appcontainer.exe`, unique AppContainer SID, Job Object kill-on-close, mutex-serialized ACLs.
   - `DirectDriver` — `mode: 'disabled'`, explicit unconfined host execution sharing the same timeout and cancellation semantics.
 - **`runProcess` & `ThreeAxisTimeoutController`**: unified subprocess spawner with detached process-group teardown (`SIGTERM` -> `SIGKILL` / `taskkill /T /F`), `AbortSignal` cancellation, mutually exclusive `timedOut` / `cancelled` flags, `SandboxOutputControls.noteProgress()`, and monotonic `inactivityMs`, `progressMs`, and `totalMs` timeout axes.
-- **Orthogonal `NetworkPolicy`**: `{ mode: 'none', listeners? }` vs `{ mode: 'online', allowedLoopbackPorts?, allowLocalLoopback?, listeners? }`. The sandbox layer contains zero agent-vendor auth logic.
+- **Orthogonal `NetworkPolicy`**: `{ mode: 'none', listeners? }`, `{ mode: 'loopback', forwardHostPorts? }`, or `{ mode: 'online', allowedLoopbackPorts?, allowLocalLoopback?, listeners? }`. The sandbox layer contains zero agent-vendor auth logic.
 
-| Driver | `mode: 'none'` | `mode: 'online'` | Loopback listener handoff |
-| --- | --- | --- | --- |
-| `SeatbeltDriver` (macOS) | No outbound network | Outbound TCP `443` + `allowedLoopbackPorts` (or all localhost TCP if `allowLocalLoopback`); `unixSocketDir` scopes `AF_UNIX` | Supported |
-| `BwrapDriver` (Linux) | Unshared network namespace | `--share-net` (shares host network namespace; loopback ports not filtered per port) | Supported |
-| `AppContainerDriver` (Windows) | No network capability | `INTERNET_CLIENT` capability (`allowedLoopbackPorts`, `allowLocalLoopback`, `unixSocketDir` not separately enforced) | Supported |
-| `DockerSandboxDriver` | `--network none` | `--network bridge` | Unsupported (throws `SandboxUnavailableError`) |
+| Driver | `mode: 'none'` | `mode: 'loopback'` | `mode: 'online'` | Loopback listener handoff |
+| --- | --- | --- | --- | --- |
+| `SeatbeltDriver` (macOS) | No outbound network | All `localhost:*` bind/inbound/outbound allowed, external traffic denied (`forwardHostPorts` is not separately filtered) | Outbound TCP `443` + `allowedLoopbackPorts` (or all localhost TCP if `allowLocalLoopback`); `unixSocketDir` scopes `AF_UNIX` | Supported |
+| `BwrapDriver` (Linux) | Unshared network namespace | Unshared network namespace (`lo` only); optional `forwardHostPorts` bridged over a read-only bind-mounted short Unix socket dir (unprivileged `127.0.0.1` ports) | `--share-net` (shares host network namespace; loopback ports not filtered per port) | Supported |
+| `AppContainerDriver` (Windows) | No network capability | Unsupported (throws `SandboxUnavailableError`) | `INTERNET_CLIENT` capability (`allowedLoopbackPorts`, `allowLocalLoopback`, `unixSocketDir` not separately enforced) | Supported |
+| `DockerSandboxDriver` | `--network none` | `--network none` (`forwardHostPorts` unsupported, throws `SandboxUnavailableError`) | `--network bridge` | Unsupported (throws `SandboxUnavailableError`) |
 
 ---
 

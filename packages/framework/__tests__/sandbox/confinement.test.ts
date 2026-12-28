@@ -564,4 +564,113 @@ describe('Real OS confinement invariants', () => {
     expect(res.exitCode).toBe(0);
     expect(res.stdout.trim()).toBe('UNIX_OK');
   });
+
+  it('bridges forwardHostPorts into confined mode: loopback while keeping external and unforwarded ports blocked', async (ctx) => {
+    if (skipUnlessConfined(ctx) || process.platform === 'win32') return;
+    const dir = await makeTempDir();
+    const work = join(dir, 'work');
+    // Intentionally exceed Linux's 108-byte sockaddr_un.sun_path limit in scratchBaseDir
+    const deepScratchBase = join(
+      dir,
+      'very-long-workspace-directory-name-exceeding-sun-path-limit',
+      'nested-subdir-padding-0123456789',
+      'scratch',
+    );
+    await mkdir(work, { recursive: true });
+
+    const payloadSize = 256 * 1024;
+    const payload = 'H'.repeat(payloadSize);
+    const hostService = createServer({ allowHalfOpen: true }, (sock) => {
+      sock.on('error', () => undefined);
+      let req = '';
+      sock.on('data', (chunk) => {
+        req += chunk.toString('utf8');
+      });
+      sock.on('end', () => {
+        sock.end(`${req}:${payload}`);
+      });
+    });
+    const unforwardedService = createServer((sock) => {
+      sock.on('error', () => undefined);
+      sock.end('UNFORWARDED');
+    });
+    await new Promise<void>((resolve) => hostService.listen(0, '127.0.0.1', () => resolve()));
+    await new Promise<void>((resolve) => unforwardedService.listen(0, '127.0.0.1', () => resolve()));
+    const hostPort = (hostService.address() as { port: number }).port;
+    const unforwardedPort = (unforwardedService.address() as { port: number }).port;
+
+    try {
+      const sandbox = new Sandbox({ mode: 'auto', scratchBaseDir: deepScratchBase });
+      const script = [
+        'const net = require("node:net");',
+        `async function hitHost() {`,
+        `  return new Promise((resolve, reject) => {`,
+        `    const s = net.connect({ host: "127.0.0.1", port: ${hostPort}, allowHalfOpen: true });`,
+        `    const chunks = [];`,
+        `    s.on("connect", () => s.end("REQ"));`,
+        `    s.on("data", (d) => chunks.push(d));`,
+        `    s.on("end", () => {`,
+        `      const full = Buffer.concat(chunks).toString("utf8");`,
+        `      resolve({ bytes: full.length, prefix: full.slice(0, 8), suffix: full.slice(-4) });`,
+        `    });`,
+        `    s.on("error", reject);`,
+        `  });`,
+        `}`,
+        `async function hitUnforwarded() {`,
+        `  return new Promise((resolve) => {`,
+        `    const s = net.connect({ host: "127.0.0.1", port: ${unforwardedPort} });`,
+        `    const t = setTimeout(() => { s.destroy(); resolve({ reachable: false, code: "TIMEOUT" }); }, 1500);`,
+        `    s.on("connect", () => { clearTimeout(t); s.destroy(); resolve({ reachable: true }); });`,
+        `    s.on("error", (err) => { clearTimeout(t); resolve({ reachable: false, code: err.code }); });`,
+        `  });`,
+        `}`,
+        `async function hitExt() {`,
+        `  return new Promise((resolve) => {`,
+        `    const s = net.connect({ host: "192.0.2.1", port: 80 });`,
+        `    const t = setTimeout(() => { s.destroy(); resolve({ blocked: true, code: "TIMEOUT" }); }, 1500);`,
+        `    s.on("connect", () => { clearTimeout(t); s.destroy(); resolve({ blocked: false }); });`,
+        `    s.on("error", (err) => { clearTimeout(t); resolve({ blocked: true, code: err.code }); });`,
+        `  });`,
+        `}`,
+        `(async () => {`,
+        `  const host = await hitHost();`,
+        `  const unforwarded = await hitUnforwarded();`,
+        `  const ext = await hitExt();`,
+        `  console.log(JSON.stringify({ host, unforwarded, ext }));`,
+        `})().catch((err) => { console.error(err); process.exit(1); });`,
+      ].join('\n');
+
+      const res = await sandbox.exec({
+        command: process.execPath,
+        args: ['-e', script],
+        cwd: work,
+        network: { mode: 'loopback', forwardHostPorts: [hostPort] },
+        writableRoots: [work],
+        timeout: { totalMs: 10_000 },
+      });
+      expect(res.exitCode, `stderr: ${res.stderr}`).toBe(0);
+      const parsed = JSON.parse(res.stdout.trim()) as {
+        host: { bytes: number; prefix: string; suffix: string };
+        unforwarded: { reachable: boolean; code?: string };
+        ext: { blocked: boolean; code?: string };
+      };
+      expect(parsed.host).toEqual({
+        bytes: 'REQ:'.length + payloadSize,
+        prefix: 'REQ:HHHH',
+        suffix: 'HHHH',
+      });
+      expect(parsed.ext.blocked).toBe(true);
+      if (process.platform === 'darwin') {
+        expect(parsed.ext.code).toBe('EPERM');
+      } else if (process.platform === 'linux') {
+        expect(parsed.ext.code).toBe('ENETUNREACH');
+        expect(parsed.unforwarded.reachable).toBe(false);
+      }
+    } finally {
+      await Promise.all([
+        new Promise<void>((resolve) => hostService.close(() => resolve())),
+        new Promise<void>((resolve) => unforwardedService.close(() => resolve())),
+      ]);
+    }
+  });
 });

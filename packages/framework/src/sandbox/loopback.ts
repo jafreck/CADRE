@@ -69,6 +69,24 @@ function clearNonBlockOnListeners(listeners: readonly InternalLoopbackListener[]
   );
 }
 
+export function validateForwardHostPorts(
+  ports: readonly number[] | undefined,
+): readonly number[] {
+  if (!ports || ports.length === 0) return [];
+  const unique: number[] = [];
+  const seen = new Set<number>();
+  for (const port of ports) {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new SandboxPolicyError(`Invalid forwardHostPorts entry: ${String(port)}`);
+    }
+    if (!seen.has(port)) {
+      seen.add(port);
+      unique.push(port);
+    }
+  }
+  return unique;
+}
+
 export function validateLoopbackListeners(requests: readonly LoopbackListener[]): void {
   if (requests.length === 0) return;
   if (process.platform !== 'darwin' && process.platform !== 'linux' && process.platform !== 'win32') {

@@ -164,6 +164,11 @@ export class DockerSandboxDriver implements SandboxDriver {
         'DockerSandboxDriver does not support loopback listener handoff',
       );
     }
+    if ((prepared.forwardHostPorts?.length ?? 0) > 0) {
+      throw new SandboxUnavailableError(
+        'DockerSandboxDriver does not support loopback host port forwarding',
+      );
+    }
 
     const nestedCandidates = prepared.strictDenyWriteRoots.filter((denied) =>
       prepared.requestedWritable.some((w) => denied !== w && isInsidePath(w, denied)),

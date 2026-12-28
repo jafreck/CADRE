@@ -14,7 +14,7 @@ import { AppContainerDriver } from './drivers/appcontainer.js';
 import { BwrapDriver } from './drivers/bwrap.js';
 import { DirectDriver } from './drivers/direct.js';
 import { SeatbeltDriver } from './drivers/seatbelt.js';
-import { validateLoopbackListeners } from './loopback.js';
+import { validateForwardHostPorts, validateLoopbackListeners } from './loopback.js';
 import {
   assertWritableRootsSafe,
   collectGitMarkerReadOnlyPaths,
@@ -229,6 +229,9 @@ export class Sandbox implements SandboxExecutor {
     const requestedReadable = (request.readableRoots ?? []).map((p) => resolve(p));
     const listeners = request.network.mode === 'loopback' ? [] : (request.network.listeners ?? []);
     validateLoopbackListeners(listeners);
+    const forwardHostPorts = request.network.mode === 'loopback'
+      ? validateForwardHostPorts(request.network.forwardHostPorts)
+      : [];
     const scratchFileEntries = validateScratchFiles(request.scratchFiles);
     const unixSocketDir = await validateUnixSocketDir(request.unixSocketDir, requestedWritable);
 
@@ -275,6 +278,7 @@ export class Sandbox implements SandboxExecutor {
         homeDir: '',
         allowedLoopbackPorts,
         allowLocalLoopback,
+        forwardHostPorts,
         unixSocketDir,
         listeners,
       });
@@ -366,6 +370,7 @@ export class Sandbox implements SandboxExecutor {
         homeDir: scratch.homeDir,
         allowedLoopbackPorts,
         allowLocalLoopback,
+        forwardHostPorts,
         unixSocketDir,
         listeners,
       });

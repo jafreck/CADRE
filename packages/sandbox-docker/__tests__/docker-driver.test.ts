@@ -216,13 +216,23 @@ describe('DockerSandboxDriver', () => {
       expect(verified.ok).toBe(true);
       expect(seenRunCommands.slice(0, 3)).toEqual(['node', 'node', 'node']);
 
-      // Loopback listener handoff is rejected cleanly
+      // Loopback listener handoff and host port forwarding are rejected cleanly
       await expect(
         sandbox.exec({
           command: 'node',
           args: ['-v'],
           cwd: dir,
           network: { mode: 'none', listeners: [{ name: 'rpc' }] },
+          writableRoots: [dir],
+        }),
+      ).rejects.toThrow(SandboxUnavailableError);
+
+      await expect(
+        sandbox.exec({
+          command: 'node',
+          args: ['-v'],
+          cwd: dir,
+          network: { mode: 'loopback', forwardHostPorts: [8020] },
           writableRoots: [dir],
         }),
       ).rejects.toThrow(SandboxUnavailableError);
