@@ -148,6 +148,30 @@ describe('DockerSandboxDriver', () => {
       expect(onlineArgs[onlineArgs.indexOf('--network') + 1]).toBe('bridge');
       expect(onlineArgs).toContain(`${nestedSecret}:${nestedSecret}:ro`);
       expect(onlineArgs).toContain(`${extraRead}:${extraRead}:ro`);
+
+      // Loopback mode maps to `--network none` (isolated container loopback, no external network)
+      const loopbackArgs = driver.buildRunArgs({
+        request: { command: 'node', args: ['-v'], cwd: workDir, network: { mode: 'loopback' } },
+        cwd: workDir,
+        targetCommand: 'node',
+        targetArgs: ['-v'],
+        readRoots: [],
+        explicitReadRoots: [],
+        writableDirs: [workDir],
+        requestedWritable: [workDir],
+        readOnlyPaths: [],
+        strictDenyWriteRoots: [],
+        defaultDenyParentRoots: [],
+        env: {},
+        extraPath: [],
+        invocationDir: '',
+        scratchDir: '',
+        homeDir: '',
+        allowedLoopbackPorts: [],
+        allowLocalLoopback: false,
+        listeners: [],
+      });
+      expect(loopbackArgs[loopbackArgs.indexOf('--network') + 1]).toBe('none');
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

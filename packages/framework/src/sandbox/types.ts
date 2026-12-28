@@ -28,6 +28,9 @@ export type NetworkPolicy =
       readonly listeners?: readonly LoopbackListener[];
     }
   | {
+      readonly mode: 'loopback';
+    }
+  | {
       readonly mode: 'online';
       readonly allowedLoopbackPorts?: readonly number[];
       readonly allowLocalLoopback?: boolean;
@@ -55,7 +58,7 @@ export interface SandboxExecRequest {
   readonly shell?: boolean | string;
   /** Working directory for the spawned process. */
   readonly cwd: string;
-  /** Orthogonal network policy (`none` vs `online`). */
+  /** Orthogonal network policy (`none`, `loopback`, or `online`). */
   readonly network: NetworkPolicy;
   /**
    * Explicit writable directory roots allowed inside confinement (defaults to `[cwd]`).
