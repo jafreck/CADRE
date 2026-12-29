@@ -21,6 +21,7 @@ export {
   type LoopbackListener,
   type NetworkPolicy,
   type SandboxMechanism,
+  type SandboxCapabilities,
   type SandboxOutputControls,
   type SandboxExecRequest,
   type SandboxExecResult,

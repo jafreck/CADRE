@@ -16,6 +16,7 @@ import {
   SandboxUnavailableError,
   type PreparedSandboxExec,
   type ProcessRunRequest,
+  type SandboxCapabilities,
   type SandboxDriver,
   type SandboxExecResult,
 } from '@cadre-dev/framework/sandbox';
@@ -50,6 +51,11 @@ function isInsidePath(root: string, candidate: string): boolean {
 export class DockerSandboxDriver implements SandboxDriver {
   readonly mechanism = 'docker' as const;
   readonly confined = true;
+  readonly capabilities: SandboxCapabilities = Object.freeze({
+    loopback: true,
+    forwardHostPorts: false,
+    loopbackListeners: false,
+  });
   readonly nodeExecutable: string;
 
   private readonly image: string;

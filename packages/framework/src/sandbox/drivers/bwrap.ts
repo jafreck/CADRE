@@ -13,6 +13,7 @@ import {
   SandboxUnavailableError,
   type LinuxBwrapArgsInput,
   type PreparedSandboxExec,
+  type SandboxCapabilities,
   type SandboxDriver,
   type SandboxExecResult,
 } from '../types.js';
@@ -54,6 +55,11 @@ export function buildLinuxBwrapArgs(input: LinuxBwrapArgsInput): string[] {
 export class BwrapDriver implements SandboxDriver {
   readonly mechanism = 'bwrap' as const;
   readonly confined = true;
+  readonly capabilities: SandboxCapabilities = Object.freeze({
+    loopback: true,
+    forwardHostPorts: true,
+    loopbackListeners: true,
+  });
 
   async checkAvailable(): Promise<void> {
     try {

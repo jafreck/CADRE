@@ -41,6 +41,7 @@ import { configureConfinedToolchain } from './toolchain.js';
 import {
   SandboxUnavailableError,
   type ConfinementCheckResult,
+  type SandboxCapabilities,
   type SandboxDriver,
   type SandboxExecRequest,
   type SandboxExecResult,
@@ -61,6 +62,7 @@ export function createPlatformSandboxDriver(
 export class Sandbox implements SandboxExecutor {
   readonly confined: boolean;
   readonly mechanism: SandboxMechanism;
+  readonly capabilities: SandboxCapabilities;
 
   private readonly driver: SandboxDriver;
   private readonly protectedRoots: ProtectedRootSets;
@@ -75,6 +77,11 @@ export class Sandbox implements SandboxExecutor {
       ?? (options.mode === 'disabled' ? new DirectDriver() : createPlatformSandboxDriver());
     this.confined = this.driver.confined;
     this.mechanism = this.driver.mechanism;
+    this.capabilities = Object.freeze({
+      loopback: this.driver.capabilities?.loopback ?? false,
+      forwardHostPorts: this.driver.capabilities?.forwardHostPorts ?? false,
+      loopbackListeners: this.driver.capabilities?.loopbackListeners ?? false,
+    });
     this.protectedRoots = createProtectedRootSets(options.protectedRoots);
     this.scratchBaseDir = resolve(options.scratchBaseDir);
     this.allowedLoopbackPorts = new Set<number>();
@@ -111,7 +118,13 @@ export class Sandbox implements SandboxExecutor {
   async verify(): Promise<ConfinementCheckResult> {
     await this.driver.checkAvailable();
     if (!this.confined) {
-      return { ok: true, confined: false, platform: process.platform, mechanism: this.mechanism };
+      return {
+        ok: true,
+        confined: false,
+        platform: process.platform,
+        mechanism: this.mechanism,
+        capabilities: this.capabilities,
+      };
     }
 
     const probeRoot = join(this.scratchBaseDir, `preflight-${randomUUID()}`);
@@ -190,7 +203,13 @@ export class Sandbox implements SandboxExecutor {
         );
       }
 
-      return { ok: true, confined: true, platform: process.platform, mechanism: this.mechanism };
+      return {
+        ok: true,
+        confined: true,
+        platform: process.platform,
+        mechanism: this.mechanism,
+        capabilities: this.capabilities,
+      };
     } finally {
       await new Promise<void>((res) => server.close(() => res()));
       await makeTreeRemovable(probeRoot);
@@ -207,6 +226,7 @@ export class Sandbox implements SandboxExecutor {
         confined: this.confined,
         platform: process.platform,
         mechanism: this.mechanism,
+        capabilities: this.capabilities,
         reason: err instanceof Error ? err.message : String(err),
       };
     }
@@ -221,6 +241,7 @@ export class Sandbox implements SandboxExecutor {
         durationMs: 0,
         timedOut: false,
         cancelled: true,
+        ...(request.signal.reason !== undefined ? { cancelReason: request.signal.reason } : {}),
       };
     }
 

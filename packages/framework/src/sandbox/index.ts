@@ -40,6 +40,7 @@ export {
   type SandboxMechanism,
   type SandboxExecRequest,
   type SandboxExecResult,
+  type SandboxCapabilities,
   type SandboxOutputControls,
   type SandboxProtectedRoots,
   type SandboxOptions,

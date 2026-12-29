@@ -86,6 +86,12 @@ describe('DockerSandboxDriver', () => {
       });
       expect(sandbox.mechanism).toBe('docker');
       expect(sandbox.confined).toBe(true);
+      expect(driver.capabilities).toEqual({
+        loopback: true,
+        forwardHostPorts: false,
+        loopbackListeners: false,
+      });
+      expect(sandbox.capabilities).toEqual(driver.capabilities);
       expect(driver.nodeExecutable).toBe('node');
 
       // Offline execution
@@ -214,6 +220,11 @@ describe('DockerSandboxDriver', () => {
 
       const verified = await sandbox.verify();
       expect(verified.ok).toBe(true);
+      expect(verified.capabilities).toEqual({
+        loopback: true,
+        forwardHostPorts: false,
+        loopbackListeners: false,
+      });
       expect(seenRunCommands.slice(0, 3)).toEqual(['node', 'node', 'node']);
 
       // Loopback listener handoff and host port forwarding are rejected cleanly

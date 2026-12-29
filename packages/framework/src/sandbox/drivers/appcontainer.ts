@@ -14,6 +14,7 @@ import {
   SandboxUnavailableError,
   type LoopbackListener,
   type PreparedSandboxExec,
+  type SandboxCapabilities,
   type SandboxDriver,
   type SandboxExecResult,
 } from '../types.js';
@@ -117,6 +118,11 @@ export async function resolveWindowsAppContainerLauncher(
 export class AppContainerDriver implements SandboxDriver {
   readonly mechanism = 'appcontainer' as const;
   readonly confined = true;
+  readonly capabilities: SandboxCapabilities = Object.freeze({
+    loopback: false,
+    forwardHostPorts: false,
+    loopbackListeners: true,
+  });
 
   async checkAvailable(): Promise<void> {
     if (process.platform !== 'win32') {

@@ -12,6 +12,7 @@ import {
   SandboxUnavailableError,
   type MacSeatbeltProfileInput,
   type PreparedSandboxExec,
+  type SandboxCapabilities,
   type SandboxDriver,
   type SandboxExecResult,
 } from '../types.js';
@@ -123,6 +124,11 @@ export function buildMacSeatbeltProfile(input: MacSeatbeltProfileInput): string 
 export class SeatbeltDriver implements SandboxDriver {
   readonly mechanism = 'seatbelt' as const;
   readonly confined = true;
+  readonly capabilities: SandboxCapabilities = Object.freeze({
+    loopback: true,
+    forwardHostPorts: true,
+    loopbackListeners: true,
+  });
 
   async checkAvailable(): Promise<void> {
     try {
