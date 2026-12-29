@@ -787,4 +787,23 @@ describe('sandbox/drivers, scratch, and toolchain coverage', () => {
     await makeTreeRemovable(join(dir, 'nonexistent-path'));
     await cleanupInvocationScratch(scratch.invocationDir);
   });
+
+  it('preserves signal.reason in runProcess cancelReason and formats it in ProcessExecutionError', async () => {
+    const dir = await makeTempDir();
+    const preAc = new AbortController();
+    preAc.abort('upstream shutdown');
+    const preRes = await runProcess({
+      command: process.execPath,
+      args: ['-v'],
+      cwd: dir,
+      env: process.env,
+      signal: preAc.signal,
+    });
+    expect(preRes.cancelled).toBe(true);
+    expect(preRes.cancelReason).toBe('upstream shutdown');
+
+    const strCancelErr = new ProcessExecutionError('node', ['-v'], preRes);
+    expect(strCancelErr.message).toContain('cancelled (upstream shutdown)');
+    expect(strCancelErr.cancelReason).toBe('upstream shutdown');
+  });
 });

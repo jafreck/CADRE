@@ -12,6 +12,7 @@ import { runProcess, stripVSCodeEnv } from '../process-runner.js';
 import {
   SandboxUnavailableError,
   type PreparedSandboxExec,
+  type SandboxCapabilities,
   type SandboxDriver,
   type SandboxExecResult,
 } from '../types.js';
@@ -19,6 +20,11 @@ import {
 export class DirectDriver implements SandboxDriver {
   readonly mechanism = 'direct' as const;
   readonly confined = false;
+  readonly capabilities: SandboxCapabilities = Object.freeze({
+    loopback: true,
+    forwardHostPorts: true,
+    loopbackListeners: false,
+  });
 
   async checkAvailable(): Promise<void> {
     // Always available on the host.

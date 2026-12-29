@@ -112,7 +112,22 @@ export interface SandboxExecResult {
   readonly timedOut: boolean;
   readonly timeoutAxis?: TimeoutAxis;
   readonly cancelled: boolean;
+  /** Optional abort reason from `request.signal.reason` when `cancelled` is `true`. */
+  readonly cancelReason?: unknown;
   readonly signal?: string;
+}
+
+export interface SandboxCapabilities {
+  /** Whether `network: { mode: 'loopback' }` is supported by the active driver. */
+  readonly loopback: boolean;
+  /**
+   * Whether `network: { mode: 'loopback', forwardHostPorts: [...] }` is
+   * accepted by the active driver (macOS `SeatbeltDriver` permits all
+   * `localhost:*` in loopback mode rather than filtering per port).
+   */
+  readonly forwardHostPorts: boolean;
+  /** Whether `network.listeners` loopback FD handoff is supported by the active driver. */
+  readonly loopbackListeners: boolean;
 }
 
 export interface SandboxProtectedRoots {
@@ -150,12 +165,14 @@ export interface ConfinementCheckResult {
   readonly confined: boolean;
   readonly platform: NodeJS.Platform;
   readonly mechanism: SandboxMechanism;
+  readonly capabilities?: SandboxCapabilities;
   readonly reason?: string;
 }
 
 export interface SandboxExecutor {
   readonly confined: boolean;
   readonly mechanism: SandboxMechanism;
+  readonly capabilities?: SandboxCapabilities;
   verify(): Promise<ConfinementCheckResult>;
   checkHealth(): Promise<ConfinementCheckResult>;
   exec(request: SandboxExecRequest): Promise<SandboxExecResult>;
@@ -190,6 +207,8 @@ export interface PreparedSandboxExec {
 export interface SandboxDriver {
   readonly mechanism: SandboxMechanism;
   readonly confined: boolean;
+  /** Network and loopback capabilities supported by this driver. */
+  readonly capabilities?: SandboxCapabilities;
   /** Optional Node.js command/path used inside `Sandbox.verify()` probes (defaults to host `process.execPath`). */
   readonly nodeExecutable?: string;
   checkAvailable(): Promise<void>;

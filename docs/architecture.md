@@ -8,13 +8,13 @@ CADRE separates execution safety, multi-runtime agent invocation, and graph sche
 
 Cross-platform OS confinement and subprocess lifecycle management across macOS, Linux, and Windows.
 
-- **`Sandbox`**: validates `writableRoots` against `protectedRoots` (`deniedWriteRoots`, `readOnlyRoots`, `defaultDenyParentRoots`, `namedRoots`), creates per-invocation scratch `HOME`/`TMPDIR`/`XDG_*` directories (with optional `0o600` `scratchFiles`), protects worktree `.git` markers as read-only, runs confinement probes via `verify()` / `checkHealth()`, and dispatches to a `SandboxDriver`.
+- **`Sandbox`**: validates `writableRoots` against `protectedRoots` (`deniedWriteRoots`, `readOnlyRoots`, `defaultDenyParentRoots`, `namedRoots`), creates per-invocation scratch `HOME`/`TMPDIR`/`XDG_*` directories (with optional `0o600` `scratchFiles`), protects worktree `.git` markers as read-only, exposes driver `capabilities` (`loopback`, `forwardHostPorts`, `loopbackListeners`) directly and via `verify()` / `checkHealth()`, and dispatches to a `SandboxDriver`.
 - **Built-in drivers**:
   - `SeatbeltDriver` — macOS `/usr/bin/sandbox-exec`, deny-default SBPL, scoped `com.apple.sandbox.pty`, loopback listener FD handoff.
   - `BwrapDriver` — Linux `/usr/bin/bwrap`, unshared namespaces, nested read-only overlays, in-namespace loopback bootstrap.
   - `AppContainerDriver` — Windows prebuilt Rust `cadre-appcontainer.exe`, unique AppContainer SID, Job Object kill-on-close, mutex-serialized ACLs.
   - `DirectDriver` — `mode: 'disabled'`, explicit unconfined host execution sharing the same timeout and cancellation semantics.
-- **`runProcess` & `ThreeAxisTimeoutController`**: unified subprocess spawner with detached process-group teardown (`SIGTERM` -> `SIGKILL` / `taskkill /T /F`), `AbortSignal` cancellation, mutually exclusive `timedOut` / `cancelled` flags, `SandboxOutputControls.noteProgress()`, and monotonic `inactivityMs`, `progressMs`, and `totalMs` timeout axes.
+- **`runProcess` & `ThreeAxisTimeoutController`**: unified subprocess spawner with detached process-group teardown (`SIGTERM` -> `SIGKILL` / `taskkill /T /F`), `AbortSignal` cancellation (preserving `cancelReason` on `SandboxExecResult`), mutually exclusive `timedOut` / `cancelled` flags, `SandboxOutputControls.noteProgress()`, and monotonic `inactivityMs`, `progressMs`, and `totalMs` timeout axes.
 - **Orthogonal `NetworkPolicy`**: `{ mode: 'none', listeners? }`, `{ mode: 'loopback', forwardHostPorts? }`, or `{ mode: 'online', allowedLoopbackPorts?, allowLocalLoopback?, listeners? }`. The sandbox layer contains zero agent-vendor auth logic.
 
 | Driver | `mode: 'none'` | `mode: 'loopback'` | `mode: 'online'` | Loopback listener handoff |

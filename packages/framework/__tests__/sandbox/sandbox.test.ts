@@ -3,15 +3,19 @@ import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  AppContainerDriver,
+  BwrapDriver,
   buildLinuxBwrapArgs,
   buildLinuxLoopbackBootstrap,
   buildMacSeatbeltProfile,
+  DirectDriver,
   isWindowsSystemRoot,
   ProcessExecutionError,
   resolveShellCommand,
   Sandbox,
   SandboxPolicyError,
   SandboxUnavailableError,
+  SeatbeltDriver,
   serializeWindowsLauncherConfig,
   stripVSCodeEnv,
   ThreeAxisTimeoutController,
@@ -74,7 +78,8 @@ describe('Sandbox policy, builders, and process execution', () => {
     const sandbox = new Sandbox({ mode: 'disabled', scratchBaseDir: join(dir, 'scratch') });
 
     const preAborted = new AbortController();
-    preAborted.abort();
+    const preReason = new Error('user-cancelled-before-start');
+    preAborted.abort(preReason);
     const r1 = await sandbox.exec({
       command: process.execPath,
       args: ['-e', 'console.log("never")'],
@@ -83,9 +88,11 @@ describe('Sandbox policy, builders, and process execution', () => {
       signal: preAborted.signal,
     });
     expect(r1.cancelled).toBe(true);
+    expect(r1.cancelReason).toBe(preReason);
 
     const live = new AbortController();
-    setTimeout(() => live.abort(), 80);
+    const liveReason = new Error('user-cancelled-mid-run');
+    setTimeout(() => live.abort(liveReason), 80);
     const r2 = await sandbox.exec({
       command: process.execPath,
       args: ['-e', 'setTimeout(() => {}, 10000)'],
@@ -94,6 +101,71 @@ describe('Sandbox policy, builders, and process execution', () => {
       signal: live.signal,
     });
     expect(r2.cancelled).toBe(true);
+    expect(r2.cancelReason).toBe(liveReason);
+
+    const cancelErr = new ProcessExecutionError(process.execPath, ['-e', 'wait'], r2);
+    expect(cancelErr.cancelReason).toBe(liveReason);
+    expect(cancelErr.message).toContain('cancelled (user-cancelled-mid-run)');
+  });
+
+  it('reports driver capabilities on drivers, Sandbox, verify(), and checkHealth()', async () => {
+    const dir = await makeTempDir();
+    expect(new SeatbeltDriver().capabilities).toEqual({
+      loopback: true,
+      forwardHostPorts: true,
+      loopbackListeners: true,
+    });
+    expect(new BwrapDriver().capabilities).toEqual({
+      loopback: true,
+      forwardHostPorts: true,
+      loopbackListeners: true,
+    });
+    expect(new AppContainerDriver().capabilities).toEqual({
+      loopback: false,
+      forwardHostPorts: false,
+      loopbackListeners: true,
+    });
+    expect(new DirectDriver().capabilities).toEqual({
+      loopback: true,
+      forwardHostPorts: true,
+      loopbackListeners: false,
+    });
+
+    const directSandbox = new Sandbox({ mode: 'disabled', scratchBaseDir: join(dir, 'scratch') });
+    expect(directSandbox.capabilities).toEqual({
+      loopback: true,
+      forwardHostPorts: true,
+      loopbackListeners: false,
+    });
+    const verified = await directSandbox.verify();
+    expect(verified.capabilities).toEqual(directSandbox.capabilities);
+
+    // Custom driver omitting capabilities falls back conservatively to false
+    const customSandbox = new Sandbox({
+      scratchBaseDir: join(dir, 'scratch-custom'),
+      driver: {
+        mechanism: 'bwrap',
+        confined: true,
+        checkAvailable: async () => {
+          throw new SandboxUnavailableError('missing');
+        },
+        exec: async () => {
+          throw new Error('unreachable');
+        },
+      },
+    });
+    expect(customSandbox.capabilities).toEqual({
+      loopback: false,
+      forwardHostPorts: false,
+      loopbackListeners: false,
+    });
+    const health = await customSandbox.checkHealth();
+    expect(health.ok).toBe(false);
+    expect(health.capabilities).toEqual({
+      loopback: false,
+      forwardHostPorts: false,
+      loopbackListeners: false,
+    });
   });
 
   it('rejects writableRoots overlapping protected roots and unsafe scratchFiles paths', async () => {

@@ -46,14 +46,22 @@ export class ProcessExecutionError extends Error {
   readonly signal?: string;
   readonly timedOut: boolean;
   readonly cancelled: boolean;
+  readonly cancelReason?: unknown;
   readonly durationMs: number;
   readonly stdout: string;
   readonly stderr: string;
   readonly result: SandboxExecResult;
 
   constructor(command: string, args: readonly string[], result: SandboxExecResult, message?: string) {
+    const cancelDetail = result.cancelReason instanceof Error
+      ? result.cancelReason.message
+      : typeof result.cancelReason === 'string' && result.cancelReason.trim().length > 0
+        ? result.cancelReason.trim()
+        : undefined;
     const reason = result.cancelled
-      ? 'cancelled'
+      ? cancelDetail
+        ? `cancelled (${cancelDetail})`
+        : 'cancelled'
       : result.timedOut
         ? `timed out after ${result.durationMs}ms${result.timeoutAxis ? ` (${result.timeoutAxis})` : ''}`
         : result.signal
@@ -71,6 +79,7 @@ export class ProcessExecutionError extends Error {
     this.signal = result.signal;
     this.timedOut = result.timedOut;
     this.cancelled = result.cancelled;
+    this.cancelReason = result.cancelReason;
     this.durationMs = result.durationMs;
     this.stdout = result.stdout;
     this.stderr = result.stderr;
@@ -253,6 +262,7 @@ export async function runProcess(request: ProcessRunRequest): Promise<SandboxExe
       durationMs: 0,
       timedOut: false,
       cancelled: true,
+      ...(request.signal.reason !== undefined ? { cancelReason: request.signal.reason } : {}),
     };
   }
 
@@ -340,6 +350,7 @@ export async function runProcess(request: ProcessRunRequest): Promise<SandboxExe
     let timedOut = false;
     let timeoutAxis: TimeoutAxis | undefined;
     let cancelled = false;
+    let cancelReason: unknown;
     let settled = false;
 
     const timeoutController = new ThreeAxisTimeoutController({
@@ -414,6 +425,7 @@ export async function runProcess(request: ProcessRunRequest): Promise<SandboxExe
     const onAbort = (): void => {
       if (settled || timedOut) return;
       cancelled = true;
+      cancelReason = request.signal?.reason;
       killChildTree(child);
     };
     request.signal?.addEventListener('abort', onAbort, { once: true });
@@ -457,6 +469,7 @@ export async function runProcess(request: ProcessRunRequest): Promise<SandboxExe
         timedOut,
         ...(timeoutAxis !== undefined ? { timeoutAxis } : {}),
         cancelled,
+        ...(cancelled && cancelReason !== undefined ? { cancelReason } : {}),
         ...(sig ? { signal: sig } : {}),
       });
     });
