@@ -796,4 +796,169 @@ describe('Open-issue regressions (#579-#582)', () => {
     });
     expect(copilotReqs[2]?.args).not.toContain('--context');
   });
+
+  it('#603: supports adapter-level default env with process.env < adapter.env < request.env precedence across all built-in adapters', async () => {
+    const savedEnv = {
+      ANTHROPIC_API_KEY: process.env['ANTHROPIC_API_KEY'],
+      CLAUDE_CODE_OAUTH_TOKEN: process.env['CLAUDE_CODE_OAUTH_TOKEN'],
+      DEEPSEEK_API_KEY: process.env['DEEPSEEK_API_KEY'],
+      GEMINI_API_KEY: process.env['GEMINI_API_KEY'],
+    };
+    process.env['ANTHROPIC_API_KEY'] = 'proc-anthropic';
+    process.env['CLAUDE_CODE_OAUTH_TOKEN'] = 'proc-oauth';
+    process.env['DEEPSEEK_API_KEY'] = 'proc-deepseek';
+    process.env['GEMINI_API_KEY'] = 'proc-gemini';
+
+    try {
+      // 1. Claude: adapter env overrides process.env, supports undefined unset, is defensively copied, and yields to request.env
+      const mutableClaudeEnv: Record<string, string | undefined> = {
+        ANTHROPIC_API_KEY: 'adapter-anthropic',
+        CLAUDE_CODE_OAUTH_TOKEN: undefined,
+        ANTHROPIC_BASE_URL: 'https://proxy.example',
+      };
+      const { sandbox: claudeSbx, requests: claudeReqs } = createChunkingSandbox(() => ({
+        exitCode: 0,
+        stdout: JSON.stringify({ type: 'result', subtype: 'success', result: 'ok' }),
+      }));
+      const claudeRunner = new AgentRunner({
+        sandbox: claudeSbx,
+        adapters: { claude: claude({ env: mutableClaudeEnv }) },
+        rateLimitGate: 'none',
+      });
+      mutableClaudeEnv['ANTHROPIC_API_KEY'] = 'mutated-later';
+
+      await claudeRunner.run({ cwd: process.cwd(), prompt: 'default' });
+      expect(claudeReqs[0]?.env).toEqual({
+        ANTHROPIC_API_KEY: 'adapter-anthropic',
+        CLAUDE_CODE_OAUTH_TOKEN: undefined,
+        ANTHROPIC_BASE_URL: 'https://proxy.example',
+      });
+
+      await claudeRunner.run({
+        cwd: process.cwd(),
+        prompt: 'override',
+        env: { ANTHROPIC_API_KEY: 'req-anthropic', EXTRA: '1' },
+      });
+      expect(claudeReqs[1]?.env).toEqual({
+        ANTHROPIC_API_KEY: 'req-anthropic',
+        CLAUDE_CODE_OAUTH_TOKEN: undefined,
+        ANTHROPIC_BASE_URL: 'https://proxy.example',
+        EXTRA: '1',
+      });
+
+      // 2. Copilot: explicit COPILOT_GITHUB_TOKEN in adapter env skips resolveAuthToken(); request.env overrides adapter env
+      let copilotAuthCalls = 0;
+      const { sandbox: copilotSbx, requests: copilotReqs } = createChunkingSandbox(() => ({
+        exitCode: 0,
+        stdout: [
+          JSON.stringify({ type: 'assistant.message', data: { content: 'ok' } }),
+          JSON.stringify({ type: 'result', exitCode: 0 }),
+        ].join('\n') + '\n',
+      }), false);
+      const copilotRunner = new AgentRunner({
+        sandbox: copilotSbx,
+        adapters: {
+          work: copilot({
+            env: { COPILOT_GITHUB_TOKEN: 'adapter-gh-token', CUSTOM_FLAG: 'yes' },
+            resolveAuthToken: async () => {
+              copilotAuthCalls += 1;
+              return 'resolved-gh-token';
+            },
+          }),
+          unset: copilot({
+            env: { COPILOT_GITHUB_TOKEN: undefined },
+            resolveAuthToken: async () => {
+              copilotAuthCalls += 1;
+              return 'resolved-gh-token';
+            },
+          }),
+        },
+        rateLimitGate: 'none',
+      });
+
+      await copilotRunner.run({ adapter: 'work', cwd: process.cwd(), prompt: 'work' });
+      expect(copilotAuthCalls).toBe(0);
+      expect(copilotReqs[0]?.env).toEqual({ COPILOT_GITHUB_TOKEN: 'adapter-gh-token', CUSTOM_FLAG: 'yes' });
+
+      await copilotRunner.run({
+        adapter: 'work',
+        cwd: process.cwd(),
+        prompt: 'override',
+        env: { COPILOT_GITHUB_TOKEN: 'req-gh-token' },
+      });
+      expect(copilotAuthCalls).toBe(0);
+      expect(copilotReqs[1]?.env).toEqual({ COPILOT_GITHUB_TOKEN: 'req-gh-token', CUSTOM_FLAG: 'yes' });
+
+      await copilotRunner.run({ adapter: 'unset', cwd: process.cwd(), prompt: 'unset' });
+      expect(copilotAuthCalls).toBe(0);
+      expect(copilotReqs[2]?.env).toEqual({ COPILOT_GITHUB_TOKEN: undefined });
+
+      // 3. DeepSeek: adapter env overrides DEEPSEEK_API_KEY and forwards custom provider env vars
+      const { sandbox: dshSbx, requests: dshReqs } = createChunkingSandbox(() => ({
+        exitCode: 0,
+        stdout: `${JSON.stringify({ type: 'final', text: 'ok', reason: { kind: 'completed' } })}\n`,
+      }));
+      const dshRunner = new AgentRunner({
+        sandbox: dshSbx,
+        adapters: {
+          deepseek: deepseek({
+            env: { DEEPSEEK_API_KEY: 'adapter-dsh-key', OPENROUTER_API_KEY: 'or-key' },
+          }),
+        },
+        rateLimitGate: 'none',
+      });
+
+      await dshRunner.run({ cwd: process.cwd(), prompt: 'dsh' });
+      expect(dshReqs[0]?.env).toEqual({ DEEPSEEK_API_KEY: 'adapter-dsh-key', OPENROUTER_API_KEY: 'or-key' });
+
+      await dshRunner.run({
+        cwd: process.cwd(),
+        prompt: 'dsh override',
+        env: { DEEPSEEK_API_KEY: 'req-dsh-key' },
+      });
+      expect(dshReqs[1]?.env).toEqual({ DEEPSEEK_API_KEY: 'req-dsh-key', OPENROUTER_API_KEY: 'or-key' });
+
+      // 4. Antigravity: adapter env GEMINI_API_KEY skips host OAuth; unsetting it falls back to resolveAuth()
+      let agyAuthCalls = 0;
+      const { sandbox: agySbx, requests: agyReqs } = createChunkingSandbox(() => ({
+        exitCode: 0,
+        stdout: `${JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'ok' } })}\n`,
+      }));
+      const agyRunner = new AgentRunner({
+        sandbox: agySbx,
+        adapters: {
+          apiKey: antigravity({
+            env: { GEMINI_API_KEY: 'adapter-gemini-key', AGY_TAG: '1' },
+            resolveAuth: async () => {
+              agyAuthCalls += 1;
+              return { unifiedSession: true, tokenJson: '{"token":"host"}' };
+            },
+          }),
+          oauth: antigravity({
+            env: { GEMINI_API_KEY: undefined },
+            resolveAuth: async () => {
+              agyAuthCalls += 1;
+              return { unifiedSession: true, tokenJson: '{"token":"host"}' };
+            },
+          }),
+        },
+        rateLimitGate: 'none',
+      });
+
+      await agyRunner.run({ adapter: 'apiKey', cwd: process.cwd(), prompt: 'key' });
+      expect(agyAuthCalls).toBe(0);
+      expect(agyReqs[0]?.env).toEqual({ GEMINI_API_KEY: 'adapter-gemini-key', AGY_TAG: '1' });
+      expect(agyReqs[0]?.scratchFiles).toBeUndefined();
+
+      await agyRunner.run({ adapter: 'oauth', cwd: process.cwd(), prompt: 'oauth' });
+      expect(agyAuthCalls).toBe(1);
+      expect(agyReqs[1]?.env).toEqual({ GEMINI_API_KEY: undefined });
+      expect(agyReqs[1]?.scratchFiles?.['.gemini/antigravity-cli/antigravity-oauth-token-unified']).toBe('{"token":"host"}');
+    } finally {
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
 });

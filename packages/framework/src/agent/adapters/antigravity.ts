@@ -49,6 +49,8 @@ export interface AntigravityAdapterOptions {
   readonly timeoutMs?: number;
   readonly structuredUsageOnly?: boolean;
   readonly extraArgs?: readonly string[];
+  /** Default environment variables merged onto `GEMINI_API_KEY` (`undefined` unsets); overridden by `request.env`. */
+  readonly env?: Readonly<Record<string, string | undefined>>;
   /** Optional auth resolver override for deterministic testing. */
   readonly resolveAuth?: () => Promise<AntigravityAuthSeed | undefined>;
 }
@@ -451,6 +453,7 @@ export class AntigravityAdapter implements AgentAdapter {
   private readonly defaultTimeoutMs: number;
   private readonly structuredUsageOnly: boolean;
   private readonly extraArgs: readonly string[];
+  private readonly defaultEnv?: Readonly<Record<string, string | undefined>>;
   private readonly resolveAuthOverride?: () => Promise<AntigravityAuthSeed | undefined>;
   private cachedKeychainAuthPromise?: Promise<AntigravityAuthSeed | undefined>;
 
@@ -468,6 +471,7 @@ export class AntigravityAdapter implements AgentAdapter {
     this.defaultTimeoutMs = options.timeoutMs ?? 120_000;
     this.structuredUsageOnly = options.structuredUsageOnly ?? false;
     this.extraArgs = options.extraArgs ?? [];
+    this.defaultEnv = options.env ? { ...options.env } : undefined;
     this.resolveAuthOverride = options.resolveAuth;
   }
 
@@ -572,6 +576,7 @@ export class AntigravityAdapter implements AgentAdapter {
 
     const env: Record<string, string | undefined> = {};
     if (process.env['GEMINI_API_KEY']) env['GEMINI_API_KEY'] = process.env['GEMINI_API_KEY'];
+    if (this.defaultEnv) Object.assign(env, this.defaultEnv);
     if (request.env) Object.assign(env, request.env);
 
     const scratchFiles: Record<string, string> = {};

@@ -41,6 +41,8 @@ export interface DeepSeekAdapterOptions {
   readonly timeoutMs?: number;
   readonly structuredUsageOnly?: boolean;
   readonly extraArgs?: readonly string[];
+  /** Default environment variables merged onto `DEEPSEEK_API_KEY` (`undefined` unsets); overridden by `request.env`. */
+  readonly env?: Readonly<Record<string, string | undefined>>;
 }
 
 const DSH_SHELL_PLUGINS = ['tool-bash', 'tool-pwsh', 'tool-jobs'] as const;
@@ -344,6 +346,7 @@ export class DeepSeekAdapter implements AgentAdapter {
   private readonly defaultTimeoutMs: number;
   private readonly structuredUsageOnly: boolean;
   private readonly extraArgs: readonly string[];
+  private readonly defaultEnv?: Readonly<Record<string, string | undefined>>;
 
   constructor(options: DeepSeekAdapterOptions = {}) {
     this.cliCommand = options.cliCommand?.trim() || 'dsh';
@@ -358,6 +361,7 @@ export class DeepSeekAdapter implements AgentAdapter {
     this.defaultTimeoutMs = options.timeoutMs ?? 120_000;
     this.structuredUsageOnly = options.structuredUsageOnly ?? false;
     this.extraArgs = options.extraArgs ?? [];
+    this.defaultEnv = options.env ? { ...options.env } : undefined;
   }
 
   private async readWorkspaceMcp(cwd: string): Promise<Record<string, McpServerSpec>> {
@@ -426,6 +430,7 @@ export class DeepSeekAdapter implements AgentAdapter {
 
     const env: Record<string, string | undefined> = {};
     if (process.env['DEEPSEEK_API_KEY']) env['DEEPSEEK_API_KEY'] = process.env['DEEPSEEK_API_KEY'];
+    if (this.defaultEnv) Object.assign(env, this.defaultEnv);
     if (request.env) Object.assign(env, request.env);
 
     let patchDir: string | undefined;
