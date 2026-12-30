@@ -41,7 +41,22 @@ Encapsulates headless agent CLI differences behind a clean, runtime-agnostic con
 | `ClaudeAdapter` | `claude(opts?)` | `claude` (`--output-format stream-json --verbose`) | `ANTHROPIC_API_KEY` / `CLAUDE_CODE_OAUTH_TOKEN`; `--disallowedTools`; `--tools` via `builtInTools` / `providerOptions.builtInTools`; automatic `stdin` transport for long prompts |
 | `CopilotAdapter` | `copilot(opts?)` | `copilot` (`--output-format json`) | `COPILOT_GITHUB_TOKEN` or cached `gh auth token` (invalidated on auth error); `--deny-tool` / `--excluded-tools`; per-request `--context` via `providerOptions.contextTier` |
 | `DeepSeekAdapter` | `deepseek(opts?)` | `dsh` (`--profile headless --json -`) | `DEEPSEEK_API_KEY`; ephemeral read-only `--patch` for `ToolPolicy`, MCP servers, and model overrides |
-| `AntigravityAdapter` | `antigravity(opts?)` | `agy` (`--output-format stream-json`) | OAuth / Keychain seeded into scratch `HOME` (invalidated on auth error); `PreToolUse` deny hooks in scratch `hooks.json` and `mcp_config.json` (uses an ephemeral isolated `HOME` when `Sandbox` confinement is disabled) |
+| `AntigravityAdapter` | `antigravity(opts?)` | `agy` (`--output-format stream-json`) | `GEMINI_API_KEY` or host OAuth / Keychain seeded into scratch `HOME` (invalidated on auth error); `PreToolUse` deny hooks in scratch `hooks.json` and `mcp_config.json` (uses an ephemeral isolated `HOME` when `Sandbox` confinement is disabled) |
+
+### Adapter Authentication, Confined `HOME` Isolation & CI
+
+Because confined `Sandbox` invocations strip unrelated host environment variables and assign a fresh per-invocation scratch `HOME` / `XDG_*` directory (`buildConfinedEnv`), interactive CLI logins stored in host home directories (such as `~/.claude` or `~/.dsh`) are **not** implicitly visible to confined agents. Each adapter explicitly forwards only its own credentials:
+
+| Adapter | API Key / Token Env Vars | Subscription / OAuth Fallback | Headless CI Recommendation |
+| --- | --- | --- | --- |
+| `ClaudeAdapter` | `ANTHROPIC_API_KEY` | `CLAUDE_CODE_OAUTH_TOKEN` (confined & unconfined); host `~/.claude` only when `Sandbox` `mode: 'disabled'` | Export `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` (pass custom provider vars such as Bedrock/Vertex via `request.env`) |
+| `CopilotAdapter` | `COPILOT_GITHUB_TOKEN` | Cached `gh auth token` when `COPILOT_GITHUB_TOKEN` is unset (overridable via `resolveAuthToken`) | Export `COPILOT_GITHUB_TOKEN` so `gh` CLI login is unnecessary |
+| `DeepSeekAdapter` | `DEEPSEEK_API_KEY` | Host `~/.dsh` config only when `Sandbox` `mode: 'disabled'` | Export `DEEPSEEK_API_KEY` (or custom provider credentials via `request.env`) |
+| `AntigravityAdapter` | `GEMINI_API_KEY` | Host `~/.gemini/antigravity-cli/*` or macOS Keychain seeded into mode-`0o600` scratch `HOME` when `GEMINI_API_KEY` is unset (overridable via `resolveAuth`) | Export `GEMINI_API_KEY` |
+
+- **Explicit overrides & unsetting**: `request.env` merges over each adapter's auto-forwarded env vars; setting a key to `undefined` explicitly unsets an inherited variable in both confined mode and `DirectDriver`.
+- **Confined CI runners**: Call `await sandbox.verify()` at startup to fail fast if OS confinement is unavailable. Inside Linux CI containers that block unprivileged user namespaces required by `bwrap`, either run `DockerSandboxDriver` from a host runner with Docker access or use `Sandbox({ mode: 'disabled' })` inside an already-isolated ephemeral CI job container.
+- **Custom adapters**: Any custom `AgentAdapter` participates in the exact same contract by returning its required `env` and/or mode-`0o600` `scratchFiles` from `PreparedCliInvocation` — no changes to `Sandbox` are needed.
 
 ---
 
