@@ -292,8 +292,11 @@ export class WorkspaceLease implements AsyncDisposable {
 /**
  * Unified Git workspace manager supporting `detached`, `branch`, and `isolatedCommit`
  * checkouts backed by cross-process OS file locks and Copy-on-Write seeds.
+ *
+ * Implements `AsyncDisposable` (`await using workspace = new GitWorkspace(...)`)
+ * delegating to [`GitWorkspace.dispose`].
  */
-export class GitWorkspace {
+export class GitWorkspace implements AsyncDisposable {
   readonly #native: NativeGitWorkspace;
   readonly #cleanupSignal: () => void;
 
@@ -408,5 +411,9 @@ export class GitWorkspace {
     } finally {
       this.#cleanupSignal();
     }
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.dispose();
   }
 }
