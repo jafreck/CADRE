@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from cadre.agent import AgentRequest, AgentRunner, acp
-from cadre.errors import GraphError, GraphLoopExhaustionError
+from cadre.errors import GraphError, GraphLoopExhaustionError, GraphTimeoutError
 from cadre.graph import (
     LanePool,
     MemoryCheckpointAdapter,
@@ -29,6 +29,7 @@ from cadre.graph import (
     is_valid_segment,
     loop,
     plan_dag,
+    serialize_node_def,
     task,
     validate_checkpoint,
 )
@@ -401,3 +402,106 @@ for line in sys.stdin:
     res = await sched.run(g, {})
     assert res.status == "completed"
     assert res.root_outputs["ask"] == "ECHO:hello-graph"
+
+
+@pytest.mark.asyncio
+async def test_task_timeout_ms_with_catch_and_validation() -> None:
+    # Validation: reject bool, non-finite, and negative timeout_ms
+    with pytest.raises(GraphError) as bool_exc:
+        serialize_node_def(task("bad-bool", lambda ctx: 1, timeout_ms=True))  # type: ignore[arg-type]
+    assert bool_exc.value.code == "GRAPH_INVALID_DEFINITION"
+
+    with pytest.raises(GraphError) as nan_exc:
+        serialize_node_def(task("bad-nan", lambda ctx: 1, timeout_ms=float("nan")))
+    assert nan_exc.value.code == "GRAPH_NON_FINITE_VALUE"
+
+    with pytest.raises(GraphError) as inf_exc:
+        serialize_node_def(task("bad-inf", lambda ctx: 1, timeout_ms=float("inf")))
+    assert inf_exc.value.code == "GRAPH_NON_FINITE_VALUE"
+
+    with pytest.raises(GraphError) as neg_exc:
+        serialize_node_def(task("bad-neg", lambda ctx: 1, timeout_ms=-5))
+    assert neg_exc.value.code == "GRAPH_INVALID_DEFINITION"
+
+    # Integer (and finite float) timeout_ms serializes as an exact JSON int
+    wire = serialize_node_def(task("ok-float", lambda ctx: 1, timeout_ms=40.0))
+    assert wire["timeoutMs"] == 40
+    assert type(wire["timeoutMs"]) is int
+
+    # End-to-end TaskNode(timeout_ms=...) triggers GraphTimeoutError, recovers via catch, and leaks 0 slots
+    captured: dict[str, Any] = {}
+
+    async def _hang(ctx: Any) -> str:
+        await asyncio.sleep(5.0)
+        return "never"
+
+    def _catch(ctx: Any, err: GraphError) -> list[Any]:
+        captured["is_timeout"] = isinstance(err, GraphTimeoutError)
+        captured["code"] = err.code
+        return [task("fallback", lambda c: f"recovered:{err.code}")]
+
+    g = define_graph(
+        "timeout-catch",
+        [
+            task("slow", _hang, timeout_ms=35, catch=_catch),
+            task("downstream", lambda ctx: f"after:{ctx.output('slow')['fallback']}", depends_on=["slow"]),
+        ],
+    )
+    pool = LanePool(concurrency=2)
+    sched = Scheduler(pool=pool)
+    res = await sched.run(g, {})
+
+    assert res.status == "completed"
+    assert captured == {"is_timeout": True, "code": "GRAPH_TIMEOUT"}
+    assert res.root_outputs["slow"] == {"fallback": "recovered:GRAPH_TIMEOUT"}
+    assert res.root_outputs["downstream"] == "after:recovered:GRAPH_TIMEOUT"
+    stats = pool.get_lane_stats("default")
+    assert stats.active_slots == 0
+    assert stats.queued == 0
+
+
+@pytest.mark.asyncio
+async def test_async_on_event_ordered_and_task_cancel_releases_slots() -> None:
+    # 1. Async `on_event` callbacks are chained sequentially: `node-start` always completes
+    # before `node-complete` starts, even when `node-start` awaits a longer sleep.
+    observed: list[tuple[str, str]] = []
+
+    async def _on_event(ev: dict[str, Any]) -> None:
+        if ev["type"] == "node-start":
+            await asyncio.sleep(0.03)
+        observed.append((ev["nodeId"], ev["type"]))
+
+    g_ev = define_graph("event-order", [task("fast", lambda ctx: "done")])
+    sched = Scheduler(concurrency=2)
+    res = await sched.run(g_ev, {}, on_event=_on_event)
+    assert res.status == "completed"
+    assert observed == [("fast", "node-start"), ("fast", "node-complete")]
+
+    # 2. Cancelling the outer asyncio.Task running `sched.run()` marks run settled before
+    # releasing resources, preventing queued waiters from re-acquiring leaked slots.
+    pool = LanePool(concurrency=1)
+    sched_single = Scheduler(pool=pool)
+    first_started = asyncio.Event()
+
+    async def _blocker(ctx: Any) -> str:
+        first_started.set()
+        await asyncio.sleep(5.0)
+        return "done"
+
+    g_block = define_graph(
+        "outer-cancel",
+        [
+            task("first", _blocker),
+            task("queued", _blocker),
+        ],
+    )
+    run_task = asyncio.create_task(sched_single.run(g_block, {}))
+    await first_started.wait()
+    await asyncio.sleep(0.01)
+    run_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run_task
+
+    stats = pool.get_lane_stats("default")
+    assert stats.active_slots == 0
+    assert stats.queued == 0

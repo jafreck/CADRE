@@ -506,7 +506,25 @@ def serialize_node_def(node: GraphNode[Any]) -> dict[str, Any]:
             )
         out = {**base, "lane": node.lane, "slots": node.slots}
         if node.timeout_ms is not None:
-            out["timeoutMs"] = float(node.timeout_ms)
+            if isinstance(node.timeout_ms, bool) or not isinstance(node.timeout_ms, (int, float)):
+                raise GraphError(
+                    f"Task '{node.id}' timeout_ms must be a finite non-negative number (received {node.timeout_ms!r})",
+                    code="GRAPH_INVALID_DEFINITION",
+                    node_id=node.id,
+                )
+            if not math.isfinite(node.timeout_ms):
+                raise GraphError(
+                    f"Task '{node.id}' timeout_ms must be a finite non-negative number (received {node.timeout_ms!r})",
+                    code="GRAPH_NON_FINITE_VALUE",
+                    node_id=node.id,
+                )
+            if node.timeout_ms < 0:
+                raise GraphError(
+                    f"Task '{node.id}' timeout_ms must be a finite non-negative number (received {node.timeout_ms!r})",
+                    code="GRAPH_INVALID_DEFINITION",
+                    node_id=node.id,
+                )
+            out["timeoutMs"] = int(node.timeout_ms)
         if node.retry is not None:
             out["retry"] = node.retry.to_wire()
         return out
@@ -1106,7 +1124,7 @@ class Scheduler:
         background_tasks: set[asyncio.Task[Any]] = set()
         checkpoint_tasks: list[asyncio.Task[Any]] = []
         checkpoint_error: BaseException | None = None
-        event_tasks: list[asyncio.Task[Any]] = []
+        event_tail: asyncio.Task[None] | None = None
         done_event = asyncio.Event()
         run_settled = False
         run_status: GraphRunStatus = "completed"
@@ -1155,6 +1173,22 @@ class Scheduler:
                         checkpoint_error = exc
 
             checkpoint_tasks.append(asyncio.create_task(_save()))
+
+        def queue_emit_event(payload: dict[str, Any]) -> None:
+            nonlocal event_tail
+            if on_event is None:
+                return
+            prev = event_tail
+
+            async def _emit() -> None:
+                if prev is not None:
+                    try:
+                        await prev
+                    except BaseException:
+                        pass
+                await _safe_callback(on_event, payload)
+
+            event_tail = asyncio.create_task(_emit())
 
         def resolve_lexical(
             scope_path: Sequence[str],
@@ -1743,7 +1777,7 @@ class Scheduler:
                             payload["error"] = py_errors.get(ep)
                         if "reason" in raw:
                             payload["reason"] = raw["reason"]
-                        event_tasks.append(asyncio.create_task(_safe_callback(on_event, payload)))
+                        queue_emit_event(payload)
                 elif atype == "finished":
                     run_settled = True
                     run_status = action["status"]
@@ -1802,6 +1836,7 @@ class Scheduler:
             await done_event.wait()
         except asyncio.CancelledError:
             step_engine({"type": "cancel", "reason": "Graph task cancelled", "timedOut": False, "timestamp": _now_iso()})
+            run_settled = True
             release_all_resources(cancel_all=True)
             for t in list(background_tasks):
                 t.cancel()
@@ -1817,8 +1852,8 @@ class Scheduler:
             await asyncio.gather(*list(background_tasks), return_exceptions=True)
         if checkpoint_tasks:
             await asyncio.gather(*checkpoint_tasks, return_exceptions=True)
-        if event_tasks:
-            await asyncio.gather(*event_tasks, return_exceptions=True)
+        if event_tail is not None:
+            await asyncio.gather(event_tail, return_exceptions=True)
 
         if checkpoint_error is not None:
             raise checkpoint_error
