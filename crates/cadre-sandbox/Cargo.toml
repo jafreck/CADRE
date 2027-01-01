@@ -20,6 +20,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["process", "net", "io-util"] }
 tracing.workspace = true
 uuid = { version = "1", features = ["v4"] }
+which = "7"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

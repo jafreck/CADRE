@@ -6,6 +6,7 @@ pub mod loopback;
 pub mod policy;
 pub mod presets;
 pub mod process;
+pub mod sandbox;
 pub mod scratch;
 pub mod timeout;
 pub mod types;
@@ -29,6 +30,10 @@ pub use presets::ToolchainPreset;
 pub use process::{
     BoundedTailBuffer, ConfinedChild, OutputCallback, OutputCaptureOptions, ProcessGroup,
     ProgressPredicate, ScopedProcessGroup,
+};
+pub use sandbox::{
+    CADRE_HELPER_PATH_ENV, Sandbox, SandboxOptions, SandboxOverrides,
+    create_platform_sandbox_driver, helper_binary_name, resolve_helper_path,
 };
 pub use scratch::{InvocationScratch, ScratchGuard, make_tree_removable};
 pub use timeout::{ProgressHandle, ThreeAxisTimeoutController, TimeoutTrigger};
