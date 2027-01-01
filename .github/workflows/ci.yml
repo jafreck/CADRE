@@ -123,6 +123,13 @@ jobs:
         env:
           CADRE_REQUIRE_CONFINEMENT: "1"
         run: cargo test --workspace --all-features
+      - name: Run Rust Docker sandbox E2E tests (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          CADRE_E2E_DOCKER: "1"
+        run: |
+          docker pull node:26-slim
+          cargo test -p cadre-sandbox --all-features --test helper_and_docker docker_sandbox_e2e_verify_and_exec -- --nocapture
       - name: Build compact cadre-helper release binary and verify <350 KB budget
         shell: bash
         run: |
