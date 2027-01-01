@@ -172,18 +172,12 @@ pub fn evaluate_retry_decision(
 ) -> napi::Result<Value> {
     let parsed_policy: RetryPolicy =
         parse_json(policy, "RetryPolicy").map_err(|e| encode_graph_error(&e))?;
-    parsed_policy
-        .validate()
-        .map_err(|e| encode_graph_error(&e))?;
-
-    let mut state = RetryState::new(parsed_policy).map_err(|e| encode_graph_error(&e))?;
-    // Advance state to match caller's prior retry counts
-    for _ in 0..infra_retries_used {
-        let _ = state.on_failure(true, true, None);
-    }
-    for _ in 0..logical_attempts_completed {
-        let _ = state.on_failure(false, true, None);
-    }
+    let mut state = RetryState::from_counts(
+        parsed_policy,
+        logical_attempts_completed,
+        infra_retries_used,
+    )
+    .map_err(|e| encode_graph_error(&e))?;
 
     let hint = match retry_after_ms {
         Some(v) if v.is_finite() && v >= 0.0 =>

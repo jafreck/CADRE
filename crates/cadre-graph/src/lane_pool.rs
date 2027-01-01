@@ -79,6 +79,12 @@ impl ExactDecimalWire {
                     self.coefficient
                 ))
             })?;
+        if coefficient.sign() == num_bigint::Sign::Minus {
+            return Err(GraphError::NonFiniteValue(format!(
+                "exact decimal coefficient must be non-negative (received '{}')",
+                self.coefficient
+            )));
+        }
         Ok(ExactDecimal {
             coefficient,
             places: self.places,
@@ -887,5 +893,23 @@ mod tests {
             .unwrap();
         assert_eq!(handoff.granted.len(), 1);
         assert_eq!(handoff.granted[0].tag.as_deref(), Some("child"));
+    }
+
+    #[test]
+    fn exact_decimal_wire_rejects_negative_coefficients() {
+        let neg = ExactDecimalWire {
+            coefficient: "-5".to_owned(),
+            places: 1,
+        };
+        assert_eq!(
+            neg.to_exact_decimal().unwrap_err().code(),
+            "GRAPH_NON_FINITE_VALUE"
+        );
+
+        let zero = ExactDecimalWire {
+            coefficient: "0".to_owned(),
+            places: 2,
+        };
+        assert!(zero.to_exact_decimal().is_ok());
     }
 }

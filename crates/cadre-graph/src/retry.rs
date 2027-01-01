@@ -135,11 +135,21 @@ pub struct RetryState {
 impl RetryState {
     /// Create a validated [`RetryState`] starting before attempt 1.
     pub fn new(policy: RetryPolicy) -> GraphResult<Self> {
+        Self::from_counts(policy, 0, 0)
+    }
+
+    /// Create a validated [`RetryState`] initialized directly from prior completed
+    /// `logical_attempt` and consumed `infra_retries` counts in O(1) time.
+    pub fn from_counts(
+        policy: RetryPolicy,
+        logical_attempt: u32,
+        infra_retries: u32,
+    ) -> GraphResult<Self> {
         policy.validate()?;
         Ok(Self {
             policy,
-            logical_attempt: 0,
-            infra_retries: 0,
+            logical_attempt,
+            infra_retries,
         })
     }
 
@@ -150,7 +160,7 @@ impl RetryState {
 
     /// 1-based logical attempt number for the current/next execution.
     pub const fn current_attempt(&self) -> u32 {
-        self.logical_attempt + 1
+        self.logical_attempt.saturating_add(1)
     }
 
     /// Number of transient/infra retries consumed so far.
@@ -177,7 +187,7 @@ impl RetryState {
             };
         }
 
-        let completed_attempt = self.logical_attempt + 1;
+        let completed_attempt = self.logical_attempt.saturating_add(1);
         self.logical_attempt = completed_attempt;
         if completed_attempt < self.policy.max_attempts && should_retry_logical {
             let delay_ms = self
@@ -316,6 +326,41 @@ mod tests {
         assert_eq!(
             state.on_failure(false, false, Some(3)),
             RetryDecision::Exhausted
+        );
+    }
+
+    #[test]
+    fn from_counts_initializes_exact_state_in_o1() {
+        let policy = RetryPolicy {
+            max_attempts: 3,
+            max_infra_retries: 2,
+            backoff: BackoffStrategy::Exponential,
+            base_delay_ms: 100,
+            max_delay_ms: 10_000,
+        };
+        let mut state = RetryState::from_counts(policy.clone(), 1, 2).unwrap();
+        assert_eq!(state.current_attempt(), 2);
+        assert_eq!(state.infra_retries(), 2);
+        // Infra exhausted (2 of 2) -> spills into logical attempt 2 of 3 (delay = 100 * 2^1 = 200)
+        assert_eq!(
+            state.on_failure(true, true, None),
+            RetryDecision::RetryAfter {
+                delay_ms: 200,
+                attempt: 2,
+                infra: false,
+            }
+        );
+
+        // Even when infra_retries > max_infra_retries, logical_attempt is NOT polluted
+        let mut exact = RetryState::from_counts(policy, 0, 100_000).unwrap();
+        assert_eq!(exact.current_attempt(), 1);
+        assert_eq!(
+            exact.on_failure(true, true, None),
+            RetryDecision::RetryAfter {
+                delay_ms: 100,
+                attempt: 1,
+                infra: false,
+            }
         );
     }
 }
