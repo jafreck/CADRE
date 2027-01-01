@@ -1,6 +1,11 @@
 //! Node.js N-API v3 native bindings for CADRE core crates.
 
+pub mod cancel;
+pub mod error;
+
 use napi_derive::napi;
+
+pub use cancel::NativeCancelToken;
 
 /// Crate version string.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

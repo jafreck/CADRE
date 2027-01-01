@@ -65,9 +65,15 @@ dependencies = [
  "cadre-graph",
  "cadre-sandbox",
  "cadre-workspace",
+ "libc",
  "napi",
  "napi-build",
  "napi-derive",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "windows-sys",
 ]
 
 [[package]]
@@ -320,6 +326,9 @@ dependencies = [
  "napi-sys",
  "nohash-hasher",
  "rustc-hash",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
