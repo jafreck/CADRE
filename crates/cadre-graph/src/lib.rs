@@ -6,6 +6,7 @@
 pub mod dag;
 pub mod error;
 pub mod lane_pool;
+pub mod retry;
 
 pub use dag::{
     DagNode, DagNodeMetrics, DagPlan, DagPlanOptions, ExactDagAnalysis, ExactDecimal,
@@ -16,6 +17,10 @@ pub use lane_pool::{
     BatchSubmitResult, CancelWaiterResult, DEFAULT_LANE, ExactDecimalWire, LanePool,
     LanePoolConfig, LaneStats, LeaseId, SlotLease, SlotPriority, SlotRequest, SlotRequestOutcome,
     WaiterId, normalize_capacity_f64,
+};
+pub use retry::{
+    BackoffStrategy, DEFAULT_BASE_DELAY_MS, DEFAULT_MAX_DELAY_MS, RetryDecision, RetryPolicy,
+    RetryState,
 };
 
 /// Crate version string.
