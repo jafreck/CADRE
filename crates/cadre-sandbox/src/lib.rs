@@ -4,12 +4,14 @@ pub mod error;
 pub mod policy;
 pub mod presets;
 pub mod scratch;
+pub mod timeout;
 pub mod types;
 
 pub use error::SandboxError;
 pub use policy::{FsPolicy, FsRule, ResolvedFsPolicy};
 pub use presets::ToolchainPreset;
 pub use scratch::{InvocationScratch, ScratchGuard, make_tree_removable};
+pub use timeout::{ProgressHandle, ThreeAxisTimeoutController, TimeoutTrigger};
 pub use types::{
     ConfinementCheckResult, ExecRequest, ExecResult, LoopbackListener, NetworkPolicy, OutputStream,
     SandboxCapabilities, SandboxMechanism, SandboxMode, ScratchFile, ShellMode, SpawnRequest,
