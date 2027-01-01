@@ -17,7 +17,7 @@
     "build:native": "node native/scripts/build-local.mjs",
     "build": "npm run build:native && npm run build --workspace=@cadre-dev/native && npm run build --workspace=@cadre-dev/framework && npm run build --workspace=@cadre-dev/workspace",
     "build:ts": "npm run build --workspace=@cadre-dev/native && npm run build --workspace=@cadre-dev/framework && npm run build --workspace=@cadre-dev/workspace",
-    "typecheck": "npm run typecheck --workspace=@cadre-dev/native && npm run typecheck --workspace=@cadre-dev/framework && npm run typecheck --workspace=@cadre-dev/workspace",
+    "typecheck": "npm run typecheck --workspace=@cadre-dev/native && npm run typecheck --workspace=@cadre-dev/framework && npm run typecheck --workspace=@cadre-dev/workspace && tsc -p tsconfig.test.json --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
     "clean": "node -e \"const fs=require('node:fs');for(const p of ['native/dist','native/native','native/tsconfig.tsbuildinfo','framework/dist','framework/tsconfig.tsbuildinfo','workspace/dist','workspace/tsconfig.tsbuildinfo'])fs.rmSync(p,{recursive:true,force:true})\""
