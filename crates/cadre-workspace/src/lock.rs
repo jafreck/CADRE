@@ -5,6 +5,7 @@
 //! workspace retains Rust `1.88` MSRV compatibility with zero extra crates.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
+use crate::cow::{normalize_lexical, strip_verbatim_prefix};
 use crate::error::{CancellationToken, WorkspaceError};
 
 /// Maximum backoff interval while polling a contended lock under a timeout or cancel token.
@@ -57,23 +59,34 @@ fn get_in_process_mutex(lock_path: &Path) -> Arc<AsyncMutex<()>> {
 }
 
 fn normalize_lock_key(path: &Path) -> PathBuf {
-    let canonical = if let Some(parent) = path.parent() {
-        fs::canonicalize(parent).map_or_else(
-            |_| path.to_path_buf(),
-            |canon_parent| match path.file_name() {
-                Some(name) => canon_parent.join(name),
-                None => canon_parent,
-            },
-        )
-    } else {
-        path.to_path_buf()
+    let normalized = normalize_lexical(path);
+    let mut cursor: &Path = &normalized;
+    let mut missing_tail: Vec<OsString> = Vec::new();
+
+    let canonical = loop {
+        if let Ok(canon) = fs::canonicalize(cursor).map(strip_verbatim_prefix) {
+            let mut full = canon;
+            for segment in missing_tail.into_iter().rev() {
+                full.push(segment);
+            }
+            break full;
+        }
+        match (cursor.parent(), cursor.file_name()) {
+            (Some(parent), Some(name)) if parent != cursor => {
+                missing_tail.push(name.to_os_string());
+                cursor = parent;
+            }
+            _ => break normalized,
+        }
     };
-    #[cfg(windows)]
+
+    #[cfg(any(target_os = "macos", windows))]
     {
-        // Case-insensitive normalization on Windows so `C:\Foo` and `c:\foo` share one mutex.
+        // Case-insensitive normalization on macOS and Windows so differing path casing
+        // shares a single in-process mutex.
         PathBuf::from(canonical.to_string_lossy().to_ascii_lowercase())
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         canonical
     }
@@ -96,6 +109,7 @@ fn open_lock_file(path: &Path) -> Result<File, WorkspaceError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
+        let existed = fs::symlink_metadata(parent).is_ok();
         fs::create_dir_all(parent).map_err(|err| {
             WorkspaceError::LockFailed(format!(
                 "failed to create lock directory {}: {err}",
@@ -103,10 +117,12 @@ fn open_lock_file(path: &Path) -> Result<File, WorkspaceError> {
             ))
         })?;
         #[cfg(unix)]
-        {
+        if !existed {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
+        #[cfg(not(unix))]
+        let _ = existed;
     }
 
     let mut opts = OpenOptions::new();
@@ -729,6 +745,70 @@ mod tests {
             final_count,
             workers * iters_per_worker,
             "lost updates detected across processes — OS file lock did not enforce mutual exclusion"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_lock_key_canonicalizes_deepest_existing_ancestor() {
+        let dir = make_temp_dir("cadre-lock-norm");
+        let real_base = dir.join("real");
+        fs::create_dir_all(&real_base).unwrap();
+
+        #[cfg(unix)]
+        {
+            let link_base = dir.join("link");
+            std::os::unix::fs::symlink(&real_base, &link_base).unwrap();
+
+            let via_link = link_base.join("not-yet-created/nested/a.lock");
+            let via_real = real_base.join("not-yet-created/nested/a.lock");
+            let key_before = normalize_lock_key(&via_link);
+            assert_eq!(key_before, normalize_lock_key(&via_real));
+
+            fs::create_dir_all(real_base.join("not-yet-created/nested")).unwrap();
+            let key_after = normalize_lock_key(&via_link);
+            assert_eq!(
+                key_before, key_after,
+                "lock key must remain stable before and after parent directories are created"
+            );
+        }
+
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            let upper = real_base.join("NewDir/MyLock.LOCK");
+            let lower = real_base.join("newdir/mylock.lock");
+            assert_eq!(normalize_lock_key(&upper), normalize_lock_key(&lower));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_lock_file_only_chmods_newly_created_parent_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = make_temp_dir("cadre-lock-chmod");
+        let existing_parent = dir.join("existing-shared");
+        fs::create_dir_all(&existing_parent).unwrap();
+        fs::set_permissions(&existing_parent, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let _g1 = FileLock::new(existing_parent.join("a.lock"))
+            .acquire()
+            .unwrap();
+        assert_eq!(
+            fs::metadata(&existing_parent).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "existing lock parent directory permissions must not be overwritten"
+        );
+
+        let new_parent = dir.join("brand-new-locks");
+        let _g2 = FileLock::new(new_parent.join("b.lock")).acquire().unwrap();
+        assert_eq!(
+            fs::metadata(&new_parent).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "newly created lock parent directory should be restricted to 0o700"
         );
 
         let _ = fs::remove_dir_all(&dir);

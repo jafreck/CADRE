@@ -132,11 +132,40 @@ const fn null_device() -> &'static str {
     if cfg!(windows) { "NUL" } else { "/dev/null" }
 }
 
-/// Build an isolated Git environment that disables global/system config, optional locks,
-/// and interactive terminal prompts while preserving `PATH` and OS baseline variables.
-pub fn create_isolated_git_env(extra: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+const STRIPPED_INHERITED_GIT_ENV_VARS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+];
+
+fn is_stripped_git_env_var(key: &str) -> bool {
+    STRIPPED_INHERITED_GIT_ENV_VARS.iter().any(|&blocked| {
+        #[cfg(windows)]
+        {
+            key.eq_ignore_ascii_case(blocked)
+        }
+        #[cfg(not(windows))]
+        {
+            key == blocked
+        }
+    })
+}
+
+fn create_isolated_git_env_from_iter<I>(
+    base_env: I,
+    extra: &BTreeMap<String, String>,
+) -> BTreeMap<String, String>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
     let mut env = BTreeMap::new();
-    for (k, v) in std::env::vars() {
+    for (k, v) in base_env {
+        if is_stripped_git_env_var(&k) {
+            continue;
+        }
         env_set(&mut env, k, v);
     }
     env_set(
@@ -151,6 +180,15 @@ pub fn create_isolated_git_env(extra: &BTreeMap<String, String>) -> BTreeMap<Str
         env_set(&mut env, k.clone(), v.clone());
     }
     env
+}
+
+/// Build an isolated Git environment that strips inherited repository-redirecting
+/// Git variables (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR`,
+/// `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`) and disables
+/// global/system config, optional locks, and interactive terminal prompts while
+/// preserving `PATH` and OS baseline variables.
+pub fn create_isolated_git_env(extra: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    create_isolated_git_env_from_iter(std::env::vars(), extra)
 }
 
 fn create_private_git_env() -> BTreeMap<String, String> {
@@ -236,6 +274,15 @@ impl GitClient {
     pub fn with_cancellation(mut self, cancel: CancellationToken) -> Self {
         self.cancel = Some(cancel);
         self
+    }
+
+    /// Return a cloned client with cooperative cancellation detached, suitable for
+    /// bounded teardown and cleanup operations that must still complete after cancellation.
+    #[must_use]
+    pub fn without_cancellation(&self) -> Self {
+        let mut cloned = self.clone();
+        cloned.cancel = None;
+        cloned
     }
 
     /// Run an arbitrary `git -C <cwd> <args...>` command with isolated Git environment.
@@ -556,12 +603,42 @@ impl GitClient {
         Ok(())
     }
 
+    /// Force-delete a local branch (`git branch -D -- <branch_name>`).
+    pub async fn delete_branch(
+        &self,
+        git_dir: &Path,
+        branch_name: &str,
+    ) -> Result<(), WorkspaceError> {
+        validate_branch_name(branch_name)?;
+        self.run_with_git_dir(
+            git_dir,
+            &["branch", "-D", "--", branch_name],
+            &BTreeMap::new(),
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Return `git status --porcelain` output for `cwd`.
     pub async fn status_porcelain(&self, cwd: &Path) -> Result<String, WorkspaceError> {
         let out = self
             .run_in_cwd(cwd, &["status", "--porcelain"], &BTreeMap::new())
             .await?;
         Ok(out.stdout)
+    }
+
+    /// Returns `true` iff the index in `cwd` has staged changes (`git diff --cached --quiet`).
+    pub async fn has_staged_changes(&self, cwd: &Path) -> Result<bool, WorkspaceError> {
+        match self
+            .run_in_cwd(cwd, &["diff", "--cached", "--quiet"], &BTreeMap::new())
+            .await
+        {
+            Ok(_) => Ok(false),
+            Err(WorkspaceError::GitFailed {
+                exit_code: Some(1), ..
+            }) => Ok(true),
+            Err(other) => Err(other),
+        }
     }
 
     /// Stage all tracked and untracked changes (`git add -A`).
@@ -1046,6 +1123,115 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count_out.stdout.trim(), "1");
+
+        let _ = remove_tree_sync(&root);
+    }
+
+    #[test]
+    fn create_isolated_git_env_strips_inherited_redirect_vars_and_applies_extra() {
+        let base = vec![
+            ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+            ("GIT_DIR".to_owned(), "/poisoned/.git".to_owned()),
+            ("GIT_WORK_TREE".to_owned(), "/poisoned/wt".to_owned()),
+            ("GIT_INDEX_FILE".to_owned(), "/poisoned/index".to_owned()),
+            ("GIT_COMMON_DIR".to_owned(), "/poisoned/common".to_owned()),
+            (
+                "GIT_OBJECT_DIRECTORY".to_owned(),
+                "/poisoned/objects".to_owned(),
+            ),
+            (
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES".to_owned(),
+                "/poisoned/alt".to_owned(),
+            ),
+            #[cfg(windows)]
+            ("git_dir".to_owned(), r"C:\poisoned\.git".to_owned()),
+            #[cfg(windows)]
+            ("Git_Work_Tree".to_owned(), r"C:\poisoned\wt".to_owned()),
+        ];
+
+        let isolated = create_isolated_git_env_from_iter(base.clone(), &BTreeMap::new());
+        for forbidden in STRIPPED_INHERITED_GIT_ENV_VARS {
+            assert!(
+                !isolated.keys().any(|k| k.eq_ignore_ascii_case(forbidden)),
+                "inherited {forbidden} must be stripped from isolated git env"
+            );
+        }
+        assert_eq!(
+            isolated.get("PATH").map(String::as_str),
+            Some("/usr/bin:/bin")
+        );
+        assert_eq!(
+            isolated.get("GIT_CONFIG_NOSYSTEM").map(String::as_str),
+            Some("1")
+        );
+
+        // Explicit `extra` overrides (such as `GIT_INDEX_FILE` for `checkout_tree_to_dir`)
+        // must still be honored after stripping inherited vars.
+        let extra = BTreeMap::from([("GIT_INDEX_FILE".to_owned(), "/tmp/custom-index".to_owned())]);
+        let with_extra = create_isolated_git_env_from_iter(base, &extra);
+        assert_eq!(
+            with_extra.get("GIT_INDEX_FILE").map(String::as_str),
+            Some("/tmp/custom-index")
+        );
+        assert!(!with_extra.contains_key("GIT_DIR"));
+    }
+
+    /// Child-process worker invoked by `git_client_ignores_poisoned_inherited_git_dir_env`.
+    #[test]
+    #[ignore = "helper entry point spawned by git_client_ignores_poisoned_inherited_git_dir_env"]
+    fn git_env_isolation_worker() {
+        let Ok(repo_dir) = std::env::var("CADRE_GIT_ENV_TEST_REPO") else {
+            return;
+        };
+        let expected_head = std::env::var("CADRE_GIT_ENV_TEST_HEAD").unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let client = GitClient::new();
+            let repo = PathBuf::from(repo_dir);
+            let git_dir = client.resolve_git_dir(&repo).await.unwrap();
+            let head = client.rev_parse_commit(&git_dir, "HEAD").await.unwrap();
+            assert_eq!(head, expected_head);
+            let status = client.status_porcelain(&repo).await.unwrap();
+            assert_eq!(status.trim(), "");
+        });
+    }
+
+    #[tokio::test]
+    async fn git_client_ignores_poisoned_inherited_git_dir_env() {
+        let root = make_temp_dir("cadre-git-env-iso");
+        let repo = root.join("repo");
+        let client = GitClient::new();
+        let head = init_test_repo(&client, &repo).await;
+
+        let exe = std::env::current_exe().unwrap();
+        let status = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "git::tests::git_env_isolation_worker",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("CADRE_GIT_ENV_TEST_REPO", &repo)
+            .env("CADRE_GIT_ENV_TEST_HEAD", &head)
+            .env("GIT_DIR", root.join("poisoned-nonexistent.git"))
+            .env("GIT_WORK_TREE", root.join("poisoned-worktree"))
+            .env("GIT_INDEX_FILE", root.join("poisoned-index"))
+            .env("GIT_COMMON_DIR", root.join("poisoned-common"))
+            .env("GIT_OBJECT_DIRECTORY", root.join("poisoned-objects"))
+            .env(
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                root.join("poisoned-alt"),
+            )
+            .status()
+            .expect("failed to spawn git env isolation worker");
+        assert!(
+            status.success(),
+            "GitClient must succeed even when parent process has poisoned GIT_DIR/GIT_* vars"
+        );
 
         let _ = remove_tree_sync(&root);
     }
