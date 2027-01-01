@@ -497,9 +497,16 @@ describe('@cadre-dev/framework/sandbox (Rust-backed)', () => {
     const group = new ProcessGroup();
     expect(group.trackedCount).toBe(0);
 
-    // External PID tracking validation
-    expect(() => group.trackPid(0)).toThrow(SandboxError);
-    expect(() => group.trackPid(process.pid)).toThrow(SandboxError);
+    // External PID tracking validation (rejects 0, 1 [POSIX kill(-1)], and self PID)
+    for (const invalidPid of [0, 1, process.pid]) {
+      try {
+        group.trackPid(invalidPid);
+        expect.unreachable(`expected SANDBOX_POLICY_DENIED for PID ${invalidPid}`);
+      } catch (err) {
+        expect(err).toBeInstanceOf(SandboxError);
+        expect((err as SandboxError).code).toBe('SANDBOX_POLICY_DENIED');
+      }
+    }
     group.trackPid(999_999);
     expect(group.trackedCount).toBe(1);
     expect(group.untrackPid(999_999)).toBe(true);

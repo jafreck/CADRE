@@ -601,7 +601,7 @@ fn terminate_external_pid(pid: u32) {
     let Ok(raw_pid) = i32::try_from(pid) else {
         return;
     };
-    if raw_pid <= 0 {
+    if raw_pid <= 1 {
         return;
     }
     // SAFETY: Best-effort signal to an explicitly tracked process group or PID.
@@ -700,9 +700,9 @@ impl NativeProcessGroup {
     }
 
     fn track_pid_inner(&self, pid: u32) -> Result<(), SandboxError> {
-        if pid == 0 || pid == std::process::id() {
+        if pid <= 1 || pid == std::process::id() {
             return Err(SandboxError::PolicyDenied(format!(
-                "refusing to track invalid or self PID: {pid}"
+                "refusing to track invalid, init, or self PID: {pid}"
             )));
         }
         self.external_pids
@@ -1319,9 +1319,13 @@ mod tests {
         assert_eq!(group.tracked_count(), 0);
         assert!(!group.untrack_pid(999_999));
 
-        // Self PID and 0 are rejected.
+        // Self PID, 0, and PID 1 (init / POSIX kill(-1) broadcast) are rejected.
         assert_eq!(
             group.track_pid_inner(0).unwrap_err().code(),
+            "SANDBOX_POLICY_DENIED"
+        );
+        assert_eq!(
+            group.track_pid_inner(1).unwrap_err().code(),
             "SANDBOX_POLICY_DENIED"
         );
         assert_eq!(
