@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { accessSync, constants, existsSync, readFileSync } from 'node:fs';
+import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -515,6 +515,9 @@ function helperBinaryName(platform: NodeJS.Platform = process.platform): string 
 
 function isExecutableFile(filePath: string): boolean {
   try {
+    if (!statSync(filePath).isFile()) {
+      return false;
+    }
     accessSync(filePath, process.platform === 'win32' ? constants.F_OK : constants.X_OK);
     return true;
   } catch {

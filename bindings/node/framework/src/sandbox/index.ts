@@ -1,5 +1,8 @@
 // @cadre-dev/framework/sandbox — Rust-backed OS & Docker confinement facade
 
+import { resolveHelperPath as resolveNativeHelperPath } from '@cadre-dev/native';
+import { toSandboxError } from './errors.js';
+
 export { Sandbox, type SandboxOptions, type SandboxOverrides } from './sandbox.js';
 export {
   ConfinedChild,
@@ -32,4 +35,16 @@ export {
   type SandboxErrorCode,
   type SandboxErrorOptions,
 } from './errors.js';
-export { resolveHelperPath } from '@cadre-dev/native';
+
+/**
+ * Resolve the path to the `cadre-helper` binary following CADRE's discovery order.
+ * Converts any native N-API error into a typed [`SandboxError`] with
+ * `code === "SANDBOX_HELPER_MISSING"`.
+ */
+export function resolveHelperPath(explicitPath?: string): string {
+  try {
+    return resolveNativeHelperPath(explicitPath);
+  } catch (err) {
+    throw toSandboxError(err, 'SANDBOX_HELPER_MISSING');
+  }
+}
