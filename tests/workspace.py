@@ -70,6 +70,12 @@ async def check(root: Path) -> None:
         await refused(second, {"action": "checkout", "branch": "incomplete", "base": "main",
                                "baseSha": base, "expectedHead": base})
         assert interrupted.is_dir()
+        other = await second.workspace({"action": "checkout", "branch": "other", "base": "main", "baseSha": base})
+        assert other["head"] == base
+        git(repo, "commit", "--allow-empty", "-qm", "Advance the base")
+        await refused(second, {"action": "inspect"})
+        await refused(second, {"action": "commit", "expectedHead": base, "message": "stale"})
+        await refused(second, {"action": "release"})
 
 
 if __name__ == "__main__":

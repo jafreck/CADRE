@@ -446,6 +446,8 @@ export interface CheckFailure {
 }
 export interface Attempt {
   attemptId: string;
+  callback?: string | null;
+  iteration?: number | null;
   operationKey: string;
   task: string;
 }

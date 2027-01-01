@@ -78,8 +78,6 @@ async fn git(cwd: &Path, args: &[&str]) -> io::Result<String> {
             "-c",
             "core.fsmonitor=false",
             "-c",
-            "commit.gpgSign=false",
-            "-c",
             "protocol.allow=never",
         ])
         .args(args)

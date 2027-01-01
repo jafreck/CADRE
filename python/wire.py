@@ -33,6 +33,8 @@ class Agent(TypedDict):
 
 class Attempt(TypedDict):
     attemptId: str
+    callback: NotRequired[str | None]
+    iteration: NotRequired[int | None]
     operationKey: str
     task: str
 

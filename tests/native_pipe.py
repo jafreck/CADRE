@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 
-def check(root: Path, kill: bool) -> None:
+def check(root: Path, mode: str) -> dict:
     with subprocess.Popen(["target/debug/cadre-runtime", "serve"], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, text=True) as child:
         assert child.stdin and child.stdout
@@ -29,11 +29,24 @@ def check(root: Path, kill: bool) -> None:
                 pass
             else:
                 raise AssertionError("peer was not holding the lock")
-            if kill:
+            if mode == "runtime-death":
                 child.kill()
+            elif mode == "cancel":
+                print(json.dumps({"kind": "request", "id": 3, "method": "runtime.stop",
+                                  "params": {"requestId": 2}}), file=child.stdin, flush=True)
+                assert json.loads(child.stdout.readline())["id"] == 3
+                for frame in child.stdout:
+                    reply = json.loads(frame)
+                    if reply["kind"] == "ok":
+                        assert reply["id"] == 2 and reply["result"]["execution"]["status"] == "cancelled"
+                        break
+                else:
+                    raise AssertionError("missing process settlement")
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                child.stdin.close()
             else:
                 child.stdin.close()
-            assert child.wait(timeout=5) == (-9 if kill else 0)
+            assert child.wait(timeout=5) == (-9 if mode == "runtime-death" else 0)
             deadline = time.monotonic() + 3
             while True:
                 try:
@@ -42,8 +55,12 @@ def check(root: Path, kill: bool) -> None:
                 except BlockingIOError:
                     if time.monotonic() > deadline:
                         raise AssertionError("descendant survived runtime loss")
+            return {"mode": mode, "runtimePid": child.pid, "namespace": json.loads((root / "tree.json").read_text()),
+                    "descendantLockReleased": True}
 
 
-for force in (False, True):
+records = []
+for scenario in ("cancel", "stdin-eof", "runtime-death"):
     with tempfile.TemporaryDirectory() as directory:
-        check(Path(directory), force)
+        records.append(check(Path(directory), scenario))
+Path("target/process-tree.json").write_text(json.dumps(records, indent=2) + "\n")

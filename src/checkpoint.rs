@@ -82,6 +82,10 @@ pub enum Recovery {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Attempt {
     pub task: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iteration: Option<u8>,
     pub operation_key: String,
     pub attempt_id: String,
 }
@@ -291,6 +295,8 @@ impl Snapshot {
                 });
                 if !ready(&attempt.task)
                     || self.outputs.contains_key(&attempt.task)
+                    || (attempt.callback.as_deref(), attempt.iteration)
+                        != self.loop_identity(&attempt.task)
                     || attempt.operation_key != self.operation_key(&attempt.task)
                     || !launch.is_some_and(|n| n > 0 && n <= self.revision)
                 {
@@ -341,9 +347,16 @@ impl Snapshot {
         (task, rounds.len() as u8 + 1, vec![])
     }
 
+    fn loop_identity<'a>(&'a self, task: &'a str) -> (Option<&'a str>, Option<u8>) {
+        if self.policy(task).is_none() {
+            return (None, None);
+        }
+        let (callback, iteration, _) = self.step(task);
+        (Some(callback), Some(iteration))
+    }
+
     fn operation_key(&self, task: &str) -> String {
-        if self.policy(task).is_some() {
-            let (callback, iteration, _) = self.step(task);
+        if let (Some(callback), Some(iteration)) = self.loop_identity(task) {
             return serde_json::json!([self.workflow_id, self.run_key, task, callback, iteration])
                 .to_string();
         }
@@ -351,9 +364,12 @@ impl Snapshot {
     }
 
     pub(crate) fn launch(&mut self, task: &str, revision: u32) {
+        let (callback, iteration) = self.loop_identity(task);
         self.state = State::Running {
             attempt: Attempt {
                 task: task.to_owned(),
+                callback: callback.map(str::to_owned),
+                iteration,
                 operation_key: self.operation_key(task),
                 attempt_id: format!("{}:{revision}", self.writer),
             },
@@ -386,7 +402,7 @@ impl Snapshot {
             }
             if !checks.failures.is_empty() {
                 let rounds = self.rounds.entry(task.clone()).or_default();
-                let message = format!("verification exhausted: {:?}", checks.failures);
+                let message = "verification exhausted".to_owned();
                 rounds.push(Round {
                     failures: checks.failures,
                     repaired: false,
@@ -468,7 +484,11 @@ impl Snapshot {
                     }
                 }
                 self.outputs.retain(|id, _| !removed.contains(id));
-                self.rounds.retain(|id, _| !removed.contains(id));
+                // Restarting a replay-safe check must not buy back a spent repair.
+                self.rounds.retain(|id, _| {
+                    !removed.contains(id)
+                        || matches!(&self.state, State::Running { attempt } if attempt.task == *id)
+                });
                 if !matches!(&self.state, State::Failed { task, .. } if !removed.contains(task)) {
                     self.state = State::Ready;
                 }

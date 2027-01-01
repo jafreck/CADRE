@@ -17,7 +17,7 @@ def update(kind, **fields):
 
 
 def record(line):
-    if mode != "read-only":
+    if mode not in ("read-only", "implement", "repair", "bad-repair", "scan"):
         with open("log", "a") as log:
             print(line, file=log)
 
@@ -35,7 +35,13 @@ for raw in sys.stdin:
         send(id=request["id"], result={"sessionId": "s"})
     elif method == "session/prompt":
         record("prompt")
-        if mode == "malformed":
+        if mode in ("implement", "repair", "bad-repair", "scan"):
+            if mode != "scan":
+                with open("value", "w") as output:
+                    output.write({"implement": "broken", "repair": "fixed", "bad-repair": "still broken"}[mode])
+            update("token_usage", usage={"inputTokens": 10, "outputTokens": 2, "totalTokens": 12})
+            send(id=request["id"], result={"stopReason": "end_turn"})
+        elif mode == "malformed":
             print("not json", flush=True)
         elif mode == "limit":
             send(id=request["id"], error={"code": 429, "message": "private provider details",
@@ -43,12 +49,22 @@ for raw in sys.stdin:
         elif mode in ("cooperate", "ignore", "flood"):
             lock = open("alive", "w")
             fcntl.flock(lock, fcntl.LOCK_EX)
-            if not os.fork():
+            reader, writer = os.pipe()
+            child = os.fork()
+            if not child:
+                os.close(reader)
                 os.setsid()
+                os.write(writer, b"1")
+                os.close(writer)
                 os.write(sys.stderr.fileno(), b"x" * 200000)
                 import signal
                 signal.pause()
                 os._exit(0)
+            os.close(writer)
+            assert os.read(reader, 1) == b"1"
+            os.close(reader)
+            with open("tree.json", "w") as tree:
+                json.dump({"peerPid": os.getpid(), "detachedPid": child}, tree)
             update("agent_message_chunk", content={"type": "text", "text": "ready"})
             if mode == "flood":
                 while True:

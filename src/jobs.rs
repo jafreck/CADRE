@@ -111,6 +111,15 @@ impl Jobs {
         sandbox: Arc<Sandbox>,
         tx: Writer,
     ) -> Vec<Reply> {
+        if let Work::Agent(launch, _, _) = &work
+            && sandbox.resolve(launch).is_err()
+        {
+            return vec![invalid(
+                id,
+                "LAUNCH_REJECTED",
+                "agent launch outside policy or missing executable",
+            )];
+        }
         let processes = if matches!(work, Work::Check(_)) { 2 } else { 1 };
         if self.live.values().map(|j| j.processes).sum::<usize>() + processes > 4 {
             return vec![invalid(id, "BUSY", "process limit reached")];
@@ -247,7 +256,10 @@ async fn check(
         if report.status != Status::Completed {
             failures.push(CheckFailure {
                 index: index as u8,
-                reason: format!("{:?} exit {:?}", report.status, report.exit_code),
+                reason: report.exit_code.map_or_else(
+                    || format!("{:?}", report.status),
+                    |code| format!("exit {code}"),
+                ),
             });
         }
     }

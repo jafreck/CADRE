@@ -50,25 +50,33 @@ fn only_the_body_is_replay_safe_and_the_final_failure_cannot_schedule_another_re
         [(
             1,
             Action::Finish {
-                outcome: Outcome::Uncertain { .. }
+                outcome: Outcome::Uncertain { attempt, .. }
             }
-        )]
+        )] if attempt.callback.as_deref() == Some("repair") && attempt.iteration == Some(1)
     ));
     d.recovery = Some(Recovery::Invalidate {
         task: "publish".into(),
         revision: 3,
     });
-    assert!(Scheduler::default().advance(0, start(d)).is_err());
+    assert!(Scheduler::default().advance(0, start(d.clone())).is_err());
     assert!(matches!(&step(&mut s,saved(3))[..],
             [(1,Action::Invoke{callback,durable:Some(ctx),..})] if callback=="repair" && ctx.failures.len()==2));
     save(&mut s, respond(2, json!(null)));
-    save(&mut s, saved(4));
-    assert!(matches!(&step(&mut s,saved(5))[..],
+    d.snapshot = Some(save(&mut s, saved(4)));
+    d.recovery = Some(Recovery::Invalidate {
+        task: "publish".into(),
+        revision: 5,
+    });
+    let mut s = Scheduler::default();
+    let invalidated = save(&mut s, start(d));
+    assert_eq!(invalidated.rounds["publish"].len(), 1);
+    save(&mut s, saved(6));
+    assert!(matches!(&step(&mut s,saved(7))[..],
             [(1,Action::Invoke{callback,durable:Some(ctx),..})] if callback=="publish" && ctx.iteration==2));
-    let failed = save(&mut s, respond(3, failures));
+    let failed = save(&mut s, respond(1, failures));
     assert_eq!(failed.rounds["publish"].len(), 2);
     assert!(matches!(
-        &step(&mut s, saved(6))[..],
+        &step(&mut s, saved(8))[..],
         [(
             1,
             Action::Finish {

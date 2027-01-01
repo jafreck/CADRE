@@ -52,12 +52,10 @@ try {
   const limited = await session.agent(launch("limit"), quota);
   assert.equal(limited.report.agent?.retryAfterMs, 1500);
   const cancel = new AbortController();
-  const queued = await session.agent(launch("deltas"), quota, { signal: cancel.signal });
-  assert.equal(queued.report.status, "completed");
-  const again = await session.agent(launch("limit"), quota);
-  assert.equal(again.report.agent?.errorCode, "RATE_LIMITED");
   const waiting = session.agent(launch("deltas"), quota, { signal: cancel.signal });
   cancel.abort();
+  const other = await session.agent(launch("deltas"), { ...quota, quotaKey: "other" });
+  assert.equal(other.report.agent?.usage.inputTokens, 150);
   const result = await waiting;
   assert.equal(result.report.status, "cancelled");
   assert.equal(result.report.agent?.launched, false);
