@@ -1,6 +1,7 @@
 //! Layer 2 ACP-first agent runtime, launch profiles, and Claude `stream-json` fallback.
 
 pub mod acp;
+pub mod claude;
 pub mod cost;
 pub mod error;
 pub mod log_sink;
@@ -11,6 +12,11 @@ pub mod types;
 pub mod usage;
 
 pub use acp::{AcpClient, AcpLaunchConfig, SystemPromptDelivery, evaluate_tool_permission};
+pub use claude::{
+    ClaudeAdapterOptions, ClaudeMcpConfigFormat, ClaudeOutputFormat, ClaudeParsedOutput,
+    ClaudePromptTransport, ClaudeStreamJsonAdapter, ClaudeStreamParser, ParsedClaudeEnvelope,
+    claude, parse_claude_json_envelope,
+};
 pub use profiles::{
     AntigravityAcpAdapter, AntigravityAuthResolver, AntigravityAuthSeed, AntigravityProfileOptions,
     AuthTokenResolver, CopilotAcpAdapter, CopilotProfileOptions, DeepSeekAcpAdapter,
