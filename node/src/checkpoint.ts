@@ -1,0 +1,101 @@
+import { randomUUID } from "node:crypto";
+import type { Attempt, Context, Durable, Recovery, Snapshot } from "./wire.ts";
+
+export interface CheckpointStore {
+  load(runKey: string): Promise<Snapshot | null>;
+  save(runKey: string, expectedRevision: number, snapshot: Snapshot): Promise<number>;
+}
+
+export interface Durability {
+  workflowId: string;
+  version: string;
+  runKey: string;
+  store: CheckpointStore;
+  replaySafe?: readonly string[];
+  recovery?: Recovery;
+}
+
+export class UncertainAttempt extends Error {
+  readonly attempt: Attempt;
+  readonly revision: number;
+  readonly metadata: Record<string, unknown>;
+
+  constructor(attempt: Attempt, revision: number, metadata: Record<string, unknown>) {
+    super(`Reconcile ${attempt.task} (${attempt.attemptId}) at revision ${revision}`);
+    this.attempt = attempt;
+    this.revision = revision;
+    this.metadata = metadata;
+  }
+}
+
+export class PersistenceError extends Error {}
+
+// Validate before JSON.stringify can erase keys, call toJSON or replace values.
+export function portable(value: unknown): void {
+  const stack = new Set<object>();
+  function visit(item: unknown): void {
+    if (item === null || typeof item === "boolean") return;
+    if (typeof item === "string" && item.isWellFormed()) return;
+    if (typeof item === "number" && Number.isFinite(item) && !Object.is(item, -0) &&
+        (!Number.isInteger(item) || Number.isSafeInteger(item))) return;
+    if (typeof item !== "object" || stack.has(item) || stack.size >= 48) {
+      throw new TypeError("Expected acyclic portable JSON");
+    }
+    const array = Array.isArray(item);
+    const proto = Object.getPrototypeOf(item);
+    if (array ? proto !== Array.prototype : proto !== Object.prototype && proto !== null) {
+      throw new TypeError("Expected a plain JSON object or array");
+    }
+    const keys = Reflect.ownKeys(item);
+    if (array && keys.length !== item.length + 1) throw new TypeError("Sparse or extended array");
+    stack.add(item);
+    for (const [index, key] of keys.entries()) {
+      if (array && key === "length") continue;
+      const field = Object.getOwnPropertyDescriptor(item, key);
+      if (typeof key !== "string" || !key.isWellFormed() || !field?.enumerable ||
+          !("value" in field) || (array && key !== String(index))) {
+        throw new TypeError("Non-JSON property");
+      }
+      visit(field.value);
+    }
+    stack.delete(item);
+  }
+  visit(value);
+}
+
+export async function load(options: Durability): Promise<Durable> {
+  const { workflowId, version, runKey, store, replaySafe = [], recovery = null } = options;
+  const snapshot = await store.load(runKey);
+  portable(snapshot);
+  portable(recovery);
+  return { workflowId, version, runKey, writer: randomUUID(), replaySafe: [...replaySafe], snapshot, recovery };
+}
+
+export interface Checkpoint {
+  readonly attempt: Attempt;
+  readonly revision: number;
+  getMetadata(key: string): unknown;
+  setMetadata(key: string, value: unknown): void;
+  flush(): Promise<void>;
+}
+
+export function checkpointView(data: Context, flush: (changes: Record<string, unknown>) => Promise<number>) {
+  const changes: Record<string, unknown> = Object.create(null);
+  const view: Checkpoint = {
+    attempt: data.attempt,
+    get revision() { return data.revision; },
+    getMetadata(key) {
+      return structuredClone(Object.hasOwn(changes, key) ? changes[key] :
+        Object.hasOwn(data.metadata, key) ? data.metadata[key] : undefined);
+    },
+    setMetadata(key, value) {
+      if (typeof key !== "string" || !key.isWellFormed()) throw new TypeError("Invalid metadata key");
+      portable(value);
+      changes[key] = structuredClone(value);
+    },
+    async flush() {
+      data.revision = await flush(changes);
+    },
+  };
+  return { view, changes };
+}

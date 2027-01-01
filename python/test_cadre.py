@@ -4,11 +4,24 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from cadre import Context, RuntimeFailure, Session, Task
+import wire
+from cadre import Context, Durability, PersistenceError, RuntimeFailure, Session, Task
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = str(ROOT / "target/debug/cadre-runtime")
 PEER = str(ROOT / "tests/peer.py")
+
+
+class Store:
+    current: wire.Snapshot | None = None
+
+    async def load(self, run_key: str) -> wire.Snapshot | None:
+        return self.current
+
+    async def save(self, run_key: str, expected_revision: int, snapshot: wire.Snapshot) -> int:
+        assert expected_revision == (self.current["revision"] if self.current else 0)
+        self.current = snapshot
+        return snapshot["revision"]
 
 
 class SessionTests(unittest.IsolatedAsyncioTestCase):
@@ -135,3 +148,87 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "Runtime exited"):
             async with Session(PEER):
                 pass
+
+    async def test_bad_values_fail_before_consumers(self) -> None:
+        cycle: list[object] = []
+        cycle.append(cycle)
+        consumed = False
+
+        async def consume(_: Context) -> None:
+            nonlocal consumed
+            consumed = True
+
+        async with Session(BINARY) as session:
+            for value in [cycle, {1: "key"}, float("nan"), float("inf"), 2**53, object(), (1, 2)]:
+                async def produce(_: Context) -> object:
+                    return value
+
+                store = Store()
+                first = Task("first", produce)
+                run = await session.start([first, Task("use", consume, (first,))],
+                                          durable=Durability("demo", "1", "key", store))
+                with self.assertRaisesRegex(RuntimeError, "Callback first failed"):
+                    await run.result()
+                assert store.current
+                self.assertEqual(store.current["state"]["status"], "failed")
+        self.assertFalse(consumed)
+
+    async def test_restore_null_invalidate_consumer_and_reject_schema_drift(self) -> None:
+        calls: list[str] = []
+        store = Store()
+
+        async def build(ctx: Context) -> None:
+            calls.append("build")
+            assert ctx.checkpoint
+            ctx.checkpoint.set_metadata("value", 1)
+            await ctx.checkpoint.flush()
+            ctx.checkpoint.set_metadata("value", 2)
+
+        built = Task("build", build)
+
+        async def consume(ctx: Context) -> int:
+            calls.append("use")
+            self.assertIsNone(ctx.output(built))
+            assert ctx.checkpoint
+            self.assertEqual(ctx.checkpoint.get_metadata("value"), 2)
+            return 42
+
+        use = Task("use", consume, (built,))
+        async with Session(BINARY) as session:
+            durable = Durability("demo", "1", "key", store)
+            first = await session.start([use, built], durable=durable)
+            self.assertEqual((await first.result()).output(use), 42)
+        async with Session(BINARY) as session:
+            with self.assertRaisesRegex(RuntimeFailure, "version mismatch"):
+                await session.start([use, built], durable=Durability("demo", "2", "key", store))
+            with self.assertRaisesRegex(RuntimeFailure, "structure"):
+                await session.start([built, use], durable=durable)
+            assert store.current
+            redo = Durability("demo", "1", "key", store, recovery={
+                "action": "invalidate", "revision": store.current["revision"], "task": "use",
+            })
+            resumed = await session.start([use, built], durable=redo)
+            self.assertEqual((await resumed.result()).output(use), 42)
+        self.assertEqual(calls, ["build", "use", "use"])
+
+    async def test_failed_flush_cannot_be_swallowed_by_callback(self) -> None:
+        class FailingStore(Store):
+            async def save(self, run_key: str, expected_revision: int, snapshot: wire.Snapshot) -> int:
+                if expected_revision:
+                    raise OSError("store unavailable")
+                return await super().save(run_key, expected_revision, snapshot)
+
+        async def work(ctx: Context) -> int:
+            assert ctx.checkpoint
+            try:
+                await ctx.checkpoint.flush()
+            except (PersistenceError, asyncio.CancelledError):
+                return 42
+            self.fail("flush reported success")
+
+        async with Session(BINARY) as session:
+            run = await session.start([Task("work", work)],
+                                      durable=Durability("demo", "1", "job", FailingStore()))
+            with self.assertRaises(PersistenceError) as failure:
+                await run.result()
+            self.assertIsInstance(failure.exception.__cause__, OSError)

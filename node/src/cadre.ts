@@ -1,6 +1,9 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { isAbsolute } from "node:path";
-import type { Action, Problem, Reply, Request, ResultBody } from "./wire.ts";
+import type { Action, Completion, Problem, Reply, Request, ResultBody } from "./wire.ts";
+import { checkpointView, load, PersistenceError, portable, UncertainAttempt,
+  type Checkpoint, type CheckpointStore, type Durability } from "./checkpoint.ts";
+export { PersistenceError, UncertainAttempt, type CheckpointStore, type Durability } from "./checkpoint.ts";
 
 const limit = 64 * 1024;
 
@@ -24,6 +27,7 @@ export interface Outputs {
 
 export interface Context extends Outputs {
   readonly signal: AbortSignal;
+  readonly checkpoint: Checkpoint | undefined;
 }
 
 export class RuntimeError extends Error {
@@ -41,9 +45,13 @@ class Callbacks {
   seq = 0;
   active?: { id: number; controller: AbortController };
   cause?: unknown;
+  store: CheckpointStore | undefined;
+  saveError?: unknown;
+  flush?: PromiseWithResolvers<number>;
   detach?: () => void;
 
-  constructor(tasks: readonly Task<unknown>[]) {
+  constructor(tasks: readonly Task<unknown>[], store?: CheckpointStore) {
+    this.store = store;
     this.tasks = new Map(tasks.map(t => [t.id, t]));
   }
 
@@ -52,7 +60,8 @@ class Callbacks {
     for (const [name, ref] of Object.entries(refs)) {
       const task = this.tasks.get(name);
       if (!task || !this.values.has(ref)) throw new Error("Unknown output reference");
-      outputs.set(task, this.values.get(ref));
+      const value = this.values.get(ref);
+      outputs.set(task, this.store ? structuredClone(value) : value);
     }
     return {
       output: <T>(task: Task<T>) => {
@@ -73,6 +82,7 @@ export class Session implements AsyncDisposable {
   #id = 0;
   #closing?: Promise<void>;
   #failure?: Error;
+  #checkpoints = false;
   #tail = Buffer.alloc(0);
 
   private constructor(binary: string) {
@@ -124,6 +134,7 @@ export class Session implements AsyncDisposable {
           !hello.capabilities?.includes("tasks")) {
         throw new Error("Incompatible runtime");
       }
+      session.#checkpoints = hello.capabilities.includes("checkpoints");
       return session;
     } catch (error) {
       session.#child.kill("SIGKILL");
@@ -134,14 +145,20 @@ export class Session implements AsyncDisposable {
     }
   }
 
-  async start(tasks: readonly Task<unknown>[], options: { priority?: number; signal?: AbortSignal } = {}) {
+  async start(tasks: readonly Task<unknown>[], options: {
+    priority?: number; signal?: AbortSignal; durable?: Durability;
+  } = {}) {
     if (this.#closing) throw new Error("Session is closing");
     const { priority = 0, signal } = options;
     signal?.throwIfAborted();
-    const run = new Callbacks(tasks);
+    if (options.durable && !this.#checkpoints) throw new Error("Runtime lacks checkpoint support");
+    const durable = options.durable ? await load(options.durable) : null;
+    if (this.#closing) throw new Error("Session is closing");
+    signal?.throwIfAborted();
+    const run = new Callbacks(tasks, options.durable?.store);
     const { handleId } = await this.#send({
       ...this.#header(), method: "graph.start",
-      params: { priority, tasks: tasks.map(t => ({ id: t.id, dependencies: t.dependencies.map(d => d.id) })) },
+      params: { priority, durable, tasks: tasks.map(t => ({ id: t.id, dependencies: t.dependencies.map(d => d.id) })) },
     }, run);
     if (signal && handleId !== undefined && this.#runs.has(handleId)) {
       const abort = () => {
@@ -199,6 +216,18 @@ export class Session implements AsyncDisposable {
     const run = this.#runs.get(handleId);
     if (!run || ++run.seq !== reply.seq) throw new Error("Unexpected runtime event");
     switch (event.type) {
+      case "restore":
+        for (const [id, value] of Object.entries(event.values)) run.values.set(Number(id), value);
+        break;
+      case "saveCheckpoint":
+        this.#save(handleId, run, event).catch(error => this.#fail(error));
+        break;
+      case "flushed":
+        if (!run.flush || run.active?.id !== event.invocation) throw new Error("Unexpected flush");
+        if (event.committed) run.flush.resolve(event.revision);
+        else run.flush.reject(new PersistenceError("Flush not committed", { cause: run.saveError }));
+        delete run.flush;
+        break;
       case "invoke":
         this.#invoke(handleId, run, event).catch(error => this.#fail(error));
         break;
@@ -209,8 +238,13 @@ export class Session implements AsyncDisposable {
       case "finish": {
         const outcome = event.outcome;
         run.detach?.();
+        run.flush?.reject(new PersistenceError("Run ended before flush"));
         if (outcome.status === "completed") run.done.resolve(run.view(outcome.outputs));
-        else if (outcome.status === "failed") run.done.reject(new Error(outcome.message, { cause: run.cause }));
+        else if (outcome.status === "uncertain") {
+          run.done.reject(new UncertainAttempt(outcome.attempt, outcome.revision, outcome.metadata));
+        } else if (outcome.status === "persistenceError") {
+          run.done.reject(new PersistenceError(outcome.message, { cause: run.saveError }));
+        } else if (outcome.status === "failed") run.done.reject(new Error(outcome.message, { cause: run.cause }));
         else if (outcome.status === "cancelled") run.done.reject(new DOMException("Cancelled", "AbortError"));
         else throw new Error("Unknown outcome");
         this.#runs.delete(handleId);
@@ -220,23 +254,61 @@ export class Session implements AsyncDisposable {
     }
   }
 
+  async #save(handleId: number, run: Callbacks, event: Extract<Action, { type: "saveCheckpoint" }>) {
+    if (!run.store) throw new Error("Missing checkpoint store");
+    const { snapshot, expectedRevision } = event;
+    const { revision, runKey } = snapshot;
+    let committed: number | null = null;
+    try {
+      const result = await run.store.save(runKey, expectedRevision, snapshot);
+      if (result !== revision) throw new Error(`Unexpected committed revision ${result}`);
+      committed = result;
+    } catch (error) {
+      run.saveError = error;
+    }
+    if (!this.#closing && !this.#failure) {
+      await this.#send({ ...this.#header(), method: "graph.saved", params: { handleId, revision, committed } });
+    }
+  }
+
   async #invoke(handleId: number, run: Callbacks, event: Extract<Action, { type: "invoke" }>) {
     const task = run.tasks.get(event.callback);
     if (!task) throw new Error("Unknown callback");
     const controller = new AbortController();
     const { invocation } = event;
     run.active = { id: invocation, controller };
-    const ctx = { ...run.view(event.bindings), signal: controller.signal };
+    if (Boolean(event.durable) !== Boolean(run.store)) throw new Error("Wrong invocation mode");
+    const checkpoint = event.durable && checkpointView(event.durable, changes => {
+      if (run.flush || run.active?.id !== invocation || this.#closing || controller.signal.aborted) {
+        throw new Error("Flush requires an active callback and no outstanding flush");
+      }
+      const pending = run.flush = Promise.withResolvers<number>();
+      this.#send({ ...this.#header(), method: "graph.flush", params: { handleId, invocation, changes } })
+        .catch(error => {
+          delete run.flush;
+          pending.reject(error);
+        });
+      return pending.promise;
+    });
+    const ctx = { ...run.view(event.bindings), signal: controller.signal, checkpoint: checkpoint?.view };
     let error: string | null = null;
+    let output: Completion | null = null;
     try {
       const value = await Promise.resolve().then(() => task.callback(ctx));
-      run.values.set(invocation, value);
+      if (checkpoint) {
+        portable(value);
+        output = { value: structuredClone(value), changes: checkpoint.changes };
+        if (Buffer.byteLength(JSON.stringify(output)) > 24 * 1024) throw new Error("Durable result too large");
+      }
+      run.values.set(invocation, output ? output.value : value);
     } catch (cause) {
       run.cause = cause;
+      output = null;
       error = `Callback ${task.id} failed`;
     }
+    if (run.flush) await Promise.allSettled([run.flush.promise]);
     if (!this.#closing && !this.#failure) {
-      await this.#send({ ...this.#header(), method: "graph.respond", params: { handleId, invocation, error } });
+      await this.#send({ ...this.#header(), method: "graph.respond", params: { handleId, invocation, error, output } });
       if (run.active?.id === invocation) delete run.active;
     }
   }
@@ -247,6 +319,7 @@ export class Session implements AsyncDisposable {
     for (const pending of this.#pending.values()) pending.reject(error);
     for (const run of this.#runs.values()) {
       run.detach?.();
+      run.flush?.reject(error);
       run.active?.controller.abort();
       run.done.reject(error);
     }

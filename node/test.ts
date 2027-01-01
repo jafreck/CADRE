@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { RuntimeError, Session, task } from "./src/cadre.ts";
+import { PersistenceError, RuntimeError, Session, task, type CheckpointStore } from "./src/cadre.ts";
+import type { Snapshot } from "./src/wire.ts";
 
 const binary = fileURLToPath(new URL("../target/debug/cadre-runtime", import.meta.url));
 const peer = fileURLToPath(new URL("../tests/peer.py", import.meta.url));
@@ -104,4 +105,79 @@ test("unexpected death rejects admitted and pending work with bounded diagnostic
 test("a close acknowledgement is not a successful exit", async () => {
   const session = await Session.open(peer);
   await assert.rejects(session.close(), /Runtime exited/);
+});
+
+function memoryStore(): CheckpointStore {
+  let current: Snapshot | null = null;
+  return {
+    async load() { return current; },
+    async save(_, expected, snapshot) {
+      assert.equal(current?.revision ?? 0, expected);
+      current = snapshot;
+      return snapshot.revision;
+    },
+  };
+}
+
+const identity = { workflowId: "example", version: "1", runKey: "key" };
+
+test("a durable flush waits for commit, including inside an unfinished callback", async () => {
+  await using session = await Session.open(binary);
+  const blocked = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let returned = false;
+  const store = memoryStore();
+  const save = store.save;
+  store.save = async (key, expected, snapshot) => {
+    if (snapshot.revision === 2) {
+      blocked.resolve();
+      await release.promise;
+    }
+    return save(key, expected, snapshot);
+  };
+  const work = task("work", async ({ checkpoint }) => {
+    assert(checkpoint);
+    checkpoint.setMetadata("value", 1);
+    assert.equal(checkpoint.getMetadata("value"), 1);
+    await checkpoint.flush();
+    returned = true;
+    checkpoint.setMetadata("value", 2);
+    await checkpoint.flush();
+    return checkpoint.revision;
+  });
+  const run = await session.start([work], { durable: { ...identity, store } });
+  await blocked.promise;
+  assert.equal(returned, false);
+  assert.equal((await store.load("key"))?.revision, 1);
+  release.resolve();
+  assert.equal((await run.result).output(work), 3);
+  assert.equal((await store.load("key"))?.metadata.value, 2);
+});
+
+test("durable mode rejects lossy values and never dispatches their consumers", async () => {
+  await using session = await Session.open(binary);
+  const cycle: unknown[] = [];
+  cycle.push(cycle);
+  let consumed = false;
+  for (const value of [undefined, { omitted: undefined }, new Map(), NaN, Infinity, 2 ** 53,
+      BigInt(1), new Array(2), cycle, new Date(), { [Symbol()]: 1 }]) {
+    const store = memoryStore();
+    const produce = task("produce", () => value);
+    const use = task("use", () => { consumed = true; }, [produce]);
+    const run = await session.start([produce, use], { durable: { ...identity, store } });
+    await assert.rejects(run.result, /Callback produce failed/);
+    assert.equal((await store.load("key"))?.state.status, "failed");
+  }
+  assert.equal(consumed, false);
+});
+
+test("a competing write cannot dispatch or report success", async () => {
+  await using session = await Session.open(binary);
+  const store = memoryStore();
+  const conflict = new Error("conflict");
+  store.save = async () => { throw conflict; };
+  let launched = false;
+  const run = await session.start([task("work", () => { launched = true; })], { durable: { ...identity, store } });
+  await assert.rejects(run.result, (e: unknown) => e instanceof PersistenceError && e.cause === conflict);
+  assert.equal(launched, false);
 });
