@@ -106,9 +106,10 @@ pub use win_impl::{spawn_appcontainer, sweep_orphaned_profiles};
 
 #[cfg(windows)]
 mod win_impl {
+    use std::collections::BTreeSet;
     use std::ffi::c_void;
     use std::fs::File;
-    use std::mem::{size_of, zeroed};
+    use std::mem::{size_of, size_of_val, zeroed};
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::FromRawHandle;
     use std::path::{Path, PathBuf};
@@ -119,13 +120,12 @@ mod win_impl {
     use tracing::warn;
     use uuid::Uuid;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, FALSE, GENERIC_ALL, GENERIC_EXECUTE,
-        GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SECURITY_ATTRIBUTES,
-        STILL_ACTIVE, SetHandleInformation, TRUE,
+        CloseHandle, ERROR_SUCCESS, FALSE, HANDLE, HANDLE_FLAG_INHERIT, LocalFree, STILL_ACTIVE,
+        SetHandleInformation, TRUE,
     };
     use windows_sys::Win32::Security::Authorization::{
-        DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, REVOKE_ACCESS,
-        SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID,
+        DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE,
+        REVOKE_ACCESS, SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID,
         TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
     };
     use windows_sys::Win32::Security::Isolation::{
@@ -133,29 +133,35 @@ mod win_impl {
     };
     use windows_sys::Win32::Security::{
         ACL, CreateWellKnownSid, DACL_SECURITY_INFORMATION, FreeSid, GetLengthSid, PSID,
-        SE_PRIVILEGE_ENABLED, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
+        SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
         SUB_CONTAINERS_AND_OBJECTS_INHERIT, WinCapabilityInternetClientSid,
         WinCapabilityPrivateNetworkClientServerSid,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
+        FILE_GENERIC_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, WRITE_DAC,
+        WRITE_OWNER,
     };
     use windows_sys::Win32::System::Pipes::CreatePipe;
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW,
         RegQueryValueExW,
     };
+    use windows_sys::Win32::System::SystemServices::SE_GROUP_ENABLED;
     use windows_sys::Win32::System::Threading::{
         CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
         DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
         InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess,
-        PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION,
-        PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW,
-        TerminateProcess, UpdateProcThreadAttribute,
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+        PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
+        STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
     };
 
     use super::{
         build_windows_command_line, build_windows_env_block, format_profile_name,
         parse_orphan_profile_pid,
     };
-    use crate::driver::{DriverInvocation, find_in_path};
+    use crate::driver::{DriverInvocation, find_in_env_path};
     use crate::error::{Result, SandboxError};
     use crate::process::win_job::{Win32Process, WinJobObject};
     use crate::process::{
@@ -168,6 +174,137 @@ mod win_impl {
 
     const APPCONTAINER_MAPPINGS_KEY: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings";
 
+    /// Read and traverse/execute access granted on `read_roots`.
+    const READ_GRANT_MASK: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+
+    /// Full file/directory modify access (read, write, execute, delete, delete-child)
+    /// explicitly omitting `WRITE_DAC` and `WRITE_OWNER` so confined processes cannot
+    /// tamper with ACLs.
+    const WRITE_GRANT_MASK: u32 =
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE | FILE_DELETE_CHILD;
+
+    /// Explicit write, append, attribute, delete, and ACL-modification bits denied on
+    /// `deny_write_roots` (omitting `READ_CONTROL` and `SYNCHRONIZE` so files remain readable).
+    const DENY_WRITE_MASK: u32 = FILE_WRITE_DATA
+        | FILE_APPEND_DATA
+        | FILE_WRITE_EA
+        | FILE_WRITE_ATTRIBUTES
+        | DELETE
+        | FILE_DELETE_CHILD
+        | WRITE_DAC
+        | WRITE_OWNER;
+
+    /// RAII wrapper around an owned Win32 `HANDLE` that closes it automatically on drop.
+    struct OwnedHandle(HANDLE);
+
+    impl OwnedHandle {
+        fn new(handle: HANDLE) -> Self {
+            Self(handle)
+        }
+
+        fn raw(&self) -> HANDLE {
+            self.0
+        }
+
+        fn into_raw(mut self) -> HANDLE {
+            let h = self.0;
+            self.0 = null_mut();
+            h
+        }
+    }
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: Closing owned Win32 handle.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+                self.0 = null_mut();
+            }
+        }
+    }
+
+    struct PipePair {
+        read: OwnedHandle,
+        write: OwnedHandle,
+    }
+
+    /// RAII wrapper around a Win32 `PROC_THREAD_ATTRIBUTE_LIST` ensuring
+    /// `DeleteProcThreadAttributeList` always runs on scope exit.
+    struct ProcThreadAttrList {
+        _buf: Vec<usize>,
+        ptr: LPPROC_THREAD_ATTRIBUTE_LIST,
+    }
+
+    impl ProcThreadAttrList {
+        fn new(attribute_count: u32) -> Result<Self> {
+            let mut attr_size: usize = 0;
+            // SAFETY: First call queries required byte size.
+            unsafe {
+                InitializeProcThreadAttributeList(
+                    null_mut(),
+                    attribute_count,
+                    0,
+                    &raw mut attr_size,
+                );
+            }
+            let words = attr_size.div_ceil(size_of::<usize>()).max(8);
+            let mut buf = vec![0usize; words];
+            let ptr: LPPROC_THREAD_ATTRIBUTE_LIST = buf.as_mut_ptr().cast::<c_void>();
+
+            // SAFETY: `buf` is pointer-aligned and holds at least `attr_size` bytes.
+            let ok = unsafe {
+                InitializeProcThreadAttributeList(ptr, attribute_count, 0, &raw mut attr_size)
+            };
+            if ok == 0 {
+                return Err(SandboxError::io(
+                    "InitializeProcThreadAttributeList failed",
+                    &std::io::Error::last_os_error(),
+                ));
+            }
+            Ok(Self { _buf: buf, ptr })
+        }
+
+        fn update(&mut self, attribute: u32, value: *const c_void, size: usize) -> Result<()> {
+            // SAFETY: `self.ptr` is an initialized attribute list; caller keeps `value` alive.
+            let ok = unsafe {
+                UpdateProcThreadAttribute(
+                    self.ptr,
+                    0,
+                    attribute as usize,
+                    value,
+                    size,
+                    null_mut(),
+                    null(),
+                )
+            };
+            if ok == 0 {
+                return Err(SandboxError::io(
+                    "UpdateProcThreadAttribute failed",
+                    &std::io::Error::last_os_error(),
+                ));
+            }
+            Ok(())
+        }
+
+        fn as_ptr(&self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+            self.ptr
+        }
+    }
+
+    impl Drop for ProcThreadAttrList {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                // SAFETY: Deleting initialized attribute list while `_buf` is still alive.
+                unsafe {
+                    DeleteProcThreadAttributeList(self.ptr);
+                }
+                self.ptr = null_mut();
+            }
+        }
+    }
+
     #[derive(Debug)]
     struct AppContainerTeardown {
         profile_name: String,
@@ -177,7 +314,7 @@ mod win_impl {
 
     impl TeardownHook for AppContainerTeardown {
         fn teardown(&self, _reason: TeardownReason) {
-            let sid_ptr = self.sid_bytes.as_ptr() as PSID;
+            let sid_ptr: PSID = self.sid_bytes.as_ptr().cast_mut().cast::<c_void>();
             for path in &self.modified_paths {
                 if let Err(err) = apply_sid_ace(path, sid_ptr, REVOKE_ACCESS, 0) {
                     warn!(
@@ -220,7 +357,9 @@ mod win_impl {
             return 0;
         }
 
-        let mut deleted = 0usize;
+        // Collect all orphaned monikers first before mutating the registry key so
+        // deleting a subkey never shifts subsequent indices during enumeration.
+        let mut orphaned_monikers = Vec::new();
         let mut index = 0u32;
         let mut name_buf = [0u16; 256];
 
@@ -233,7 +372,7 @@ mod win_impl {
                     index,
                     name_buf.as_mut_ptr(),
                     &raw mut name_len,
-                    null_mut(),
+                    null(),
                     null_mut(),
                     null_mut(),
                     null_mut(),
@@ -249,17 +388,22 @@ mod win_impl {
                 && let Some(pid) = parse_orphan_profile_pid(&moniker)
                 && !is_pid_alive(pid)
             {
-                let wide = to_wide_nul(&moniker);
-                // SAFETY: Deleting orphaned profile for dead PID.
-                if unsafe { DeleteAppContainerProfile(wide.as_ptr()) } >= 0 {
-                    deleted += 1;
-                }
+                orphaned_monikers.push(moniker);
             }
         }
 
-        // SAFETY: Closing opened registry key.
+        // SAFETY: Closing opened registry key before deleting profiles.
         unsafe {
             RegCloseKey(hkey);
+        }
+
+        let mut deleted = 0usize;
+        for moniker in orphaned_monikers {
+            let wide = to_wide_nul(&moniker);
+            // SAFETY: Deleting orphaned profile for dead PID.
+            if unsafe { DeleteAppContainerProfile(wide.as_ptr()) } >= 0 {
+                deleted += 1;
+            }
         }
         deleted
     }
@@ -282,7 +426,7 @@ mod win_impl {
             RegQueryValueExW(
                 child,
                 value_name.as_ptr(),
-                null_mut(),
+                null(),
                 null_mut(),
                 buf.as_mut_ptr().cast::<u8>(),
                 &raw mut byte_len,
@@ -318,7 +462,7 @@ mod win_impl {
         unsafe {
             CloseHandle(handle);
         }
-        ok != 0 && exit_code == STILL_ACTIVE
+        ok != 0 && exit_code == STILL_ACTIVE.cast_unsigned()
     }
 
     pub(crate) fn spawn_appcontainer(
@@ -332,7 +476,7 @@ mod win_impl {
 
         let profile_name = format_profile_name(std::process::id(), Uuid::new_v4());
         let sid_bytes = create_profile_sid(&profile_name)?;
-        let sid_ptr = sid_bytes.as_ptr() as PSID;
+        let sid_ptr: PSID = sid_bytes.as_ptr().cast_mut().cast::<c_void>();
 
         let mut modified_paths = Vec::new();
         let setup_res = apply_policy_aces(invocation, scratch.root(), sid_ptr, &mut modified_paths);
@@ -413,32 +557,53 @@ mod win_impl {
         sid: PSID,
         modified: &mut Vec<PathBuf>,
     ) -> Result<()> {
+        let mut write_set: BTreeSet<&Path> = invocation
+            .fs_policy
+            .write_roots
+            .iter()
+            .map(PathBuf::as_path)
+            .collect();
+        write_set.insert(scratch_root);
+
         for root in &invocation.fs_policy.read_roots {
-            if root.exists() {
-                apply_sid_ace(root, sid, GRANT_ACCESS, GENERIC_READ | GENERIC_EXECUTE)?;
-                modified.push(root.clone());
+            if !write_set.contains(root.as_path()) && root.exists() {
+                apply_sid_ace(root, sid, GRANT_ACCESS, READ_GRANT_MASK)?;
+                record_modified(modified, root);
             }
         }
         for root in &invocation.fs_policy.write_roots {
             if root.exists() {
-                apply_sid_ace(root, sid, GRANT_ACCESS, GENERIC_ALL)?;
-                modified.push(root.clone());
+                apply_sid_ace(root, sid, GRANT_ACCESS, WRITE_GRANT_MASK)?;
+                record_modified(modified, root);
             }
         }
-        apply_sid_ace(scratch_root, sid, GRANT_ACCESS, GENERIC_ALL)?;
-        modified.push(scratch_root.to_path_buf());
+        if !invocation
+            .fs_policy
+            .write_roots
+            .iter()
+            .any(|r| r == scratch_root)
+        {
+            apply_sid_ace(scratch_root, sid, GRANT_ACCESS, WRITE_GRANT_MASK)?;
+            record_modified(modified, scratch_root);
+        }
 
         for deny in &invocation.fs_policy.deny_write_roots {
             if deny.exists() {
-                apply_sid_ace(deny, sid, DENY_ACCESS, GENERIC_WRITE)?;
-                modified.push(deny.clone());
+                apply_sid_ace(deny, sid, DENY_ACCESS, DENY_WRITE_MASK)?;
+                record_modified(modified, deny);
             }
         }
         Ok(())
     }
 
+    fn record_modified(modified: &mut Vec<PathBuf>, path: &Path) {
+        if !modified.iter().any(|existing| existing == path) {
+            modified.push(path.to_path_buf());
+        }
+    }
+
     fn apply_sid_ace(path: &Path, sid: PSID, mode: i32, permissions: u32) -> Result<()> {
-        let mut wide_path = path_to_wide_nul(path);
+        let wide_path = path_to_wide_nul(path);
         let mut old_dacl: *mut ACL = null_mut();
         let mut sd: *mut c_void = null_mut();
 
@@ -468,7 +633,7 @@ mod win_impl {
             grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
             Trustee: TRUSTEE_W {
                 pMultipleTrustee: null_mut(),
-                MultipleTrusteeOperation: 0,
+                MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
                 TrusteeForm: TRUSTEE_IS_SID,
                 TrusteeType: TRUSTEE_IS_UNKNOWN,
                 ptstrName: sid.cast::<u16>(),
@@ -477,7 +642,8 @@ mod win_impl {
 
         let mut new_dacl: *mut ACL = null_mut();
         // SAFETY: Creating updated DACL from `old_dacl` + single explicit ACE.
-        let acl_rc = unsafe { SetEntriesInAclW(1, &raw const ea, old_dacl, &raw mut new_dacl) };
+        let acl_rc =
+            unsafe { SetEntriesInAclW(1, &raw const ea, old_dacl.cast_const(), &raw mut new_dacl) };
         if acl_rc != ERROR_SUCCESS {
             // SAFETY: Freeing security descriptor allocated by `GetNamedSecurityInfoW`.
             unsafe {
@@ -492,12 +658,12 @@ mod win_impl {
         // SAFETY: Applying updated DACL to `path`.
         let set_rc = unsafe {
             SetNamedSecurityInfoW(
-                wide_path.as_mut_ptr(),
+                wide_path.as_ptr(),
                 SE_FILE_OBJECT,
                 DACL_SECURITY_INFORMATION,
                 null_mut(),
                 null_mut(),
-                new_dacl,
+                new_dacl.cast_const(),
                 null_mut(),
             )
         };
@@ -550,8 +716,8 @@ mod win_impl {
         Ok(sids)
     }
 
-    fn create_inheritable_pipe(child_reads: bool) -> Result<(HANDLE, HANDLE)> {
-        let mut sa = SECURITY_ATTRIBUTES {
+    fn create_inheritable_pipe(child_reads: bool) -> Result<PipePair> {
+        let sa = SECURITY_ATTRIBUTES {
             nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
             lpSecurityDescriptor: null_mut(),
             bInheritHandle: TRUE,
@@ -560,7 +726,7 @@ mod win_impl {
         let mut write_h: HANDLE = null_mut();
 
         // SAFETY: Creating anonymous pipe pair.
-        let ok = unsafe { CreatePipe(&raw mut read_h, &raw mut write_h, &raw mut sa, 0) };
+        let ok = unsafe { CreatePipe(&raw mut read_h, &raw mut write_h, &raw const sa, 0) };
         if ok == 0 {
             return Err(SandboxError::io(
                 "CreatePipe failed",
@@ -568,20 +734,26 @@ mod win_impl {
             ));
         }
 
+        let pair = PipePair {
+            read: OwnedHandle::new(read_h),
+            write: OwnedHandle::new(write_h),
+        };
+
         // Prevent the parent's end from being inherited by the child process.
-        let parent_end = if child_reads { write_h } else { read_h };
-        // SAFETY: Clearing inherit flag on parent's pipe handle.
+        let parent_end = if child_reads {
+            pair.write.raw()
+        } else {
+            pair.read.raw()
+        };
+        // SAFETY: Clearing inherit flag on parent's pipe handle; `PipePair` closes both on error.
         if unsafe { SetHandleInformation(parent_end, HANDLE_FLAG_INHERIT, 0) } == 0 {
-            let err = std::io::Error::last_os_error();
-            // SAFETY: Closing pipe handles on error.
-            unsafe {
-                CloseHandle(read_h);
-                CloseHandle(write_h);
-            }
-            return Err(SandboxError::io("SetHandleInformation failed", &err));
+            return Err(SandboxError::io(
+                "SetHandleInformation failed",
+                &std::io::Error::last_os_error(),
+            ));
         }
 
-        Ok((read_h, write_h))
+        Ok(pair)
     }
 
     #[allow(clippy::type_complexity)]
@@ -595,25 +767,26 @@ mod win_impl {
         Option<ChildStdout>,
         Option<ChildStderr>,
     )> {
-        let resolved_cmd = find_in_path(&invocation.command)
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| invocation.command.clone());
+        let resolved_cmd = find_in_env_path(&invocation.command, &invocation.env).map_or_else(
+            || invocation.command.clone(),
+            |p| p.to_string_lossy().into_owned(),
+        );
 
         let mut cmdline = build_windows_command_line(&resolved_cmd, &invocation.args);
-        let mut env_block = build_windows_env_block(&invocation.env);
+        let env_block = build_windows_env_block(&invocation.env);
         let cwd_wide = path_to_wide_nul(&invocation.cwd);
 
         let cap_sids = build_network_capabilities(invocation.network)?;
         let mut cap_attrs: Vec<SID_AND_ATTRIBUTES> = cap_sids
             .iter()
             .map(|buf| SID_AND_ATTRIBUTES {
-                Sid: buf.as_ptr() as PSID,
-                Attributes: SE_PRIVILEGE_ENABLED,
+                Sid: buf.as_ptr().cast_mut().cast::<c_void>(),
+                Attributes: SE_GROUP_ENABLED.cast_unsigned(),
             })
             .collect();
 
-        let mut sec_caps = SECURITY_CAPABILITIES {
-            AppContainerSid: sid_bytes.as_ptr() as PSID,
+        let sec_caps = SECURITY_CAPABILITIES {
+            AppContainerSid: sid_bytes.as_ptr().cast_mut().cast::<c_void>(),
             Capabilities: if cap_attrs.is_empty() {
                 null_mut()
             } else {
@@ -623,57 +796,133 @@ mod win_impl {
             Reserved: 0,
         };
 
-        // Allocate and populate the PROC_THREAD_ATTRIBUTE_LIST for SECURITY_CAPABILITIES.
-        let mut attr_size: usize = 0;
-        // SAFETY: First call queries required byte size.
-        unsafe {
-            InitializeProcThreadAttributeList(null_mut(), 1, 0, &raw mut attr_size);
-        }
-        let mut attr_buf = vec![0u8; attr_size.max(64)];
-        let attr_list = attr_buf.as_mut_ptr().cast::<c_void>() as LPPROC_THREAD_ATTRIBUTE_LIST;
+        let stdin_pipe = create_inheritable_pipe(true)?;
+        let stdout_pipe = create_inheritable_pipe(false)?;
+        let stderr_pipe = create_inheritable_pipe(false)?;
 
-        // SAFETY: `attr_buf` has at least `attr_size` bytes.
-        if unsafe { InitializeProcThreadAttributeList(attr_list, 1, 0, &raw mut attr_size) } == 0 {
-            return Err(SandboxError::io(
-                "InitializeProcThreadAttributeList failed",
-                &std::io::Error::last_os_error(),
-            ));
-        }
+        // Explicitly whitelist ONLY this child's three stdio handles so concurrent
+        // spawns cannot inherit each other's pipe handles.
+        let inherit_handles: [HANDLE; 3] = [
+            stdin_pipe.read.raw(),
+            stdout_pipe.write.raw(),
+            stderr_pipe.write.raw(),
+        ];
 
-        // SAFETY: `sec_caps` stays alive through `CreateProcessW`.
-        let upd_ok = unsafe {
-            UpdateProcThreadAttribute(
-                attr_list,
-                0,
-                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
-                (&raw mut sec_caps).cast::<c_void>(),
-                size_of::<SECURITY_CAPABILITIES>(),
-                null_mut(),
-                null_mut(),
-            )
-        };
-        if upd_ok == 0 {
-            let err = std::io::Error::last_os_error();
-            // SAFETY: Cleaning up initialized attribute list.
-            unsafe {
-                DeleteProcThreadAttributeList(attr_list);
+        let mut attr_list = ProcThreadAttrList::new(2)?;
+        attr_list.update(
+            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+            (&raw const sec_caps).cast::<c_void>(),
+            size_of::<SECURITY_CAPABILITIES>(),
+        )?;
+        attr_list.update(
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            inherit_handles.as_ptr().cast::<c_void>(),
+            size_of_val(&inherit_handles),
+        )?;
+
+        let (process_handle, thread_handle, pid) = create_suspended_process(
+            &mut cmdline,
+            &env_block,
+            &cwd_wide,
+            &stdin_pipe,
+            &stdout_pipe,
+            &stderr_pipe,
+            &attr_list,
+        )?;
+
+        // Drop attribute list and child-side pipe ends in the parent immediately.
+        drop(attr_list);
+        drop(stdin_pipe.read);
+        drop(stdout_pipe.write);
+        drop(stderr_pipe.write);
+
+        let job = attach_job_and_resume(&process_handle, thread_handle)?;
+        let (stdin, stdout, stderr) = wrap_parent_stdio(
+            invocation.pipe_stdin,
+            stdin_pipe.write,
+            stdout_pipe.read,
+            stderr_pipe.read,
+        );
+
+        Ok((
+            Win32Process::new(process_handle.into_raw(), pid),
+            job,
+            stdin,
+            stdout,
+            stderr,
+        ))
+    }
+
+    fn attach_job_and_resume(
+        process_handle: &OwnedHandle,
+        thread_handle: OwnedHandle,
+    ) -> Result<WinJobObject> {
+        // Attach to a `KILL_ON_JOB_CLOSE` Job Object before resuming the primary thread.
+        let job = match WinJobObject::create()
+            .and_then(|j| j.assign_raw_handle(process_handle.raw()).map(|()| j))
+        {
+            Ok(job) => job,
+            Err(err) => {
+                // SAFETY: Terminating suspended child; `OwnedHandle`s close all handles on drop.
+                unsafe {
+                    TerminateProcess(process_handle.raw(), 1);
+                }
+                return Err(err);
             }
-            return Err(SandboxError::io("UpdateProcThreadAttribute failed", &err));
+        };
+
+        // SAFETY: Resuming suspended primary thread; `thread_handle` closes on drop.
+        unsafe {
+            ResumeThread(thread_handle.raw());
         }
+        drop(thread_handle);
+        Ok(job)
+    }
 
-        let (stdin_r, stdin_w) = create_inheritable_pipe(true)?;
-        let (stdout_r, stdout_w) = create_inheritable_pipe(false)?;
-        let (stderr_r, stderr_w) = create_inheritable_pipe(false)?;
+    fn wrap_parent_stdio(
+        pipe_stdin: bool,
+        stdin_w: OwnedHandle,
+        stdout_r: OwnedHandle,
+        stderr_r: OwnedHandle,
+    ) -> (Option<ChildStdin>, Option<ChildStdout>, Option<ChildStderr>) {
+        let stdin = if pipe_stdin {
+            // SAFETY: `stdin_w` is an owned valid Win32 handle.
+            let file = unsafe { File::from_raw_handle(stdin_w.into_raw()) };
+            Some(ChildStdin::from_raw_file(file))
+        } else {
+            // Dropping `stdin_w` sends EOF to the child immediately.
+            drop(stdin_w);
+            None
+        };
+        // SAFETY: `stdout_r` and `stderr_r` are owned valid Win32 handles.
+        let stdout = Some(ChildStdout::from_raw_file(unsafe {
+            File::from_raw_handle(stdout_r.into_raw())
+        }));
+        let stderr = Some(ChildStderr::from_raw_file(unsafe {
+            File::from_raw_handle(stderr_r.into_raw())
+        }));
+        (stdin, stdout, stderr)
+    }
 
+    fn create_suspended_process(
+        cmdline: &mut [u16],
+        env_block: &[u16],
+        cwd_wide: &[u16],
+        stdin_pipe: &PipePair,
+        stdout_pipe: &PipePair,
+        stderr_pipe: &PipePair,
+        attr_list: &ProcThreadAttrList,
+    ) -> Result<(OwnedHandle, OwnedHandle, u32)> {
         // SAFETY: Zero-initialized Win32 POD structs.
         let mut si: STARTUPINFOEXW = unsafe { zeroed() };
         si.StartupInfo.cb = u32::try_from(size_of::<STARTUPINFOEXW>()).unwrap_or(0);
         si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        si.StartupInfo.hStdInput = stdin_r;
-        si.StartupInfo.hStdOutput = stdout_w;
-        si.StartupInfo.hStdError = stderr_w;
-        si.lpAttributeList = attr_list;
+        si.StartupInfo.hStdInput = stdin_pipe.read.raw();
+        si.StartupInfo.hStdOutput = stdout_pipe.write.raw();
+        si.StartupInfo.hStdError = stderr_pipe.write.raw();
+        si.lpAttributeList = attr_list.as_ptr();
 
+        // SAFETY: Zero-initialized Win32 POD struct.
         let mut pi: PROCESS_INFORMATION = unsafe { zeroed() };
         let flags = CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
 
@@ -686,85 +935,24 @@ mod win_impl {
                 null(),
                 TRUE,
                 flags,
-                env_block.as_mut_ptr().cast::<c_void>(),
+                env_block.as_ptr().cast::<c_void>(),
                 cwd_wide.as_ptr(),
                 &raw const si.StartupInfo,
                 &raw mut pi,
             )
         };
 
-        // Close child-side pipe handles in the parent immediately.
-        // SAFETY: Closing child pipe ends and deleting attribute list.
-        unsafe {
-            DeleteProcThreadAttributeList(attr_list);
-            CloseHandle(stdin_r);
-            CloseHandle(stdout_w);
-            CloseHandle(stderr_w);
-        }
-
         if created == 0 {
-            let err = std::io::Error::last_os_error();
-            // SAFETY: Closing parent pipe ends on launch failure.
-            unsafe {
-                CloseHandle(stdin_w);
-                CloseHandle(stdout_r);
-                CloseHandle(stderr_r);
-            }
             return Err(SandboxError::spawn_failed(format!(
-                "AppContainer CreateProcessW failed: {err}"
+                "AppContainer CreateProcessW failed: {}",
+                std::io::Error::last_os_error()
             )));
         }
 
-        // Attach to a `KILL_ON_JOB_CLOSE` Job Object before resuming the primary thread.
-        let job = match WinJobObject::create()
-            .and_then(|j| j.assign_raw_handle(pi.hProcess).map(|()| j))
-        {
-            Ok(job) => job,
-            Err(err) => {
-                // SAFETY: Terminating suspended child and closing all handles on failure.
-                unsafe {
-                    TerminateProcess(pi.hProcess, 1);
-                    CloseHandle(pi.hThread);
-                    CloseHandle(pi.hProcess);
-                    CloseHandle(stdin_w);
-                    CloseHandle(stdout_r);
-                    CloseHandle(stderr_r);
-                }
-                return Err(err);
-            }
-        };
-
-        // SAFETY: Resuming suspended primary thread and closing thread handle.
-        unsafe {
-            ResumeThread(pi.hThread);
-            CloseHandle(pi.hThread);
-        }
-
-        let stdin = if invocation.pipe_stdin {
-            // SAFETY: `stdin_w` is an owned valid Win32 handle.
-            let file = unsafe { File::from_raw_handle(stdin_w) };
-            Some(ChildStdin::from_raw_file(file))
-        } else {
-            // SAFETY: Caller requested no stdin; closing write end sends EOF immediately.
-            unsafe {
-                CloseHandle(stdin_w);
-            }
-            None
-        };
-        // SAFETY: `stdout_r` and `stderr_r` are owned valid Win32 handles.
-        let stdout = Some(ChildStdout::from_raw_file(unsafe {
-            File::from_raw_handle(stdout_r)
-        }));
-        let stderr = Some(ChildStderr::from_raw_file(unsafe {
-            File::from_raw_handle(stderr_r)
-        }));
-
         Ok((
-            Win32Process::new(pi.hProcess, pi.dwProcessId),
-            job,
-            stdin,
-            stdout,
-            stderr,
+            OwnedHandle::new(pi.hProcess),
+            OwnedHandle::new(pi.hThread),
+            pi.dwProcessId,
         ))
     }
 
@@ -778,9 +966,6 @@ mod win_impl {
             .chain(std::iter::once(0))
             .collect()
     }
-
-    // Keep unused constant check clean if Windows SDK changes error code usage.
-    const _: u32 = ERROR_ALREADY_EXISTS;
 }
 
 #[cfg(test)]

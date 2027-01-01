@@ -10,7 +10,7 @@ pub mod scratch;
 pub mod timeout;
 pub mod types;
 
-pub use driver::{find_in_path, resolve_driver_kind};
+pub use driver::{find_in_env_path, find_in_path, resolve_driver_kind};
 pub use error::{Result, SandboxError, SandboxErrorCode};
 pub use path::{
     canonicalize_existing, canonicalize_or_normalize, ensure_no_symlink_components,

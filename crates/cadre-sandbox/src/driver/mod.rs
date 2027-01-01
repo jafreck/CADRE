@@ -148,24 +148,55 @@ pub(crate) fn spawn_direct(
     )
 }
 
-/// Searches `PATH` (and `PATHEXT` on Windows) for an executable matching `program`.
+/// Searches host `PATH` (and `PATHEXT` on Windows) for an executable matching `program`.
 pub fn find_in_path(program: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    #[cfg(windows)]
+    let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+    #[cfg(windows)]
+    let pathext_opt = Some(pathext.as_str());
+    #[cfg(not(windows))]
+    let pathext_opt: Option<&str> = None;
+
+    find_in_path_var(program, &path_var, pathext_opt)
+}
+
+/// Searches the `PATH` (and `PATHEXT` on Windows) from `env` for an executable matching `program`.
+///
+/// Honors `extra_path` and `EnvPolicy::Clean` overrides rather than searching the host `PATH`.
+pub fn find_in_env_path(program: &str, env: &BTreeMap<String, String>) -> Option<PathBuf> {
     let path = Path::new(program);
     if path.components().count() > 1 || path.is_absolute() {
         return is_executable_file(path).then(|| path.to_path_buf());
     }
 
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
+    let path_var = lookup_env(env, "PATH")?;
+    #[cfg(windows)]
+    let pathext = lookup_env(env, "PATHEXT").or(Some(".COM;.EXE;.BAT;.CMD"));
+    #[cfg(not(windows))]
+    let pathext: Option<&str> = None;
+
+    find_in_path_var(program, std::ffi::OsStr::new(path_var), pathext)
+}
+
+fn find_in_path_var(
+    program: &str,
+    path_var: &std::ffi::OsStr,
+    _pathext: Option<&str>,
+) -> Option<PathBuf> {
+    let path = Path::new(program);
+    if path.components().count() > 1 || path.is_absolute() {
+        return is_executable_file(path).then(|| path.to_path_buf());
+    }
+
+    for dir in std::env::split_paths(path_var) {
         let candidate = dir.join(program);
         if is_executable_file(&candidate) {
             return Some(candidate);
         }
 
         #[cfg(windows)]
-        {
-            let pathext =
-                std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+        if let Some(pathext) = _pathext {
             for ext in pathext.split(';').filter(|e| !e.is_empty()) {
                 let with_ext = dir.join(format!("{program}{ext}"));
                 if is_executable_file(&with_ext) {
@@ -178,6 +209,19 @@ pub fn find_in_path(program: &str) -> Option<PathBuf> {
     None
 }
 
+fn lookup_env<'a>(env: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    #[cfg(windows)]
+    {
+        env.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.as_str())
+    }
+    #[cfg(not(windows))]
+    {
+        env.get(key).map(String::as_str)
+    }
+}
+
 #[cfg(unix)]
 fn is_executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -187,4 +231,37 @@ fn is_executable_file(path: &Path) -> bool {
 #[cfg(not(unix))]
 fn is_executable_file(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::path::remove_tree_force;
+    use uuid::Uuid;
+
+    #[test]
+    fn find_in_env_path_honors_invocation_path_override() {
+        let dir = std::env::temp_dir().join(format!("cadre-env-path-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tool = dir.join("cadre-custom-tool");
+        std::fs::write(&tool, "#!/bin/sh\necho ok\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let env_with_dir =
+            BTreeMap::from([("PATH".to_string(), dir.to_string_lossy().into_owned())]);
+        assert_eq!(
+            find_in_env_path("cadre-custom-tool", &env_with_dir),
+            Some(tool)
+        );
+
+        // Missing PATH in clean env returns None rather than falling back to host PATH.
+        let empty_env = BTreeMap::new();
+        assert_eq!(find_in_env_path("cadre-custom-tool", &empty_env), None);
+
+        let _ = remove_tree_force(&dir);
+    }
 }
