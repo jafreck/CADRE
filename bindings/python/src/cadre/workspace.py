@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from cadre._native import (
+    PyCancelToken,
     PyCowFs,
     PyGitWorkspace,
     PySeedCache,
@@ -165,15 +166,19 @@ class CowFs:
         options: CloneOptions | None = None,
         cancel_token: CancelToken | None = None,
     ) -> CloneOutcome:
+        token = cancel_token._native if cancel_token is not None else PyCancelToken()
         try:
             raw = await asyncio.to_thread(
                 PyCowFs.clone_dir,
                 str(src),
                 str(dest),
                 options.to_wire() if options else None,
-                cancel_token._native if cancel_token else None,
+                token,
             )
             return CloneOutcome.from_wire(raw)
+        except asyncio.CancelledError:
+            token.cancel("asyncio task cancelled")
+            raise
         except Exception as exc:
             rethrow_cadre_error(exc, fallback_domain="workspace", fallback_code="WORKSPACE_COW_FAILED")
 
@@ -185,15 +190,19 @@ class CowFs:
         options: CloneOptions | None = None,
         cancel_token: CancelToken | None = None,
     ) -> CloneOutcome:
+        token = cancel_token._native if cancel_token is not None else PyCancelToken()
         try:
             raw = await asyncio.to_thread(
                 PyCowFs.clone_file,
                 str(src),
                 str(dest),
                 options.to_wire() if options else None,
-                cancel_token._native if cancel_token else None,
+                token,
             )
             return CloneOutcome.from_wire(raw)
+        except asyncio.CancelledError:
+            token.cancel("asyncio task cancelled")
+            raise
         except Exception as exc:
             rethrow_cadre_error(exc, fallback_domain="workspace", fallback_code="WORKSPACE_COW_FAILED")
 
@@ -284,6 +293,7 @@ class SeedCache:
             opts["cloneOptions"] = clone_options.to_wire()
         if lock_timeout_ms is not None:
             opts["lockTimeoutMs"] = float(lock_timeout_ms)
+        token = cancel_token._native if cancel_token is not None else PyCancelToken()
         try:
             return await asyncio.to_thread(
                 self._native.promote_seed,
@@ -291,8 +301,11 @@ class SeedCache:
                 key,
                 str(source_dir),
                 opts,
-                cancel_token._native if cancel_token else None,
+                token,
             )
+        except asyncio.CancelledError:
+            token.cancel("asyncio task cancelled")
+            raise
         except Exception as exc:
             rethrow_cadre_error(exc, fallback_domain="workspace", fallback_code="WORKSPACE_SEED_UNSAFE")
 
@@ -315,6 +328,7 @@ class SeedCache:
             opts["cloneOptions"] = clone_options.to_wire()
         if lock_timeout_ms is not None:
             opts["lockTimeoutMs"] = float(lock_timeout_ms)
+        token = cancel_token._native if cancel_token is not None else PyCancelToken()
         try:
             return await asyncio.to_thread(
                 self._native.apply_seed,
@@ -322,8 +336,11 @@ class SeedCache:
                 key,
                 str(dest_dir),
                 opts,
-                cancel_token._native if cancel_token else None,
+                token,
             )
+        except asyncio.CancelledError:
+            token.cancel("asyncio task cancelled")
+            raise
         except Exception as exc:
             rethrow_cadre_error(exc, fallback_domain="workspace", fallback_code="WORKSPACE_SEED_UNSAFE")
 

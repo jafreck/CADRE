@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import shutil
 import stat
@@ -12,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from cadre.errors import WorkspaceError
+from cadre.sandbox import CancelToken
 from cadre.workspace import (
     Branch,
     CloneOptions,
@@ -254,3 +256,66 @@ async def test_isolated_commit_detects_git_tampering(tmp_path: Path) -> None:
         with pytest.raises(WorkspaceError) as exc_info:
             await lease.validate()
         assert exc_info.value.code == "WORKSPACE_TAMPER_DETECTED"
+
+
+@pytest.mark.asyncio
+async def test_cowfs_and_seed_cache_bridge_asyncio_cancellation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "a.txt").write_text("hello", encoding="utf-8")
+
+    # 1. Pre-cancelled CancelToken aborts native operations with WORKSPACE_CANCELLED
+    pre_tok = CancelToken()
+    pre_tok.cancel("already cancelled")
+    with pytest.raises(WorkspaceError) as cow_exc:
+        await CowFs.clone_dir(src, tmp_path / "dest_cancelled", cancel_token=pre_tok)
+    assert cow_exc.value.code == "WORKSPACE_CANCELLED"
+
+    cache = SeedCache(tmp_path / "seeds", locks_dir=tmp_path / "locks")
+    with pytest.raises(WorkspaceError) as seed_exc:
+        await cache.promote_seed("ns", "k", src, cancel_token=pre_tok)
+    assert seed_exc.value.code == "WORKSPACE_CANCELLED"
+
+    # 2. Cancelling an asyncio.Task bridges CancelledError into the native PyCancelToken
+    # for CowFs.clone_dir, CowFs.clone_file, SeedCache.promote_seed, and SeedCache.apply_seed
+    seen_tokens: list[Any] = []
+    entered = asyncio.Event()
+
+    async def _blocking_to_thread(fn: Any, *args: Any, **kwargs: Any) -> Any:
+        seen_tokens.append(args[-1])
+        entered.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(asyncio, "to_thread", _blocking_to_thread)
+
+    calls = [
+        lambda tok: CowFs.clone_dir(src, tmp_path / "d1", cancel_token=tok),
+        lambda tok: CowFs.clone_file(src / "a.txt", tmp_path / "f1", cancel_token=tok),
+        lambda tok: cache.promote_seed("ns", "k1", src, cancel_token=tok),
+        lambda tok: cache.apply_seed("ns", "k1", tmp_path / "h1", cancel_token=tok),
+    ]
+
+    for make_coro in calls:
+        # With explicit CancelToken
+        tok = CancelToken()
+        entered.clear()
+        task_obj = asyncio.create_task(make_coro(tok))
+        await entered.wait()
+        task_obj.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task_obj
+        assert tok.is_cancelled is True
+        assert seen_tokens[-1].is_cancelled is True
+
+        # With default (None) CancelToken -> auto-created PyCancelToken is cancelled
+        entered.clear()
+        task_obj = asyncio.create_task(make_coro(None))
+        await entered.wait()
+        task_obj.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task_obj
+        assert seen_tokens[-1] is not None
+        assert seen_tokens[-1].is_cancelled is True
