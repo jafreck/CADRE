@@ -10,6 +10,7 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{Result, SandboxError};
+use crate::path::path_is_within;
 use crate::policy::ResolvedFsPolicy;
 use crate::process::ConfinedChild;
 use crate::scratch::InvocationScratch;
@@ -26,6 +27,126 @@ pub struct DriverInvocation {
     pub network: NetworkMode,
     pub pipe_stdin: bool,
     pub timeout_policy: TimeoutPolicy,
+}
+
+/// Bind mount access mode produced by [`resolve_policy_mounts`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PolicyMountMode {
+    ReadOnly,
+    ReadWrite,
+}
+
+/// Deduplicated, precedence-resolved mount plan shared by mount-based drivers (`bwrap`, `docker`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedPolicyMounts {
+    /// Mounts ordered shallowest-first with policy precedence enforced:
+    /// `deny_write_roots > scratch_root / write_roots > read_roots`.
+    pub mounts: Vec<(PathBuf, PolicyMountMode)>,
+    /// Non-existent `deny_write_roots` inside an effective writable mount that were
+    /// skipped rather than mutating the host filesystem.
+    pub skipped_nonexistent_denies: Vec<PathBuf>,
+}
+
+/// Partitions existing `policy.write_roots` and `scratch_root` into:
+/// - `effective_writes`: roots that remain writable (not equal to or within any `deny_write_root`)
+/// - `denied_writes`: writable roots downgraded to read-only because they fall within a
+///   `deny_write_root`
+pub(crate) fn partition_writable_roots(
+    policy: &ResolvedFsPolicy,
+    scratch_root: &Path,
+    path_exists: &impl Fn(&Path) -> bool,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut effective_writes = Vec::new();
+    let mut denied_writes = Vec::new();
+
+    for root in &policy.write_roots {
+        if !path_exists(root) {
+            continue;
+        }
+        if policy.is_resolved_write_denied(root) {
+            denied_writes.push(root.clone());
+        } else {
+            effective_writes.push(root.clone());
+        }
+    }
+
+    if policy.is_resolved_write_denied(scratch_root) {
+        if !denied_writes.iter().any(|p| p == scratch_root) {
+            denied_writes.push(scratch_root.to_path_buf());
+        }
+    } else if !effective_writes.iter().any(|p| p == scratch_root) {
+        effective_writes.push(scratch_root.to_path_buf());
+    }
+
+    (effective_writes, denied_writes)
+}
+
+/// Resolves overlapping `read_roots`, `write_roots`, `scratch_root`, and `deny_write_roots`
+/// into a deduplicated, shallowest-first bind-mount list enforcing `ResolvedFsPolicy` precedence:
+/// - A `write_root` (or `scratch_root`) equal to or nested under any `deny_write_root` is never
+///   mounted `ReadWrite`; it is downgraded to `ReadOnly` (or omitted when already covered by an
+///   enclosing mounted `deny_write_root`).
+/// - A `read_root` nested under an effective `write_root` or `scratch_root` is skipped so a
+///   writable subtree is never turned read-only.
+/// - Existing `deny_write_roots` nested inside an effective writable mount are overlaid as
+///   `ReadOnly`; non-existent ones are reported in `skipped_nonexistent_denies`.
+pub(crate) fn resolve_policy_mounts(
+    policy: &ResolvedFsPolicy,
+    scratch_root: &Path,
+    path_exists: &impl Fn(&Path) -> bool,
+) -> ResolvedPolicyMounts {
+    let (effective_writes, denied_writes) =
+        partition_writable_roots(policy, scratch_root, path_exists);
+
+    let mut mounts: BTreeMap<PathBuf, PolicyMountMode> = BTreeMap::new();
+    for root in &effective_writes {
+        mounts.insert(root.clone(), PolicyMountMode::ReadWrite);
+    }
+
+    let mut mounted_denies: Vec<PathBuf> = Vec::new();
+    let mut skipped_nonexistent_denies: Vec<PathBuf> = Vec::new();
+    for deny in &policy.deny_write_roots {
+        let inside_effective_write = effective_writes.iter().any(|w| path_is_within(deny, w));
+        if !inside_effective_write {
+            continue;
+        }
+        if path_exists(deny) {
+            mounts.insert(deny.clone(), PolicyMountMode::ReadOnly);
+            mounted_denies.push(deny.clone());
+        } else {
+            skipped_nonexistent_denies.push(deny.clone());
+        }
+    }
+
+    let read_candidates = policy
+        .read_roots
+        .iter()
+        .filter(|r| path_exists(r))
+        .chain(denied_writes.iter());
+    for root in read_candidates {
+        let covered_by_write = effective_writes.iter().any(|w| path_is_within(root, w));
+        if covered_by_write {
+            let covered_by_mounted_deny = mounted_denies.iter().any(|d| path_is_within(root, d));
+            if policy.is_resolved_write_denied(root) && !covered_by_mounted_deny {
+                mounts.insert(root.clone(), PolicyMountMode::ReadOnly);
+            }
+        } else {
+            mounts.insert(root.clone(), PolicyMountMode::ReadOnly);
+        }
+    }
+
+    let mut ordered: Vec<(PathBuf, PolicyMountMode)> = mounts.into_iter().collect();
+    ordered.sort_by(|(a, _), (b, _)| {
+        a.components()
+            .count()
+            .cmp(&b.components().count())
+            .then_with(|| a.cmp(b))
+    });
+
+    ResolvedPolicyMounts {
+        mounts: ordered,
+        skipped_nonexistent_denies,
+    }
 }
 
 /// Resolves which driver will handle a given `SandboxMode` on the current host,
@@ -263,5 +384,47 @@ mod tests {
         assert_eq!(find_in_env_path("cadre-custom-tool", &empty_env), None);
 
         let _ = remove_tree_force(&dir);
+    }
+
+    #[test]
+    fn resolve_policy_mounts_enforces_nested_precedence() {
+        use crate::types::FsPolicy;
+
+        let policy = ResolvedFsPolicy::resolve(
+            &FsPolicy {
+                read_roots: vec![PathBuf::from("/data"), PathBuf::from("/workspace/fixtures")],
+                write_roots: vec![
+                    PathBuf::from("/workspace"),
+                    PathBuf::from("/workspace/.git/hooks"),
+                    PathBuf::from("/data/out"),
+                    PathBuf::from("/locked/sub"),
+                ],
+                deny_write_roots: vec![
+                    PathBuf::from("/workspace/.git"),
+                    PathBuf::from("/data/out/secret"),
+                    PathBuf::from("/locked"),
+                    PathBuf::from("/unrelated-deny"),
+                ],
+            },
+            &[PathBuf::from("/scratch/inv-1/sub")],
+        )
+        .unwrap();
+
+        let scratch = PathBuf::from("/scratch/inv-1");
+        let resolved = resolve_policy_mounts(&policy, &scratch, &|_| true);
+
+        assert_eq!(resolved.skipped_nonexistent_denies, Vec::<PathBuf>::new());
+        assert_eq!(
+            resolved.mounts,
+            vec![
+                (PathBuf::from("/data"), PolicyMountMode::ReadOnly),
+                (PathBuf::from("/workspace"), PolicyMountMode::ReadWrite),
+                (PathBuf::from("/data/out"), PolicyMountMode::ReadWrite),
+                (PathBuf::from("/locked/sub"), PolicyMountMode::ReadOnly),
+                (PathBuf::from("/scratch/inv-1"), PolicyMountMode::ReadWrite),
+                (PathBuf::from("/workspace/.git"), PolicyMountMode::ReadOnly),
+                (PathBuf::from("/data/out/secret"), PolicyMountMode::ReadOnly),
+            ]
+        );
     }
 }

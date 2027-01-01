@@ -1,6 +1,7 @@
-use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 
 #[cfg(target_os = "linux")]
 use tokio::process::Command;
@@ -8,22 +9,15 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
-use crate::driver::DriverInvocation;
 #[cfg(target_os = "linux")]
 use crate::driver::find_in_path;
+use crate::driver::{DriverInvocation, PolicyMountMode, resolve_policy_mounts};
 use crate::error::Result;
-use crate::path::path_is_within;
 #[cfg(target_os = "linux")]
 use crate::process::ConfinedChild;
 #[cfg(target_os = "linux")]
 use crate::scratch::InvocationScratch;
 use crate::types::NetworkMode;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BindMode {
-    ReadOnly,
-    ReadWrite,
-}
 
 /// OS runtime library and configuration paths required to launch POSIX executables
 /// inside a minimal Linux mount namespace. User homes and toolchains are never included.
@@ -101,50 +95,21 @@ pub fn build_bwrap_args(
         }
     }
 
-    // Deduplicate policy mounts by exact destination with precedence:
-    // deny_write_roots > scratch_root > write_roots > read_roots, emitted shallowest-first.
-    let mut policy_mounts: BTreeMap<PathBuf, BindMode> = BTreeMap::new();
-    for root in &invocation.fs_policy.read_roots {
-        if path_exists(root) {
-            policy_mounts.insert(root.clone(), BindMode::ReadOnly);
-        }
+    // Resolve policy mounts with full hierarchy precedence:
+    // deny_write_roots > scratch_root / write_roots > read_roots, emitted shallowest-first.
+    let resolved_mounts = resolve_policy_mounts(&invocation.fs_policy, scratch_root, &path_exists);
+    for deny in &resolved_mounts.skipped_nonexistent_denies {
+        // Mounting a tmpfs on a non-existent path inside a host bind mount causes bwrap
+        // to `mkdir` on the host (mutating the workspace) and fails with EROFS on ro parents.
+        warn!(
+            path = %deny.display(),
+            "skipping non-existent deny_write_root in bwrap to avoid mutating host filesystem"
+        );
     }
-    for root in &invocation.fs_policy.write_roots {
-        if path_exists(root) {
-            policy_mounts.insert(root.clone(), BindMode::ReadWrite);
-        }
-    }
-    policy_mounts.insert(scratch_root.to_path_buf(), BindMode::ReadWrite);
-
-    for deny in &invocation.fs_policy.deny_write_roots {
-        if path_exists(deny) {
-            policy_mounts.insert(deny.clone(), BindMode::ReadOnly);
-        } else if invocation
-            .fs_policy
-            .write_roots
-            .iter()
-            .any(|w| path_is_within(deny, w))
-        {
-            // Mounting a tmpfs on a non-existent path inside a host bind mount causes bwrap
-            // to `mkdir` on the host (mutating the workspace) and fails with EROFS on ro parents.
-            warn!(
-                path = %deny.display(),
-                "skipping non-existent deny_write_root in bwrap to avoid mutating host filesystem"
-            );
-        }
-    }
-
-    let mut ordered_mounts: Vec<(PathBuf, BindMode)> = policy_mounts.into_iter().collect();
-    ordered_mounts.sort_by(|(a, _), (b, _)| {
-        a.components()
-            .count()
-            .cmp(&b.components().count())
-            .then_with(|| a.cmp(b))
-    });
-    for (path, mode) in ordered_mounts {
+    for (path, mode) in resolved_mounts.mounts {
         let flag = match mode {
-            BindMode::ReadOnly => "--ro-bind",
-            BindMode::ReadWrite => "--bind",
+            PolicyMountMode::ReadOnly => "--ro-bind",
+            PolicyMountMode::ReadWrite => "--bind",
         };
         push_bind(&mut args, flag, &path);
     }
@@ -300,6 +265,84 @@ mod tests {
         assert!(
             strs.windows(3)
                 .any(|w| w == ["--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf"])
+        );
+    }
+
+    #[test]
+    fn bwrap_nested_write_under_deny_and_read_under_write_respect_precedence() {
+        let fs_policy = ResolvedFsPolicy::resolve(
+            &FsPolicy {
+                read_roots: vec![PathBuf::from("/workspace/fixtures")],
+                write_roots: vec![
+                    PathBuf::from("/workspace"),
+                    PathBuf::from("/workspace/.git/hooks"),
+                    PathBuf::from("/standalone-denied/sub"),
+                ],
+                deny_write_roots: vec![
+                    PathBuf::from("/workspace/.git"),
+                    PathBuf::from("/standalone-denied"),
+                ],
+            },
+            &[PathBuf::from("/scratch/inv-1/extra-ro")],
+        )
+        .unwrap();
+        let inv = DriverInvocation {
+            command: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), "true".to_string()],
+            cwd: PathBuf::from("/workspace"),
+            env: BTreeMap::new(),
+            fs_policy,
+            network: NetworkMode::None,
+            pipe_stdin: false,
+            timeout_policy: TimeoutPolicy::default(),
+        };
+        let scratch = PathBuf::from("/scratch/inv-1");
+        let args = build_bwrap_args(&inv, &scratch, |_| true).unwrap();
+        let strs: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+
+        // Nested write_root inside deny_write_root MUST NEVER be mounted read-write.
+        assert!(
+            !strs
+                .windows(3)
+                .any(|w| w == ["--bind", "/workspace/.git/hooks", "/workspace/.git/hooks"]),
+            "nested write_root inside deny_write_root bypassed denial: {strs:?}"
+        );
+        assert!(
+            !strs
+                .windows(3)
+                .any(|w| w == ["--bind", "/standalone-denied/sub", "/standalone-denied/sub"]),
+            "standalone write_root inside deny_write_root bypassed denial: {strs:?}"
+        );
+        assert!(
+            strs.windows(3).any(|w| w
+                == [
+                    "--ro-bind",
+                    "/standalone-denied/sub",
+                    "/standalone-denied/sub"
+                ]),
+            "standalone write_root inside deny_write_root should remain read-only: {strs:?}"
+        );
+        assert!(
+            strs.windows(3)
+                .any(|w| w == ["--ro-bind", "/workspace/.git", "/workspace/.git"])
+        );
+
+        // Nested read_root inside write_root or scratch_root MUST NOT be overlaid read-only.
+        assert!(
+            !strs.iter().any(|s| s.contains("/workspace/fixtures")),
+            "nested read_root clobbered writable subtree: {strs:?}"
+        );
+        assert!(
+            strs.windows(3)
+                .any(|w| w == ["--bind", "/scratch/inv-1", "/scratch/inv-1"]),
+            "scratch_root must be mounted read-write: {strs:?}"
+        );
+        assert!(
+            !strs.iter().any(|s| s.contains("extra-ro")),
+            "nested read_root inside scratch_root clobbered scratch subtree: {strs:?}"
         );
     }
 }

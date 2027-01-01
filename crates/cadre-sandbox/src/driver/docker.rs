@@ -9,20 +9,13 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::driver::DriverInvocation;
+use crate::driver::{DriverInvocation, PolicyMountMode, resolve_policy_mounts};
 use crate::error::{Result, SandboxError};
-use crate::path::path_is_within;
 use crate::process::{ConfinedChild, TeardownHook, TeardownReason};
 use crate::scratch::InvocationScratch;
 use crate::types::{DockerConfig, NetworkMode};
 
 const DOCKER_RM_TIMEOUT: Duration = Duration::from_secs(5);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DockerMountMode {
-    ReadOnly,
-    ReadWrite,
-}
 
 /// Fully constructed `docker run` launch plan.
 #[derive(Debug, Clone)]
@@ -41,7 +34,7 @@ pub struct DockerLaunchPlan {
 /// - Unique container name (`cadre-sb-<uuid>`) for deterministic teardown.
 /// - `--network bridge` for `NetworkMode::Online`, `--network none` for `NetworkMode::None`.
 /// - Layered bind mounts: `read_roots` (ro), `write_roots` (rw), `scratch` (rw),
-///   and `deny_write_roots` (ro bind or read-only tmpfs overlay).
+///   and `deny_write_roots` (ro bind).
 /// - Secret-safe `-e KEY` env forwarding with zero secret values placed on `argv`.
 pub fn build_docker_plan(
     docker: &DockerConfig,
@@ -88,46 +81,17 @@ pub fn build_docker_plan(
         args.push(user.into());
     }
 
-    // Deduplicate bind mounts by exact destination with precedence:
-    // deny_write_roots > scratch_root > write_roots > read_roots, emitted shallowest-first.
-    let mut mounts: BTreeMap<PathBuf, DockerMountMode> = BTreeMap::new();
-    for root in &invocation.fs_policy.read_roots {
-        if path_exists(root) {
-            mounts.insert(root.clone(), DockerMountMode::ReadOnly);
-        }
+    // Resolve bind mounts with full hierarchy precedence:
+    // deny_write_roots > scratch_root / write_roots > read_roots, emitted shallowest-first.
+    let resolved_mounts = resolve_policy_mounts(&invocation.fs_policy, scratch_root, &path_exists);
+    for deny in &resolved_mounts.skipped_nonexistent_denies {
+        warn!(
+            path = %deny.display(),
+            "skipping non-existent deny_write_root in docker to avoid mutating host filesystem"
+        );
     }
-    for root in &invocation.fs_policy.write_roots {
-        if path_exists(root) {
-            mounts.insert(root.clone(), DockerMountMode::ReadWrite);
-        }
-    }
-    mounts.insert(scratch_root.to_path_buf(), DockerMountMode::ReadWrite);
-
-    for deny in &invocation.fs_policy.deny_write_roots {
-        if path_exists(deny) {
-            mounts.insert(deny.clone(), DockerMountMode::ReadOnly);
-        } else if invocation
-            .fs_policy
-            .write_roots
-            .iter()
-            .any(|w| path_is_within(deny, w))
-        {
-            warn!(
-                path = %deny.display(),
-                "skipping non-existent deny_write_root in docker to avoid mutating host filesystem"
-            );
-        }
-    }
-
-    let mut ordered_mounts: Vec<(PathBuf, DockerMountMode)> = mounts.into_iter().collect();
-    ordered_mounts.sort_by(|(a, _), (b, _)| {
-        a.components()
-            .count()
-            .cmp(&b.components().count())
-            .then_with(|| a.cmp(b))
-    });
-    for (path, mode) in ordered_mounts {
-        push_bind_mount(&mut args, &path, mode == DockerMountMode::ReadOnly)?;
+    for (path, mode) in resolved_mounts.mounts {
+        push_bind_mount(&mut args, &path, mode == PolicyMountMode::ReadOnly)?;
     }
 
     // Working directory inside container.
@@ -440,6 +404,95 @@ mod tests {
         assert!(strs.contains(&"type=bind,src=/scratch-same,dst=/scratch-same".to_string()));
         assert!(
             !strs.contains(&"type=bind,src=/scratch-same,dst=/scratch-same,readonly".to_string())
+        );
+    }
+
+    #[test]
+    fn docker_nested_write_under_deny_and_read_under_write_respect_precedence() {
+        let docker = DockerConfig {
+            image: "alpine:3.20".to_string(),
+            docker_bin: None,
+            user: None,
+            extra_args: vec![],
+            pull: false,
+        };
+        let fs_policy = ResolvedFsPolicy::resolve(
+            &FsPolicy {
+                read_roots: vec![PathBuf::from("/workspace/fixtures")],
+                write_roots: vec![
+                    PathBuf::from("/workspace"),
+                    PathBuf::from("/workspace/.git/hooks"),
+                    PathBuf::from("/standalone-denied/sub"),
+                ],
+                deny_write_roots: vec![
+                    PathBuf::from("/workspace/.git"),
+                    PathBuf::from("/standalone-denied"),
+                ],
+            },
+            &[PathBuf::from("/scratch/inv-1/extra-ro")],
+        )
+        .unwrap();
+        let inv = DriverInvocation {
+            command: "/bin/sh".to_string(),
+            args: vec![],
+            cwd: PathBuf::from("/workspace"),
+            env: BTreeMap::new(),
+            fs_policy,
+            network: NetworkMode::None,
+            pipe_stdin: false,
+            timeout_policy: TimeoutPolicy::default(),
+        };
+
+        let plan = build_docker_plan(&docker, &inv, Path::new("/scratch/inv-1"), |_| true).unwrap();
+        let strs: Vec<String> = plan
+            .args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+
+        // Zero duplicate destinations.
+        let dsts = extract_mount_destinations(&strs);
+        let unique: BTreeSet<&String> = dsts.iter().collect();
+        assert_eq!(dsts.len(), unique.len(), "duplicate dsts: {dsts:?}");
+
+        // Nested write_root inside deny_write_root MUST NEVER be mounted read-write.
+        assert!(
+            !strs.contains(
+                &"type=bind,src=/workspace/.git/hooks,dst=/workspace/.git/hooks".to_string()
+            ),
+            "nested write_root inside deny_write_root bypassed denial: {strs:?}"
+        );
+        assert!(
+            !strs.contains(
+                &"type=bind,src=/standalone-denied/sub,dst=/standalone-denied/sub".to_string()
+            ),
+            "standalone write_root inside deny_write_root bypassed denial: {strs:?}"
+        );
+        assert!(
+            strs.contains(
+                &"type=bind,src=/standalone-denied/sub,dst=/standalone-denied/sub,readonly"
+                    .to_string()
+            ),
+            "standalone write_root inside deny_write_root should be mounted readonly: {strs:?}"
+        );
+        assert!(
+            strs.contains(
+                &"type=bind,src=/workspace/.git,dst=/workspace/.git,readonly".to_string()
+            )
+        );
+
+        // Nested read_root inside write_root or scratch_root MUST NOT be overlaid readonly.
+        assert!(
+            !strs.iter().any(|s| s.contains("/workspace/fixtures")),
+            "nested read_root clobbered writable subtree: {strs:?}"
+        );
+        assert!(
+            strs.contains(&"type=bind,src=/scratch/inv-1,dst=/scratch/inv-1".to_string()),
+            "scratch_root must be mounted read-write: {strs:?}"
+        );
+        assert!(
+            !strs.iter().any(|s| s.contains("extra-ro")),
+            "nested read_root inside scratch_root clobbered scratch subtree: {strs:?}"
         );
     }
 

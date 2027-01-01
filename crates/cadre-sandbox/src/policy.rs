@@ -67,11 +67,12 @@ impl ResolvedFsPolicy {
             .write_roots
             .iter()
             .any(|root| path_is_within(resolved, root));
-        if !in_write {
-            return false;
-        }
-        !self
-            .deny_write_roots
+        in_write && !self.is_resolved_write_denied(resolved)
+    }
+
+    /// Returns `true` if `resolved` is equal to or nested within any `deny_write_root`.
+    pub fn is_resolved_write_denied(&self, resolved: &Path) -> bool {
+        self.deny_write_roots
             .iter()
             .any(|deny| path_is_within(resolved, deny))
     }

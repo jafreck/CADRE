@@ -1,6 +1,68 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use uuid::Uuid;
+
+use crate::driver::partition_writable_roots;
+use crate::path::path_is_within;
+use crate::policy::ResolvedFsPolicy;
+
+/// Planned NTFS DACL operation for an `AppContainer` SID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppContainerAceKind {
+    GrantRead,
+    GrantWrite,
+    DenyWrite,
+}
+
+/// Computes the ordered NTFS ACE operations for `policy` and `scratch_root`.
+///
+/// Enforces `ResolvedFsPolicy` precedence under Windows NTFS ACL evaluation rules
+/// (where an explicit child ALLOW ACE would otherwise override an inherited parent
+/// DENY ACE):
+/// - Never emits `GrantWrite` for any `write_root` (or `scratch_root`) equal to or
+///   nested within a `deny_write_root`; downgrades it to `GrantRead` instead when
+///   not already covered by an enclosing effective writable root.
+/// - Skips redundant `GrantRead` on paths already covered by an enclosing effective
+///   writable root.
+/// - Emits `DenyWrite` for every existing `deny_write_root`.
+///
+/// Compiled on all platforms so policy precedence is unit-tested everywhere.
+pub fn plan_appcontainer_aces(
+    policy: &ResolvedFsPolicy,
+    scratch_root: &Path,
+    path_exists: impl Fn(&Path) -> bool,
+) -> Vec<(PathBuf, AppContainerAceKind)> {
+    let (effective_writes, denied_writes) =
+        partition_writable_roots(policy, scratch_root, &path_exists);
+
+    let mut ops: Vec<(PathBuf, AppContainerAceKind)> = Vec::new();
+    let mut granted_reads: BTreeSet<PathBuf> = BTreeSet::new();
+
+    for root in policy
+        .read_roots
+        .iter()
+        .filter(|r| path_exists(r))
+        .chain(denied_writes.iter())
+    {
+        let covered_by_write = effective_writes.iter().any(|w| path_is_within(root, w));
+        if !covered_by_write && granted_reads.insert(root.clone()) {
+            ops.push((root.clone(), AppContainerAceKind::GrantRead));
+        }
+    }
+
+    for root in effective_writes {
+        ops.push((root, AppContainerAceKind::GrantWrite));
+    }
+
+    for deny in &policy.deny_write_roots {
+        if path_exists(deny) {
+            ops.push((deny.clone(), AppContainerAceKind::DenyWrite));
+        }
+    }
+
+    ops
+}
 
 /// Prefix used for every `cadre-sandbox` Windows `AppContainer` profile name.
 pub const PROFILE_PREFIX: &str = "cadre-ac-";
@@ -106,7 +168,6 @@ pub use win_impl::{spawn_appcontainer, sweep_orphaned_profiles};
 
 #[cfg(windows)]
 mod win_impl {
-    use std::collections::BTreeSet;
     use std::ffi::c_void;
     use std::fs::File;
     use std::mem::{size_of, size_of_val, zeroed};
@@ -158,8 +219,8 @@ mod win_impl {
     };
 
     use super::{
-        build_windows_command_line, build_windows_env_block, format_profile_name,
-        parse_orphan_profile_pid,
+        AppContainerAceKind, build_windows_command_line, build_windows_env_block,
+        format_profile_name, parse_orphan_profile_pid, plan_appcontainer_aces,
     };
     use crate::driver::{DriverInvocation, find_in_env_path};
     use crate::error::{Result, SandboxError};
@@ -557,41 +618,16 @@ mod win_impl {
         sid: PSID,
         modified: &mut Vec<PathBuf>,
     ) -> Result<()> {
-        let mut write_set: BTreeSet<&Path> = invocation
-            .fs_policy
-            .write_roots
-            .iter()
-            .map(PathBuf::as_path)
-            .collect();
-        write_set.insert(scratch_root);
-
-        for root in &invocation.fs_policy.read_roots {
-            if !write_set.contains(root.as_path()) && root.exists() {
-                apply_sid_ace(root, sid, GRANT_ACCESS, READ_GRANT_MASK)?;
-                record_modified(modified, root);
-            }
-        }
-        for root in &invocation.fs_policy.write_roots {
-            if root.exists() {
-                apply_sid_ace(root, sid, GRANT_ACCESS, WRITE_GRANT_MASK)?;
-                record_modified(modified, root);
-            }
-        }
-        if !invocation
-            .fs_policy
-            .write_roots
-            .iter()
-            .any(|r| r == scratch_root)
+        for (path, kind) in
+            plan_appcontainer_aces(&invocation.fs_policy, scratch_root, Path::exists)
         {
-            apply_sid_ace(scratch_root, sid, GRANT_ACCESS, WRITE_GRANT_MASK)?;
-            record_modified(modified, scratch_root);
-        }
-
-        for deny in &invocation.fs_policy.deny_write_roots {
-            if deny.exists() {
-                apply_sid_ace(deny, sid, DENY_ACCESS, DENY_WRITE_MASK)?;
-                record_modified(modified, deny);
-            }
+            let (mode, mask) = match kind {
+                AppContainerAceKind::GrantRead => (GRANT_ACCESS, READ_GRANT_MASK),
+                AppContainerAceKind::GrantWrite => (GRANT_ACCESS, WRITE_GRANT_MASK),
+                AppContainerAceKind::DenyWrite => (DENY_ACCESS, DENY_WRITE_MASK),
+            };
+            apply_sid_ace(&path, sid, mode, mask)?;
+            record_modified(modified, &path);
         }
         Ok(())
     }
@@ -1015,5 +1051,81 @@ mod tests {
         assert!(block.ends_with(&[0, 0]));
         let text = String::from_utf16_lossy(&block[..block.len() - 2]);
         assert_eq!(text, "ALPHA=1\0zeta=2");
+    }
+
+    #[test]
+    fn appcontainer_ace_plan_never_grants_write_under_deny_write_root() {
+        use crate::types::FsPolicy;
+
+        let policy = ResolvedFsPolicy::resolve(
+            &FsPolicy {
+                read_roots: vec![PathBuf::from("/data"), PathBuf::from("/workspace/fixtures")],
+                write_roots: vec![
+                    PathBuf::from("/workspace"),
+                    PathBuf::from("/workspace/.git/hooks"),
+                    PathBuf::from("/standalone-denied/sub"),
+                    PathBuf::from("/exact-denied"),
+                ],
+                deny_write_roots: vec![
+                    PathBuf::from("/workspace/.git"),
+                    PathBuf::from("/standalone-denied"),
+                    PathBuf::from("/exact-denied"),
+                ],
+            },
+            &[],
+        )
+        .unwrap();
+
+        let scratch = PathBuf::from("/scratch/inv-1");
+        let plan = plan_appcontainer_aces(&policy, &scratch, |_| true);
+
+        // No path inside a deny_write_root may EVER receive GrantWrite (would override
+        // inherited parent DENY ACE under Windows NTFS ACL precedence).
+        assert!(!plan.contains(&(
+            PathBuf::from("/workspace/.git/hooks"),
+            AppContainerAceKind::GrantWrite
+        )));
+        assert!(!plan.contains(&(
+            PathBuf::from("/standalone-denied/sub"),
+            AppContainerAceKind::GrantWrite
+        )));
+        assert!(!plan.contains(&(
+            PathBuf::from("/exact-denied"),
+            AppContainerAceKind::GrantWrite
+        )));
+
+        // Standalone/exact denied write_roots retain read access via GrantRead.
+        assert!(plan.contains(&(
+            PathBuf::from("/standalone-denied/sub"),
+            AppContainerAceKind::GrantRead
+        )));
+        assert!(plan.contains(&(
+            PathBuf::from("/exact-denied"),
+            AppContainerAceKind::GrantRead
+        )));
+
+        // Enclosing writable root and scratch keep GrantWrite, while nested read_root
+        // skips redundant GrantRead.
+        assert!(plan.contains(&(PathBuf::from("/workspace"), AppContainerAceKind::GrantWrite)));
+        assert!(plan.contains(&(scratch, AppContainerAceKind::GrantWrite)));
+        assert!(!plan.contains(&(
+            PathBuf::from("/workspace/fixtures"),
+            AppContainerAceKind::GrantRead
+        )));
+
+        // Unrelated read_root gets GrantRead and all deny_write_roots get DenyWrite.
+        assert!(plan.contains(&(PathBuf::from("/data"), AppContainerAceKind::GrantRead)));
+        assert!(plan.contains(&(
+            PathBuf::from("/workspace/.git"),
+            AppContainerAceKind::DenyWrite
+        )));
+        assert!(plan.contains(&(
+            PathBuf::from("/standalone-denied"),
+            AppContainerAceKind::DenyWrite
+        )));
+        assert!(plan.contains(&(
+            PathBuf::from("/exact-denied"),
+            AppContainerAceKind::DenyWrite
+        )));
     }
 }
