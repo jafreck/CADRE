@@ -11,6 +11,7 @@ pub mod timeout;
 pub mod types;
 
 pub use drivers::direct::DirectDriver;
+pub use drivers::seatbelt::{MacSeatbeltProfileInput, SeatbeltDriver, build_mac_seatbelt_profile};
 pub use drivers::{ProbeKind, ProbeStrategy, SandboxDriver};
 pub use error::SandboxError;
 pub use loopback::{LOOPBACK_LISTENER_PORTS_ENV, LoopbackListenerHandle, LoopbackListenerSet};

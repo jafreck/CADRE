@@ -1,6 +1,7 @@
 //! Pluggable confinement driver trait (`SandboxDriver`) and built-in drivers.
 
 pub mod direct;
+pub mod seatbelt;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
