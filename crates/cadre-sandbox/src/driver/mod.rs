@@ -1,4 +1,6 @@
+pub mod appcontainer;
 pub mod bwrap;
+pub mod docker;
 pub mod seatbelt;
 
 use std::collections::BTreeMap;
@@ -108,6 +110,13 @@ pub(crate) fn spawn_with_driver(
         (DriverKind::Bwrap, _) => bwrap::spawn_bwrap(invocation, scratch, cancel),
         #[cfg(target_os = "macos")]
         (DriverKind::Seatbelt, _) => seatbelt::spawn_seatbelt(invocation, scratch, cancel),
+        #[cfg(windows)]
+        (DriverKind::AppContainer, _) => {
+            appcontainer::spawn_appcontainer(invocation, scratch, cancel)
+        }
+        (DriverKind::Docker, SandboxMode::Docker(cfg)) => {
+            docker::spawn_docker(cfg, invocation, scratch, cancel)
+        }
         _ => Err(SandboxError::driver_unavailable(format!(
             "driver {driver_kind:?} is not supported on this platform"
         ))),
