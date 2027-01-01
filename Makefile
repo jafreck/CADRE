@@ -1,10 +1,28 @@
 runtime := $(CURDIR)/target/debug/cadre-runtime
 tools := node/node_modules/.bin
 
-.PHONY: wire
-wire:
+.PHONY: review-a build check wire
+review-a: build
+	node node/review-a.ts "$(runtime)" > target/node.trace
+	python3 python/review_a.py "$(runtime)" > target/python.trace
+	diff -u tests/review-a.txt target/node.trace
+	diff -u tests/review-a.txt target/python.trace
+	cat target/node.trace
+
+build:
 	cargo build --locked
-	$(runtime) schema > target/protocol.json
+
+check: review-a
+	cargo fmt --check
+	cargo clippy --locked --all-targets -- -D warnings
+	cargo test --locked
+	npm --prefix node run build
+	npm --prefix node test
+	$(tools)/pyright --pythonversion 3.12 python
+	python3 -X dev -W error -m unittest discover -s python
+
+wire: build
+	"$(runtime)" schema > target/protocol.json
 	$(tools)/json2ts -i target/protocol.json -o node/src/wire.ts --no-additionalProperties
 	uvx --from datamodel-code-generator==0.118.0 datamodel-codegen \
 		--input target/protocol.json --input-file-type jsonschema \
