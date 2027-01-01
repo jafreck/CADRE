@@ -108,13 +108,17 @@ pub fn resolve_helper_path(explicit: Option<&Path>) -> Result<PathBuf, SandboxEr
         if is_executable_at(&sibling) {
             return Ok(fs::canonicalize(&sibling).unwrap_or(sibling));
         }
-        // When invoked from `target/<profile>/deps/<test-bin>`, check `target/<profile>/cadre-helper`.
-        if exe_dir.file_name().is_some_and(|n| n == "deps")
-            && let Some(profile_dir) = exe_dir.parent()
-        {
-            let target_sibling = profile_dir.join(bin_name);
-            if is_executable_at(&target_sibling) {
-                return Ok(fs::canonicalize(&target_sibling).unwrap_or(target_sibling));
+        // When invoked from Cargo test directories (`target/<profile>/deps/<bin>` or
+        // `target/<profile>/build/<pkg>/<hash>/out/<bin>`), check the profile directory.
+        let in_cargo_subdir = exe_dir
+            .file_name()
+            .is_some_and(|n| n == "deps" || n == "out");
+        if in_cargo_subdir {
+            for ancestor in exe_dir.ancestors().skip(1).take(4) {
+                let candidate = ancestor.join(bin_name);
+                if is_executable_at(&candidate) {
+                    return Ok(fs::canonicalize(&candidate).unwrap_or(candidate));
+                }
             }
         }
     }
