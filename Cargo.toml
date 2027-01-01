@@ -7,6 +7,7 @@ members = [
     "crates/cadre-agent",
     "crates/cadre-graph",
     "crates/cadre-node",
+    "crates/cadre-python",
 ]
 
 [workspace.package]
