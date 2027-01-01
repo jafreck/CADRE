@@ -2,6 +2,7 @@
 
 pub mod cancel;
 pub mod error;
+pub mod graph;
 pub mod json;
 pub mod runtime;
 pub mod sandbox;
@@ -36,5 +37,6 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyCancelToken>()?;
     sandbox::register(m)?;
     workspace::register(m)?;
+    graph::register(m)?;
     Ok(())
 }
