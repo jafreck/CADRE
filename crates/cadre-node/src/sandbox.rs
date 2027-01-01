@@ -34,6 +34,10 @@ const STREAM_READ_CHUNK_BYTES: usize = 64 * 1024;
 /// rogue descendant as EOF.
 const POST_EXIT_READ_IDLE_GRACE: Duration = Duration::from_millis(100);
 
+/// Hard upper bound on total post-exit draining so a grandchild trickling bytes
+/// faster than [`POST_EXIT_READ_IDLE_GRACE`] cannot keep stream iteration open indefinitely.
+const POST_EXIT_DRAIN_MAX: Duration = Duration::from_secs(1);
+
 // ============================================================================
 // Data transfer objects
 // ============================================================================
@@ -717,82 +721,128 @@ impl NativeProcessGroup {
 // Streaming NativeConfinedChild
 // ============================================================================
 
+#[derive(Debug)]
+struct PipeState<R> {
+    reader: Option<R>,
+    post_exit_deadline: Option<tokio::time::Instant>,
+}
+
+impl<R> PipeState<R> {
+    fn new(reader: Option<R>) -> Self {
+        Self {
+            reader,
+            post_exit_deadline: None,
+        }
+    }
+}
+
 async fn wait_until_exited(
     rx: &mut watch::Receiver<Option<std::result::Result<ExecResult, SandboxError>>>,
 ) {
     let _ = rx.wait_for(Option::is_some).await;
 }
 
-async fn read_pipe_chunk<R: AsyncRead + Unpin>(
-    pipe_slot: &Arc<AsyncMutex<Option<R>>>,
+fn finish_pipe_read<R>(
+    state: &mut PipeState<R>,
     progress: &ProgressHandle,
-    wait_rx: &watch::Receiver<Option<std::result::Result<ExecResult, SandboxError>>>,
-) -> napi::Result<Option<Buffer>> {
-    let mut guard = pipe_slot.lock().await;
-    let Some(reader) = guard.as_mut() else {
-        return Ok(None);
-    };
-
-    let mut buf = vec![0u8; STREAM_READ_CHUNK_BYTES];
-    let mut exited_rx = wait_rx.clone();
-
-    let already_exited = exited_rx.borrow().is_some();
-    let read_res = if already_exited {
-        // Child already exited: apply a short idle grace in case a grandchild inherited the FD.
-        let Ok(res) = tokio::time::timeout(POST_EXIT_READ_IDLE_GRACE, reader.read(&mut buf)).await
-        else {
-            *guard = None;
-            return Ok(None);
-        };
-        res
-    } else {
-        let exited_during_read = tokio::select! {
-            res = reader.read(&mut buf) => {
-                match res {
-                    Ok(0) => {
-                        *guard = None;
-                        return Ok(None);
-                    }
-                    Ok(n) => {
-                        progress.note_activity();
-                        buf.truncate(n);
-                        return Ok(Some(Buffer::from(buf)));
-                    }
-                    Err(err) => {
-                        *guard = None;
-                        return Err(encode_sandbox_error(&SandboxError::ProcessFailed(format!(
-                            "failed reading child output stream: {err}"
-                        ))));
-                    }
-                }
-            }
-            () = wait_until_exited(&mut exited_rx) => true,
-        };
-        debug_assert!(exited_during_read);
-        let Ok(res) = tokio::time::timeout(POST_EXIT_READ_IDLE_GRACE, reader.read(&mut buf)).await
-        else {
-            *guard = None;
-            return Ok(None);
-        };
-        res
-    };
-
-    match read_res {
+    mut buf: Vec<u8>,
+    res: std::io::Result<usize>,
+) -> Result<Option<Vec<u8>>, SandboxError> {
+    match res {
         Ok(0) => {
-            *guard = None;
+            state.reader = None;
             Ok(None)
         }
         Ok(n) => {
             progress.note_activity();
             buf.truncate(n);
-            Ok(Some(Buffer::from(buf)))
+            Ok(Some(buf))
         }
         Err(err) => {
-            *guard = None;
-            Err(encode_sandbox_error(&SandboxError::ProcessFailed(format!(
+            state.reader = None;
+            Err(SandboxError::ProcessFailed(format!(
                 "failed reading child output stream: {err}"
-            ))))
+            )))
         }
+    }
+}
+
+async fn read_pipe_chunk_bytes<R: AsyncRead + Unpin>(
+    pipe_slot: &Arc<AsyncMutex<PipeState<R>>>,
+    progress: &ProgressHandle,
+    wait_rx: &watch::Receiver<Option<std::result::Result<ExecResult, SandboxError>>>,
+) -> Result<Option<Vec<u8>>, SandboxError> {
+    let mut state = pipe_slot.lock().await;
+    if state.reader.is_none() {
+        return Ok(None);
+    }
+
+    let mut buf = vec![0u8; STREAM_READ_CHUNK_BYTES];
+    let mut exited_rx = wait_rx.clone();
+
+    if state.post_exit_deadline.is_none() && exited_rx.borrow().is_some() {
+        state.post_exit_deadline = Some(tokio::time::Instant::now() + POST_EXIT_DRAIN_MAX);
+    }
+
+    let read_res = if let Some(hard_deadline) = state.post_exit_deadline {
+        let now = tokio::time::Instant::now();
+        if now >= hard_deadline {
+            state.reader = None;
+            return Ok(None);
+        }
+        let wait_for = hard_deadline
+            .saturating_duration_since(now)
+            .min(POST_EXIT_READ_IDLE_GRACE);
+        let reader = state
+            .reader
+            .as_mut()
+            .expect("pipe reader presence checked above");
+        let Ok(res) = tokio::time::timeout(wait_for, reader.read(&mut buf)).await else {
+            state.reader = None;
+            return Ok(None);
+        };
+        res
+    } else {
+        let reader = state
+            .reader
+            .as_mut()
+            .expect("pipe reader presence checked above");
+        let exited_during_read = tokio::select! {
+            biased;
+            res = reader.read(&mut buf) => {
+                return finish_pipe_read(&mut state, progress, buf, res);
+            }
+            () = wait_until_exited(&mut exited_rx) => true,
+        };
+        debug_assert!(exited_during_read);
+        let hard_deadline = tokio::time::Instant::now() + POST_EXIT_DRAIN_MAX;
+        state.post_exit_deadline = Some(hard_deadline);
+        let wait_for = hard_deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(POST_EXIT_READ_IDLE_GRACE);
+        let reader = state
+            .reader
+            .as_mut()
+            .expect("pipe reader presence checked above");
+        let Ok(res) = tokio::time::timeout(wait_for, reader.read(&mut buf)).await else {
+            state.reader = None;
+            return Ok(None);
+        };
+        res
+    };
+
+    finish_pipe_read(&mut state, progress, buf, read_res)
+}
+
+async fn read_pipe_chunk<R: AsyncRead + Unpin>(
+    pipe_slot: &Arc<AsyncMutex<PipeState<R>>>,
+    progress: &ProgressHandle,
+    wait_rx: &watch::Receiver<Option<std::result::Result<ExecResult, SandboxError>>>,
+) -> napi::Result<Option<Buffer>> {
+    match read_pipe_chunk_bytes(pipe_slot, progress, wait_rx).await {
+        Ok(Some(bytes)) => Ok(Some(Buffer::from(bytes))),
+        Ok(None) => Ok(None),
+        Err(err) => Err(encode_sandbox_error(&err)),
     }
 }
 
@@ -806,8 +856,8 @@ async fn read_pipe_chunk<R: AsyncRead + Unpin>(
 pub struct NativeConfinedChild {
     pid: Option<u32>,
     stdin: Arc<AsyncMutex<Option<ChildStdin>>>,
-    stdout: Arc<AsyncMutex<Option<ChildStdout>>>,
-    stderr: Arc<AsyncMutex<Option<ChildStderr>>>,
+    stdout: Arc<AsyncMutex<PipeState<ChildStdout>>>,
+    stderr: Arc<AsyncMutex<PipeState<ChildStderr>>>,
     progress: ProgressHandle,
     exited: Arc<AtomicBool>,
     wait_rx: watch::Receiver<Option<std::result::Result<ExecResult, SandboxError>>>,
@@ -821,8 +871,8 @@ impl NativeConfinedChild {
             tok.attach_sandbox_handle(progress.clone());
         }
         let stdin = Arc::new(AsyncMutex::new(child.take_stdin()));
-        let stdout = Arc::new(AsyncMutex::new(child.take_stdout()));
-        let stderr = Arc::new(AsyncMutex::new(child.take_stderr()));
+        let stdout = Arc::new(AsyncMutex::new(PipeState::new(child.take_stdout())));
+        let stderr = Arc::new(AsyncMutex::new(PipeState::new(child.take_stderr())));
         let exited = Arc::new(AtomicBool::new(false));
         let (wait_tx, wait_rx) = watch::channel(None);
 
@@ -1345,5 +1395,133 @@ mod tests {
         let combined = toolchain_preset_combine(vec![a, b, c]);
         assert!(combined.cargo_offline_registry);
         assert!(combined.name.contains("rust_cargo_offline"));
+    }
+
+    fn dummy_exec_result() -> ExecResult {
+        ExecResult {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            duration_ms: 1,
+            timed_out: false,
+            timeout_axis: None,
+            cancelled: false,
+            cancel_reason: None,
+            signal: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn read_pipe_chunk_bounds_post_exit_trickle_to_drain_max() {
+        use cadre_sandbox::ThreeAxisTimeoutController;
+
+        let (mut writer, reader) = tokio::io::duplex(4096);
+        let pipe = Arc::new(AsyncMutex::new(PipeState::new(Some(reader))));
+        let ctrl = ThreeAxisTimeoutController::new(TimeoutPolicy::default());
+        let progress = ctrl.handle();
+        let (wait_tx, wait_rx) = watch::channel(None);
+
+        // Simulate a grandchild holding stdout open and trickling bytes every 30ms
+        // (faster than POST_EXIT_READ_IDLE_GRACE = 100ms) for 5 seconds.
+        let trickle_task = tokio::spawn(async move {
+            let _ = writer.write_all(b"initial\n").await;
+            for _ in 0..150 {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                if writer.write_all(b".").await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        // Read the initial chunk before exit.
+        let first = read_pipe_chunk_bytes(&pipe, &progress, &wait_rx)
+            .await
+            .unwrap()
+            .expect("expected initial chunk");
+        assert!(first.starts_with(b"initial\n"));
+
+        // Signal child exit while the grandchild keeps trickling.
+        let exited_at = tokio::time::Instant::now();
+        let _ = wait_tx.send(Some(Ok(dummy_exec_result())));
+
+        let mut post_exit_bytes = Vec::new();
+        while let Some(chunk) = read_pipe_chunk_bytes(&pipe, &progress, &wait_rx)
+            .await
+            .unwrap()
+        {
+            post_exit_bytes.extend_from_slice(&chunk);
+        }
+
+        let elapsed = exited_at.elapsed();
+        trickle_task.abort();
+
+        assert!(
+            !post_exit_bytes.is_empty(),
+            "should have drained some trickled bytes before POST_EXIT_DRAIN_MAX"
+        );
+        assert!(
+            elapsed < Duration::from_millis(2_500),
+            "post-exit trickle drain should be capped near POST_EXIT_DRAIN_MAX (1s), took {elapsed:?}"
+        );
+        // Subsequent reads stay closed (EOF).
+        assert!(
+            read_pipe_chunk_bytes(&pipe, &progress, &wait_rx)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn read_pipe_chunk_stops_after_idle_grace_when_grandchild_holds_pipe_silent() {
+        use cadre_sandbox::ThreeAxisTimeoutController;
+
+        let (_writer, reader) = tokio::io::duplex(1024);
+        let pipe = Arc::new(AsyncMutex::new(PipeState::new(Some(reader))));
+        let ctrl = ThreeAxisTimeoutController::new(TimeoutPolicy::default());
+        let progress = ctrl.handle();
+        let (wait_tx, wait_rx) = watch::channel(None);
+
+        let started = tokio::time::Instant::now();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = wait_tx.send(Some(Ok(dummy_exec_result())));
+        });
+
+        let chunk = read_pipe_chunk_bytes(&pipe, &progress, &wait_rx)
+            .await
+            .unwrap();
+        assert!(chunk.is_none());
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "silent grandchild pipe should reach EOF near POST_EXIT_READ_IDLE_GRACE, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_pipe_chunk_drains_buffered_data_even_after_exit() {
+        use cadre_sandbox::ThreeAxisTimeoutController;
+
+        let (mut writer, reader) = tokio::io::duplex(1024);
+        writer.write_all(b"buffered-before-exit").await.unwrap();
+        drop(writer);
+
+        let pipe = Arc::new(AsyncMutex::new(PipeState::new(Some(reader))));
+        let ctrl = ThreeAxisTimeoutController::new(TimeoutPolicy::default());
+        let progress = ctrl.handle();
+        let (_wait_tx, wait_rx) = watch::channel(Some(Ok(dummy_exec_result())));
+
+        let chunk = read_pipe_chunk_bytes(&pipe, &progress, &wait_rx)
+            .await
+            .unwrap()
+            .expect("buffered data should be drained even after exit");
+        assert_eq!(chunk, b"buffered-before-exit");
+        assert!(
+            read_pipe_chunk_bytes(&pipe, &progress, &wait_rx)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }
