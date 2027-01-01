@@ -1542,6 +1542,7 @@ fn first_entry_under_root(root: &Path, target: &Path) -> Option<String> {
 async fn ensure_private_dir(dir: &Path) -> Result<PathBuf, WorkspaceError> {
     let target = normalize_lexical(dir);
     tokio::task::spawn_blocking(move || -> Result<PathBuf, WorkspaceError> {
+        let existed = fs::symlink_metadata(&target).is_ok();
         fs::create_dir_all(&target).map_err(|err| {
             WorkspaceError::io(
                 format!("failed to create directory {}", target.display()),
@@ -1549,10 +1550,12 @@ async fn ensure_private_dir(dir: &Path) -> Result<PathBuf, WorkspaceError> {
             )
         })?;
         #[cfg(unix)]
-        {
+        if !existed {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o700));
         }
+        #[cfg(not(unix))]
+        let _ = existed;
         Ok(canonical_path(&target))
     })
     .await

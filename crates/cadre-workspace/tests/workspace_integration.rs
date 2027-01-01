@@ -1352,3 +1352,114 @@ async fn prune_orphans_max_age_guards_against_future_mtime_clock_skew() {
 
     cleanup_dir(&root);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn checkout_preserves_existing_parent_dir_permissions_and_chmods_newly_created_dirs() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = make_temp_dir("cadre-ws-parent-perms");
+    let repo_dir = root.join("repo");
+    let state_dir = root.join("state");
+    let head_sha = init_repo(&repo_dir).await;
+
+    // Pre-create an existing `worktrees_root` and an existing custom parent dir with `0o755`.
+    let existing_wt_root = root.join("shared-wt-root");
+    fs::create_dir_all(&existing_wt_root).unwrap();
+    fs::set_permissions(&existing_wt_root, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let existing_custom_parent = root.join("existing-0755-parent");
+    fs::create_dir_all(&existing_custom_parent).unwrap();
+    fs::set_permissions(&existing_custom_parent, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let workspace = GitWorkspace::new(
+        GitWorkspaceConfig::new(&repo_dir, &state_dir)
+            .with_run_id("perms-run")
+            .with_worktrees_root(&existing_wt_root)
+            .with_checkout_strategy(CheckoutStrategy::GitWorktree),
+    );
+
+    // 1. Custom `worktree_path` directly under an existing `0o755` parent must leave the
+    //    parent's permissions untouched (`0o755`).
+    let lease_existing_parent = workspace
+        .checkout(CheckoutMode::Branch {
+            name: "feat/existing-parent-perms".to_owned(),
+            base_ref: Some(head_sha.clone()),
+            resume: false,
+            worktree_path: Some(existing_custom_parent.join("wt-1")),
+            seed: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::metadata(&existing_custom_parent)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755,
+        "existing custom parent directory permissions must not be modified"
+    );
+    lease_existing_parent.release().await.unwrap();
+
+    // 2. Custom `worktree_path` under a newly created parent directory must chmod the new
+    //    parent directory to `0o700` while leaving its existing `0o755` ancestor untouched.
+    let new_parent = existing_custom_parent.join("newly-created-parent");
+    let lease_new_parent = workspace
+        .checkout(CheckoutMode::Branch {
+            name: "feat/new-parent-perms".to_owned(),
+            base_ref: Some(head_sha.clone()),
+            resume: false,
+            worktree_path: Some(new_parent.join("wt-2")),
+            seed: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::metadata(&existing_custom_parent)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755,
+        "existing ancestor directory permissions must remain untouched"
+    );
+    assert_eq!(
+        fs::metadata(&new_parent).unwrap().permissions().mode() & 0o777,
+        0o700,
+        "newly created parent directory must receive 0o700 permissions"
+    );
+    lease_new_parent.release().await.unwrap();
+
+    // 3. Detached checkout under existing `0o755` `worktrees_root` must leave `worktrees_root`
+    //    at `0o755` while giving the newly created `lease_root` `0o700`.
+    let detached = workspace
+        .checkout(CheckoutMode::Detached {
+            commit: head_sha,
+            lease_id: Some("perm-lease".to_owned()),
+            seed: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::metadata(&existing_wt_root)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755,
+        "existing worktrees_root permissions must not be modified"
+    );
+    assert_eq!(
+        fs::metadata(detached.lease_root())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700,
+        "newly created lease_root must receive 0o700 permissions"
+    );
+    detached.release().await.unwrap();
+
+    cleanup_dir(&root);
+}
