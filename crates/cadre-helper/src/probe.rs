@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpStream};
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -32,7 +32,7 @@ pub enum ProbeAction {
 }
 
 /// Execute a probe action, writing diagnostics to `stderr`.
-pub fn run<E: Write>(action: &ProbeAction, stderr: &mut E) -> ExitCode {
+pub fn run(action: &ProbeAction, stderr: &mut dyn Write) -> ExitCode {
     match action {
         ProbeAction::Write { path } => run_write(Path::new(path), stderr),
         ProbeAction::Connect {
@@ -43,7 +43,7 @@ pub fn run<E: Write>(action: &ProbeAction, stderr: &mut E) -> ExitCode {
     }
 }
 
-fn run_write<E: Write>(path: &Path, stderr: &mut E) -> ExitCode {
+fn run_write(path: &Path, stderr: &mut dyn Write) -> ExitCode {
     match fs::write(path, b"ok") {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -53,20 +53,40 @@ fn run_write<E: Write>(path: &Path, stderr: &mut E) -> ExitCode {
     }
 }
 
-fn resolve_target(host: &str, port: u16) -> Result<SocketAddr, std::io::Error> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, port));
+fn parse_ipv4(host: &str) -> Option<Ipv4Addr> {
+    let mut parts = host.split('.');
+    let a = parts.next()?.parse::<u8>().ok()?;
+    let b = parts.next()?.parse::<u8>().ok()?;
+    let c = parts.next()?.parse::<u8>().ok()?;
+    let d = parts.next()?.parse::<u8>().ok()?;
+    if parts.next().is_some() {
+        return None;
     }
-    let mut addrs = (host, port).to_socket_addrs()?;
-    addrs.next().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::AddrNotAvailable,
-            format!("no socket addresses resolved for {host}:{port}"),
-        )
-    })
+    Some(Ipv4Addr::new(a, b, c, d))
 }
 
-fn run_connect<E: Write>(host: &str, port: u16, timeout: Duration, stderr: &mut E) -> ExitCode {
+fn resolve_target(host: &str, port: u16) -> Result<SocketAddr, std::io::Error> {
+    if host.eq_ignore_ascii_case("localhost") {
+        return Ok(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)));
+    }
+    if host == "::1" || host == "[::1]" {
+        return Ok(SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::LOCALHOST,
+            port,
+            0,
+            0,
+        )));
+    }
+    if let Some(ipv4) = parse_ipv4(host) {
+        return Ok(SocketAddr::V4(SocketAddrV4::new(ipv4, port)));
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "probe connect expects an IPv4 address, localhost, or ::1",
+    ))
+}
+
+fn run_connect(host: &str, port: u16, timeout: Duration, stderr: &mut dyn Write) -> ExitCode {
     let addr = match resolve_target(host, port) {
         Ok(addr) => addr,
         Err(err) => {
@@ -89,7 +109,7 @@ fn run_connect<E: Write>(host: &str, port: u16, timeout: Duration, stderr: &mut 
             } else {
                 PROBE_CONNECT_REFUSED_CODE
             };
-            let _ = writeln!(stderr, "probe connect failed for {addr}: {err}");
+            let _ = writeln!(stderr, "probe connect failed for {host}:{port}: {err}");
             ExitCode::from(code)
         }
     }

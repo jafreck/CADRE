@@ -79,7 +79,7 @@ fn push_json_string(out: &mut String, value: &str) {
 }
 
 /// Run a `cadre-helper relay` action.
-pub fn run<E: Write>(action: &RelayAction, stderr: &mut E) -> ExitCode {
+pub fn run(action: &RelayAction, stderr: &mut dyn Write) -> ExitCode {
     #[cfg(unix)]
     {
         unix_impl::run(action, stderr)
@@ -98,9 +98,8 @@ pub fn run<E: Write>(action: &RelayAction, stderr: &mut E) -> ExitCode {
 #[cfg(unix)]
 mod unix_impl {
     use super::{RelayAction, format_ports_json};
-    use std::collections::BTreeMap;
     use std::io::{self, Read, Write};
-    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream};
     use std::os::fd::{AsRawFd, RawFd};
     use std::os::unix::net::UnixStream;
     use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -136,7 +135,7 @@ mod unix_impl {
 
     /// Running set of blocking TCP->Unix bridges with RAII shutdown.
     pub struct TcpToUnixBridgeSet {
-        pub bound_ports: BTreeMap<u16, u16>,
+        pub bound_ports: Vec<(u16, u16)>,
         stop: Arc<AtomicBool>,
         threads: Vec<JoinHandle<()>>,
     }
@@ -144,14 +143,15 @@ mod unix_impl {
     impl TcpToUnixBridgeSet {
         pub fn start(socket_dir: &Path, ports: &[u16], ephemeral_listen: bool) -> io::Result<Self> {
             let stop = Arc::new(AtomicBool::new(false));
-            let mut bound_ports = BTreeMap::new();
+            let mut bound_ports = Vec::with_capacity(ports.len());
             let mut listeners = Vec::with_capacity(ports.len());
 
             for &port in ports {
                 let bind_port = if ephemeral_listen { 0 } else { port };
-                let listener = TcpListener::bind(("127.0.0.1", bind_port))?;
+                let listener =
+                    TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, bind_port))?;
                 let actual_port = listener.local_addr()?.port();
-                bound_ports.insert(port, actual_port);
+                bound_ports.push((port, actual_port));
                 let sock_path = socket_dir.join(format!("p{port}.sock"));
                 listeners.push((listener, sock_path));
             }
@@ -177,8 +177,8 @@ mod unix_impl {
                 return;
             }
             // Wake each blocking accept() by opening a short loopback connection.
-            for &actual_port in self.bound_ports.values() {
-                let _ = TcpStream::connect(("127.0.0.1", actual_port));
+            for &(_, actual_port) in &self.bound_ports {
+                let _ = TcpStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, actual_port));
             }
             for handle in self.threads.drain(..) {
                 let _ = handle.join();
@@ -248,7 +248,7 @@ mod unix_impl {
         let _ = t1.join();
     }
 
-    pub fn run<E: Write>(action: &RelayAction, stderr: &mut E) -> ExitCode {
+    pub fn run(action: &RelayAction, stderr: &mut dyn Write) -> ExitCode {
         match action {
             RelayAction::Forward {
                 socket_dir,
@@ -264,12 +264,12 @@ mod unix_impl {
         }
     }
 
-    fn run_forward<E: Write>(
+    fn run_forward(
         socket_dir: &Path,
         ports: &[u16],
         command: &str,
         args: &[String],
-        stderr: &mut E,
+        stderr: &mut dyn Write,
     ) -> ExitCode {
         let mut bridges = match TcpToUnixBridgeSet::start(socket_dir, ports, false) {
             Ok(b) => b,
@@ -360,17 +360,17 @@ mod unix_impl {
         Ok(())
     }
 
-    fn run_listen<E: Write>(
+    fn run_listen(
         names: &[String],
         command: &str,
         args: &[String],
-        stderr: &mut E,
+        stderr: &mut dyn Write,
     ) -> ExitCode {
         let mut listeners = Vec::with_capacity(names.len());
         let mut port_pairs: Vec<(&str, u16)> = Vec::with_capacity(names.len());
 
         for name in names {
-            let listener = match TcpListener::bind(("127.0.0.1", 0)) {
+            let listener = match TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)) {
                 Ok(l) => l,
                 Err(err) => {
                     let _ = writeln!(stderr, "failed to bind loopback listener `{name}`: {err}");
@@ -401,14 +401,25 @@ mod unix_impl {
         drop(listeners);
 
         let ports_json = format_ports_json(&port_pairs);
-        let err = Command::new(command)
-            .args(args)
-            .env("LISTEN_FDS", names.len().to_string())
-            .env("LISTEN_FDNAMES", names.join(":"))
-            .env("CADRE_LOOPBACK_PORTS", ports_json)
-            .exec();
+        let listen_fds = names.len().to_string();
+        let listen_fdnames = names.join(":");
+        // SAFETY: `run_listen` is single-threaded and immediately calls `exec()`.
+        unsafe {
+            set_env_cstr(c"LISTEN_FDS", &listen_fds);
+            set_env_cstr(c"LISTEN_FDNAMES", &listen_fdnames);
+            set_env_cstr(c"CADRE_LOOPBACK_PORTS", &ports_json);
+        }
+        let err = Command::new(command).args(args).exec();
         let _ = writeln!(stderr, "failed to exec `{command}`: {err}");
         ExitCode::from(127)
+    }
+
+    unsafe fn set_env_cstr(key: &std::ffi::CStr, value: &str) {
+        if let Ok(val) = std::ffi::CString::new(value) {
+            unsafe {
+                libc::setenv(key.as_ptr(), val.as_ptr(), 1);
+            }
+        }
     }
 
     #[cfg(test)]
@@ -450,7 +461,12 @@ mod unix_impl {
             });
 
             let mut bridges = TcpToUnixBridgeSet::start(&dir, &[4000], true).unwrap();
-            let bound_port = bridges.bound_ports[&4000];
+            let bound_port = bridges
+                .bound_ports
+                .iter()
+                .find(|(p, _)| *p == 4000)
+                .unwrap()
+                .1;
 
             let mut client = TcpStream::connect(("127.0.0.1", bound_port)).unwrap();
             client.write_all(b"hello-half-open").unwrap();
@@ -483,7 +499,12 @@ mod unix_impl {
             });
 
             let mut bridges = TcpToUnixBridgeSet::start(&dir, &[5000], true).unwrap();
-            let bound_port = bridges.bound_ports[&5000];
+            let bound_port = bridges
+                .bound_ports
+                .iter()
+                .find(|(p, _)| *p == 5000)
+                .unwrap()
+                .1;
 
             let mut clients = Vec::new();
             for i in 0..4 {

@@ -3,6 +3,7 @@
 use std::error::Error;
 use std::fmt;
 
+use crate::appcontainer::AppContainerArgs;
 use crate::probe::{DEFAULT_PROBE_TIMEOUT_MS, ProbeAction};
 use crate::relay::{RelayAction, is_valid_listener_name};
 
@@ -17,6 +18,8 @@ pub enum Command {
     Probe(ProbeAction),
     /// Execute a Unix loopback relay / listener handoff.
     Relay(RelayAction),
+    /// Execute a Windows `AppContainer` confined process from pipe-framed config.
+    AppContainer(AppContainerArgs),
 }
 
 /// Errors returned while parsing `cadre-helper` CLI arguments.
@@ -302,6 +305,43 @@ where
     }
 }
 
+fn parse_appcontainer<I, S>(iter: &mut I) -> Result<AppContainerArgs, ParseError>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut config_handle = None;
+    while let Some(arg) = iter.next() {
+        match arg.as_ref() {
+            "--config-handle" => {
+                if config_handle.is_some() {
+                    return Err(ParseError::UnexpectedArgument("--config-handle".to_owned()));
+                }
+                let raw = iter
+                    .next()
+                    .ok_or(ParseError::MissingArgument("--config-handle <handle>"))?
+                    .as_ref()
+                    .to_owned();
+                let parsed = raw
+                    .parse::<u64>()
+                    .map_err(|_| ParseError::InvalidArgument {
+                        name: "--config-handle",
+                        value: raw.clone(),
+                    })?;
+                if parsed == 0 {
+                    return Err(ParseError::InvalidArgument {
+                        name: "--config-handle",
+                        value: raw,
+                    });
+                }
+                config_handle = Some(parsed);
+            }
+            other => return Err(ParseError::UnexpectedArgument(other.to_owned())),
+        }
+    }
+    Ok(AppContainerArgs { config_handle })
+}
+
 /// Parse CLI arguments (excluding `argv[0]`).
 pub fn parse_args<I, S>(args: I) -> Result<Command, ParseError>
 where
@@ -324,21 +364,24 @@ where
         }
         "probe" => Ok(Command::Probe(parse_probe(&mut iter)?)),
         "relay" => Ok(Command::Relay(parse_relay(&mut iter)?)),
+        "appcontainer" => Ok(Command::AppContainer(parse_appcontainer(&mut iter)?)),
         other => Err(ParseError::UnknownCommand(other.to_owned())),
     }
 }
 
 /// Render CLI usage text.
-pub fn usage(version: &str) -> String {
-    format!(
+pub fn write_usage(w: &mut dyn std::io::Write, version: &str) {
+    let _ = writeln!(
+        w,
         "cadre-helper {version}\n\n\
          Usage:\n  \
            cadre-helper --version | --help\n  \
            cadre-helper probe write <path>\n  \
            cadre-helper probe connect <host> <port> [--timeout-ms <ms>]\n  \
            cadre-helper relay forward --socket-dir <dir> --ports <p1,p2> -- <cmd> [args...]\n  \
-           cadre-helper relay listen --names <n1,n2> -- <cmd> [args...]"
-    )
+           cadre-helper relay listen --names <n1,n2> -- <cmd> [args...]\n  \
+           cadre-helper appcontainer [--config-handle <handle>]"
+    );
 }
 
 #[cfg(test)]
@@ -487,6 +530,33 @@ mod tests {
         assert!(matches!(
             parse_args(["relay", "listen", "--names", "mcp"]),
             Err(ParseError::MissingArgument(_))
+        ));
+    }
+
+    #[test]
+    fn parses_appcontainer_flags_and_rejects_invalid_args() {
+        assert_eq!(
+            parse_args(["appcontainer"]),
+            Ok(Command::AppContainer(AppContainerArgs {
+                config_handle: None,
+            }))
+        );
+        assert_eq!(
+            parse_args(["appcontainer", "--config-handle", "1234"]),
+            Ok(Command::AppContainer(AppContainerArgs {
+                config_handle: Some(1234),
+            }))
+        );
+        assert!(matches!(
+            parse_args(["appcontainer", "--config-handle", "0"]),
+            Err(ParseError::InvalidArgument {
+                name: "--config-handle",
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_args(["appcontainer", "stray"]),
+            Err(ParseError::UnexpectedArgument(_))
         ));
     }
 }

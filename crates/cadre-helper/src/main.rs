@@ -4,34 +4,33 @@
 //! crates per target platform) to keep the release binary tiny (`< 350 KB`) and
 //! portable inside isolated sandboxes.
 
+mod appcontainer;
 mod cli;
 mod probe;
+mod protocol;
 mod relay;
 
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-use crate::cli::{Command, parse_args, usage};
+use crate::cli::{Command, parse_args, write_usage};
 
 /// Crate version string reported by `--version`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-fn execute<W, E>(args: &[String], stdout: &mut W, stderr: &mut E) -> ExitCode
-where
-    W: Write,
-    E: Write,
-{
+fn execute(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> ExitCode {
     match parse_args(args) {
         Ok(Command::Version) => {
             let _ = writeln!(stdout, "cadre-helper {VERSION}");
             ExitCode::SUCCESS
         }
         Ok(Command::Help) => {
-            let _ = writeln!(stdout, "{}", usage(VERSION));
+            write_usage(stdout, VERSION);
             ExitCode::SUCCESS
         }
         Ok(Command::Probe(action)) => probe::run(&action, stderr),
         Ok(Command::Relay(action)) => relay::run(&action, stderr),
+        Ok(Command::AppContainer(ac_args)) => appcontainer::run(&ac_args, stderr),
         Err(err) => {
             let _ = writeln!(stderr, "error: {err}");
             ExitCode::from(2)
