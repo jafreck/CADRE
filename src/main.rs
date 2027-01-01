@@ -1,13 +1,17 @@
+mod jobs;
+use cadre_runtime::execution::{Agent, Launch, Policy, Report, Sandbox};
 use cadre_runtime::{Action, Completion, Durable, Input, Scheduler, Task, Values};
+use jobs::{Data, Jobs, Work};
 use schemars::{JsonSchema, generate::SchemaSettings};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Read, Write};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 const LIMIT: usize = 64 * 1024;
 const VERSION: u32 = 1;
+type Writer = mpsc::SyncSender<Vec<u8>>;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -28,7 +32,27 @@ enum Request {
 )]
 enum Call {
     #[serde(rename = "runtime.hello")]
-    Hello { protocol_version: u32 },
+    Hello {
+        protocol_version: u32,
+        policy: Option<Policy>,
+    },
+    #[serde(rename = "runtime.stop")]
+    Stop { request_id: u32 },
+    #[serde(rename = "sandbox.verify")]
+    Verify {},
+    #[serde(rename = "sandbox.exec")]
+    Exec {
+        launch: Launch,
+        invocation: Option<u32>,
+    },
+    #[serde(rename = "agent.run")]
+    Agent {
+        launch: Launch,
+        agent: Agent,
+        #[serde(default)]
+        stream: bool,
+        invocation: Option<u32>,
+    },
     #[serde(rename = "runtime.close")]
     Close {},
     #[serde(rename = "runtime.cancel")]
@@ -66,7 +90,11 @@ enum ResultBody {
     Hello {
         protocol_version: u32,
         max_frame_bytes: usize,
-        capabilities: [&'static str; 2],
+        capabilities: Vec<&'static str>,
+    },
+    Executed {
+        execution: Box<Report>,
+        invocation: Option<u32>,
     },
     Started {
         handle_id: u32,
@@ -101,6 +129,11 @@ enum Reply {
         seq: u32,
         event: Action,
     },
+    Stream {
+        id: u32,
+        seq: u32,
+        data: Data,
+    },
 }
 
 #[derive(JsonSchema)]
@@ -129,10 +162,12 @@ struct Session {
     last_id: u32,
     scheduler: Scheduler,
     sequences: BTreeMap<u32, u32>,
+    sandbox: Option<Arc<Sandbox>>,
+    jobs: Jobs,
 }
 
 impl Session {
-    fn request(&mut self, now: u64, id: u32, call: Call) -> Vec<Reply> {
+    fn request(&mut self, now: u64, id: u32, call: Call, tx: &Writer) -> Vec<Reply> {
         if id <= self.last_id {
             return vec![invalid(
                 id,
@@ -141,7 +176,11 @@ impl Session {
             )];
         }
         self.last_id = id;
-        if let Call::Hello { protocol_version } = call {
+        if let Call::Hello {
+            protocol_version,
+            policy,
+        } = call
+        {
             if self.hello || protocol_version != VERSION {
                 return vec![invalid(
                     id,
@@ -149,13 +188,25 @@ impl Session {
                     "expected a single protocol v1 hello",
                 )];
             }
+            let mut capabilities = vec!["tasks", "checkpoints"];
+            if let Some(policy) = policy {
+                let Ok(sandbox) = Sandbox::new(policy) else {
+                    return vec![invalid(
+                        id,
+                        "INVALID_POLICY",
+                        "invalid sandbox authorization",
+                    )];
+                };
+                self.sandbox = Some(sandbox);
+                capabilities.extend(["sandbox", "acp"]);
+            }
             self.hello = true;
             return vec![Reply::Ok {
                 id,
                 result: ResultBody::Hello {
                     protocol_version: VERSION,
                     max_frame_bytes: LIMIT,
-                    capabilities: ["tasks", "checkpoints"],
+                    capabilities,
                 },
             }];
         }
@@ -164,6 +215,42 @@ impl Session {
         }
         let starting = matches!(call, Call::Start { .. });
         let input = match call {
+            Call::Stop { request_id } => {
+                if request_id == 0 || request_id >= id {
+                    return vec![invalid(id, "REQUEST_ID", "unknown stop target")];
+                }
+                self.jobs.cancel(Some(request_id), None);
+                return vec![Reply::Ok {
+                    id,
+                    result: ResultBody::Accepted {},
+                }];
+            }
+            Call::Verify {} | Call::Exec { .. } | Call::Agent { .. } => {
+                let Some(sandbox) = self.sandbox.clone() else {
+                    return vec![invalid(
+                        id,
+                        "NOT_AUTHORIZED",
+                        "session has no sandbox grant",
+                    )];
+                };
+                let (work, invocation) = match call {
+                    Call::Verify {} => (Work::Verify, None),
+                    Call::Exec { launch, invocation } => (Work::Exec(launch), invocation),
+                    Call::Agent {
+                        launch,
+                        agent,
+                        stream,
+                        invocation,
+                    } => (Work::Agent(launch, agent, stream), invocation),
+                    _ => unreachable!(),
+                };
+                if invocation.is_some_and(|i| !self.scheduler.is_active(i)) {
+                    return vec![invalid(id, "STALE_INVOCATION", "invocation is not active")];
+                }
+                return self
+                    .jobs
+                    .start(now, id, invocation, work, sandbox, tx.clone());
+            }
             Call::Start {
                 priority,
                 tasks,
@@ -198,6 +285,9 @@ impl Session {
                 error,
                 output,
             } => {
+                if self.jobs.owns(invocation) {
+                    return vec![invalid(id, "BUSY", "invocation has unsettled processes")];
+                }
                 if error.as_ref().is_some_and(|s| s.len() > 4096) {
                     return vec![invalid(
                         id,
@@ -242,6 +332,9 @@ impl Session {
     fn replies(&mut self, id: u32, result: ResultBody, actions: Vec<(u32, Action)>) -> Vec<Reply> {
         let mut frames = vec![Reply::Ok { id, result }];
         for (handle_id, event) in actions {
+            if let Action::Cancel { invocation } = &event {
+                self.jobs.cancel(None, Some(*invocation));
+            }
             let seq = self.sequences.entry(handle_id).or_default();
             *seq += 1;
             let seq = *seq;
@@ -258,21 +351,52 @@ impl Session {
     }
 }
 
-fn serve(tx: mpsc::SyncSender<Vec<u8>>) -> io::Result<()> {
+fn write(tx: &Writer, reply: Reply) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec(&reply)?;
+    bytes.push(b'\n');
+    if bytes.len() > LIMIT {
+        return Err(io::Error::other("outgoing frame too large"));
+    }
+    tx.try_send(bytes)
+        .map_err(|_| io::Error::other("output queue unavailable"))
+}
+
+async fn serve(tx: Writer) -> io::Result<()> {
     let mut session = Session::default();
-    let mut stdin = io::stdin().lock();
-    let clock = Instant::now();
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        if stdin
-            .by_ref()
-            .take(LIMIT as u64)
-            .read_until(b'\n', &mut line)?
-            == 0
-        {
-            return Ok(());
+    let (sender, mut lines) = tokio::sync::mpsc::channel(16);
+    std::thread::spawn(move || {
+        let mut stdin = io::stdin().lock();
+        loop {
+            let mut line = Vec::new();
+            let read = stdin
+                .by_ref()
+                .take(LIMIT as u64)
+                .read_until(b'\n', &mut line);
+            if matches!(read, Ok(0)) {
+                break;
+            }
+            let last = !line.ends_with(b"\n") || read.is_err();
+            if sender.blocking_send(read.map(|_| line)).is_err() || last {
+                break;
+            }
         }
+    });
+    let clock = Instant::now();
+    loop {
+        let line = tokio::select! {
+            replies=session.jobs.next(clock), if session.jobs.active()=>{
+                for reply in replies? { write(&tx,reply)?; }
+                continue;
+            }
+            line=lines.recv()=>line.transpose()?,
+        };
+        let Some(line) = line else {
+            session.jobs.cancel(None, None);
+            while session.jobs.active() {
+                session.jobs.next(clock).await?;
+            }
+            return Ok(());
+        };
         let replies = if !line.ends_with(b"\n") {
             session.closed = true;
             vec![invalid(
@@ -283,7 +407,7 @@ fn serve(tx: mpsc::SyncSender<Vec<u8>>) -> io::Result<()> {
         } else {
             match serde_json::from_slice(&line) {
                 Ok(Request::Request { id, call }) => {
-                    session.request(clock.elapsed().as_millis() as u64, id, call)
+                    session.request(clock.elapsed().as_millis() as u64, id, call, &tx)
                 }
                 Err(_) => {
                     let id = serde_json::from_slice::<serde_json::Value>(&line)
@@ -294,14 +418,16 @@ fn serve(tx: mpsc::SyncSender<Vec<u8>>) -> io::Result<()> {
                 }
             }
         };
-        for reply in replies {
-            let mut bytes = serde_json::to_vec(&reply)?;
-            bytes.push(b'\n');
-            if bytes.len() > LIMIT {
-                return Err(io::Error::other("outgoing frame too large"));
+        if session.closed {
+            session.jobs.cancel(None, None);
+            while session.jobs.active() {
+                for reply in session.jobs.next(clock).await? {
+                    write(&tx, reply)?;
+                }
             }
-            tx.try_send(bytes)
-                .map_err(|_| io::Error::other("output queue unavailable"))?;
+        }
+        for reply in replies {
+            write(&tx, reply)?;
         }
         if session.closed {
             return Ok(());
@@ -309,7 +435,8 @@ fn serve(tx: mpsc::SyncSender<Vec<u8>>) -> io::Result<()> {
     }
 }
 
-fn run() -> io::Result<()> {
+#[tokio::main(flavor = "current_thread")]
+async fn run() -> io::Result<()> {
     // At most 256 frames (16 MiB). Never block the input loop on stdout.
     let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(256);
     let (progress, watchdog) = mpsc::sync_channel(2);
@@ -331,7 +458,7 @@ fn run() -> io::Result<()> {
             progress.send(()).unwrap();
         }
     });
-    serve(tx)?;
+    serve(tx).await?;
     writer.join().map_err(|_| io::Error::other("writer failed"))
 }
 

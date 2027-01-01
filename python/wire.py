@@ -23,6 +23,14 @@ class Action5(TypedDict):
     type: Literal['cancel']
 
 
+class Agent(TypedDict):
+    allow: NotRequired[list[str]]
+    deny: NotRequired[list[str]]
+    prompt: str
+    quotaKey: NotRequired[str | None]
+    require: NotRequired[list[str]]
+
+
 class Attempt(TypedDict):
     attemptId: str
     operationKey: str
@@ -38,6 +46,37 @@ class Context(TypedDict):
     attempt: Attempt
     metadata: dict[str, Any]
     revision: int
+
+
+class Cost(TypedDict):
+    amount: float
+    currency: str
+
+
+class Data1(TypedDict):
+    base64: str
+    type: Literal['stdout']
+
+
+class Data2(TypedDict):
+    base64: str
+    type: Literal['stderr']
+
+
+class Effective(TypedDict):
+    directory: str
+    network: bool
+    timeoutMs: int
+    writable: bool
+
+
+class Launch(TypedDict):
+    args: NotRequired[list[str]]
+    directory: NotRequired[str | None]
+    network: NotRequired[bool | None]
+    program: str
+    timeoutMs: NotRequired[int | None]
+    writable: NotRequired[bool | None]
 
 
 class Outcome1(TypedDict):
@@ -70,10 +109,24 @@ class Outcome5(TypedDict):
 type Outcome = Outcome1 | Outcome2 | Outcome3 | Outcome4 | Outcome5
 
 
+class Policy(TypedDict):
+    environment: NotRequired[dict[str, str]]
+    network: NotRequired[bool]
+    root: str
+    tool: NotRequired[str | None]
+    writable: NotRequired[bool]
+
+
 class Problem(TypedDict):
     code: str
     domain: str
     message: str
+
+
+class Proof(TypedDict):
+    networkDenied: bool
+    protectedWriteDenied: bool
+    workspaceWritable: bool
 
 
 class Recovery1(TypedDict):
@@ -110,6 +163,7 @@ class Reply2(TypedDict):
 
 
 class Params(TypedDict):
+    policy: NotRequired[Policy | None]
     protocolVersion: int
 
 
@@ -120,62 +174,106 @@ class Request1(TypedDict):
     params: Params
 
 
+class Params1(TypedDict):
+    requestId: int
+
+
 class Request2(TypedDict):
+    id: int
+    kind: Literal['request']
+    method: Literal['runtime.stop']
+    params: Params1
+
+
+class Request3(TypedDict):
+    id: int
+    kind: Literal['request']
+    method: Literal['sandbox.verify']
+    params: dict[str, Any]
+
+
+class Params2(TypedDict):
+    invocation: NotRequired[int | None]
+    launch: Launch
+
+
+class Request4(TypedDict):
+    id: int
+    kind: Literal['request']
+    method: Literal['sandbox.exec']
+    params: Params2
+
+
+class Params3(TypedDict):
+    agent: Agent
+    invocation: NotRequired[int | None]
+    launch: Launch
+    stream: NotRequired[bool]
+
+
+class Request5(TypedDict):
+    id: int
+    kind: Literal['request']
+    method: Literal['agent.run']
+    params: Params3
+
+
+class Request6(TypedDict):
     id: int
     kind: Literal['request']
     method: Literal['runtime.close']
     params: dict[str, Any]
 
 
-class Params1(TypedDict):
+class Params4(TypedDict):
     handleId: int
 
 
-class Request3(TypedDict):
+class Request7(TypedDict):
     id: int
     kind: Literal['request']
     method: Literal['runtime.cancel']
-    params: Params1
+    params: Params4
 
 
-class Params3(TypedDict):
+class Params6(TypedDict):
     error: NotRequired[str | None]
     handleId: int
     invocation: int
     output: NotRequired[Completion | None]
 
 
-class Request5(TypedDict):
+class Request9(TypedDict):
     id: int
     kind: Literal['request']
     method: Literal['graph.respond']
-    params: Params3
+    params: Params6
 
 
-class Params4(TypedDict):
+class Params7(TypedDict):
     changes: dict[str, Any]
     handleId: int
     invocation: int
 
 
-class Request6(TypedDict):
+class Request10(TypedDict):
     id: int
     kind: Literal['request']
     method: Literal['graph.flush']
-    params: Params4
+    params: Params7
 
 
-class Params5(TypedDict):
+class Params8(TypedDict):
     committed: NotRequired[int | None]
     handleId: int
     revision: int
 
 
-class Request7(TypedDict):
+class Request11(TypedDict):
     id: int
     kind: Literal['request']
     method: Literal['graph.saved']
-    params: Params5
+    params: Params8
 
 
 class ResultBody1(TypedDict):
@@ -184,11 +282,8 @@ class ResultBody1(TypedDict):
     protocolVersion: int
 
 
-class ResultBody2(TypedDict):
+class ResultBody3(TypedDict):
     handleId: int
-
-
-type ResultBody = ResultBody1 | ResultBody2 | dict[str, Any]
 
 
 class State1(TypedDict):
@@ -213,9 +308,30 @@ class State4(TypedDict):
 type State = State1 | State2 | State3 | State4
 
 
+type Status = Literal['completed', 'failed', 'cancelled', 'timedOut']
+
+
 class Task(TypedDict):
     dependencies: list[str]
     id: str
+
+
+class Update1(TypedDict):
+    text: str
+    type: Literal['message']
+
+
+class Update2(TypedDict):
+    allowed: bool
+    kind: str
+    type: Literal['permission']
+
+
+class Usage(TypedDict):
+    cost: NotRequired[Cost | None]
+    inputTokens: NotRequired[int | None]
+    outputTokens: NotRequired[int | None]
+    totalTokens: NotRequired[int | None]
 
 
 class Action1(TypedDict):
@@ -231,16 +347,39 @@ class Action6(TypedDict):
     type: Literal['finish']
 
 
+class AgentOutcome(TypedDict):
+    errorCode: NotRequired[str | None]
+    eventsTruncated: bool
+    launched: bool
+    model: NotRequired[str | None]
+    retryAfterMs: NotRequired[int | None]
+    stopReason: NotRequired[str | None]
+    text: str
+    usage: Usage
+
+
 class Fingerprint(TypedDict):
     priority: int
     replaySafe: list[str]
     tasks: list[Task]
 
 
-class Reply1(TypedDict):
-    id: int
-    kind: Literal['ok']
-    result: ResultBody
+class Report(TypedDict):
+    agent: NotRequired[AgentOutcome | None]
+    effective: Effective
+    exitCode: NotRequired[int | None]
+    proof: NotRequired[Proof | None]
+    status: Status
+    stderrTruncated: bool
+    stdoutTruncated: bool
+
+
+class ResultBody2(TypedDict):
+    execution: Report
+    invocation: NotRequired[int | None]
+
+
+type ResultBody = ResultBody1 | ResultBody2 | ResultBody3 | dict[str, Any]
 
 
 class Snapshot(TypedDict):
@@ -256,6 +395,14 @@ class Snapshot(TypedDict):
     writer: str
 
 
+class Update3(TypedDict):
+    type: Literal['usage']
+    usage: Usage
+
+
+type Update = Update1 | Update2 | Update3
+
+
 class Action3(TypedDict):
     expectedRevision: int
     snapshot: Snapshot
@@ -263,6 +410,14 @@ class Action3(TypedDict):
 
 
 type Action = Action1 | Action2 | Action3 | Action4 | Action5 | Action6
+
+
+class Data3(TypedDict):
+    type: Literal['agent']
+    update: Update
+
+
+type Data = Data1 | Data2 | Data3
 
 
 class Durable(TypedDict):
@@ -275,6 +430,12 @@ class Durable(TypedDict):
     writer: str
 
 
+class Reply1(TypedDict):
+    id: int
+    kind: Literal['ok']
+    result: ResultBody
+
+
 class Reply3(TypedDict):
     event: Action
     handleId: int
@@ -282,23 +443,30 @@ class Reply3(TypedDict):
     seq: int
 
 
-type Reply = Reply1 | Reply2 | Reply3
+class Reply4(TypedDict):
+    data: Data
+    id: int
+    kind: Literal['stream']
+    seq: int
 
 
-class Params2(TypedDict):
+type Reply = Reply1 | Reply2 | Reply3 | Reply4
+
+
+class Params5(TypedDict):
     durable: NotRequired[Durable | None]
     priority: int
     tasks: list[Task]
 
 
-class Request4(TypedDict):
+class Request8(TypedDict):
     id: int
     kind: Literal['request']
     method: Literal['graph.start']
-    params: Params2
+    params: Params5
 
 
-type Request = Request1 | Request2 | Request3 | Request4 | Request5 | Request6 | Request7
+type Request = Request1 | Request2 | Request3 | Request4 | Request5 | Request6 | Request7 | Request8 | Request9 | Request10 | Request11
 
 
 type Frame = Request | Reply

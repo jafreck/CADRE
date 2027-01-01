@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { isAbsolute } from "node:path";
-import type { Action, Completion, Problem, Reply, Request, ResultBody } from "./wire.ts";
+import type { Action, Agent, Completion, Data, Launch, Policy, Problem, Reply, Report, Request, ResultBody, Update } from "./wire.ts";
+export type { Agent, Launch, Policy, Update } from "./wire.ts";
 import { checkpointView, load, PersistenceError, portable, UncertainAttempt,
   type Checkpoint, type CheckpointStore, type Durability } from "./checkpoint.ts";
 export { PersistenceError, UncertainAttempt, type CheckpointStore, type Durability } from "./checkpoint.ts";
@@ -28,6 +29,35 @@ export interface Outputs {
 export interface Context extends Outputs {
   readonly signal: AbortSignal;
   readonly checkpoint: Checkpoint | undefined;
+  exec(launch: Launch): Promise<Execution>;
+  agent(launch: Launch, agent: Agent, onUpdate?: Observer): Promise<Execution>;
+}
+
+type Observer = (event: Update) => void | Promise<void>;
+export interface Execution {
+  report: Report;
+  stdout: Buffer;
+  stderr: Buffer;
+  invocation: number | null;
+}
+
+class Stream {
+  seq = 0;
+  stdout: Buffer[] = [];
+  stderr: Buffer[] = [];
+  observer: Observer | undefined;
+
+  consume(seq: number, data: Data) {
+    if (seq !== ++this.seq || seq > 36) throw new Error("Invalid execution stream");
+    if (data.type === "agent") {
+      Promise.resolve().then(() => this.observer?.(data.update)).catch(() =>
+        process.emitWarning("Agent observer failed", { code: "CADRE_OBSERVER" }));
+    } else {
+      const bytes = Buffer.from(data.base64, "base64");
+      if (bytes.length > 32768 || this[data.type].length >= 2) throw new Error("Invalid output chunk");
+      this[data.type].push(bytes);
+    }
+  }
 }
 
 export class RuntimeError extends Error {
@@ -72,7 +102,7 @@ class Callbacks {
   }
 }
 
-type Pending = PromiseWithResolvers<ResultBody> & { run?: Callbacks };
+type Pending = PromiseWithResolvers<ResultBody> & { run?: Callbacks; stream?: Stream };
 
 export class Session implements AsyncDisposable {
   readonly #child: ChildProcessWithoutNullStreams;
@@ -123,15 +153,15 @@ export class Session implements AsyncDisposable {
     });
   }
 
-  static async open(binary: string): Promise<Session> {
+  static async open(binary: string, policy?: Policy): Promise<Session> {
     const session = new Session(binary);
     const timer = setTimeout(() => session.#fail(new Error("Runtime hello timed out")), 5000);
     try {
       const hello = await session.#send({
-        ...session.#header(), method: "runtime.hello", params: { protocolVersion: 1 },
+        ...session.#header(), method: "runtime.hello", params: { protocolVersion: 1, policy: policy ?? null },
       });
       if (hello.protocolVersion !== 1 || hello.maxFrameBytes !== limit ||
-          !hello.capabilities?.includes("tasks")) {
+          !hello.capabilities?.includes("tasks") || (policy && !hello.capabilities.includes("sandbox"))) {
         throw new Error("Incompatible runtime");
       }
       session.#checkpoints = hello.capabilities.includes("checkpoints");
@@ -142,6 +172,47 @@ export class Session implements AsyncDisposable {
       throw error;
     } finally {
       clearTimeout(timer);
+    }
+  }
+
+  async verify() {
+    const { execution } = await this.#send({ ...this.#header(), method: "sandbox.verify", params: {} });
+    if (!execution?.proof) throw new Error("Missing confinement proof");
+    return execution;
+  }
+
+  exec(launch: Launch, signal?: AbortSignal) {
+    return this.#process(launch, null, null, signal);
+  }
+
+  agent(launch: Launch, agent: Agent, options: { signal?: AbortSignal; onUpdate?: Observer } = {}) {
+    return this.#process(launch, agent, null, options.signal, options.onUpdate);
+  }
+
+  async #process(launch: Launch, agent: Agent | null, invocation: number | null,
+                 signal?: AbortSignal, observer?: Observer): Promise<Execution> {
+    if (this.#closing) throw new Error("Session is closing");
+    signal?.throwIfAborted();
+    const header = this.#header();
+    const stream = new Stream();
+    stream.observer = observer;
+    const request: Request = agent
+      ? { ...header, method: "agent.run", params: { launch, agent, invocation, stream: !!observer } }
+      : { ...header, method: "sandbox.exec", params: { launch, invocation } };
+    const abort = () => {
+      if (!this.#closing && this.#pending.has(header.id)) {
+        this.#send({ ...this.#header(), method: "runtime.stop", params: { requestId: header.id } })
+          .catch(error => this.#fail(error));
+      }
+    };
+    signal?.addEventListener("abort", abort, { once: true });
+    try {
+      const result = await this.#send(request, undefined, stream);
+      if (!result.execution || (result.invocation ?? null) !== invocation) throw new Error("Unexpected process result");
+      return { report: result.execution, invocation,
+        stdout: Buffer.concat(stream.stdout), stderr: Buffer.concat(stream.stderr) };
+    } finally {
+      signal?.removeEventListener("abort", abort);
     }
   }
 
@@ -178,16 +249,18 @@ export class Session implements AsyncDisposable {
     return { kind: "request" as const, id: ++this.#id };
   }
 
-  async #send(request: Request, run?: Callbacks): Promise<ResultBody> {
+  async #send(request: Request, run?: Callbacks, stream?: Stream): Promise<ResultBody> {
     if (this.#failure) throw this.#failure;
     const frame = Buffer.from(JSON.stringify(request) + "\n");
     if (frame.length > limit) throw new Error("Request exceeds 64 KiB");
     // Bound queued starts; leave room for responses, cancellation and close.
-    if (run && (this.#pending.size >= 64 || this.#child.stdin.writableLength + frame.length > 4 * limit)) {
+    if ((run || stream || request.method === "sandbox.verify") &&
+        (this.#pending.size >= 64 || this.#child.stdin.writableLength + frame.length > 4 * limit)) {
       throw new Error("Runtime request queue full");
     }
     const pending: Pending = Promise.withResolvers<ResultBody>();
     if (run) pending.run = run;
+    if (stream) pending.stream = stream;
     this.#pending.set(request.id, pending);
     this.#child.stdin.write(frame);
     return pending.promise;
@@ -197,6 +270,11 @@ export class Session implements AsyncDisposable {
     if (reply.kind !== "event") {
       const pending = this.#pending.get(reply.id);
       if (!pending) throw new Error("Unknown request");
+      if (reply.kind === "stream") {
+        if (!pending.stream) throw new Error("Unexpected process data");
+        pending.stream.consume(reply.seq, reply.data);
+        return;
+      }
       if (reply.kind === "err") {
         pending.reject(new RuntimeError(reply.error));
       } else if (reply.kind === "ok") {
@@ -290,7 +368,18 @@ export class Session implements AsyncDisposable {
         });
       return pending.promise;
     });
-    const ctx = { ...run.view(event.bindings), signal: controller.signal, checkpoint: checkpoint?.view };
+    const children = new Set<Promise<Execution>>();
+    const track = (job: Promise<Execution>) => {
+      children.add(job);
+      const settled = () => children.delete(job);
+      job.then(settled, settled);
+      return job;
+    };
+    const signal = controller.signal;
+    const ctx: Context = { ...run.view(event.bindings), signal, checkpoint: checkpoint?.view,
+      exec: launch => track(this.#process(launch, null, invocation, signal)),
+      agent: (launch, agent, observe) => track(this.#process(launch, agent, invocation, signal, observe)),
+    };
     let error: string | null = null;
     let output: Completion | null = null;
     try {
@@ -305,6 +394,12 @@ export class Session implements AsyncDisposable {
       run.cause = cause;
       output = null;
       error = `Callback ${task.id} failed`;
+    }
+    if (children.size) {
+      controller.abort();
+      await Promise.allSettled(children);
+      error = "Callback returned with unfinished processes";
+      output = null;
     }
     if (run.flush) await Promise.allSettled([run.flush.promise]);
     if (!this.#closing && !this.#failure) {

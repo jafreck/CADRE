@@ -207,6 +207,15 @@ pub struct Scheduler {
 }
 
 impl Scheduler {
+    pub fn is_active(&self, invocation: u32) -> bool {
+        self.active.as_ref().is_some_and(|grant| {
+            let state = &self.runs[&grant.run];
+            grant.invocation == invocation
+                && !state.cancelled
+                && state.saving != Some(Barrier::Launch)
+        })
+    }
+
     /// Session teardown retires the entire lane; no further grants are possible.
     pub fn shutdown(self) -> Vec<(u32, Action)> {
         let mut actions = Vec::new();

@@ -10,7 +10,39 @@ export type Request = (
   | {
       method: "runtime.hello";
       params: {
+        policy?: Policy | null;
         protocolVersion: number;
+      };
+    }
+  | {
+      method: "runtime.stop";
+      params: {
+        requestId: number;
+      };
+    }
+  | {
+      method: "sandbox.verify";
+      params: {
+        [k: string]: never;
+      };
+    }
+  | {
+      method: "sandbox.exec";
+      params: {
+        invocation?: number | null;
+        launch: Launch;
+      };
+    }
+  | {
+      method: "agent.run";
+      params: {
+        agent: Agent;
+        invocation?: number | null;
+        launch: Launch;
+        /**
+         * @default false
+         */
+        stream?: boolean;
       };
     }
   | {
@@ -117,23 +149,42 @@ export type Reply =
       handleId: number;
       kind: "event";
       seq: number;
+    }
+  | {
+      data: Data;
+      id: number;
+      kind: "stream";
+      seq: number;
     };
 export type ResultBody =
   | {
-      capabilities: [string, string];
+      capabilities: string[];
       maxFrameBytes: number;
       protocolVersion: number;
+      execution?: never;
       handleId?: never;
+      invocation?: never;
+    }
+  | {
+      execution: Report;
+      invocation?: number | null;
+      capabilities?: never;
+      handleId?: never;
+      maxFrameBytes?: never;
+      protocolVersion?: never;
     }
   | {
       handleId: number;
       capabilities?: never;
+      execution?: never;
+      invocation?: never;
       maxFrameBytes?: never;
       protocolVersion?: never;
     }
   | {
       [k: string]: never;
     };
+export type Status = "completed" | "failed" | "cancelled" | "timedOut";
 export type Action =
   | {
       bindings: {
@@ -200,7 +251,79 @@ export type Outcome =
   | {
       status: "cancelled";
     };
+export type Data =
+  | {
+      base64: string;
+      type: "stdout";
+    }
+  | {
+      base64: string;
+      type: "stderr";
+    }
+  | {
+      type: "agent";
+      update: Update;
+    };
+export type Update =
+  | {
+      text: string;
+      type: "message";
+    }
+  | {
+      allowed: boolean;
+      kind: string;
+      type: "permission";
+    }
+  | {
+      type: "usage";
+      usage: Usage;
+    };
 
+export interface Policy {
+  /**
+   * @default {}
+   */
+  environment?: {
+    [k: string]: string;
+  };
+  /**
+   * @default false
+   */
+  network?: boolean;
+  root: string;
+  tool?: string | null;
+  /**
+   * @default false
+   */
+  writable?: boolean;
+}
+export interface Launch {
+  /**
+   * @default []
+   */
+  args?: string[];
+  directory?: string | null;
+  network?: boolean | null;
+  program: string;
+  timeoutMs?: number | null;
+  writable?: boolean | null;
+}
+export interface Agent {
+  /**
+   * @default []
+   */
+  allow?: string[];
+  /**
+   * @default []
+   */
+  deny?: string[];
+  prompt: string;
+  quotaKey?: string | null;
+  /**
+   * @default []
+   */
+  require?: string[];
+}
 export interface Durable {
   recovery?: Recovery | null;
   replaySafe: string[];
@@ -245,6 +368,46 @@ export interface Completion {
     [k: string]: unknown;
   };
   value: unknown;
+}
+export interface Report {
+  agent?: AgentOutcome | null;
+  effective: Effective;
+  exitCode?: number | null;
+  proof?: Proof | null;
+  status: Status;
+  stderrTruncated: boolean;
+  stdoutTruncated: boolean;
+}
+export interface AgentOutcome {
+  errorCode?: string | null;
+  eventsTruncated: boolean;
+  launched: boolean;
+  model?: string | null;
+  retryAfterMs?: number | null;
+  stopReason?: string | null;
+  text: string;
+  usage: Usage;
+}
+export interface Usage {
+  cost?: Cost | null;
+  inputTokens?: number | null;
+  outputTokens?: number | null;
+  totalTokens?: number | null;
+}
+export interface Cost {
+  amount: number;
+  currency: string;
+}
+export interface Effective {
+  directory: string;
+  network: boolean;
+  timeoutMs: number;
+  writable: boolean;
+}
+export interface Proof {
+  networkDenied: boolean;
+  protectedWriteDenied: boolean;
+  workspaceWritable: boolean;
 }
 export interface Problem {
   code: string;

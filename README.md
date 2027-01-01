@@ -1,8 +1,63 @@
-# Cadre: Review B
+# Cadre: confined execution
 
 One in-memory Rust scheduler, one slot per session, two host SDKs. This is the
-durability slice of the [implementation plan](docs/greenfield-rust-plan.md),
-not a published package. No agents, workspaces or sandbox.
+Linux execution slice of the [implementation plan](docs/greenfield-rust-plan.md),
+not a published package.
+
+## Linux native execution
+
+`make native-check` requires Linux with user, mount, PID and network namespaces,
+`openat2`, `/usr/bin/bwrap` (tested with 0.9.0), `/usr/bin/python3` and a
+merged `/usr`. This gate fails if confinement is unavailable. It exercises
+[one test peer](tests/acp_peer.py) through the Rust library, raw pipe,
+[Node](node/native.ts) and [Python](python/native.py).
+
+Pass a `policy` to `Session.open(binary, policy)` or `Session(binary, policy)`.
+`root` must be a dedicated canonical directory. No policy means no execution.
+The defaults are read-only and offline. Relative `directory` selects a
+subdirectory; the child sees only that directory at `/work`, OS runtime mounts,
+private `/home` and `/tmp`, and optionally one application-supplied executable
+at `/tool`. The driver pins mounts by descriptor, rejects symlinks and protects
+the checkout's `.git` metadata. Use a clean workspace, not a directory containing
+secrets, host sockets, nested mounts or untrusted hard links. The policy is not a
+CPU or memory quota. Scratch mounts are capped at 64 MiB each for OS commands
+and 512 MiB each for self-extracting tools.
+
+Per-call `writable` and `network` may narrow the session grant. Network access
+shares the host network, not an endpoint allowlist. Explicit `environment`
+entries apply only to `/tool`; do not put secrets in arguments. `verify()` runs
+an offline write, protected-path and route probe. Use `session.exec` or
+`session.agent` directly, or `ctx.exec` and `ctx.agent` for invocation-scoped
+cancellation. Each command drains both pipes, retaining the first 64 KiB of
+each in 32 KiB chunks. The four-process session cap, 32 updates of at most
+8 KiB per turn and independent control channel bound buffering. Consumers
+must not block the host event loop. Event truncation does not discard usage.
+The deadline defaults to 30 seconds (maximum five minutes), followed by at
+most 250 ms of ACP cancellation grace and bounded teardown.
+
+The Rust ACP v1 subset supports text prompts, capability checks and one-shot
+permission decisions (deny by default, denial overrides allowance). The
+[upstream transport](https://github.com/agentclientprotocol/rust-sdk/blob/main/src/agent-client-protocol/src/jsonrpc/transport_actor.rs)
+uses an unbounded incoming channel. This driver instead bounds each frame
+and each event queue. `token_usage` adds deltas; `usage_update.cumulativeUsage`
+and final `usage` report totals, not additional consumption. Unknown counts
+remain null. A 429 `retryAfterMs` cools the session's explicit `quotaKey` for
+up to 60 seconds; nothing implicitly retries.
+
+### Separate provider qualification
+
+```sh
+PYTHONPATH=python python3 tests/qualify_copilot.py /absolute/path/to/copilot
+```
+
+On Linux x86-64, GitHub Copilot CLI 1.0.129 ran as `/tool --acp` in a fresh
+read-only work directory. The opt-in check uses `COPILOT_OFFLINE=true`, an
+explicit network grant and a controlled loopback OpenAI-compatible endpoint;
+no GitHub credentials or live model subscription. Verified: ACP initialization,
+session creation, model ID `cadre-local` requested at the endpoint, streamed
+`CADRE_OK`, reported usage 10 input / 2 output, cancellation and teardown.
+Live inference, vendor authentication, real-provider tool approval and billing
+are unverified. The fake ACP peer independently exercises permission enforcement.
 
 ## Review A: run the same workflow twice
 

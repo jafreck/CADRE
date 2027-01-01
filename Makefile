@@ -21,11 +21,16 @@ check: review-a review-b
 	cargo test --locked --lib --bins --test scheduler --test recovery --test pipe
 	npm --prefix node run build
 	npm --prefix node test
-	$(tools)/pyright --pythonversion 3.12 python tests/crash_matrix.py
+	PYTHONPATH=python $(tools)/pyright --pythonversion 3.12 python tests/*.py
 	python3 -X dev -W error -m unittest discover -s python
 
 native-check: build
 	cargo test --locked --test confinement
+	timeout 30s python3 tests/native_pipe.py
+	timeout 30s node node/native.ts > target/native-node.trace
+	timeout 30s python3 python/native.py > target/native-python.trace
+	diff -u target/native-node.trace target/native-python.trace
+	cat target/native-node.trace
 
 wire: build
 	"$(runtime)" schema > target/protocol.json

@@ -7,8 +7,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io;
+use std::io::{self, Seek, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -147,9 +148,10 @@ impl Sandbox {
     pub fn new(policy: Policy) -> io::Result<Arc<Self>> {
         let root = pin(&policy.root, true)?;
         let tool = policy.tool.as_deref().map(|p| pin(p, false)).transpose()?;
-        if policy.environment.keys().any(|name| {
+        if policy.environment.iter().any(|(name, value)| {
             name.is_empty()
-                || name.contains('=')
+                || name.contains(['=', '\0'])
+                || value.contains('\0')
                 || matches!(name.as_str(), "HOME" | "PATH" | "TMPDIR" | "PWD")
         }) {
             return Err(denied("invalid or reserved environment key"));
@@ -157,7 +159,7 @@ impl Sandbox {
         Ok(Arc::new(Self { root, tool, policy }))
     }
 
-    fn resolve(&self, launch: &Launch) -> io::Result<Effective> {
+    pub fn resolve(&self, launch: &Launch) -> io::Result<Effective> {
         let writable = launch.writable.unwrap_or(self.policy.writable);
         let network = launch.network.unwrap_or(self.policy.network);
         let timeout_ms = launch.timeout_ms.unwrap_or(30000);
@@ -174,10 +176,18 @@ impl Sandbox {
             return Err(denied("launch exceeds authorized policy"));
         }
         let program = Path::new(&launch.program);
-        if !(launch.program == "/tool" && self.tool.is_some())
-            && program.parent() != Some(Path::new("/usr/bin"))
-        {
+        let meta = if launch.program == "/tool" {
+            self.tool
+                .as_ref()
+                .ok_or_else(|| denied("missing tool grant"))?
+                .metadata()?
+        } else if program.parent() == Some(Path::new("/usr/bin")) {
+            program.metadata()?
+        } else {
             return Err(denied("expected /usr/bin program or authorized /tool"));
+        };
+        if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+            return Err(denied("not an executable file"));
         }
         Ok(Effective {
             directory,
@@ -222,6 +232,12 @@ impl Sandbox {
         for path in ["/usr/bin", "/usr/lib", "/usr/lib64"] {
             cmd.args(["--ro-bind", path, path]);
         }
+        // Standalone agent binaries can unpack their runtime into private scratch.
+        let scratch = if launch.program == "/tool" {
+            "536870912"
+        } else {
+            "67108864"
+        };
         cmd.args([
             "--symlink",
             "usr/bin",
@@ -237,11 +253,11 @@ impl Sandbox {
             "--proc",
             "/proc",
             "--size",
-            "67108864",
+            scratch,
             "--tmpfs",
             "/tmp",
             "--size",
-            "67108864",
+            scratch,
             "--tmpfs",
             "/home",
             "--setenv",
@@ -262,10 +278,21 @@ impl Sandbox {
                 Err(error) => return Err(error.into()),
             }
         }
+        let mut environment = None;
         if launch.program == "/tool" {
             mounts.push((self.tool.as_ref().unwrap().try_clone()?, "/tool", false));
-            for (key, value) in &self.policy.environment {
-                cmd.args(["--setenv", key, value]);
+            if !self.policy.environment.is_empty() {
+                // Keep provider environment values out of bwrap's argv and loader.
+                let mut args = File::from(rustix::fs::memfd_create(
+                    "environment",
+                    rustix::fs::MemfdFlags::CLOEXEC,
+                )?);
+                for (key, value) in &self.policy.environment {
+                    write!(args, "--setenv\0{key}\0{value}\0")?;
+                }
+                args.rewind()?;
+                cmd.arg("--args").arg(args.as_raw_fd().to_string());
+                environment = Some(args);
             }
         }
         for (file, dest, write) in &mounts {
@@ -280,6 +307,9 @@ impl Sandbox {
         // the pinned files alive through exec, without changing parent flags.
         unsafe {
             cmd.pre_exec(move || {
+                if let Some(file) = &environment {
+                    fcntl_setfd(file, FdFlags::empty())?;
+                }
                 for (file, _, _) in &mounts {
                     fcntl_setfd(file, FdFlags::empty())?;
                 }

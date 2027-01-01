@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import itertools
 import json
 from collections.abc import Awaitable, Callable, Sequence
@@ -13,6 +14,44 @@ import wire
 from checkpoint import Checkpoint, Durability, PersistenceError, UncertainAttempt
 
 _LIMIT = 64 * 1024
+type Observer = Callable[[wire.Update], None]
+
+
+@dataclass(frozen=True)
+class Execution:
+    report: wire.Report
+    stdout: bytes
+    stderr: bytes
+    invocation: int | None
+
+
+class ExecutionCancelled(asyncio.CancelledError):
+    def __init__(self, execution: Execution) -> None:
+        self.execution = execution
+        super().__init__("Execution cancelled")
+
+
+class _Stream:
+    def __init__(self, invocation: int | None, observer: Observer | None):
+        self.invocation = invocation
+        self.observer = observer
+        self.stdout = bytearray()
+        self.stderr = bytearray()
+        self.seq = 0
+
+    def consume(self, seq: int, data: wire.Data) -> None:
+        self.seq += 1
+        if seq != self.seq or seq > 36:
+            raise RuntimeError("Invalid execution stream")
+        if data["type"] == "agent":
+            if self.observer:
+                asyncio.get_running_loop().call_soon(self.observer, data["update"])
+        else:
+            chunk = base64.b64decode(data["base64"], validate=True)
+            output = self.stdout if data["type"] == "stdout" else self.stderr
+            if len(chunk) > 32768 or len(output) + len(chunk) > _LIMIT:
+                raise RuntimeError("Invalid output chunk")
+            output.extend(chunk)
 
 
 @dataclass(frozen=True, eq=False)
@@ -24,7 +63,9 @@ class Task[T]:
 
 class Context:
     def __init__(self, tasks: dict[str, Task[object]], refs: dict[str, int],
-                 values: dict[int, object], checkpoint: Checkpoint | None = None) -> None:
+                 values: dict[int, object], checkpoint: Checkpoint | None = None,
+                 owner: tuple[Session, int] | None = None) -> None:
+        self._owner = owner
         self.checkpoint = checkpoint
         self._outputs = {tasks[key]: values[ref] for key, ref in refs.items()}
         if checkpoint:
@@ -32,6 +73,17 @@ class Context:
 
     def output[T](self, task: Task[T]) -> T:
         return cast(T, self._outputs[task])
+
+    async def exec(self, launch: wire.Launch) -> Execution:
+        if not self._owner:
+            raise RuntimeError("Not an invocation")
+        return await self._owner[0]._process(launch, None, self._owner[1], None)
+
+    async def agent(self, launch: wire.Launch, agent: wire.Agent,
+                    on_update: Observer | None = None) -> Execution:
+        if not self._owner:
+            raise RuntimeError("Not an invocation")
+        return await self._owner[0]._process(launch, agent, self._owner[1], on_update)
 
 
 class RuntimeFailure(RuntimeError):
@@ -103,10 +155,16 @@ class Run:
                 raise RuntimeError("Wrong invocation mode")
             invocation = self._invocation
             checkpoint = Checkpoint(data, lambda changes: self._flush(invocation, changes)) if data else None
-            ctx = Context(self._tasks, event["bindings"], self._values, checkpoint)
+            ctx = Context(self._tasks, event["bindings"], self._values, checkpoint, (self._session, invocation))
 
             async def invoke() -> object:
-                return await task.callback(ctx)
+                try:
+                    value = await task.callback(ctx)
+                finally:
+                    unfinished = await self._session._drain_children(invocation)
+                if unfinished:
+                    raise RuntimeError("Callback returned with unfinished processes")
+                return value
 
             self._active = asyncio.create_task(invoke())
             # A task cancelled before its first poll never enters the coroutine.
@@ -194,10 +252,12 @@ class Run:
 
 
 class Session:
-    def __init__(self, binary: str) -> None:
+    def __init__(self, binary: str, policy: wire.Policy | None = None) -> None:
         if not Path(binary).is_absolute():
             raise ValueError("Expected an absolute runtime path")
         self._binary = binary
+        self._policy = policy
+        self._streams: dict[int, _Stream] = {}
         self._ids = itertools.count(1)
         self._pending: dict[int, tuple[asyncio.Future[wire.ResultBody], Run | None]] = {}
         self._runs: dict[int, Run] = {}
@@ -221,16 +281,79 @@ class Session:
             async with asyncio.timeout(5):
                 hello = await self._send({
                     "kind": "request", "id": next(self._ids), "method": "runtime.hello",
-                    "params": {"protocolVersion": 1},
+                    "params": {"protocolVersion": 1, "policy": self._policy},
                 })
             if (hello.get("protocolVersion") != 1 or hello.get("maxFrameBytes") != _LIMIT
-                    or "tasks" not in hello.get("capabilities", [])):
+                    or "tasks" not in hello.get("capabilities", [])
+                    or (self._policy and "sandbox" not in hello.get("capabilities", []))):
                 raise RuntimeError("Incompatible runtime")
             self._checkpoints = "checkpoints" in hello.get("capabilities", [])
             return self
         except BaseException:
             await self._stop()
             raise
+
+    async def verify(self) -> wire.Report:
+        response = await self._send({"kind": "request", "id": next(self._ids),
+                                     "method": "sandbox.verify", "params": {}})
+        report = response.get("execution")
+        if not report or not report.get("proof"):
+            raise RuntimeError("Missing confinement proof")
+        return report
+
+    async def exec(self, launch: wire.Launch) -> Execution:
+        return await self._process(launch, None, None, None)
+
+    async def agent(self, launch: wire.Launch, agent: wire.Agent,
+                    on_update: Observer | None = None) -> Execution:
+        return await self._process(launch, agent, None, on_update)
+
+    def _stop_request(self, request_id: int) -> None:
+        self._control({"kind": "request", "id": next(self._ids), "method": "runtime.stop",
+                       "params": {"requestId": request_id}})
+
+    async def _drain_children(self, invocation: int) -> bool:
+        pending = []
+        for request_id, stream in self._streams.items():
+            if stream.invocation == invocation and request_id in self._pending:
+                self._stop_request(request_id)
+                pending.append(self._pending[request_id][0])
+        if pending:
+            await asyncio.wait(pending)
+        return bool(pending)
+
+    async def _process(self, launch: wire.Launch, agent: wire.Agent | None, invocation: int | None,
+                       observer: Observer | None) -> Execution:
+        if self._closing:
+            raise RuntimeError("Session is closing")
+        request_id = next(self._ids)
+        request: wire.Request
+        if agent is None:
+            request = {"kind": "request", "id": request_id, "method": "sandbox.exec",
+                       "params": {"launch": launch, "invocation": invocation}}
+        else:
+            request = {"kind": "request", "id": request_id, "method": "agent.run",
+                       "params": {"launch": launch, "agent": agent, "invocation": invocation,
+                                  "stream": observer is not None}}
+        response = self._send(request)
+        stream = self._streams[request_id] = _Stream(invocation, observer)
+        cancelled = False
+        try:
+            try:
+                result = await asyncio.shield(response)
+            except asyncio.CancelledError:
+                cancelled = True
+                self._stop_request(request_id)
+                result = await response
+            report = result.get("execution")
+            if not report or result.get("invocation") != invocation:
+                raise RuntimeError("Unexpected process result")
+            execution = Execution(report, bytes(stream.stdout), bytes(stream.stderr), invocation)
+            if cancelled:
+                raise ExecutionCancelled(execution)
+            return execution
+        finally:
+            del self._streams[request_id]
 
     async def start(self, tasks: Sequence[Task[object]], *, priority: int = 0,
                     durable: Durability | None = None) -> Run:
@@ -266,7 +389,8 @@ class Session:
         if len(data) > _LIMIT:
             raise ValueError("Request exceeds 64 KiB")
         stdin = self._child.stdin
-        if run and (len(self._pending) >= 64 or stdin.transport.get_write_buffer_size() + len(data) > 4 * _LIMIT):
+        admission = run or request["method"] in ("sandbox.exec", "agent.run", "sandbox.verify")
+        if admission and (len(self._pending) >= 64 or stdin.transport.get_write_buffer_size() + len(data) > 4 * _LIMIT):
             raise RuntimeError("Runtime request queue full")
         response = asyncio.get_running_loop().create_future()
         stdin.write(data)
@@ -315,6 +439,9 @@ class Session:
         })
 
     def _receive(self, reply: wire.Reply) -> None:
+        if reply["kind"] == "stream":
+            self._streams[reply["id"]].consume(reply["seq"], reply["data"])
+            return
         if reply["kind"] == "event":
             handle = reply["handleId"]
             run = self._runs[handle]

@@ -75,7 +75,7 @@ for raw in sys.stdin:
                     update("usage_update", used=9, size=4096, cost={"amount": 0.5, "currency": "USD"},
                            cumulativeUsage={"inputTokens": count, "totalTokens": count})
             update("agent_message_chunk", content={"type": "text", "text": "end"})
-            result = {"stopReason": "end_turn"}
+            result: dict[str, object] = {"stopReason": "end_turn"}
             if mode == "totals":
                 result["usage"] = {"inputTokens": 150, "totalTokens": 150}
             send(id=request["id"], result=result)
