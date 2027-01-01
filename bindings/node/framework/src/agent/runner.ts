@@ -4,6 +4,7 @@ import {
   type NativeAgentRunner,
   type NativeAgentStream,
   type NativeCancelToken,
+  type NativeRateLimitGate,
 } from '@cadre-dev/native';
 import { getNativeSandbox, type Sandbox } from '../sandbox/sandbox.js';
 import { serializeAgentRequest } from './adapters.js';
@@ -78,7 +79,6 @@ export class AgentRunStream implements AsyncIterable<AgentEvent> {
   readonly #onEvent?: (event: AgentEvent) => void;
   readonly #customLogHandle?: Promise<AgentLogHandle>;
   readonly #cleanupSignal: () => void;
-  readonly #onResponse?: (response: AgentResponse) => void;
   #resultPromise: Promise<AgentResponse> | null = null;
   #iterated = false;
 
@@ -89,14 +89,12 @@ export class AgentRunStream implements AsyncIterable<AgentEvent> {
       onEvent?: (event: AgentEvent) => void;
       customLogHandle?: Promise<AgentLogHandle>;
       cleanupSignal: () => void;
-      onResponse?: (response: AgentResponse) => void;
     },
   ) {
     this.#stream = stream;
     this.#onEvent = opts.onEvent;
     this.#customLogHandle = opts.customLogHandle;
     this.#cleanupSignal = opts.cleanupSignal;
-    this.#onResponse = opts.onResponse;
   }
 
   /** Trigger cooperative cancellation (sends ACP `session/cancel` before SIGTERM). */
@@ -116,7 +114,6 @@ export class AgentRunStream implements AsyncIterable<AgentEvent> {
     try {
       const raw = await this.#stream.result();
       const response = normalizeAgentResponse(raw);
-      this.#onResponse?.(response);
       if (this.#customLogHandle) {
         const handle = await this.#customLogHandle;
         await handle.finish(response);
@@ -230,7 +227,8 @@ export class AgentRunner {
 
     const gateOpt = options.rateLimitGate ?? 'per-adapter';
     let rustGatePolicy: 'per-adapter' | 'none' = 'per-adapter';
-    let nativeSharedGate: ReturnType<typeof getNativeRateLimitGate>;
+    let nativeSharedGate: NativeRateLimitGate | undefined;
+    let nativeExplicitGates: Record<string, NativeRateLimitGate> | undefined;
 
     if (gateOpt instanceof RateLimitGate) {
       this.#sharedGate = gateOpt;
@@ -238,9 +236,17 @@ export class AgentRunner {
     } else if (gateOpt === 'none') {
       rustGatePolicy = 'none';
     } else if (gateOpt !== 'per-adapter') {
-      rustGatePolicy = 'none';
+      nativeExplicitGates = {};
       for (const [k, g] of Object.entries(gateOpt)) {
+        const nativeGate = getNativeRateLimitGate(g);
+        if (!nativeGate) {
+          throw new AgentError(
+            'AGENT_INVALID_CONFIG',
+            `Invalid RateLimitGate instance for adapter "${k}"`,
+          );
+        }
         this.#explicitGates.set(k, g);
+        nativeExplicitGates[k] = nativeGate;
       }
     }
 
@@ -274,6 +280,7 @@ export class AgentRunner {
         nativeSharedGate ?? null,
         nativeLogSink ?? null,
         getNativeCostEstimator(options.costEstimator) ?? null,
+        nativeExplicitGates ?? null,
       );
     } catch (err) {
       rethrowAgentError(err);
@@ -339,7 +346,6 @@ export class AgentRunner {
     const adapter = this.getAdapter(adapterKey);
     const invocationId =
       request.invocationId?.trim() || `${adapterKey ?? adapter.name}-${randomUUID().slice(0, 8)}`;
-    const explicitGate = adapterKey ? this.#explicitGates.get(adapterKey) : undefined;
 
     const { token, cleanup } = wireAbortSignal(request.signal);
     const customLogHandle = this.#customLogSink
@@ -359,16 +365,6 @@ export class AgentRunner {
       onEvent: request.onEvent,
       customLogHandle,
       cleanupSignal: cleanup,
-      onResponse: explicitGate
-        ? (resp) => {
-            if (resp.ok) explicitGate.recordSuccess();
-            else if (resp.error?.kind === 'rate-limit') {
-              explicitGate.recordRateLimit(resp.error.retryAfterMs);
-            } else if (resp.error?.kind === 'transport') {
-              explicitGate.recordTransportFailure(resp.error.retryAfterMs);
-            }
-          }
-        : undefined,
     });
   }
 
@@ -376,13 +372,8 @@ export class AgentRunner {
   async run(request: AgentRequest): Promise<AgentResponse> {
     const adapterKey = request.adapter ?? this.#defaultAdapterName;
     const adapter = this.getAdapter(adapterKey);
-    const explicitGate = adapterKey ? this.#explicitGates.get(adapterKey) : undefined;
     const invocationId =
       request.invocationId?.trim() || `${adapterKey ?? adapter.name}-${randomUUID().slice(0, 8)}`;
-
-    if (explicitGate) {
-      await explicitGate.waitIfPaused(request.signal);
-    }
 
     const executePhysical = async (): Promise<AgentResponse> => {
       const stream = this.stream({ ...request, invocationId });

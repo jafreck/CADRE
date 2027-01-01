@@ -638,6 +638,7 @@ export interface NativeAgentRunnerConstructor {
     sharedGate?: NativeRateLimitGate | null,
     logSink?: NativeFileAgentLogSink | null,
     costEstimator?: NativeCostEstimator | null,
+    explicitGates?: Record<string, NativeRateLimitGate> | null,
   ): NativeAgentRunner;
 }
 

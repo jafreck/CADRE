@@ -631,22 +631,113 @@ describe('@cadre-dev/framework/agent', () => {
     expect(isProgressAgentEvent({ type: 'text', text: 'hi' })).toBe(true);
     expect(isProgressAgentEvent({ type: 'raw', stream: 'stderr', text: 'err' })).toBe(false);
 
-    // Built-in launch profiles prepareLaunch sanity check
-    const copilotLaunch = await copilot({ noCustomInstructions: true, authToken: 'tok' }).prepareLaunch(
-      { prompt: 'hi', cwd: tmpdir() },
+    // Built-in launch profiles prepareLaunch sanity check & credential redaction
+    const copilotLaunch = await copilot({ noCustomInstructions: true, authToken: 'gho_secret_tok' }).prepareLaunch(
+      { prompt: 'hi', cwd: tmpdir(), env: { MY_API_KEY: 'sk-123', SAFE_FLAG: 'yes' } },
       true,
     );
     expect(copilotLaunch.command).toBe('copilot');
     expect(copilotLaunch.args).toContain('--acp');
     expect(copilotLaunch.args).toContain('--no-custom-instructions');
+    expect(copilotLaunch.env['COPILOT_GITHUB_TOKEN']).toBe('[REDACTED]');
+    expect(copilotLaunch.env['MY_API_KEY']).toBe('[REDACTED]');
+    expect(copilotLaunch.env['SAFE_FLAG']).toBe('yes');
+    expect('scratchFiles' in (copilotLaunch as unknown as Record<string, unknown>)).toBe(false);
 
-    const agyLaunch = await antigravity().prepareLaunch({ prompt: 'hi', cwd: tmpdir() }, false);
+    const agyLaunch = await antigravity({
+      authSeed: { unifiedSession: true, tokenJson: '{"access_token":"oauth-secret"}' },
+    }).prepareLaunch({ prompt: 'hi', cwd: tmpdir() }, false);
     expect(agyLaunch.command).toBe('agy');
     expect(agyLaunch.args).toEqual(['acp', '--stdio']);
     expect(agyLaunch.allowLocalLoopback).toBe(true);
+    expect('scratchFiles' in (agyLaunch as unknown as Record<string, unknown>)).toBe(false);
+    expect(JSON.stringify(agyLaunch)).not.toContain('oauth-secret');
 
     const dshLaunch = await deepseek().prepareLaunch({ prompt: 'hi', cwd: tmpdir() }, true);
     expect(dshLaunch.command).toBe('dsh');
     expect(dshLaunch.args).toEqual(['--profile', 'acp']);
+  });
+
+  it('routes explicit per-adapter rateLimitGate maps through Rust for both run() and stream()', async () => {
+    const root = makeTempDir('cadre-agent-explicit-gate-');
+    const scriptPath = join(root, 'fake-acp.cjs');
+    writeFileSync(scriptPath, FAKE_ACP_SCRIPT, 'utf8');
+    const sandbox = createTestSandbox(join(root, 'scratch'), [root]);
+
+    const gate = new RateLimitGate({ baseDelayMs: 120, maxDelayMs: 10_000 });
+    const runner = new AgentRunner({
+      adapters: {
+        fake: acp({ command: process.execPath, args: [scriptPath] }),
+      },
+      sandbox,
+      rateLimitGate: { fake: gate },
+    });
+
+    expect(runner.getRateLimitGate('fake')).toBe(gate);
+
+    // 1. A rate-limited run records the failure on the caller-supplied explicit gate.
+    const rlResp = await runner.run({
+      prompt: 'trigger 429',
+      cwd: root,
+      env: { FAKE_ACP_MODE: 'rate_limit' },
+    });
+    expect(rlResp.ok).toBe(false);
+    expect(rlResp.error?.kind).toBe('rate-limit');
+    expect(gate.isPaused()).toBe(true);
+    expect(gate.getState().consecutiveRateLimits).toBe(1);
+
+    // Replace the 2s Retry-After pause with a fast 120ms pause for deterministic timing.
+    gate.reset();
+    gate.recordRateLimit(120);
+    expect(gate.isPaused()).toBe(true);
+
+    // 2. stream() waits on the explicit gate, reports queueDelayMs, and resets gate on success.
+    const stream = runner.stream({ prompt: 'after stream pause', cwd: root });
+    for await (const _ev of stream) {
+      // drain
+    }
+    const streamResp = await stream.result;
+    expect(streamResp.ok).toBe(true);
+    expect(streamResp.queueDelayMs).toBeGreaterThanOrEqual(80);
+    expect(gate.getState().consecutiveRateLimits).toBe(0);
+
+    // 3. run() also waits on the explicit gate and reports queueDelayMs.
+    gate.recordRateLimit(120);
+    const runResp = await runner.run({ prompt: 'after run pause', cwd: root });
+    expect(runResp.ok).toBe(true);
+    expect(runResp.queueDelayMs).toBeGreaterThanOrEqual(80);
+    expect(gate.getState().consecutiveRateLimits).toBe(0);
+
+    // 4. Aborting while paused returns a clean cancelled response (does not throw) for both run() and stream().
+    gate.recordRateLimit(10_000);
+    const runAbort = new AbortController();
+    setTimeout(() => runAbort.abort('aborted while queued in run'), 40);
+    const cancelledRun = await runner.run({
+      prompt: 'cancelled while paused',
+      cwd: root,
+      signal: runAbort.signal,
+    });
+    expect(cancelledRun.ok).toBe(false);
+    expect(cancelledRun.status).toBe('cancelled');
+    expect(cancelledRun.error?.code).toBe('AGENT_CANCELLED');
+    expect(cancelledRun.error?.message).toBe('aborted while queued in run');
+
+    const streamAbort = new AbortController();
+    setTimeout(() => streamAbort.abort('aborted while queued in stream'), 40);
+    const cancelledStream = runner.stream({
+      prompt: 'cancelled stream while paused',
+      cwd: root,
+      signal: streamAbort.signal,
+    });
+    for await (const _ev of cancelledStream) {
+      // drain
+    }
+    const cancelledStreamResp = await cancelledStream.result;
+    expect(cancelledStreamResp.ok).toBe(false);
+    expect(cancelledStreamResp.status).toBe('cancelled');
+    expect(cancelledStreamResp.error?.code).toBe('AGENT_CANCELLED');
+    expect(cancelledStreamResp.error?.message).toBe('aborted while queued in stream');
+
+    gate.reset();
   });
 });

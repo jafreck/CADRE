@@ -5,7 +5,7 @@
 //! `NativeFileAgentLogSink`, `prepareAgentLaunch`, and pure parsing/classification
 //! helpers with zero synchronous Rust->JS callbacks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,15 +15,16 @@ use cadre_agent::{
     AgentResponse, AgentRunner, AgentRunnerOptions, AntigravityProfileOptions,
     ClaudeAdapterOptions, ClaudeStreamJsonAdapter, ClaudeStreamParser, CopilotProfileOptions,
     CostEstimator, CostEstimatorConfig, DeepSeekProfileOptions, FileAgentLogHandle,
-    FileAgentLogSink, GenericAcpOptions, McpServerSpec, ModelPricing, PricingUnit, RateLimitGate,
-    RateLimitGateOptions, RateLimitPolicy, TokenUsage, TransientFailureDetail, antigravity,
-    classify_error_kind, copilot, deepseek, default_model_pricing, extract_mcp_loopback_ports,
-    format_agent_event, generic_acp, parse_claude_json_envelope as rust_parse_claude_json_envelope,
+    FileAgentLogSink, GenericAcpOptions, McpServerSpec, ModelPricing, PreparedLaunch, PricingUnit,
+    RateLimitGate, RateLimitGateOptions, RateLimitPolicy, TokenUsage, TransientFailureDetail,
+    antigravity, classify_error_kind, copilot, deepseek, default_model_pricing,
+    extract_mcp_loopback_ports, format_agent_event, generic_acp,
+    parse_claude_json_envelope as rust_parse_claude_json_envelope,
     parse_retry_after_ms as rust_parse_retry_after_ms, parse_retry_after_ms_with_now,
 };
 use cadre_sandbox::TimeoutPolicy;
 use napi_derive::napi;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -228,6 +229,61 @@ fn build_adapter_from_spec(
         other => Err(AgentError::InvalidConfig(format!(
             "unsupported adapter kind \"{other}\"; expected one of: acp, copilot, antigravity, deepseek, claude"
         ))),
+    }
+}
+
+const REDACTED_ENV_VALUE: &str = "[REDACTED]";
+
+fn is_sensitive_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    ["TOKEN", "API_KEY", "SECRET", "KEY", "AUTH", "PASSWORD"]
+        .iter()
+        .any(|needle| upper.contains(needle))
+}
+
+/// JS-safe summary view of [`PreparedLaunch`] returned to `wrapExec` middleware
+/// and `prepareAgentLaunch`. Omits `scratch_files` (which may contain raw OAuth
+/// token JSON) and redacts sensitive environment values so logging `ctx.prepared`
+/// cannot leak credentials.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PreparedLaunchSummary {
+    adapter: String,
+    command: String,
+    args: Vec<String>,
+    cwd: PathBuf,
+    allowed_loopback_ports: Vec<u16>,
+    allow_local_loopback: bool,
+    env: BTreeMap<String, Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    writable_roots: Option<Vec<PathBuf>>,
+    readable_roots: Vec<PathBuf>,
+}
+
+impl From<PreparedLaunch> for PreparedLaunchSummary {
+    fn from(launch: PreparedLaunch) -> Self {
+        let env = launch
+            .env
+            .into_iter()
+            .map(|(k, v)| {
+                let redacted = match v {
+                    Some(_) if is_sensitive_env_key(&k) => Some(REDACTED_ENV_VALUE.to_owned()),
+                    other => other,
+                };
+                (k, redacted)
+            })
+            .collect();
+        Self {
+            adapter: launch.adapter,
+            command: launch.command,
+            args: launch.args,
+            cwd: launch.cwd,
+            allowed_loopback_ports: launch.allowed_loopback_ports,
+            allow_local_loopback: launch.allow_local_loopback,
+            env,
+            writable_roots: launch.writable_roots,
+            readable_roots: launch.readable_roots,
+        }
     }
 }
 
@@ -658,6 +714,7 @@ impl NativeAgentRunner {
         shared_gate: Option<&NativeRateLimitGate>,
         log_sink: Option<&NativeFileAgentLogSink>,
         cost_estimator: Option<&NativeCostEstimator>,
+        explicit_gates: Option<HashMap<String, &NativeRateLimitGate>>,
     ) -> napi::Result<Self> {
         let wire: WireRunnerConfig = serde_json::from_value(config).map_err(|e| {
             encode_agent_error(&AgentError::InvalidConfig(format!(
@@ -674,6 +731,12 @@ impl NativeAgentRunner {
 
         let rate_limit_policy = if let Some(gate) = shared_gate {
             RateLimitPolicy::Shared(gate.clone_arc())
+        } else if let Some(map) = explicit_gates {
+            let gates = map
+                .into_iter()
+                .map(|(name, gate)| (name, gate.clone_arc()))
+                .collect();
+            RateLimitPolicy::ExplicitMap(gates)
         } else {
             match wire.rate_limit_policy.as_deref() {
                 None | Some("per-adapter") => RateLimitPolicy::PerAdapter,
@@ -718,7 +781,7 @@ impl NativeAgentRunner {
             .map(NativeRateLimitGate::from_arc)
     }
 
-    /// Prepare launch metadata (command, args, loopback ports, env, scratch files)
+    /// Prepare launch metadata (command, args, loopback ports, redacted env)
     /// without spawning a subprocess. Used by TS `wrapExec` middleware.
     #[napi]
     #[allow(clippy::needless_pass_by_value)]
@@ -729,7 +792,7 @@ impl NativeAgentRunner {
             .prepare_launch(&parsed)
             .await
             .map_err(|e| encode_agent_error(&e))?;
-        to_json_value(&launch)
+        to_json_value(&PreparedLaunchSummary::from(launch))
     }
 
     /// Launch `request` and return a pull-based [`NativeAgentStream`].
@@ -803,7 +866,7 @@ pub async fn prepare_agent_launch(
         .prepare_launch(&parsed_req, confined)
         .await
         .map_err(|e| encode_agent_error(&e))?;
-    to_json_value(&launch)
+    to_json_value(&PreparedLaunchSummary::from(launch))
 }
 
 /// Parse one Claude `stream-json` line into zero or more normalized `AgentEvent` objects.
@@ -955,5 +1018,47 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(bad.code(), "AGENT_INVALID_CONFIG");
+    }
+
+    #[test]
+    fn prepared_launch_summary_omits_scratch_files_and_redacts_sensitive_env() {
+        let mut env = BTreeMap::new();
+        env.insert("COPILOT_GITHUB_TOKEN".into(), Some("gho_raw_secret".into()));
+        env.insert("DEEPSEEK_API_KEY".into(), Some("sk-secret".into()));
+        env.insert("MY_SECRET_VALUE".into(), Some("top-secret".into()));
+        env.insert("AUTH_BEARER".into(), Some("bearer-123".into()));
+        env.insert("DB_PASSWORD".into(), Some("hunter2".into()));
+        env.insert("CUSTOM_KEY_ID".into(), Some("key-val".into()));
+        env.insert("UNSET_TOKEN".into(), None);
+        env.insert("RUST_LOG".into(), Some("info".into()));
+
+        let launch = PreparedLaunch {
+            adapter: "antigravity".into(),
+            command: "agy".into(),
+            args: vec!["acp".into(), "--stdio".into()],
+            cwd: PathBuf::from("/tmp/work"),
+            allowed_loopback_ports: vec![4321],
+            allow_local_loopback: true,
+            env,
+            writable_roots: Some(vec![PathBuf::from("/tmp/work")]),
+            readable_roots: vec![PathBuf::from("/tmp/read")],
+            scratch_files: vec![cadre_sandbox::ScratchFile::new(
+                ".config/agy/token.json",
+                r#"{"access_token":"raw-oauth-token"}"#,
+            )],
+            timeout: None,
+        };
+
+        let json = serde_json::to_value(PreparedLaunchSummary::from(launch)).unwrap();
+        assert!(json.get("scratchFiles").is_none());
+        assert!(json.get("scratch_files").is_none());
+        assert_eq!(json["env"]["COPILOT_GITHUB_TOKEN"], REDACTED_ENV_VALUE);
+        assert_eq!(json["env"]["DEEPSEEK_API_KEY"], REDACTED_ENV_VALUE);
+        assert_eq!(json["env"]["MY_SECRET_VALUE"], REDACTED_ENV_VALUE);
+        assert_eq!(json["env"]["AUTH_BEARER"], REDACTED_ENV_VALUE);
+        assert_eq!(json["env"]["DB_PASSWORD"], REDACTED_ENV_VALUE);
+        assert_eq!(json["env"]["CUSTOM_KEY_ID"], REDACTED_ENV_VALUE);
+        assert!(json["env"]["UNSET_TOKEN"].is_null());
+        assert_eq!(json["env"]["RUST_LOG"], "info");
     }
 }
