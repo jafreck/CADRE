@@ -141,6 +141,22 @@ jobs:
           SIZE=$(wc -c < "$BIN" | tr -d '[:space:]')
           echo "cadre-helper binary size: ${SIZE} bytes (limit: 358400 bytes)"
           test "$SIZE" -lt 358400
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: "26"
+          cache: "npm"
+          cache-dependency-path: bindings/node/package-lock.json
+      - name: Install bindings/node dependencies
+        run: npm --prefix bindings/node ci
+      - name: Build native addon, cadre-helper staging, and Node TypeScript bindings
+        run: npm --prefix bindings/node run build
+      - name: Typecheck Node TypeScript bindings and tests
+        run: npm --prefix bindings/node run typecheck
+      - name: Run bindings/node confinement and workspace tests
+        env:
+          CADRE_REQUIRE_CONFINEMENT: "1"
+          CADRE_E2E_DOCKER: ${{ matrix.os == 'ubuntu-latest' && '1' || '0' }}
+        run: npm --prefix bindings/node test
 
   build-and-test:
     needs: [build-and-test-matrix, rust-workspace-matrix]
