@@ -228,7 +228,9 @@ pub(crate) fn remove_tree_sync(path: &Path) -> io::Result<()> {
         Err(err) => return Err(err),
     };
     if meta.file_type().is_symlink() || !meta.is_dir() {
-        make_file_writable(path, &meta);
+        if !meta.file_type().is_symlink() {
+            make_file_writable(path, &meta);
+        }
         match fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -355,6 +357,17 @@ fn clone_dir_sync(
             src.display()
         )));
     }
+    // Canonicalize `src` after verifying it resolves to a directory so a top-level
+    // symlinked source root is followed consistently across macOS (`clonefile(CLONE_NOFOLLOW)`),
+    // Linux, and Windows while still preserving symlinks *inside* `src`.
+    let src = fs::canonicalize(src)
+        .map(strip_verbatim_prefix)
+        .map_err(|err| {
+            WorkspaceError::CowFailed(format!(
+                "failed to canonicalize source directory {}: {err}",
+                src.display()
+            ))
+        })?;
 
     let dest_existed = path_exists_lstat(dest);
     if dest_existed {
@@ -372,11 +385,50 @@ fn clone_dir_sync(
         }
     }
 
-    let result = clone_dir_platform(src, dest, dest_existed, opts, deadline, cancel);
+    let result = clone_dir_platform(&src, dest, dest_existed, opts, deadline, cancel);
     if result.is_err() && !dest_existed {
         let _ = remove_tree_sync(dest);
     }
     result
+}
+
+fn ensure_real_dir_for_clone(cur_dst: &Path) -> Result<(), WorkspaceError> {
+    match fs::symlink_metadata(cur_dst) {
+        Ok(dst_meta) => {
+            if dst_meta.file_type().is_symlink() || !dst_meta.is_dir() {
+                remove_tree_sync(cur_dst).map_err(|err| {
+                    WorkspaceError::CowFailed(format!(
+                        "failed to replace existing destination {}: {err}",
+                        cur_dst.display()
+                    ))
+                })?;
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(WorkspaceError::CowFailed(format!(
+                "failed to stat destination {}: {err}",
+                cur_dst.display()
+            )));
+        }
+    }
+    fs::create_dir_all(cur_dst).map_err(|err| {
+        WorkspaceError::CowFailed(format!(
+            "failed to create directory {}: {err}",
+            cur_dst.display()
+        ))
+    })
+}
+
+fn restore_dir_metadata_bottom_up(dir_meta: Vec<(PathBuf, Option<SystemTime>, fs::Permissions)>) {
+    // Restore mtimes before permissions bottom-up so read-only directories (e.g. `0o555`)
+    // never block child creation or mtime updates on descendants.
+    for (dir_path, mtime, perms) in dir_meta.into_iter().rev() {
+        if let Some(mtime) = mtime {
+            set_path_mtime(&dir_path, mtime);
+        }
+        let _ = fs::set_permissions(&dir_path, perms);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -524,7 +576,7 @@ fn clone_dir_platform(
     cancel: Option<&CancellationToken>,
 ) -> Result<CloneOutcome, WorkspaceError> {
     let mut used_cow = true;
-    let mut dir_mtimes: Vec<(PathBuf, SystemTime)> = Vec::new();
+    let mut dir_meta: Vec<(PathBuf, Option<SystemTime>, fs::Permissions)> = Vec::new();
     let mut stack = vec![(src.to_path_buf(), dest.to_path_buf())];
 
     while let Some((cur_src, cur_dst)) = stack.pop() {
@@ -536,16 +588,12 @@ fn clone_dir_platform(
                 cur_src.display()
             ))
         })?;
-        fs::create_dir_all(&cur_dst).map_err(|err| {
-            WorkspaceError::CowFailed(format!(
-                "failed to create directory {}: {err}",
-                cur_dst.display()
-            ))
-        })?;
-        let _ = fs::set_permissions(&cur_dst, src_dir_meta.permissions());
-        if let Ok(mtime) = src_dir_meta.modified() {
-            dir_mtimes.push((cur_dst.clone(), mtime));
-        }
+        ensure_real_dir_for_clone(&cur_dst)?;
+        dir_meta.push((
+            cur_dst.clone(),
+            src_dir_meta.modified().ok(),
+            src_dir_meta.permissions(),
+        ));
 
         let entries = fs::read_dir(&cur_src).map_err(|err| {
             WorkspaceError::CowFailed(format!(
@@ -586,10 +634,7 @@ fn clone_dir_platform(
         }
     }
 
-    // Restore directory mtimes bottom-up after all child entries have been created.
-    for (dir_path, mtime) in dir_mtimes.into_iter().rev() {
-        set_path_mtime(&dir_path, mtime);
-    }
+    restore_dir_metadata_bottom_up(dir_meta);
 
     Ok(CloneOutcome { used_cow })
 }
@@ -751,7 +796,7 @@ fn copy_dir_recursive_sync(
     deadline: Option<Instant>,
     cancel: Option<&CancellationToken>,
 ) -> Result<(), WorkspaceError> {
-    let mut dir_mtimes: Vec<(PathBuf, SystemTime)> = Vec::new();
+    let mut dir_meta: Vec<(PathBuf, Option<SystemTime>, fs::Permissions)> = Vec::new();
     let mut stack = vec![(src.to_path_buf(), dest.to_path_buf())];
 
     while let Some((cur_src, cur_dst)) = stack.pop() {
@@ -762,16 +807,12 @@ fn copy_dir_recursive_sync(
                 cur_src.display()
             ))
         })?;
-        fs::create_dir_all(&cur_dst).map_err(|err| {
-            WorkspaceError::CowFailed(format!(
-                "failed to create directory {}: {err}",
-                cur_dst.display()
-            ))
-        })?;
-        let _ = fs::set_permissions(&cur_dst, src_dir_meta.permissions());
-        if let Ok(mtime) = src_dir_meta.modified() {
-            dir_mtimes.push((cur_dst.clone(), mtime));
-        }
+        ensure_real_dir_for_clone(&cur_dst)?;
+        dir_meta.push((
+            cur_dst.clone(),
+            src_dir_meta.modified().ok(),
+            src_dir_meta.permissions(),
+        ));
 
         let entries = fs::read_dir(&cur_src).map_err(|err| {
             WorkspaceError::CowFailed(format!(
@@ -808,9 +849,7 @@ fn copy_dir_recursive_sync(
         }
     }
 
-    for (dir_path, mtime) in dir_mtimes.into_iter().rev() {
-        set_path_mtime(&dir_path, mtime);
-    }
+    restore_dir_metadata_bottom_up(dir_meta);
     Ok(())
 }
 
@@ -1094,10 +1133,48 @@ pub fn compute_cache_seed_key(input: &CacheKeyInput) -> String {
     hex::encode(hasher.finalize())
 }
 
+fn path_is_strictly_within(child: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let child_parts: Vec<String> = child
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .collect();
+        let root_parts: Vec<String> = root
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .collect();
+        child_parts.len() > root_parts.len() && child_parts.starts_with(&root_parts)
+    }
+    #[cfg(not(windows))]
+    {
+        child != root && child.starts_with(root)
+    }
+}
+
+fn path_is_within_or_eq(child: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let child_parts: Vec<String> = child
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .collect();
+        let root_parts: Vec<String> = root
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .collect();
+        child_parts.starts_with(&root_parts)
+    }
+    #[cfg(not(windows))]
+    {
+        child.starts_with(root)
+    }
+}
+
 /// Hash a list of relative lockfile paths inside `worktree_dir` with SHA-256.
 ///
-/// Missing files are omitted; paths escaping `worktree_dir` or absolute paths return
-/// [`WorkspaceError::SeedUnsafe`].
+/// Missing files are omitted; paths escaping `worktree_dir` (lexically or via
+/// symlinks) or absolute paths return [`WorkspaceError::SeedUnsafe`].
 #[tracing::instrument(
     name = "workspace.seed.hash_lockfiles",
     level = "debug",
@@ -1118,10 +1195,42 @@ pub async fn hash_lockfiles(
         .collect::<Result<Vec<_>, WorkspaceError>>()?;
 
     tokio::task::spawn_blocking(move || {
+        let canon_root = match fs::canonicalize(&base_dir).map(strip_verbatim_prefix) {
+            Ok(root) => root,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(BTreeMap::new());
+            }
+            Err(err) => {
+                return Err(WorkspaceError::io(
+                    format!(
+                        "failed to canonicalize worktree root {}",
+                        base_dir.display()
+                    ),
+                    &err,
+                ));
+            }
+        };
+
         let mut result = BTreeMap::new();
         for (rel, full) in paths {
-            match fs::read(&full) {
-                Ok(bytes) => {
+            match fs::canonicalize(&full).map(strip_verbatim_prefix) {
+                Ok(canon_full) => {
+                    if !path_is_strictly_within(&canon_full, &canon_root) {
+                        return Err(WorkspaceError::SeedUnsafe(format!(
+                            "lockfile {rel:?} resolves outside worktree root"
+                        )));
+                    }
+                    let bytes = fs::read(&canon_full).map_err(|err| {
+                        WorkspaceError::io(
+                            format!("failed to read lockfile {}", canon_full.display()),
+                            &err,
+                        )
+                    })?;
                     let mut hasher = Sha256::new();
                     hasher.update(&bytes);
                     result.insert(rel, hex::encode(hasher.finalize()));
@@ -1130,10 +1239,21 @@ pub async fn hash_lockfiles(
                     if matches!(
                         err.kind(),
                         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                    ) => {}
+                    ) =>
+                {
+                    if let Some(parent) = full.parent()
+                        && let Ok(canon_parent) =
+                            fs::canonicalize(parent).map(strip_verbatim_prefix)
+                        && !path_is_within_or_eq(&canon_parent, &canon_root)
+                    {
+                        return Err(WorkspaceError::SeedUnsafe(format!(
+                            "lockfile {rel:?} traverses symlink outside worktree root"
+                        )));
+                    }
+                }
                 Err(err) => {
                     return Err(WorkspaceError::io(
-                        format!("failed to read lockfile {}", full.display()),
+                        format!("failed to inspect lockfile {}", full.display()),
                         &err,
                     ));
                 }
@@ -1218,9 +1338,14 @@ fn sanitize_seed_dir_perms(path: &Path, meta: &fs::Metadata) -> Result<(), Works
     Ok(())
 }
 
+fn is_dot_git_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|n| n.eq_ignore_ascii_case(".git"))
+}
+
 fn sanitize_seed_entry(entry: &fs::DirEntry) -> Result<Option<PathBuf>, WorkspaceError> {
     let entry_path = entry.path();
-    if entry.file_name() == ".git" {
+    if is_dot_git_name(&entry.file_name()) {
         return Err(WorkspaceError::SeedUnsafe(format!(
             "disallowed .git entry in seed tree: {}",
             entry_path.display()
@@ -1308,7 +1433,7 @@ pub fn has_disallowed_seed_entries(root: &Path) -> bool {
             let Ok(entry) = entry else {
                 return true;
             };
-            if entry.file_name() == ".git" {
+            if is_dot_git_name(&entry.file_name()) {
                 return true;
             }
             let entry_path = entry.path();
@@ -2389,6 +2514,279 @@ mod tests {
             "leftover temp staging dirs after concurrent multi-process promotion: {leftovers:?}"
         );
         assert!(ns_dir.join("shared/meta.txt").is_file());
+
+        let _ = remove_tree_sync(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn clone_dir_and_recursive_copy_preserve_readonly_subdirs_bottom_up() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = make_temp_dir("cadre-cow-ro-dir");
+        let src = root.join("src");
+        let outer_ro = src.join("ro-outer");
+        let inner_ro = outer_ro.join("ro-inner");
+        fs::create_dir_all(&inner_ro).unwrap();
+        let file = inner_ro.join("locked.txt");
+        fs::write(&file, b"immutable payload").unwrap();
+
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&inner_ro, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(&outer_ro, fs::Permissions::from_mode(0o555)).unwrap();
+
+        // 1. Public CowFs::clone_dir (macOS clonefile / Linux FICLONE / Windows fallback).
+        let dest_cow = root.join("dest-cow");
+        CowFs::clone_dir(&src, &dest_cow, &CloneOptions::default())
+            .await
+            .expect("cloning read-only subdirectories must succeed");
+        assert_eq!(
+            fs::read_to_string(dest_cow.join("ro-outer/ro-inner/locked.txt")).unwrap(),
+            "immutable payload"
+        );
+        assert_eq!(
+            fs::metadata(dest_cow.join("ro-outer"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o555
+        );
+        assert_eq!(
+            fs::metadata(dest_cow.join("ro-outer/ro-inner"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o555
+        );
+
+        // 2. Also directly test `copy_dir_recursive_sync` on non-Linux so the fallback
+        //    bottom-up permission restoration path is verified on macOS too.
+        #[cfg(not(target_os = "linux"))]
+        {
+            let dest_copy = root.join("dest-copy");
+            copy_dir_recursive_sync(&src, &dest_copy, None, None)
+                .expect("recursive copy of read-only subdirectories must succeed");
+            assert_eq!(
+                fs::read_to_string(dest_copy.join("ro-outer/ro-inner/locked.txt")).unwrap(),
+                "immutable payload"
+            );
+            assert_eq!(
+                fs::metadata(dest_copy.join("ro-outer"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o555
+            );
+            assert_eq!(
+                fs::metadata(dest_copy.join("ro-outer/ro-inner"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o555
+            );
+        }
+
+        let _ = remove_tree_sync(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn clone_dir_merge_does_not_follow_external_symlink_and_replaces_file_collision() {
+        let root = make_temp_dir("cadre-cow-merge-escape");
+        let outside = root.join("outside-target");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("sentinel.txt"), b"original").unwrap();
+
+        let src = root.join("src");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::create_dir_all(src.join("file-becomes-dir")).unwrap();
+        fs::write(src.join("sub/injected.txt"), b"from-src").unwrap();
+        fs::write(src.join("file-becomes-dir/inside.txt"), b"dir-now").unwrap();
+
+        // 1. Test `CowFs::clone_dir` merge.
+        let dest = root.join("dest-cow");
+        fs::create_dir_all(&dest).unwrap();
+        std::os::unix::fs::symlink(&outside, dest.join("sub")).unwrap();
+        fs::write(dest.join("file-becomes-dir"), b"stale file").unwrap();
+
+        CowFs::clone_dir(&src, &dest, &CloneOptions::default())
+            .await
+            .expect("merge over symlink and file collision must succeed safely");
+        assert!(
+            !outside.join("injected.txt").exists(),
+            "external symlink target must NOT be written into"
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("sentinel.txt")).unwrap(),
+            "original"
+        );
+        let sub_meta = fs::symlink_metadata(dest.join("sub")).unwrap();
+        assert!(!sub_meta.file_type().is_symlink() && sub_meta.is_dir());
+        assert_eq!(
+            fs::read_to_string(dest.join("sub/injected.txt")).unwrap(),
+            "from-src"
+        );
+        assert_eq!(
+            fs::read_to_string(dest.join("file-becomes-dir/inside.txt")).unwrap(),
+            "dir-now"
+        );
+
+        // 2. Directly test `copy_dir_recursive_sync` fallback merge on non-Linux.
+        #[cfg(not(target_os = "linux"))]
+        {
+            let dest_copy = root.join("dest-copy");
+            fs::create_dir_all(&dest_copy).unwrap();
+            std::os::unix::fs::symlink(&outside, dest_copy.join("sub")).unwrap();
+            fs::write(dest_copy.join("file-becomes-dir"), b"stale file").unwrap();
+
+            copy_dir_recursive_sync(&src, &dest_copy, None, None)
+                .expect("recursive copy merge over symlink and file collision must succeed safely");
+            assert!(
+                !outside.join("injected.txt").exists(),
+                "fallback recursive copy must NOT write into external symlink target"
+            );
+            let sub_meta2 = fs::symlink_metadata(dest_copy.join("sub")).unwrap();
+            assert!(!sub_meta2.file_type().is_symlink() && sub_meta2.is_dir());
+            assert_eq!(
+                fs::read_to_string(dest_copy.join("sub/injected.txt")).unwrap(),
+                "from-src"
+            );
+            assert_eq!(
+                fs::read_to_string(dest_copy.join("file-becomes-dir/inside.txt")).unwrap(),
+                "dir-now"
+            );
+        }
+
+        let _ = remove_tree_sync(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn clone_dir_follows_symlinked_src_root_while_preserving_internal_symlinks() {
+        let root = make_temp_dir("cadre-cow-src-symlink");
+        let real_src = root.join("real-src");
+        fs::create_dir_all(&real_src).unwrap();
+        fs::write(real_src.join("data.txt"), b"payload").unwrap();
+        std::os::unix::fs::symlink("data.txt", real_src.join("internal-link.txt")).unwrap();
+
+        let src_link = root.join("src-link");
+        std::os::unix::fs::symlink(&real_src, &src_link).unwrap();
+
+        let dest = root.join("dest");
+        CowFs::clone_dir(&src_link, &dest, &CloneOptions::default())
+            .await
+            .expect("cloning through a top-level symlinked source dir must succeed");
+
+        let dest_meta = fs::symlink_metadata(&dest).unwrap();
+        assert!(
+            !dest_meta.file_type().is_symlink() && dest_meta.is_dir(),
+            "dest must be a real directory, not a cloned top-level symlink"
+        );
+        assert_eq!(
+            fs::read_to_string(dest.join("data.txt")).unwrap(),
+            "payload"
+        );
+        let internal_meta = fs::symlink_metadata(dest.join("internal-link.txt")).unwrap();
+        assert!(
+            internal_meta.file_type().is_symlink(),
+            "symlinks inside src must be preserved as symlinks"
+        );
+        assert_eq!(
+            fs::read_link(dest.join("internal-link.txt")).unwrap(),
+            PathBuf::from("data.txt")
+        );
+
+        let _ = remove_tree_sync(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_tree_sync_does_not_mutate_symlink_target_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = make_temp_dir("cadre-rm-symlink-perms");
+        let outside_ro = root.join("outside-ro.txt");
+        fs::write(&outside_ro, b"secret").unwrap();
+        fs::set_permissions(&outside_ro, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let link = root.join("link-to-outside.txt");
+        std::os::unix::fs::symlink(&outside_ro, &link).unwrap();
+
+        remove_tree_sync(&link).unwrap();
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert_eq!(
+            fs::metadata(&outside_ro).unwrap().permissions().mode() & 0o777,
+            0o444,
+            "removing a symlink must NOT make its external target writable"
+        );
+
+        let _ = remove_tree_sync(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hash_lockfiles_rejects_symlink_escapes_and_allows_in_tree_symlinks() {
+        let root = make_temp_dir("cadre-hash-lockfiles-sym");
+        let worktree = root.join("worktree");
+        let outside_dir = root.join("outside");
+        fs::create_dir_all(&worktree).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let outside_secret = outside_dir.join("secret.lock");
+        fs::write(&outside_secret, b"top-secret").unwrap();
+
+        // Direct symlink escaping worktree root.
+        std::os::unix::fs::symlink(&outside_secret, worktree.join("Cargo.lock")).unwrap();
+        let err = hash_lockfiles(&worktree, &["Cargo.lock"])
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "WORKSPACE_SEED_UNSAFE");
+
+        // Symlinked parent directory escaping worktree root (existing & missing target).
+        std::os::unix::fs::symlink(&outside_dir, worktree.join("linked-sub")).unwrap();
+        let err_parent = hash_lockfiles(&worktree, &["linked-sub/secret.lock"])
+            .await
+            .unwrap_err();
+        assert_eq!(err_parent.code(), "WORKSPACE_SEED_UNSAFE");
+
+        let err_parent_missing = hash_lockfiles(&worktree, &["linked-sub/nonexistent.lock"])
+            .await
+            .unwrap_err();
+        assert_eq!(err_parent_missing.code(), "WORKSPACE_SEED_UNSAFE");
+
+        // In-tree symlink stays within worktree root and hashes cleanly.
+        fs::write(worktree.join("real.lock"), b"lock-data").unwrap();
+        std::os::unix::fs::symlink("real.lock", worktree.join("in-tree.lock")).unwrap();
+        let hashes = hash_lockfiles(&worktree, &["in-tree.lock"]).await.unwrap();
+        assert_eq!(hashes.len(), 1);
+        assert!(hashes.contains_key("in-tree.lock"));
+
+        let _ = remove_tree_sync(&root);
+    }
+
+    #[test]
+    fn seed_sanitization_rejects_case_variant_dot_git_entries() {
+        let dir = make_temp_dir("cadre-seed-dotgit-case");
+
+        for variant in [".GIT", ".Git", ".gIt"] {
+            let tree = dir.join(format!("tree-{variant}"));
+            fs::create_dir_all(tree.join(variant)).unwrap();
+            fs::write(tree.join(variant).join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+
+            assert_eq!(
+                sanitize_cloned_seed_tree(&tree).unwrap_err().code(),
+                "WORKSPACE_SEED_UNSAFE",
+                "sanitize_cloned_seed_tree must reject {variant}"
+            );
+            assert!(
+                has_disallowed_seed_entries(&tree),
+                "has_disallowed_seed_entries must reject {variant}"
+            );
+        }
 
         let _ = remove_tree_sync(&dir);
     }
