@@ -13,10 +13,16 @@ default = []
 tokio = ["dep:tokio"]
 
 [dependencies]
+indexmap = { version = "2", features = ["serde"] }
+num-bigint = "0.4"
 serde.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, optional = true }
 tracing.workspace = true
+
+[dev-dependencies]
+proptest = "1"
+serde_json = "1"
 
 [lints]
 workspace = true
