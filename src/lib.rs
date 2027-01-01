@@ -1,10 +1,13 @@
 //! Deterministic, single-slot scheduler. The host keeps native values under their
 //! producing invocation IDs; the scheduler only ever moves references.
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub type Bindings = BTreeMap<String, u32>;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Task {
     pub id: String,
     pub dependencies: Vec<String>,
@@ -24,14 +27,16 @@ pub enum Input {
     Cancel(u32),
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Serialize, JsonSchema)]
+#[serde(tag = "status", rename_all = "camelCase")]
 pub enum Outcome {
     Completed { outputs: Bindings },
     Failed { invocation: u32, message: String },
     Cancelled,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Serialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "camelCase")]
 pub enum Action {
     Invoke {
         callback: String,
@@ -126,6 +131,28 @@ pub struct Scheduler {
 }
 
 impl Scheduler {
+    /// Session teardown retires the entire lane; no further grants are possible.
+    pub fn shutdown(self) -> Vec<(u32, Action)> {
+        let mut actions = Vec::new();
+        if let Some(grant) = self.active.filter(|g| !g.cancelled) {
+            actions.push((
+                grant.run,
+                Action::Cancel {
+                    invocation: grant.invocation,
+                },
+            ));
+        }
+        for run in self.runs.into_keys() {
+            actions.push((
+                run,
+                Action::Finish {
+                    outcome: Outcome::Cancelled,
+                },
+            ));
+        }
+        actions
+    }
+
     pub fn advance(&mut self, now: u64, input: Input) -> Result<Transition, &'static str> {
         if now < self.now {
             return Err("time moved backwards");

@@ -1,0 +1,96 @@
+use serde_json::{Value, json};
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+fn exchange(parts: &[&[u8]]) -> Vec<Value> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cadre-runtime"))
+        .arg("serve")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    for part in parts {
+        child.stdin.as_mut().unwrap().write_all(part).unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn request(id: u32, method: &str, params: Value) -> String {
+    format!(
+        "{}\n",
+        json!({"kind":"request","id":id,"method":method,"params":params})
+    )
+}
+
+#[test]
+fn split_and_coalesced_requests_have_one_ordered_stream() {
+    let hello = request(1, "runtime.hello", json!({"protocolVersion":1}));
+    let start = request(
+        2,
+        "graph.start",
+        json!({"priority":0,"tasks":[{"id":"a\nλ","dependencies":[]}]}),
+    );
+    let respond = request(
+        3,
+        "graph.respond",
+        json!({"handleId":1,"invocation":1,"error":null}),
+    );
+    let late = request(
+        4,
+        "graph.respond",
+        json!({"handleId":1,"invocation":1,"error":null}),
+    );
+    let input = hello + &start + &respond + &late + &request(5, "runtime.close", json!({}));
+    let (a, b) = input.as_bytes().split_at(input.find('λ').unwrap() + 1);
+    let frames = exchange(&[a, b]);
+    assert_eq!(frames.len(), 7);
+    assert_eq!(frames[0]["result"]["maxFrameBytes"], 65536);
+    assert_eq!(frames[1]["result"]["handleId"], 1);
+    assert_eq!(
+        frames[2],
+        json!({"kind":"event","handleId":1,"seq":1,"event":{"type":"invoke","invocation":1,"bindings":{},"callback":"a\nλ"}})
+    );
+    assert_eq!(frames[3], json!({"kind":"ok","id":3,"result":{}}));
+    assert_eq!(frames[4]["seq"], 2);
+    assert_eq!(frames[4]["event"]["outcome"]["status"], "completed");
+    assert_eq!(frames[5]["kind"], "err");
+    assert_eq!(frames[6]["id"], 5);
+}
+
+#[test]
+fn handshake_validation_and_close() {
+    let start = json!({"priority":0,"tasks":[{"id":"a","dependencies":[]}]});
+    let input = request(1, "graph.start", start.clone())
+        + &request(2, "runtime.hello", json!({"protocolVersion":9}))
+        + &request(3, "runtime.hello", json!({"protocolVersion":1}))
+        + &request(3, "graph.start", start.clone())
+        + &request(4, "graph.start", start)
+        + &request(5, "runtime.close", json!({}));
+    let frames = exchange(&[input.as_bytes()]);
+    assert_eq!(frames[0]["error"]["code"], "HELLO_REQUIRED");
+    assert_eq!(frames[1]["error"]["code"], "VERSION_MISMATCH");
+    assert_eq!(frames[2]["kind"], "ok");
+    assert_eq!(frames[3]["kind"], "err");
+    assert_eq!(frames[4]["result"]["handleId"], 1);
+    assert_eq!(frames[5]["event"]["type"], "invoke");
+    assert_eq!(frames[6]["id"], 5);
+    assert_eq!(frames[7]["event"]["type"], "cancel");
+    assert_eq!(frames[8]["event"]["outcome"]["status"], "cancelled");
+}
+
+#[test]
+fn exact_frame_limit_includes_newline_and_rejects_invalid_envelopes() {
+    let hello = request(1, "runtime.hello", json!({"protocolVersion":1}));
+    let exact = " ".repeat(65536 - hello.len()) + &hello;
+    let frames = exchange(&[b"{\"kind\":\"event\",\"id\":2}\n", exact.as_bytes()]);
+    assert_eq!(frames[0]["kind"], "err");
+    assert_eq!(frames[1]["kind"], "ok");
+    let frames = exchange(&[b" ", exact.as_bytes()]);
+    assert_eq!(frames[0]["error"]["code"], "FRAME_LIMIT");
+}
