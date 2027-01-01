@@ -294,15 +294,17 @@ pub fn windows_protected_system_roots(env: &BTreeMap<String, String>) -> Vec<Str
 
 /// Returns true iff `target_path` equals or lies inside a protected Windows system root.
 pub fn is_windows_system_root(target_path: &str, env: &BTreeMap<String, String>) -> bool {
-    let lower = target_path
+    let target_slashes = target_path.replace('/', "\\");
+    let stripped_target = crate::policy::strip_verbatim_prefix_str(&target_slashes);
+    let lower = stripped_target
         .to_ascii_lowercase()
-        .replace('/', "\\")
         .trim_end_matches('\\')
         .to_owned();
     for root in windows_protected_system_roots(env) {
-        let norm_root = root
+        let root_slashes = root.replace('/', "\\");
+        let stripped_root = crate::policy::strip_verbatim_prefix_str(&root_slashes);
+        let norm_root = stripped_root
             .to_ascii_lowercase()
-            .replace('/', "\\")
             .trim_end_matches('\\')
             .to_owned();
         if lower == norm_root || lower.starts_with(&format!("{norm_root}\\")) {
@@ -659,5 +661,84 @@ mod tests {
             let decoded = decode_appcontainer_frame(&frame).unwrap();
             assert_eq!(decoded, cfg);
         }
+    }
+
+    #[test]
+    fn is_windows_system_root_strips_verbatim_and_unc_prefixes() {
+        let env = BTreeMap::from([
+            ("SystemRoot".to_owned(), r"C:\Windows".to_owned()),
+            ("ProgramFiles".to_owned(), r"C:\Program Files".to_owned()),
+            (
+                "ProgramData".to_owned(),
+                r"\\server\share\ProgramData".to_owned(),
+            ),
+        ]);
+
+        assert!(is_windows_system_root(r"\\?\C:\Windows\System32", &env));
+        assert!(is_windows_system_root(r"\\?\C:\Windows", &env));
+        assert!(is_windows_system_root(r"//?/C:/Windows/System32", &env));
+        assert!(is_windows_system_root(r"\\?\C:\Program Files\Tool", &env));
+        assert!(is_windows_system_root(
+            r"\\?\UNC\server\share\ProgramData\sub",
+            &env
+        ));
+        assert!(is_windows_system_root(
+            r"\\?\unc\server\share\ProgramData",
+            &env
+        ));
+        assert!(!is_windows_system_root(
+            r"\\?\UNC\server\share\workspace",
+            &env
+        ));
+        assert!(!is_windows_system_root(r"\\?\C:\Users\dev\repo", &env));
+    }
+
+    #[test]
+    fn build_appcontainer_config_filters_verbatim_system_roots() {
+        use crate::policy::ResolvedFsPolicy;
+        use crate::types::SpawnRequest;
+
+        let host_env = BTreeMap::from([
+            ("SystemRoot".to_owned(), r"C:\Windows".to_owned()),
+            ("ProgramFiles".to_owned(), r"C:\Program Files".to_owned()),
+        ]);
+        let prepared = PreparedSpawn {
+            request: SpawnRequest::new("cmd.exe", r"C:\work"),
+            cwd: PathBuf::from(r"C:\work"),
+            target_command: "cmd.exe".to_owned(),
+            target_args: Vec::new(),
+            fs: ResolvedFsPolicy {
+                read_roots: vec![
+                    PathBuf::from(r"\\?\C:\Windows\System32"),
+                    PathBuf::from(r"\\?\C:\Program Files\Tool"),
+                    PathBuf::from(r"C:\tools\bin"),
+                ],
+                explicit_read_roots: Vec::new(),
+                writable_dirs: vec![PathBuf::from(r"C:\work")],
+                requested_writable: vec![PathBuf::from(r"C:\work")],
+                read_only_paths: Vec::new(),
+                strict_deny_write_roots: vec![
+                    PathBuf::from(r"\\?\C:\Windows\System32\drivers"),
+                    PathBuf::from(r"C:\work\.git"),
+                ],
+                default_deny_parent_roots: Vec::new(),
+            },
+            env: BTreeMap::new(),
+            extra_path: Vec::new(),
+            invocation_dir: None,
+            scratch_dir: None,
+            home_dir: None,
+            allowed_loopback_ports: Vec::new(),
+            allow_local_loopback: false,
+            forward_host_ports: Vec::new(),
+            unix_socket_dir: None,
+            listeners: Vec::new(),
+            helper_path: None,
+            process_group: None,
+        };
+
+        let cfg = build_appcontainer_config(&prepared, &host_env);
+        assert_eq!(cfg.read_roots, vec![r"C:\tools\bin".to_owned()]);
+        assert_eq!(cfg.deny_write_roots, vec![r"C:\work\.git".to_owned()]);
     }
 }

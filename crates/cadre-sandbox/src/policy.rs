@@ -1,5 +1,6 @@
 //! Unified filesystem policy (`FsPolicy`) validation and canonical resolution (`ResolvedFsPolicy`).
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -140,32 +141,41 @@ pub const fn platform_case_insensitive() -> bool {
     cfg!(any(target_os = "macos", windows))
 }
 
-/// Strip the Windows `\\?\` extended-length verbatim prefix if present.
-#[cfg(windows)]
-pub(crate) fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
-    let raw = path.to_string_lossy();
-    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{rest}"))
+/// Strip the Windows `\\?\` or `\\?\UNC\` extended-length verbatim prefix from a path string.
+///
+/// Turns `\\?\UNC\server\share` into `\\server\share` and `\\?\C:\foo` into `C:\foo`.
+pub(crate) fn strip_verbatim_prefix_str(raw: &str) -> Cow<'_, str> {
+    if raw
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"\\?\UNC\"))
+    {
+        Cow::Owned(format!(r"\\{}", &raw[8..]))
     } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
+        Cow::Borrowed(rest)
     } else {
-        path
+        Cow::Borrowed(raw)
     }
 }
 
-#[cfg(not(windows))]
+/// Strip the Windows `\\?\` or `\\?\UNC\` extended-length verbatim prefix if present.
 pub(crate) fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
-    path
+    let raw = path.to_string_lossy();
+    match strip_verbatim_prefix_str(&raw) {
+        Cow::Borrowed(s) if s.len() == raw.len() => path,
+        stripped => PathBuf::from(stripped.into_owned()),
+    }
 }
 
 /// Lexically normalize `path` to an absolute path without requiring it to exist on disk.
 pub fn normalize_lexical(path: &Path) -> PathBuf {
-    let joined = if path.is_absolute() {
-        path.to_path_buf()
+    let input = strip_verbatim_prefix(path.to_path_buf());
+    let joined = if input.is_absolute() {
+        input
     } else if let Ok(cwd) = std::env::current_dir() {
-        cwd.join(path)
+        strip_verbatim_prefix(cwd).join(input)
     } else {
-        path.to_path_buf()
+        input
     };
 
     let mut out = PathBuf::new();
@@ -186,7 +196,7 @@ pub fn normalize_lexical(path: &Path) -> PathBuf {
     if out.as_os_str().is_empty() {
         PathBuf::from("/")
     } else {
-        out
+        strip_verbatim_prefix(out)
     }
 }
 
@@ -699,12 +709,9 @@ mod tests {
         assert_eq!(err.code(), "SANDBOX_POLICY_DENIED");
 
         let reads = resolve_with_canonical(&[PathBuf::from("/"), dir.clone()]);
+        let canon_dir = strip_verbatim_prefix(fs::canonicalize(&dir).unwrap());
         assert!(!reads.iter().any(|p| is_filesystem_root(p)));
-        assert!(
-            reads
-                .iter()
-                .any(|p| p == &dir || p == &fs::canonicalize(&dir).unwrap())
-        );
+        assert!(reads.iter().any(|p| p == &dir || p == &canon_dir));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -876,5 +883,33 @@ mod tests {
             Path::new("/Work/Repo/sub"),
             false
         ));
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_handles_drive_and_unc_paths() {
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\C:\Windows\System32")),
+            PathBuf::from(r"C:\Windows\System32")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\C:\Program Files\Tool")),
+            PathBuf::from(r"C:\Program Files\Tool")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\dir")),
+            PathBuf::from(r"\\server\share\dir")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\unc\server\share\file.txt")),
+            PathBuf::from(r"\\server\share\file.txt")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"C:\Users\dev\repo")),
+            PathBuf::from(r"C:\Users\dev\repo")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from("/usr/local/bin")),
+            PathBuf::from("/usr/local/bin")
+        );
     }
 }

@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::policy::resolve_executable_realpath;
+use crate::policy::{resolve_executable_realpath, strip_verbatim_prefix};
 use crate::scratch::env_set;
 
 /// Composable toolchain configuration explicitly opted into by callers.
@@ -111,10 +111,10 @@ impl ToolchainPreset {
         let rustup_settings = rustup_home.join("settings.toml");
 
         for candidate in [&cargo_bin, &rustup_toolchains, &rustup_settings] {
-            if let Ok(real) = fs::canonicalize(candidate) {
+            if let Ok(real) = fs::canonicalize(candidate).map(strip_verbatim_prefix) {
                 let candidate_canonical_parent = candidate
                     .parent()
-                    .and_then(|p| fs::canonicalize(p).ok())
+                    .and_then(|p| fs::canonicalize(p).map(strip_verbatim_prefix).ok())
                     .and_then(|p| candidate.file_name().map(|n| p.join(n)));
                 if candidate_canonical_parent.as_deref() == Some(real.as_path()) {
                     preset.extra_read_roots.push(real);
@@ -239,7 +239,7 @@ pub fn wire_cargo_offline_registry(
                 continue;
             }
             let cache_path = entry.path();
-            let Ok(real) = fs::canonicalize(&cache_path) else {
+            let Ok(real) = fs::canonicalize(&cache_path).map(strip_verbatim_prefix) else {
                 continue;
             };
             let dest_parent = cargo_home_dir.join("registry").join(kind);
@@ -323,16 +323,12 @@ mod tests {
             preset.env.get("RUSTUP_AUTO_INSTALL").map(String::as_str),
             Some("0")
         );
-        assert!(
-            preset
-                .extra_read_roots
-                .contains(&fs::canonicalize(&cargo_bin).unwrap())
-        );
-        assert!(
-            preset
-                .extra_read_roots
-                .contains(&fs::canonicalize(&rustup_tc).unwrap())
-        );
+        assert!(preset.extra_read_roots.contains(&strip_verbatim_prefix(
+            fs::canonicalize(&cargo_bin).unwrap()
+        )));
+        assert!(preset.extra_read_roots.contains(&strip_verbatim_prefix(
+            fs::canonicalize(&rustup_tc).unwrap()
+        )));
 
         let can_symlink = {
             let probe_link = root.join("symlink-probe");

@@ -25,7 +25,7 @@ use crate::error::SandboxError;
 use crate::loopback::{validate_forward_host_ports, validate_loopback_listeners};
 use crate::policy::{
     FsPolicy, PolicyResolveInput, ResolvedFsPolicy, normalize_lexical, resolve_executable_realpath,
-    validate_scratch_files, validate_unix_socket_dir,
+    strip_verbatim_prefix, validate_scratch_files, validate_unix_socket_dir,
 };
 use crate::presets::{ToolchainPreset, host_home_dir, wire_cargo_offline_registry};
 use crate::process::{ConfinedChild, OutputCaptureOptions, ProcessGroup, resolve_shell_command};
@@ -72,6 +72,10 @@ pub fn create_platform_sandbox_driver() -> Result<Arc<dyn SandboxDriver>, Sandbo
     }
 }
 
+fn canonicalize_clean(path: &Path) -> PathBuf {
+    strip_verbatim_prefix(fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
 /// Discover the `cadre-helper` executable following the documented priority order:
 /// 1. explicit `helper_path` option
 /// 2. `CADRE_HELPER_PATH` environment variable
@@ -82,7 +86,7 @@ pub fn resolve_helper_path(explicit: Option<&Path>) -> Result<PathBuf, SandboxEr
 
     if let Some(path) = explicit {
         if is_executable_at(path) {
-            return Ok(fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
+            return Ok(canonicalize_clean(path));
         }
         return Err(SandboxError::HelperMissing(format!(
             "configured helper_path `{}` does not exist or is not executable",
@@ -95,7 +99,7 @@ pub fn resolve_helper_path(explicit: Option<&Path>) -> Result<PathBuf, SandboxEr
         if !trimmed.is_empty() {
             let env_path = PathBuf::from(trimmed);
             if is_executable_at(&env_path) {
-                return Ok(fs::canonicalize(&env_path).unwrap_or(env_path));
+                return Ok(canonicalize_clean(&env_path));
             }
             return Err(SandboxError::HelperMissing(format!(
                 "{CADRE_HELPER_PATH_ENV}=`{trimmed}` does not exist or is not executable"
@@ -108,7 +112,7 @@ pub fn resolve_helper_path(explicit: Option<&Path>) -> Result<PathBuf, SandboxEr
     {
         let sibling = exe_dir.join(bin_name);
         if is_executable_at(&sibling) {
-            return Ok(fs::canonicalize(&sibling).unwrap_or(sibling));
+            return Ok(canonicalize_clean(&sibling));
         }
         // When invoked from Cargo test directories (`target/<profile>/deps/<bin>` or
         // `target/<profile>/build/<pkg>/<hash>/out/<bin>`), check the profile directory.
@@ -119,14 +123,14 @@ pub fn resolve_helper_path(explicit: Option<&Path>) -> Result<PathBuf, SandboxEr
             for ancestor in exe_dir.ancestors().skip(1).take(4) {
                 let candidate = ancestor.join(bin_name);
                 if is_executable_at(&candidate) {
-                    return Ok(fs::canonicalize(&candidate).unwrap_or(candidate));
+                    return Ok(canonicalize_clean(&candidate));
                 }
             }
         }
     }
 
     if let Ok(found) = which::which(bin_name) {
-        return Ok(fs::canonicalize(&found).unwrap_or(found));
+        return Ok(canonicalize_clean(&found));
     }
 
     Err(SandboxError::HelperMissing(format!(
