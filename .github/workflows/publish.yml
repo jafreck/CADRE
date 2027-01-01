@@ -1,0 +1,261 @@
+name: Publish Release (npm OIDC + crates.io)
+
+# Triggered once when a GitHub Release (e.g. `v1.0.0`) is published.
+# 1. Builds native `.node` + `cadre-helper` artifacts for all 8 Tier 1 & Tier 2 targets.
+# 2. Publishes all 8 `@cadre-dev/native-<triple>` packages via npm OIDC Trusted Publishing.
+# 3. Publishes `@cadre-dev/native` (with stamped optionalDependencies), `@cadre-dev/framework`,
+#    and `@cadre-dev/workspace` via npm OIDC Trusted Publishing.
+# 4. Publishes Rust crates to crates.io in dependency order.
+on:
+  release:
+    types: [published]
+
+concurrency:
+  group: cadre-publish-release
+  cancel-in-progress: false
+
+jobs:
+  build-native-matrix:
+    name: build-native (${{ matrix.triple }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Tier 1: native build + verification
+          - triple: darwin-arm64
+            os: macos-latest
+            rust_target: aarch64-apple-darwin
+            helper_target: aarch64-apple-darwin
+            cdylib: libcadre_node.dylib
+            helper_bin: cadre-helper
+            cross: false
+          - triple: linux-x64-gnu
+            os: ubuntu-latest
+            rust_target: x86_64-unknown-linux-gnu
+            helper_target: x86_64-unknown-linux-musl
+            cdylib: libcadre_node.so
+            helper_bin: cadre-helper
+            cross: false
+          - triple: win32-x64-msvc
+            os: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            helper_target: x86_64-pc-windows-msvc
+            cdylib: cadre_node.dll
+            helper_bin: cadre-helper.exe
+            cross: false
+          # Tier 2: cross-compiled targets
+          - triple: darwin-x64
+            os: macos-latest
+            rust_target: x86_64-apple-darwin
+            helper_target: x86_64-apple-darwin
+            cdylib: libcadre_node.dylib
+            helper_bin: cadre-helper
+            cross: false
+          - triple: linux-arm64-gnu
+            os: ubuntu-latest
+            rust_target: aarch64-unknown-linux-gnu
+            helper_target: aarch64-unknown-linux-musl
+            cdylib: libcadre_node.so
+            helper_bin: cadre-helper
+            cross: true
+          - triple: linux-x64-musl
+            os: ubuntu-latest
+            rust_target: x86_64-unknown-linux-musl
+            helper_target: x86_64-unknown-linux-musl
+            cdylib: libcadre_node.so
+            helper_bin: cadre-helper
+            cross: true
+          - triple: linux-arm64-musl
+            os: ubuntu-latest
+            rust_target: aarch64-unknown-linux-musl
+            helper_target: aarch64-unknown-linux-musl
+            cdylib: libcadre_node.so
+            helper_bin: cadre-helper
+            cross: true
+          - triple: win32-arm64-msvc
+            os: windows-latest
+            rust_target: aarch64-pc-windows-msvc
+            helper_target: aarch64-pc-windows-msvc
+            cdylib: cadre_node.dll
+            helper_bin: cadre-helper.exe
+            cross: false
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Install Rust targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }},${{ matrix.helper_target }}
+
+      - name: Install Linux cross-compilation toolchains
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools gcc-aarch64-linux-gnu
+
+      - name: Install cargo-zigbuild for Linux cross targets
+        if: matrix.cross == true
+        uses: taiki-e/install-action@v2
+        with:
+          tool: zig,cargo-zigbuild
+
+      - name: Build cadre-node (.node) and compact cadre-helper
+        shell: bash
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+          HELPER_TARGET: ${{ matrix.helper_target }}
+          USE_ZIG: ${{ matrix.cross }}
+        run: |
+          if [ "${USE_ZIG}" = "true" ]; then
+            cargo zigbuild --release -p cadre-node --target "${RUST_TARGET}"
+            cargo zigbuild --profile helper-release -p cadre-helper --target "${HELPER_TARGET}"
+          else
+            cargo build --release -p cadre-node --target "${RUST_TARGET}"
+            cargo build --profile helper-release -p cadre-helper --target "${HELPER_TARGET}"
+          fi
+          HELPER="target/${HELPER_TARGET}/helper-release/${{ matrix.helper_bin }}"
+          SIZE=$(wc -c < "$HELPER" | tr -d '[:space:]')
+          echo "cadre-helper (${HELPER_TARGET}) size: ${SIZE} bytes (limit: 358400)"
+          test "$SIZE" -lt 358400
+
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: "26"
+          package-manager-cache: false
+
+      - name: Stage @cadre-dev/native-${{ matrix.triple }} package
+        shell: bash
+        run: |
+          node bindings/node/native/scripts/stage-platform-packages.mjs \
+            --triple "${{ matrix.triple }}" \
+            --addon "target/${{ matrix.rust_target }}/release/${{ matrix.cdylib }}" \
+            --helper "target/${{ matrix.helper_target }}/helper-release/${{ matrix.helper_bin }}" \
+            --out-dir "dist-platform/${{ matrix.triple }}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-pkg-${{ matrix.triple }}
+          path: dist-platform/${{ matrix.triple }}
+          if-no-files-found: error
+
+  publish-npm:
+    name: publish-npm
+    needs: [build-native-matrix]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write # Required for npm OIDC Trusted Publishing + provenance
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: native-pkg-*
+          path: dist-platform
+          merge-multiple: false
+
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: "26"
+          package-manager-cache: false
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Verify release tag matches workspace package versions
+        env:
+          TAG_NAME: ${{ github.event.release.tag_name }}
+        run: |
+          for pkg in bindings/node/native bindings/node/framework bindings/node/workspace; do
+            VER=$(node -p "require('./${pkg}/package.json').version")
+            if [ "${TAG_NAME}" != "v${VER}" ]; then
+              echo "::error::Tag '${TAG_NAME}' does not match ${pkg}/package.json version '${VER}'"
+              exit 1
+            fi
+          done
+
+      - name: Install dependencies and build TypeScript packages
+        run: |
+          npm ci --strict-peer-deps --legacy-peer-deps=false
+          npm run build:ts
+
+      - name: Publish 8 platform packages (@cadre-dev/native-<triple>) via OIDC
+        run: |
+          for dir in dist-platform/native-pkg-*; do
+            PKG_DIR="$dir"
+            if [ -f "${PKG_DIR}/package.json" ]; then
+              STATUS=$(node scripts/check-published.mjs "${PKG_DIR}")
+              echo "${STATUS}"
+              if ! echo "${STATUS}" | grep -q "already published"; then
+                npm publish --access public "${PKG_DIR}"
+              fi
+            fi
+          done
+
+      - name: Stamp optionalDependencies on @cadre-dev/native and publish
+        run: |
+          node bindings/node/native/scripts/stage-platform-packages.mjs --stamp-optional-deps
+          STATUS=$(node scripts/check-published.mjs bindings/node/native)
+          echo "${STATUS}"
+          if ! echo "${STATUS}" | grep -q "already published"; then
+            npm publish --access public -w @cadre-dev/native
+          fi
+
+      - name: Publish @cadre-dev/framework and @cadre-dev/workspace via OIDC
+        run: |
+          for ws in bindings/node/framework bindings/node/workspace; do
+            STATUS=$(node scripts/check-published.mjs "${ws}")
+            echo "${STATUS}"
+            if ! echo "${STATUS}" | grep -q "already published"; then
+              npm publish --access public -w "${ws}"
+            fi
+          done
+
+  publish-crates:
+    name: publish-crates
+    needs: [build-native-matrix]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify release tag matches Cargo workspace version
+        env:
+          TAG_NAME: ${{ github.event.release.tag_name }}
+        run: |
+          CARGO_VER=$(cargo metadata --no-deps --format-version 1 | node -e '
+            const m = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+            console.log(m.packages.find(p => p.name === "cadre-sandbox").version);
+          ')
+          if [ "${TAG_NAME}" != "v${CARGO_VER}" ]; then
+            echo "::error::Tag '${TAG_NAME}' does not match Cargo workspace version '${CARGO_VER}'"
+            exit 1
+          fi
+
+      - name: Publish Rust crates in dependency order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          publish_crate() {
+            local crate="$1"
+            echo "Publishing ${crate}..."
+            cargo publish -p "${crate}" --locked || {
+              echo "Checking if ${crate} is already published..."
+              cargo info "${crate}" | grep -q "version:"
+            }
+          }
+          publish_crate cadre-helper
+          sleep 20
+          publish_crate cadre-sandbox
+          sleep 30
+          publish_crate cadre-workspace
+          publish_crate cadre-graph
+          publish_crate cadre-agent
