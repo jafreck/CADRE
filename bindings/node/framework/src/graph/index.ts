@@ -1,0 +1,70 @@
+// @cadre-dev/framework/graph — Rust-backed sans-I/O weighted DAG scheduler & v1.0 primitives
+
+export { LanePool, Scheduler } from './scheduler.js';
+export {
+  defineGraph,
+  task,
+  branch,
+  loop,
+  expand,
+  chain,
+  forEach,
+} from './dsl.js';
+export { planDag } from './dag.js';
+export { executeWithRetry, type RetryExecutionOutcome } from './retry.js';
+export {
+  CHECKPOINT_SCHEMA_VERSION,
+  cloneJsonData,
+  invalidateCheckpoint,
+  isValidSegment,
+  validateCheckpoint,
+  type InvalidateCheckpointOptions,
+} from './checkpoint.js';
+export {
+  GraphError,
+  GraphCycleError,
+  GraphTimeoutError,
+  GraphLoopExhaustionError,
+  toGraphError,
+  rethrowGraphError,
+  type GraphErrorCode,
+  type GraphErrorOptions,
+} from './errors.js';
+export type {
+  MaybePromise,
+  RunCondition,
+  RunWhen,
+  FailurePolicy,
+  NodeStatus,
+  NodeKind,
+  NodeRef,
+  NodeDependency,
+  GraphRunStatus,
+  RetryEvent,
+  RetryPolicy,
+  DagNode,
+  DagNodeMetrics,
+  DagPlanOptions,
+  DagPlan,
+  TaskContext,
+  GraphNodeBase,
+  TaskNode,
+  BranchNode,
+  BranchResult,
+  LoopTermination,
+  LoopResult,
+  LoopNode,
+  ExpandNode,
+  GraphNode,
+  GraphDefinition,
+  SchedulerOptions,
+  SlotLease,
+  LaneStats,
+  CheckpointDecision,
+  GraphCheckpoint,
+  GraphCheckpointAdapter,
+  GraphEventType,
+  GraphEvent,
+  GraphRunOptions,
+  GraphRunResult,
+} from './types.js';

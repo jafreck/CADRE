@@ -23,12 +23,19 @@
     "./sandbox": {
       "types": "./dist/sandbox/index.d.ts",
       "default": "./dist/sandbox/index.js"
+    },
+    "./graph": {
+      "types": "./dist/graph/index.d.ts",
+      "default": "./dist/graph/index.js"
     }
   },
   "typesVersions": {
     "*": {
       "sandbox": [
         "dist/sandbox/index.d.ts"
+      ],
+      "graph": [
+        "dist/graph/index.d.ts"
       ]
     }
   },
