@@ -1,0 +1,33 @@
+{
+  "name": "@cadre-dev/native",
+  "version": "1.0.0-alpha.0",
+  "description": "Native N-API v3 loader and cadre-helper resolver for CADRE Rust core",
+  "license": "MIT",
+  "author": "Jacob Freck",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jafreck/CADRE.git",
+    "directory": "bindings/node/native"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist/",
+    "native/"
+  ],
+  "scripts": {
+    "build:native": "node scripts/build-local.mjs",
+    "build": "node -e \"for (const p of ['dist','tsconfig.tsbuildinfo']) require('node:fs').rmSync(p,{recursive:true,force:true})\" && tsc",
+    "typecheck": "tsc --noEmit"
+  }
+}

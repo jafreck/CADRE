@@ -21,6 +21,7 @@ export default defineConfig({
       '**/dist/**',
       '**/.cadre/**',
       'tests/live/**',
+      'bindings/**',
     ],
     coverage: {
       provider: 'v8',

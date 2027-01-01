@@ -10,3 +10,6 @@ packages/framework/native/windows-sandbox/target/
 *.tsbuildinfo
 
 coverage/
+bindings/node/native/native/
+bindings/node/*/dist/
+bindings/node/node_modules/
