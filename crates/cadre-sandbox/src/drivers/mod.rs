@@ -3,6 +3,8 @@
 pub mod appcontainer;
 pub mod bwrap;
 pub mod direct;
+#[cfg(feature = "docker")]
+pub mod docker;
 pub mod seatbelt;
 
 use std::collections::{BTreeMap, BTreeSet};

@@ -15,6 +15,11 @@ pub use drivers::appcontainer::{
 };
 pub use drivers::bwrap::{BwrapDriver, LinuxBwrapArgsInput, build_linux_bwrap_args};
 pub use drivers::direct::DirectDriver;
+#[cfg(feature = "docker")]
+pub use drivers::docker::{
+    DockerProbeCommand, DockerResourceLimits, DockerSandboxDriver, DockerSandboxDriverOptions,
+    DockerUlimit,
+};
 pub use drivers::seatbelt::{MacSeatbeltProfileInput, SeatbeltDriver, build_mac_seatbelt_profile};
 pub use drivers::{ProbeKind, ProbeStrategy, SandboxDriver};
 pub use error::SandboxError;
