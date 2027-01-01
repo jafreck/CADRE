@@ -560,6 +560,87 @@ export type NativeRetryDecision =
   | { decision: 'retryAfter'; delayMs: number; attempt: number; infra: boolean }
   | { decision: 'exhausted' };
 
+export interface NativeRateLimitGate {
+  waitIfPaused(cancelToken?: NativeCancelToken | null): Promise<number>;
+  recordRateLimit(retryAfterMs?: number | null): number;
+  recordTransportFailure(retryAfterMs?: number | null): number;
+  recordSuccess(): void;
+  isPaused(): boolean;
+  remainingPauseMs(): number;
+  state(): Record<string, unknown>;
+  reset(): void;
+}
+
+export interface NativeRateLimitGateConstructor {
+  new (options?: Record<string, unknown> | null): NativeRateLimitGate;
+}
+
+export interface NativeCostEstimator {
+  estimate(
+    inputTokens: number,
+    outputTokens: number,
+    model?: string | null,
+    cachedInputTokens?: number | null,
+    cacheWriteTokens?: number | null,
+  ): Record<string, unknown>;
+  estimateUsage(usage: Record<string, unknown>): Record<string, unknown>;
+}
+
+export interface NativeCostEstimatorConstructor {
+  new (config?: Record<string, unknown> | null): NativeCostEstimator;
+  formatUsd(cost: number): string;
+}
+
+export interface NativeFileAgentLogHandle {
+  onEvent(event: Record<string, unknown>): Promise<void>;
+  flush(): Promise<void>;
+  close(response?: Record<string, unknown> | null, error?: string | null): Promise<void>;
+}
+
+export interface NativeFileAgentLogSink {
+  readonly logDir: string;
+  start(
+    invocationId: string,
+    adapter: string,
+    model?: string | null,
+    tags?: Record<string, string> | null,
+  ): Promise<NativeFileAgentLogHandle>;
+}
+
+export interface NativeFileAgentLogSinkConstructor {
+  new (logDir: string): NativeFileAgentLogSink;
+}
+
+export interface NativeAgentStream {
+  nextEvent(): Promise<Record<string, unknown> | null>;
+  cancel(reason?: string | null): void;
+  result(): Promise<Record<string, unknown>>;
+}
+
+export interface NativeAgentRunner {
+  listAdapters(): string[];
+  rateLimitGate(adapterName?: string | null): NativeRateLimitGate | null;
+  prepareLaunch(request: Record<string, unknown>): Promise<Record<string, unknown>>;
+  stream(
+    request: Record<string, unknown>,
+    cancelToken?: NativeCancelToken | null,
+  ): NativeAgentStream;
+  run(
+    request: Record<string, unknown>,
+    cancelToken?: NativeCancelToken | null,
+  ): Promise<Record<string, unknown>>;
+}
+
+export interface NativeAgentRunnerConstructor {
+  new (
+    config: Record<string, unknown>,
+    sandbox: NativeSandbox,
+    sharedGate?: NativeRateLimitGate | null,
+    logSink?: NativeFileAgentLogSink | null,
+    costEstimator?: NativeCostEstimator | null,
+  ): NativeAgentRunner;
+}
+
 export interface CadreNativeBindings {
   nativeInfo(): NativeInfo;
   NativeCancelToken: NativeCancelTokenConstructor;
@@ -594,6 +675,32 @@ export interface CadreNativeBindings {
   ): NativeRetryDecision;
   NativeLanePool: NativeLanePoolConstructor;
   NativeRunEngine: NativeRunEngineConstructor;
+  NativeRateLimitGate: NativeRateLimitGateConstructor;
+  NativeCostEstimator: NativeCostEstimatorConstructor;
+  NativeFileAgentLogSink: NativeFileAgentLogSinkConstructor;
+  NativeAgentRunner: NativeAgentRunnerConstructor;
+  prepareAgentLaunch(
+    adapterSpec: Record<string, unknown>,
+    request: Record<string, unknown>,
+    confined: boolean,
+  ): Promise<Record<string, unknown>>;
+  parseClaudeStreamJsonLine(
+    line: string,
+    fallbackModel?: string | null,
+  ): Array<Record<string, unknown>>;
+  parseClaudeJsonEnvelope(
+    stdout: string,
+    fallbackModel?: string | null,
+  ): Record<string, unknown> | null;
+  classifyAgentError(
+    stderr: string,
+    details?: unknown,
+    extraText?: string | null,
+  ): Record<string, unknown>;
+  parseRetryAfterMs(text: string, nowMs?: number | null): number | null;
+  extractMcpLoopbackPortsNative(mcpServers: Record<string, unknown>): number[];
+  formatAgentEventNative(event: Record<string, unknown>): string | null;
+  defaultModelPricingNative(): Record<string, { input: number; output: number }>;
 }
 
 // ============================================================================
