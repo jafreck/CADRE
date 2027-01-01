@@ -10,6 +10,7 @@ pub mod scratch;
 pub mod timeout;
 pub mod types;
 
+pub use drivers::bwrap::{BwrapDriver, LinuxBwrapArgsInput, build_linux_bwrap_args};
 pub use drivers::direct::DirectDriver;
 pub use drivers::seatbelt::{MacSeatbeltProfileInput, SeatbeltDriver, build_mac_seatbelt_profile};
 pub use drivers::{ProbeKind, ProbeStrategy, SandboxDriver};

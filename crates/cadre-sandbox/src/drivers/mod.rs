@@ -1,5 +1,6 @@
 //! Pluggable confinement driver trait (`SandboxDriver`) and built-in drivers.
 
+pub mod bwrap;
 pub mod direct;
 pub mod seatbelt;
 
