@@ -5,6 +5,7 @@
 
 pub mod checkpoint;
 pub mod dag;
+pub mod engine;
 pub mod error;
 pub mod lane_pool;
 pub mod retry;
@@ -18,6 +19,9 @@ pub use checkpoint::{
 pub use dag::{
     DagNode, DagNodeMetrics, DagPlan, DagPlanOptions, ExactDagAnalysis, ExactDecimal,
     analyze_weighted_dag, plan_dag,
+};
+pub use engine::{
+    EngineAction, EngineEvent, EngineOptions, GraphEvent, LoopConditionKind, RunEngine, SkipReason,
 };
 pub use error::{FailureDetail, GraphError, GraphResult};
 pub use lane_pool::{
