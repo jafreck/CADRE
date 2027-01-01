@@ -4,7 +4,7 @@
 //! remains 100% sans-I/O with zero async runtime dependencies by default.
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
@@ -1131,6 +1131,88 @@ impl SharedPoolState {
     }
 }
 
+struct PendingWaiterGuard {
+    shared: Arc<Mutex<SharedPoolState>>,
+    waiter_id: WaiterId,
+    rx: Option<oneshot::Receiver<SlotLease>>,
+    armed: bool,
+}
+
+impl PendingWaiterGuard {
+    const fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingWaiterGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut guard = self.shared.lock().expect("pool mutex poisoned");
+        guard.waiters.remove(&self.waiter_id);
+        let res = guard.pool.cancel_waiter(self.waiter_id);
+        guard.dispatch_grants(res.granted);
+        if let Some(mut rx) = self.rx.take()
+            && let Ok(lease) = rx.try_recv()
+        {
+            let more = guard.pool.release_slot(lease.lease_id);
+            guard.dispatch_grants(more);
+        }
+    }
+}
+
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+struct RunCleanupGuard {
+    shared: Arc<Mutex<SharedPoolState>>,
+    runtime: RunDriverState,
+    watcher_handles: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for RunCleanupGuard {
+    fn drop(&mut self) {
+        for handle in self.watcher_handles.drain(..) {
+            handle.abort();
+        }
+        for (_, handle) in self.runtime.timers.drain() {
+            handle.abort();
+        }
+        for tok in self.runtime.node_cancels.values() {
+            tok.cancel("scheduler run exited");
+        }
+        let remaining_waiters: Vec<WaiterId> =
+            self.runtime.req_to_waiter.drain().map(|(_, w)| w).collect();
+        let remaining_leases: Vec<LeaseId> = self
+            .runtime
+            .active_leases
+            .lock()
+            .expect("active leases mutex")
+            .drain()
+            .collect();
+        if !remaining_waiters.is_empty() || !remaining_leases.is_empty() {
+            let mut guard = self.shared.lock().expect("pool mutex poisoned");
+            for wid in remaining_waiters {
+                guard.waiters.remove(&wid);
+                let res = guard.pool.cancel_waiter(wid);
+                guard.dispatch_grants(res.granted);
+            }
+            for lid in remaining_leases {
+                let granted = guard.pool.release_slot(lid);
+                guard.dispatch_grants(granted);
+            }
+        }
+    }
+}
+
 /// RAII slot lease acquired via [`Scheduler::acquire_slot`].
 pub struct SlotGuard {
     shared: Arc<Mutex<SharedPoolState>>,
@@ -1250,21 +1332,29 @@ impl Scheduler {
             }
         };
 
-        let lease = if let Some(tok) = cancel {
-            tokio::select! {
-                res = rx => res.map_err(|_| GraphError::Cancelled("slot waiter dropped".into()))?,
-                reason = tok.cancelled() => {
-                    let mut guard = self.shared.lock().expect("pool mutex poisoned");
-                    guard.waiters.remove(&waiter_id);
-                    let res = guard.pool.cancel_waiter(waiter_id);
-                    guard.dispatch_grants(res.granted);
-                    return Err(GraphError::Cancelled(reason));
-                }
-            }
-        } else {
-            rx.await
-                .map_err(|_| GraphError::Cancelled("slot waiter dropped".into()))?
+        let mut pending = PendingWaiterGuard {
+            shared: Arc::clone(&self.shared),
+            waiter_id,
+            rx: Some(rx),
+            armed: true,
         };
+
+        let lease = {
+            let rx_ref = pending.rx.as_mut().expect("receiver present");
+            if let Some(tok) = cancel {
+                tokio::select! {
+                    res = rx_ref => res.map_err(|_| GraphError::Cancelled("slot waiter dropped".into()))?,
+                    reason = tok.cancelled() => {
+                        return Err(GraphError::Cancelled(reason));
+                    }
+                }
+            } else {
+                rx_ref
+                    .await
+                    .map_err(|_| GraphError::Cancelled("slot waiter dropped".into()))?
+            }
+        };
+        pending.disarm();
 
         Ok(SlotGuard {
             shared: Arc::clone(&self.shared),
@@ -1352,36 +1442,64 @@ impl Scheduler {
         let shared_view = Arc::new(Mutex::new(RunSharedView::from_checkpoint(
             &engine.snapshot(),
         )));
-        let mut runtime = RunDriverState {
-            callbacks: HashMap::new(),
-            node_cancels: HashMap::new(),
-            req_to_waiter: HashMap::new(),
-            timers: HashMap::new(),
-            branch_children: HashMap::new(),
-            static_loop_children: HashMap::new(),
+        // Declared BEFORE `(tx, rx)` so on early return or future drop, `rx` drops FIRST
+        // (closing the channel so any racing `wrx.await` task releases its own lease) and
+        // `cleanup` drops SECOND (cancelling waiters and releasing tracked active leases).
+        let mut cleanup = RunCleanupGuard {
+            shared: Arc::clone(&self.shared),
+            runtime: RunDriverState {
+                callbacks: HashMap::new(),
+                node_cancels: HashMap::new(),
+                req_to_waiter: HashMap::new(),
+                active_leases: Arc::new(Mutex::new(HashSet::new())),
+                timers: HashMap::new(),
+                branch_children: HashMap::new(),
+                static_loop_children: HashMap::new(),
+                registered_loop_iters: HashSet::new(),
+            },
+            watcher_handles: Vec::new(),
         };
         register_async_nodes(
-            &mut runtime,
+            &mut cleanup.runtime,
             std::slice::from_ref(&graph.def.id),
             &graph.nodes,
         );
 
         let (tx, mut rx) = mpsc::unbounded_channel::<DriverMsg>();
 
-        // Wire external cancellation and optional graph-level timeout
-        let mut watcher_handles = Vec::new();
+        let mut final_result: Option<(
+            GraphRunStatus,
+            IndexMap<String, NodeStatus>,
+            Option<FailureDetail>,
+        )> = None;
+
+        // Wire external cancellation and optional graph-level timeout.
+        // If already cancelled at run start, step Cancel BEFORE Start so no root tasks launch.
         if let Some(cancel_tok) = &options.cancel {
             if cancel_tok.is_cancelled() {
                 let reason = cancel_tok.reason().unwrap_or_else(|| "cancelled".into());
-                let _ = tx.send(DriverMsg::Engine(EngineEvent::Cancel {
+                let cancel_actions = engine.step(EngineEvent::Cancel {
                     reason,
                     timed_out: false,
                     timestamp: Some(now_iso()),
-                }));
+                })?;
+                sync_view_from_engine(&shared_view, &engine);
+                if let Some(fin) = self
+                    .process_actions(
+                        cancel_actions,
+                        &mut cleanup.runtime,
+                        &shared_view,
+                        &tx,
+                        &options,
+                    )
+                    .await?
+                {
+                    final_result = Some(fin);
+                }
             } else {
                 let tok = cancel_tok.clone();
                 let tx_c = tx.clone();
-                watcher_handles.push(tokio::spawn(async move {
+                cleanup.watcher_handles.push(tokio::spawn(async move {
                     let reason = tok.cancelled().await;
                     let _ = tx_c.send(DriverMsg::Engine(EngineEvent::Cancel {
                         reason,
@@ -1394,7 +1512,7 @@ impl Scheduler {
         if let Some(timeout_dur) = options.timeout {
             let tx_t = tx.clone();
             let graph_id = graph.def.id.clone();
-            watcher_handles.push(tokio::spawn(async move {
+            cleanup.watcher_handles.push(tokio::spawn(async move {
                 tokio::time::sleep(timeout_dur).await;
                 let _ = tx_t.send(DriverMsg::Engine(EngineEvent::Cancel {
                     reason: format!(
@@ -1411,16 +1529,21 @@ impl Scheduler {
         let initial_actions = engine.step(EngineEvent::Start {
             timestamp: Some(now_iso()),
         })?;
-        self.process_actions(initial_actions, &mut runtime, &shared_view, &tx, &options)
-            .await?;
+        sync_view_from_engine(&shared_view, &engine);
+        if let Some(fin) = self
+            .process_actions(
+                initial_actions,
+                &mut cleanup.runtime,
+                &shared_view,
+                &tx,
+                &options,
+            )
+            .await?
+        {
+            final_result = Some(fin);
+        }
 
-        let mut final_result: Option<(
-            GraphRunStatus,
-            IndexMap<String, NodeStatus>,
-            Option<FailureDetail>,
-        )> = None;
-
-        if engine.is_finished() {
+        if engine.is_finished() && final_result.is_none() {
             final_result = Some((
                 engine.snapshot().status,
                 engine.statuses(),
@@ -1434,11 +1557,14 @@ impl Scheduler {
             };
             match msg {
                 DriverMsg::Engine(ev) => {
+                    if let EngineEvent::SlotGranted { request_id, .. } = &ev {
+                        cleanup.runtime.req_to_waiter.remove(request_id);
+                    }
                     // Sync native outputs/errors before stepping
                     let actions = engine.step(ev)?;
                     sync_view_from_engine(&shared_view, &engine);
                     if let Some(fin) = self
-                        .process_actions(actions, &mut runtime, &shared_view, &tx, &options)
+                        .process_actions(actions, &mut cleanup.runtime, &shared_view, &tx, &options)
                         .await?
                     {
                         final_result = Some(fin);
@@ -1456,7 +1582,7 @@ impl Scheduler {
                     })?;
                     sync_view_from_engine(&shared_view, &engine);
                     if let Some(fin) = self
-                        .process_actions(actions, &mut runtime, &shared_view, &tx, &options)
+                        .process_actions(actions, &mut cleanup.runtime, &shared_view, &tx, &options)
                         .await?
                     {
                         final_result = Some(fin);
@@ -1468,7 +1594,7 @@ impl Scheduler {
                     kind,
                     nodes,
                 } => {
-                    register_async_nodes(&mut runtime, &scope_prefix, &nodes);
+                    register_async_nodes(&mut cleanup.runtime, &scope_prefix, &nodes);
                     let defs: Vec<NodeDef> = nodes.iter().map(|n| n.def.clone()).collect();
                     let ev = match kind {
                         DynamicChildKind::Expand => EngineEvent::ExpandBuilt {
@@ -1491,7 +1617,7 @@ impl Scheduler {
                     let actions = engine.step(ev)?;
                     sync_view_from_engine(&shared_view, &engine);
                     if let Some(fin) = self
-                        .process_actions(actions, &mut runtime, &shared_view, &tx, &options)
+                        .process_actions(actions, &mut cleanup.runtime, &shared_view, &tx, &options)
                         .await?
                     {
                         final_result = Some(fin);
@@ -1502,7 +1628,7 @@ impl Scheduler {
                         timestamp: Some(now_iso()),
                     })?;
                     let res = self
-                        .process_actions(actions, &mut runtime, &shared_view, &tx, &options)
+                        .process_actions(actions, &mut cleanup.runtime, &shared_view, &tx, &options)
                         .await
                         .map(|_| ());
                     let _ = reply.send(res);
@@ -1510,13 +1636,9 @@ impl Scheduler {
             }
         }
 
-        // Cleanup background watchers and any stale pending timers
-        for handle in watcher_handles {
-            handle.abort();
-        }
-        for (_, handle) in runtime.timers.drain() {
-            handle.abort();
-        }
+        // Explicitly close `rx` before `cleanup` runs so any racing waiter tasks release their leases
+        drop(rx);
+        drop(cleanup);
 
         let (status, statuses, error) = final_result.unwrap_or_else(|| {
             (
@@ -1603,6 +1725,7 @@ impl Scheduler {
                     attempt,
                     timeout_ms,
                 } => {
+                    ensure_callbacks_registered(runtime, &execution_path);
                     let cb = runtime
                         .callbacks
                         .get(&execution_path)
@@ -1612,35 +1735,51 @@ impl Scheduler {
                                 "missing task callback for '{execution_path}'"
                             ))
                         })?;
-                    let tok = runtime
+                    let node_tok = runtime
                         .node_cancels
                         .entry(execution_path.clone())
                         .or_default()
                         .clone();
+                    let attempt_tok = CancellationToken::new();
+                    let forward_guard = if let Some(reason) = node_tok.reason() {
+                        attempt_tok.cancel(reason);
+                        AbortOnDrop(None)
+                    } else {
+                        let parent = node_tok;
+                        let child = attempt_tok.clone();
+                        AbortOnDrop(Some(tokio::spawn(async move {
+                            let reason = parent.cancelled().await;
+                            child.cancel(reason);
+                        })))
+                    };
                     let ctx = TaskContext {
                         graph_id: scope_path.first().cloned().unwrap_or_default(),
                         node_id: node_id.clone(),
                         execution_path: execution_path.clone(),
                         scope_path,
                         attempt,
-                        cancel: tok.clone(),
+                        cancel: attempt_tok.clone(),
                         state: Arc::clone(shared_view),
                         event_tx: tx.clone(),
                     };
                     let tx_c = tx.clone();
                     tokio::spawn(async move {
+                        let _forward_guard = forward_guard;
                         let res = if let Some(ms) = timeout_ms {
                             if let Ok(inner) =
                                 tokio::time::timeout(Duration::from_millis(ms), cb(ctx)).await
                             {
                                 inner
                             } else {
-                                tok.cancel(format!("Task '{node_id}' timed out after {ms}ms"));
+                                // Only cancel this attempt's child token so `.catch(...)` and
+                                // subsequent retry attempts receive an uncancelled token.
+                                attempt_tok
+                                    .cancel(format!("Task '{node_id}' timed out after {ms}ms"));
                                 Err(TaskError {
                                     message: format!("Task '{node_id}' timed out after {ms}ms"),
                                     code: Some("GRAPH_TIMEOUT".to_owned()),
                                     is_transient: false,
-                                    should_retry: false,
+                                    should_retry: true,
                                     retry_after_ms: None,
                                 })
                             }
@@ -1673,6 +1812,7 @@ impl Scheduler {
                     node_id,
                     scope_path,
                 } => {
+                    ensure_callbacks_registered(runtime, &execution_path);
                     let cb = runtime
                         .callbacks
                         .get(&execution_path)
@@ -1708,6 +1848,7 @@ impl Scheduler {
                     node_id,
                     scope_path,
                 } => {
+                    ensure_callbacks_registered(runtime, &execution_path);
                     let cb = runtime
                         .callbacks
                         .get(&execution_path)
@@ -1754,6 +1895,7 @@ impl Scheduler {
                     iteration,
                     scope_path,
                 } => {
+                    ensure_callbacks_registered(runtime, &execution_path);
                     let cb = runtime
                         .callbacks
                         .get(&execution_path)
@@ -1794,6 +1936,7 @@ impl Scheduler {
                     iteration,
                     scope_path,
                 } => {
+                    ensure_callbacks_registered(runtime, &execution_path);
                     let cb = runtime
                         .callbacks
                         .get(&execution_path)
@@ -1832,6 +1975,7 @@ impl Scheduler {
                     node_id,
                     scope_path,
                 } => {
+                    ensure_callbacks_registered(runtime, &execution_path);
                     let cb = runtime
                         .callbacks
                         .get(&execution_path)
@@ -1868,6 +2012,7 @@ impl Scheduler {
                     scope_path,
                     manifest,
                 } => {
+                    ensure_callbacks_registered(runtime, &execution_path);
                     let cb = runtime
                         .callbacks
                         .get(&execution_path)
@@ -1906,6 +2051,7 @@ impl Scheduler {
                     scope_path,
                     error,
                 } => {
+                    ensure_callbacks_registered(runtime, &execution_path);
                     let cb = runtime
                         .callbacks
                         .get(&execution_path)
@@ -1992,37 +2138,20 @@ impl Scheduler {
                 }
                 EngineAction::EmitEvent { event } => {
                     if let GraphEvent::NodeStart {
-                        node_kind: crate::types::NodeKind::Loop,
-                        execution_path,
-                        ..
-                    } = &event
-                    {
-                        // Register static loop body callbacks for upcoming iterations (1..=max)
-                        if let Some((max_iters, children)) =
-                            runtime.static_loop_children.get(execution_path).cloned()
-                        {
-                            let base: Vec<String> =
-                                execution_path.split('/').map(str::to_owned).collect();
-                            for iter_num in 1..=max_iters {
-                                let mut prefix = base.clone();
-                                prefix.push(format!("iter-{iter_num}"));
-                                register_async_nodes(runtime, &prefix, &children);
-                            }
-                        }
-                    }
-                    if let GraphEvent::NodeStart {
                         node_kind: crate::types::NodeKind::Branch,
                         execution_path,
                         ..
                     } = &event
-                        && let Some(cases) = runtime.branch_children.get(execution_path).cloned()
                     {
-                        let base: Vec<String> =
-                            execution_path.split('/').map(str::to_owned).collect();
-                        for (case_key, children) in cases {
-                            let mut prefix = base.clone();
-                            prefix.push(case_key);
-                            register_async_nodes(runtime, &prefix, &children);
+                        ensure_callbacks_registered(runtime, execution_path);
+                        if let Some(cases) = runtime.branch_children.get(execution_path).cloned() {
+                            let base: Vec<String> =
+                                execution_path.split('/').map(str::to_owned).collect();
+                            for (case_key, children) in cases {
+                                let mut prefix = base.clone();
+                                prefix.push(case_key);
+                                register_async_nodes(runtime, &prefix, &children);
+                            }
                         }
                     }
                     if let Some(cb) = &options.on_event {
@@ -2050,21 +2179,54 @@ impl Scheduler {
                 .collect();
             for (req_id, wid) in slot_req_ids.into_iter().zip(batch.waiter_ids) {
                 if let Some(lease) = granted_map.remove(&wid) {
-                    let _ = tx.send(DriverMsg::Engine(EngineEvent::SlotGranted {
-                        request_id: req_id,
-                        lease_id: lease.lease_id,
-                    }));
+                    runtime
+                        .active_leases
+                        .lock()
+                        .expect("active leases mutex")
+                        .insert(lease.lease_id);
+                    if tx
+                        .send(DriverMsg::Engine(EngineEvent::SlotGranted {
+                            request_id: req_id,
+                            lease_id: lease.lease_id,
+                        }))
+                        .is_err()
+                    {
+                        runtime
+                            .active_leases
+                            .lock()
+                            .expect("active leases mutex")
+                            .remove(&lease.lease_id);
+                        let more = guard.pool.release_slot(lease.lease_id);
+                        guard.dispatch_grants(more);
+                    }
                 } else {
                     runtime.req_to_waiter.insert(req_id, wid);
                     let (wtx, wrx) = oneshot::channel();
                     guard.waiters.insert(wid, wtx);
                     let tx_c = tx.clone();
+                    let shared_c = Arc::clone(&self.shared);
+                    let active_leases_c = Arc::clone(&runtime.active_leases);
                     tokio::spawn(async move {
                         if let Ok(lease) = wrx.await {
-                            let _ = tx_c.send(DriverMsg::Engine(EngineEvent::SlotGranted {
-                                request_id: req_id,
-                                lease_id: lease.lease_id,
-                            }));
+                            active_leases_c
+                                .lock()
+                                .expect("active leases mutex")
+                                .insert(lease.lease_id);
+                            if tx_c
+                                .send(DriverMsg::Engine(EngineEvent::SlotGranted {
+                                    request_id: req_id,
+                                    lease_id: lease.lease_id,
+                                }))
+                                .is_err()
+                            {
+                                active_leases_c
+                                    .lock()
+                                    .expect("active leases mutex")
+                                    .remove(&lease.lease_id);
+                                let mut g = shared_c.lock().expect("pool mutex");
+                                let more = g.pool.release_slot(lease.lease_id);
+                                g.dispatch_grants(more);
+                            }
                         }
                     });
                 }
@@ -2075,6 +2237,11 @@ impl Scheduler {
         }
 
         for lease_id in releases {
+            runtime
+                .active_leases
+                .lock()
+                .expect("active leases mutex")
+                .remove(&lease_id);
             let mut guard = self.shared.lock().expect("pool mutex");
             let granted = guard.pool.release_slot(lease_id);
             guard.dispatch_grants(granted);
@@ -2111,9 +2278,11 @@ struct RunDriverState {
     callbacks: HashMap<String, NodeCallbacks>,
     node_cancels: HashMap<String, CancellationToken>,
     req_to_waiter: HashMap<u64, WaiterId>,
+    active_leases: Arc<Mutex<HashSet<LeaseId>>>,
     timers: HashMap<u64, tokio::task::JoinHandle<()>>,
     branch_children: HashMap<String, IndexMap<String, Vec<AsyncNode>>>,
-    static_loop_children: HashMap<String, (u32, Vec<AsyncNode>)>,
+    static_loop_children: HashMap<String, Vec<AsyncNode>>,
+    registered_loop_iters: HashSet<String>,
 }
 
 struct RunSharedView {
@@ -2199,13 +2368,39 @@ fn register_async_nodes(
                 .branch_children
                 .insert(path.clone(), node.branch_children.clone());
         }
-        if let NodeDef::Loop(l) = &node.def
-            && !node.static_loop_children.is_empty()
+        if !node.static_loop_children.is_empty() {
+            runtime
+                .static_loop_children
+                .insert(path.clone(), node.static_loop_children.clone());
+        }
+    }
+}
+
+/// Lazily register static loop iteration (and static branch case) callbacks on first access,
+/// avoiding eager `1..=max_iterations` allocations for loops with high bounds.
+fn ensure_callbacks_registered(runtime: &mut RunDriverState, execution_path: &str) {
+    if runtime.callbacks.contains_key(execution_path) {
+        return;
+    }
+    let segments: Vec<String> = execution_path.split('/').map(str::to_owned).collect();
+    for idx in 1..segments.len().saturating_sub(1) {
+        let seg = &segments[idx];
+        let parent_path = segments[..idx].join("/");
+        let child_scope = segments[..=idx].join("/");
+        if seg.starts_with("iter-")
+            && seg[5..].chars().all(|c| c.is_ascii_digit())
+            && !seg[5..].is_empty()
+            && !runtime.registered_loop_iters.contains(&child_scope)
+            && let Some(children) = runtime.static_loop_children.get(&parent_path).cloned()
         {
-            runtime.static_loop_children.insert(
-                path.clone(),
-                (l.max_iterations, node.static_loop_children.clone()),
-            );
+            runtime.registered_loop_iters.insert(child_scope);
+            register_async_nodes(runtime, &segments[..=idx], &children);
+            continue;
+        }
+        if let Some(cases) = runtime.branch_children.get(&parent_path)
+            && let Some(children) = cases.get(seg).cloned()
+        {
+            register_async_nodes(runtime, &segments[..=idx], &children);
         }
     }
 }
@@ -2242,11 +2437,36 @@ fn send_control_failure(tx: &mpsc::UnboundedSender<DriverMsg>, path: String, err
     }));
 }
 
+fn format_utc_rfc3339(secs: u64, millis: u32) -> String {
+    #[allow(clippy::cast_possible_wrap)]
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+
+    // Howard Hinnant's civil-from-days algorithm (days since 1970-01-01).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    #[allow(clippy::cast_sign_loss)]
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    #[allow(clippy::cast_possible_wrap)]
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
 fn now_iso() -> String {
     let dur = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
-    format!("{}ms", dur.as_millis())
+    format_utc_rfc3339(dur.as_secs(), dur.subsec_millis())
 }
 
 /// Helper macro/function to build JSON values cleanly in tests.
@@ -2257,4 +2477,22 @@ pub fn json_output(value: Value) -> Result<TaskOutput, TaskError> {
 /// Helper returning an empty JSON object task output.
 pub fn empty_output() -> Result<TaskOutput, TaskError> {
     Ok(TaskOutput::json(json!({})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_utc_rfc3339_produces_valid_iso8601_timestamps() {
+        assert_eq!(format_utc_rfc3339(0, 0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(
+            format_utc_rfc3339(1_709_164_800, 123),
+            "2024-02-29T00:00:00.123Z"
+        );
+        let ts = now_iso();
+        assert!(ts.ends_with('Z'));
+        assert_eq!(ts.len(), 24);
+        assert_eq!(&ts[10..11], "T");
+    }
 }

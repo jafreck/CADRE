@@ -521,3 +521,274 @@ async fn retry_budgets_timeout_cancellation_and_continue_policy() {
         Some(&NodeStatus::Failed)
     );
 }
+
+#[tokio::test]
+async fn pre_cancelled_token_cancels_without_launching_root_tasks() {
+    let scheduler = Scheduler::new(LanePoolConfig::with_concurrency(2)).unwrap();
+    let ran = Arc::new(AtomicUsize::new(0));
+    let ran_c = Arc::clone(&ran);
+
+    let cancel = CancellationToken::new();
+    cancel.cancel("already-cancelled");
+
+    let graph = define_graph(
+        "pre-cancelled",
+        vec![
+            task("root", move |_| {
+                let ran_c = Arc::clone(&ran_c);
+                async move {
+                    ran_c.fetch_add(1, Ordering::SeqCst);
+                    json_output(json!("should-not-run"))
+                }
+            })
+            .build(),
+        ],
+    );
+
+    let res = scheduler
+        .run(
+            graph,
+            GraphRunOptions {
+                cancel: Some(cancel),
+                ..GraphRunOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(res.status, GraphRunStatus::Cancelled);
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        res.statuses.get("pre-cancelled/root"),
+        Some(&NodeStatus::Skipped)
+    );
+    assert_eq!(scheduler.lane_stats("default").unwrap().active_slots, 0);
+    assert_eq!(scheduler.lane_stats("default").unwrap().queued, 0);
+}
+
+#[tokio::test]
+async fn per_attempt_timeout_does_not_poison_catch_and_honors_retry() {
+    let scheduler = Scheduler::new(LanePoolConfig::with_concurrency(2)).unwrap();
+
+    // 1. timeout_ms + .catch(...): catch callback MUST receive an uncancelled token!
+    let catch_saw_cancelled = Arc::new(Mutex::new(None::<bool>));
+    let catch_flag = Arc::clone(&catch_saw_cancelled);
+    let g_catch = define_graph(
+        "timeout-catch",
+        vec![
+            task("slow", |ctx| async move {
+                // Wait for per-attempt timeout cancellation
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(2), ctx.cancel_token().cancelled())
+                        .await;
+                json_output(json!("late"))
+            })
+            .timeout_ms(20)
+            .catch(move |ctx, err| {
+                let catch_flag = Arc::clone(&catch_flag);
+                async move {
+                    *catch_flag.lock().unwrap() = Some(ctx.cancel_token().is_cancelled());
+                    assert_eq!(err.code, "GRAPH_TIMEOUT");
+                    Ok(vec![
+                        task("fallback", |c| async move {
+                            assert!(!c.cancel_token().is_cancelled());
+                            json_output(json!("recovered-after-timeout"))
+                        })
+                        .build(),
+                    ])
+                }
+            })
+            .build(),
+        ],
+    );
+    let res = scheduler
+        .run(g_catch, GraphRunOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(res.status, GraphRunStatus::Completed);
+    assert_eq!(*catch_saw_cancelled.lock().unwrap(), Some(false));
+    assert_eq!(
+        res.checkpoint.outputs.get("timeout-catch/slow"),
+        Some(&json!({ "fallback": "recovered-after-timeout" }))
+    );
+
+    // 2. timeout_ms + retry: first attempt times out, second attempt sees uncancelled token & succeeds!
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_c = Arc::clone(&attempts);
+    let g_retry = define_graph(
+        "timeout-retry",
+        vec![
+            task("flaky-timeout", move |ctx| {
+                let attempts_c = Arc::clone(&attempts_c);
+                async move {
+                    assert!(
+                        !ctx.cancel_token().is_cancelled(),
+                        "retry attempt {} received poisoned cancellation token",
+                        ctx.attempt()
+                    );
+                    let n = attempts_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                    json_output(json!({ "attempt": ctx.attempt(), "calls": n }))
+                }
+            })
+            .timeout_ms(20)
+            .retry(RetryPolicy {
+                max_attempts: 2,
+                max_infra_retries: 0,
+                backoff: BackoffStrategy::Fixed,
+                base_delay_ms: 1,
+                max_delay_ms: 10,
+            })
+            .build(),
+        ],
+    );
+    let retry_res = scheduler
+        .run(g_retry, GraphRunOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(retry_res.status, GraphRunStatus::Completed);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        retry_res
+            .checkpoint
+            .outputs
+            .get("timeout-retry/flaky-timeout"),
+        Some(&json!({ "attempt": 2, "calls": 2 }))
+    );
+    assert_eq!(scheduler.lane_stats("default").unwrap().active_slots, 0);
+}
+
+#[tokio::test]
+async fn slot_conservation_on_dropped_or_cancelled_acquire_slot_and_early_run_exit() {
+    use cadre_graph::tokio_driver::{BoxFuture, CheckpointStore};
+    use cadre_graph::{GraphCheckpoint, GraphError, GraphResult};
+
+    struct FailingStore;
+    impl CheckpointStore for FailingStore {
+        fn load(&self, _graph_id: &str) -> BoxFuture<'_, GraphResult<Option<GraphCheckpoint>>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn save(&self, _snapshot: GraphCheckpoint) -> BoxFuture<'_, GraphResult<()>> {
+            Box::pin(async { Err(GraphError::EngineProtocol("disk full".into())) })
+        }
+    }
+
+    // 1. Dropping a queued acquire_slot future cancels its waiter and unblocks head-of-line!
+    let scheduler = Scheduler::new(LanePoolConfig::with_lanes([("compute", Some(2))])).unwrap();
+    let mut hold = scheduler
+        .acquire_slot("compute", 1, 1.0, None)
+        .await
+        .unwrap();
+    assert_eq!(scheduler.lane_stats("compute").unwrap().active_slots, 1);
+
+    // Enqueue a high-priority 2-slot waiter and drop its future via timeout
+    let timed = tokio::time::timeout(
+        Duration::from_millis(20),
+        scheduler.acquire_slot("compute", 2, 10.0, None),
+    )
+    .await;
+    assert!(timed.is_err(), "2-slot waiter should time out and drop");
+    assert_eq!(scheduler.lane_stats("compute").unwrap().queued, 0);
+
+    // A 1-slot waiter can now acquire immediately (proving the dropped 2-slot waiter didn't block HOL)
+    let mut second = scheduler
+        .acquire_slot("compute", 1, 1.0, None)
+        .await
+        .unwrap();
+    assert_eq!(scheduler.lane_stats("compute").unwrap().active_slots, 2);
+
+    // Cancel a queued waiter via CancellationToken racing with release
+    let tok = CancellationToken::new();
+    let s_c = scheduler.clone();
+    let tok_c = tok.clone();
+    let cancelled_waiter =
+        tokio::spawn(async move { s_c.acquire_slot("compute", 1, 5.0, Some(&tok_c)).await });
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    assert_eq!(scheduler.lane_stats("compute").unwrap().queued, 1);
+    tok.cancel("abort-waiter");
+    hold.release();
+    let _ = cancelled_waiter.await.unwrap();
+    second.release();
+    assert_eq!(scheduler.lane_stats("compute").unwrap().active_slots, 0);
+    assert_eq!(scheduler.lane_stats("compute").unwrap().queued, 0);
+
+    // 2. Early exit when CheckpointStore::save fails releases all active leases & queued waiters!
+    let run_sched = Scheduler::new(LanePoolConfig::with_concurrency(2)).unwrap();
+    let g_early = define_graph(
+        "early-exit",
+        vec![
+            task("fast", |_| async { json_output(json!("done")) }).build(),
+            task("slow-1", |_| async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                json_output(json!("slow"))
+            })
+            .build(),
+            task("queued-1", |_| async { json_output(json!("queued")) }).build(),
+        ],
+    );
+    let err = run_sched
+        .run(
+            g_early,
+            GraphRunOptions {
+                checkpoint: Some(Arc::new(FailingStore)),
+                ..GraphRunOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "GRAPH_ENGINE_PROTOCOL");
+    assert_eq!(run_sched.lane_stats("default").unwrap().active_slots, 0);
+    assert_eq!(run_sched.lane_stats("default").unwrap().queued, 0);
+
+    // 3. Dropping a running Scheduler::run future mid-execution releases all active leases & waiters!
+    let drop_sched = Scheduler::new(LanePoolConfig::with_concurrency(1)).unwrap();
+    let g_drop = define_graph(
+        "drop-run",
+        vec![
+            task("hold-slot", |_| async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                json_output(json!("never"))
+            })
+            .build(),
+            task("wait-slot", |_| async { json_output(json!("never")) }).build(),
+        ],
+    );
+    let timed_run = tokio::time::timeout(
+        Duration::from_millis(30),
+        drop_sched.run(g_drop, GraphRunOptions::default()),
+    )
+    .await;
+    assert!(timed_run.is_err());
+    // Allow any spawned waiter tasks a tick to observe channel closure
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(drop_sched.lane_stats("default").unwrap().active_slots, 0);
+    assert_eq!(drop_sched.lane_stats("default").unwrap().queued, 0);
+}
+
+#[tokio::test]
+async fn high_max_iterations_static_loop_registers_lazily_and_emits_rfc3339_timestamps() {
+    let scheduler = Scheduler::new(LanePoolConfig::with_concurrency(2)).unwrap();
+    let g = define_graph(
+        "lazy-loop",
+        vec![
+            loop_node(
+                "huge",
+                1_000_000,
+                vec![task("step", |_| async { json_output(json!(1)) }).build()],
+            )
+            .until_cond(|_, iter| async move { Ok(iter >= 2) })
+            .build(),
+        ],
+    );
+    let res = scheduler.run(g, GraphRunOptions::default()).await.unwrap();
+    assert_eq!(res.status, GraphRunStatus::Completed);
+    assert_eq!(
+        res.checkpoint.outputs["lazy-loop/huge"]["iterations"],
+        json!(2)
+    );
+    assert!(res.checkpoint.started_at.ends_with('Z'));
+    assert!(res.checkpoint.updated_at.ends_with('Z'));
+    assert_eq!(&res.checkpoint.started_at[10..11], "T");
+}
