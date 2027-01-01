@@ -1,5 +1,6 @@
 //! Node.js N-API v3 native bindings for CADRE core crates.
 
+pub mod agent;
 pub mod cancel;
 pub mod error;
 pub mod graph;
@@ -8,6 +9,13 @@ pub mod workspace;
 
 use napi_derive::napi;
 
+pub use agent::{
+    NativeAgentRunner, NativeAgentStream, NativeCostEstimator, NativeFileAgentLogHandle,
+    NativeFileAgentLogSink, NativeRateLimitGate, classify_agent_error,
+    default_model_pricing_native, extract_mcp_loopback_ports_native, format_agent_event_native,
+    parse_claude_json_envelope, parse_claude_stream_json_line, parse_retry_after_ms,
+    prepare_agent_launch,
+};
 pub use cancel::NativeCancelToken;
 pub use graph::{
     NativeDagNode, NativeDagPlanOptions, NativeLanePool, NativeLanePoolConfig, NativeLaneStats,

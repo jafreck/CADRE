@@ -6,6 +6,7 @@
 //! `CADRE_ERROR:` prefix that `@cadre-dev/native` and the TypeScript facades decode
 //! into typed `SandboxError` / `WorkspaceError` instances with genuine JS stack traces.
 
+use cadre_agent::AgentError;
 use cadre_graph::GraphError;
 use cadre_sandbox::SandboxError;
 use cadre_workspace::WorkspaceError;
@@ -74,6 +75,34 @@ pub fn workspace_error_payload(err: &WorkspaceError) -> StructuredErrorPayload {
         message: err.to_string(),
         meta,
     }
+}
+
+/// Build a [`StructuredErrorPayload`] from an [`AgentError`].
+pub fn agent_error_payload(err: &AgentError) -> StructuredErrorPayload {
+    let (domain, meta) = match err {
+        AgentError::Sandbox(_) => ("sandbox", None),
+        AgentError::RateLimited { retry_after_ms, .. }
+        | AgentError::TransportError { retry_after_ms, .. } => (
+            "agent",
+            retry_after_ms.map(|ms| serde_json::json!({ "retryAfterMs": ms })),
+        ),
+        _ => ("agent", None),
+    };
+
+    StructuredErrorPayload {
+        domain: domain.to_owned(),
+        code: err.code().to_owned(),
+        message: err.to_string(),
+        meta,
+    }
+}
+
+/// Convert an [`AgentError`] into an `napi::Error` preserving `.code` and metadata.
+pub fn encode_agent_error(err: &AgentError) -> NapiError {
+    NapiError::new(
+        Status::GenericFailure,
+        format_structured_error(&agent_error_payload(err)),
+    )
 }
 
 /// Build a [`StructuredErrorPayload`] from a [`GraphError`].

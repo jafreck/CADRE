@@ -1005,6 +1005,13 @@ pub struct NativeSandbox {
     inner: Sandbox,
 }
 
+impl NativeSandbox {
+    /// Clone the underlying immutable [`Sandbox`] handle (cheap `Arc` clone).
+    pub(crate) fn clone_inner(&self) -> Sandbox {
+        self.inner.clone()
+    }
+}
+
 #[napi]
 impl NativeSandbox {
     /// Construct a new immutable [`NativeSandbox`].

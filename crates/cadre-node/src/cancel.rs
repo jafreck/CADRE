@@ -3,6 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use cadre_agent::AgentCancelHandle;
 use cadre_sandbox::ProgressHandle;
 use cadre_workspace::CancellationToken;
 use napi_derive::napi;
@@ -12,6 +13,7 @@ struct CancelInner {
     cancelled: bool,
     reason: Option<String>,
     sandbox_handles: Vec<ProgressHandle>,
+    agent_handles: Vec<AgentCancelHandle>,
 }
 
 #[derive(Debug, Default)]
@@ -41,7 +43,7 @@ impl NativeCancelToken {
     #[napi]
     #[allow(clippy::needless_pass_by_value)]
     pub fn cancel(&self, reason: Option<String>) {
-        let handles = {
+        let (sandbox_handles, agent_handles) = {
             let mut inner = self
                 .state
                 .inner
@@ -52,10 +54,16 @@ impl NativeCancelToken {
             }
             inner.cancelled = true;
             inner.reason.clone_from(&reason);
-            std::mem::take(&mut inner.sandbox_handles)
+            (
+                std::mem::take(&mut inner.sandbox_handles),
+                std::mem::take(&mut inner.agent_handles),
+            )
         };
         self.state.workspace_token.cancel();
-        for handle in handles {
+        for handle in sandbox_handles {
+            handle.cancel(reason.clone());
+        }
+        for handle in agent_handles {
             handle.cancel(reason.clone());
         }
     }
@@ -100,6 +108,27 @@ impl NativeCancelToken {
                 Some(inner.reason.clone())
             } else {
                 inner.sandbox_handles.push(handle);
+                return;
+            }
+        };
+        if let Some(reason) = cancel_reason {
+            handle.cancel(reason);
+        }
+    }
+
+    /// Attach an [`AgentCancelHandle`], cancelling it immediately if this token
+    /// has already been cancelled.
+    pub fn attach_agent_handle(&self, handle: AgentCancelHandle) {
+        let cancel_reason = {
+            let mut inner = self
+                .state
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if inner.cancelled {
+                Some(inner.reason.clone())
+            } else {
+                inner.agent_handles.push(handle);
                 return;
             }
         };
