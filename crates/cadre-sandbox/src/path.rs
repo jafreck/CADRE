@@ -9,18 +9,21 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::error::{Result, SandboxError};
 
+#[cfg(any(windows, test))]
+fn strip_windows_verbatim_str(raw: &str) -> Option<PathBuf> {
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        Some(PathBuf::from(format!(r"\\{rest}")))
+    } else {
+        raw.strip_prefix(r"\\?\").map(PathBuf::from)
+    }
+}
+
 /// Strips the Windows verbatim path prefix (`\\?\` or `\\?\UNC\`) when present.
 /// No-op on Unix platforms.
 #[cfg(windows)]
 pub fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
     let raw = path.to_string_lossy();
-    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{rest}"))
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
-    } else {
-        path
-    }
+    strip_windows_verbatim_str(&raw).unwrap_or(path)
 }
 
 /// Strips the Windows verbatim path prefix (`\\?\` or `\\?\UNC\`) when present.
@@ -94,7 +97,7 @@ pub fn canonicalize_existing(path: &Path) -> Result<PathBuf> {
     Ok(strip_verbatim_prefix(canon))
 }
 
-const MAX_SYMLINK_DEPTH: usize = 40;
+const MAX_SYMLINK_EXPANSIONS: usize = 40;
 
 /// Canonicalizes a path if it exists, or resolves components left-to-right following
 /// symlinks (including dangling symlinks) before handling `..` and non-existent tails.
@@ -102,6 +105,8 @@ const MAX_SYMLINK_DEPTH: usize = 40;
 /// Relative inputs are resolved against the current working directory first so the
 /// returned path is always absolute. Unlike lexical pre-normalization, `symlink/..`
 /// is resolved relative to the symlink's target rather than lexically collapsed.
+/// Any Windows verbatim prefix (`\\?\` / `\\?\UNC\`) is stripped on both existing and
+/// non-existent paths, and total symlink expansions are capped at `MAX_SYMLINK_EXPANSIONS`.
 pub fn canonicalize_or_normalize(path: &Path) -> Result<PathBuf> {
     validate_non_empty_no_nul(path, "path")?;
 
@@ -118,17 +123,13 @@ pub fn canonicalize_or_normalize(path: &Path) -> Result<PathBuf> {
         return Ok(strip_verbatim_prefix(canon));
     }
 
-    resolve_components_following_symlinks(&abs, 0)
+    let stripped_abs = strip_verbatim_prefix(abs);
+    let mut expansions = 0usize;
+    let resolved = resolve_components_following_symlinks(&stripped_abs, &mut expansions)?;
+    Ok(strip_verbatim_prefix(resolved))
 }
 
-fn resolve_components_following_symlinks(abs: &Path, depth: usize) -> Result<PathBuf> {
-    if depth > MAX_SYMLINK_DEPTH {
-        return Err(SandboxError::invalid_path(format!(
-            "too many levels of symbolic links while resolving {}",
-            abs.display()
-        )));
-    }
-
+fn resolve_components_following_symlinks(abs: &Path, expansions: &mut usize) -> Result<PathBuf> {
     let mut current = PathBuf::new();
     let mut normal_depth = 0usize;
 
@@ -157,19 +158,26 @@ fn resolve_components_following_symlinks(abs: &Path, depth: usize) -> Result<Pat
                 } else if let Ok(meta) = fs::symlink_metadata(&current)
                     && meta.file_type().is_symlink()
                 {
-                    let target = fs::read_link(&current).map_err(|e| {
+                    *expansions += 1;
+                    if *expansions > MAX_SYMLINK_EXPANSIONS {
+                        return Err(SandboxError::invalid_path(format!(
+                            "too many levels of symbolic links while resolving {}",
+                            abs.display()
+                        )));
+                    }
+                    let target = strip_verbatim_prefix(fs::read_link(&current).map_err(|e| {
                         SandboxError::io(
                             format!("failed to read symlink {}", current.display()),
                             &e,
                         )
-                    })?;
+                    })?);
                     let next_path = if target.is_absolute() {
                         target
                     } else {
                         let parent = current.parent().unwrap_or_else(|| Path::new("/"));
                         parent.join(target)
                     };
-                    current = resolve_components_following_symlinks(&next_path, depth + 1)?;
+                    current = resolve_components_following_symlinks(&next_path, expansions)?;
                     normal_depth = count_normal_components(&current);
                 }
             }
@@ -497,5 +505,61 @@ mod tests {
 
         remove_tree_force(&root).unwrap();
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn strip_windows_verbatim_str_handles_drive_and_unc_paths() {
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\C:\missing\tail"),
+            Some(PathBuf::from(r"C:\missing\tail"))
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\UNC\server\share\missing"),
+            Some(PathBuf::from(r"\\server\share\missing"))
+        );
+        assert_eq!(strip_windows_verbatim_str(r"C:\normal\path"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn canonicalize_or_normalize_strips_verbatim_prefix_on_nonexistent_path() {
+        let resolved =
+            canonicalize_or_normalize(Path::new(r"\\?\C:\cadre-nonexistent-tail\sub")).unwrap();
+        assert!(!resolved.to_string_lossy().starts_with(r"\\?\"));
+        assert_eq!(resolved, PathBuf::from(r"C:\cadre-nonexistent-tail\sub"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonicalize_or_normalize_caps_total_symlink_expansions_on_dag() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_dir("sym-dag");
+        let canon_root = canonicalize_existing(&root).unwrap();
+
+        // Build a binary symlink DAG of depth 7 (well below MAX_SYMLINK_EXPANSIONS = 40):
+        // s6 -> missing (1 expansion)
+        // s5 -> s6/../s6 (3 expansions)
+        // s4 -> s5/../s5 (7 expansions)
+        // s3 -> s4/../s4 (15 expansions)
+        // s2 -> s3/../s3 (31 expansions <= 40: succeeds)
+        // s1 -> s2/../s2 (63 expansions > 40: rejected)
+        // s0 -> s1/../s1 (127 expansions > 40: rejected)
+        symlink("missing", root.join("s6")).unwrap();
+        for i in (0..6).rev() {
+            let next = format!("s{}/../s{}", i + 1, i + 1);
+            symlink(&next, root.join(format!("s{i}"))).unwrap();
+        }
+
+        let under_limit = canonicalize_or_normalize(&root.join("s2")).unwrap();
+        assert_eq!(under_limit, canon_root.join("missing"));
+
+        let err_s1 = canonicalize_or_normalize(&root.join("s1")).unwrap_err();
+        assert_eq!(err_s1.code, crate::error::SandboxErrorCode::InvalidPath);
+
+        let err_s0 = canonicalize_or_normalize(&root.join("s0")).unwrap_err();
+        assert_eq!(err_s0.code, crate::error::SandboxErrorCode::InvalidPath);
+
+        let _ = remove_tree_force(&root);
     }
 }
