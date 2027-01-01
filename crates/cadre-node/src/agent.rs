@@ -746,10 +746,10 @@ impl NativeAgentRunner {
             tok.attach_agent_handle(handle.clone());
             handle
         });
-        let stream = self
-            .inner
-            .stream(parsed, cancel_handle)
-            .map_err(|e| encode_agent_error(&e))?;
+        let stream = napi::bindgen_prelude::within_runtime_if_available(|| {
+            self.inner.stream(parsed, cancel_handle)
+        })
+        .map_err(|e| encode_agent_error(&e))?;
         let cancel_handle = stream.cancel_handle();
         Ok(NativeAgentStream {
             inner: Arc::new(AsyncMutex::new(Some(stream))),
