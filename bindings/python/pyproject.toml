@@ -1,0 +1,45 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "cadre"
+dynamic = ["version"]
+description = "OS-confined sandbox, CoW Git workspace, ACP-first agent runtime, and sans-I/O DAG scheduler backed by Rust"
+readme = "../../README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [{ name = "Jacob Freck" }]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Rust",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Repository = "https://github.com/jafreck/CADRE"
+
+[tool.maturin]
+manifest-path = "../../crates/cadre-python/Cargo.toml"
+module-name = "cadre._native"
+python-source = "src"
+bindings = "pyo3"
+include = [
+    { path = "src/cadre/_bin/*", format = "wheel" },
+]
+exclude = [
+    "**/__pycache__/**",
+    "**/*.pyc",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
