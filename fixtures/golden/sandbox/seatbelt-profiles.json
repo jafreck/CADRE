@@ -1,0 +1,182 @@
+{
+  "sourceVersion": "0.25.0",
+  "baselineCommit": "c182b1a",
+  "generator": "packages/framework/src/sandbox/drivers/seatbelt.ts#buildMacSeatbeltProfile",
+  "cases": [
+    {
+      "id": "offline-basic",
+      "description": "Offline confinement with read roots and writable workspace + scratch",
+      "input": {
+        "network": {
+          "mode": "none"
+        },
+        "readRoots": [
+          "/usr",
+          "/bin",
+          "/System/Library"
+        ],
+        "writableDirs": [
+          "/workspace/app",
+          "/tmp/cadre-scratch/inv-1"
+        ],
+        "strictDenyWriteRoots": [],
+        "defaultDenyParentRoots": [],
+        "readOnlyPaths": [],
+        "allowedLoopbackPorts": [],
+        "allowLocalLoopback": false
+      },
+      "expectedProfile": "(version 1)\n(deny default)\n(allow process-exec process-fork sysctl-read file-read-metadata)\n(allow file-read* (literal \"/\"))\n(allow signal (target same-sandbox))\n(allow file-read* file-map-executable (subpath \"/usr\") (subpath \"/bin\") (subpath \"/System/Library\"))\n(allow file-read* file-map-executable file-write* (subpath \"/workspace/app\") (subpath \"/tmp/cadre-scratch/inv-1\"))\n(allow file-write-data (literal \"/dev/null\"))\n(allow pseudo-tty)\n(allow file-read-data file-write-data file-ioctl (literal \"/dev/ptmx\"))\n(allow file-read-data file-write-data file-ioctl (require-all (regex #\"^/dev/ttys[0-9]+$\") (extension \"com.apple.sandbox.pty\")))\n(deny file-link)\n(allow file-link (subpath \"/workspace/app\") (subpath \"/tmp/cadre-scratch/inv-1\"))\n(deny file-write* (literal \"/workspace/app\") (literal \"/tmp/cadre-scratch/inv-1\"))\n(deny network*)"
+    },
+    {
+      "id": "online-restricted-ports",
+      "description": "Online confinement with explicit allowed loopback ports",
+      "input": {
+        "network": {
+          "mode": "online",
+          "allowedLoopbackPorts": [
+            4000,
+            8080
+          ]
+        },
+        "readRoots": [
+          "/usr",
+          "/bin",
+          "/etc"
+        ],
+        "writableDirs": [
+          "/workspace/app",
+          "/tmp/cadre-scratch/inv-2"
+        ],
+        "strictDenyWriteRoots": [],
+        "defaultDenyParentRoots": [],
+        "readOnlyPaths": [],
+        "allowedLoopbackPorts": [
+          4000,
+          8080,
+          -1,
+          70000
+        ],
+        "allowLocalLoopback": false
+      },
+      "expectedProfile": "(version 1)\n(deny default)\n(allow process-exec process-fork sysctl-read file-read-metadata)\n(allow file-read* (literal \"/\"))\n(allow signal (target same-sandbox))\n(allow file-read* file-map-executable (subpath \"/usr\") (subpath \"/bin\") (subpath \"/etc\"))\n(allow file-read* file-map-executable file-write* (subpath \"/workspace/app\") (subpath \"/tmp/cadre-scratch/inv-2\"))\n(allow file-write-data (literal \"/dev/null\"))\n(allow pseudo-tty)\n(allow file-read-data file-write-data file-ioctl (literal \"/dev/ptmx\"))\n(allow file-read-data file-write-data file-ioctl (require-all (regex #\"^/dev/ttys[0-9]+$\") (extension \"com.apple.sandbox.pty\")))\n(deny file-link)\n(allow file-link (subpath \"/workspace/app\") (subpath \"/tmp/cadre-scratch/inv-2\"))\n(deny file-write* (literal \"/workspace/app\") (literal \"/tmp/cadre-scratch/inv-2\"))\n(allow network-outbound (remote tcp \"*:443\") (remote tcp \"localhost:4000\") (remote tcp \"localhost:8080\") (literal \"/private/var/run/mDNSResponder\"))\n(allow mach-lookup (global-name \"com.apple.dnssd.service\") (global-name \"com.apple.trustd.agent\") (global-name \"com.apple.SecurityServer\"))"
+    },
+    {
+      "id": "online-local-loopback",
+      "description": "Online confinement with allowLocalLoopback=true and listener port",
+      "input": {
+        "network": {
+          "mode": "online",
+          "allowLocalLoopback": true
+        },
+        "readRoots": [
+          "/usr",
+          "/bin"
+        ],
+        "writableDirs": [
+          "/workspace/app"
+        ],
+        "strictDenyWriteRoots": [],
+        "defaultDenyParentRoots": [],
+        "readOnlyPaths": [],
+        "allowedLoopbackPorts": [
+          4000
+        ],
+        "allowLocalLoopback": true,
+        "loopbackListenerPorts": [
+          51234
+        ]
+      },
+      "expectedProfile": "(version 1)\n(deny default)\n(allow process-exec process-fork sysctl-read file-read-metadata)\n(allow file-read* (literal \"/\"))\n(allow signal (target same-sandbox))\n(allow file-read* file-map-executable (subpath \"/usr\") (subpath \"/bin\"))\n(allow file-read* file-map-executable file-write* (subpath \"/workspace/app\"))\n(allow file-write-data (literal \"/dev/null\"))\n(allow pseudo-tty)\n(allow file-read-data file-write-data file-ioctl (literal \"/dev/ptmx\"))\n(allow file-read-data file-write-data file-ioctl (require-all (regex #\"^/dev/ttys[0-9]+$\") (extension \"com.apple.sandbox.pty\")))\n(deny file-link)\n(allow file-link (subpath \"/workspace/app\"))\n(deny file-write* (literal \"/workspace/app\"))\n(allow network-outbound (remote tcp \"*:443\") (remote tcp \"localhost:*\") (literal \"/private/var/run/mDNSResponder\"))\n(allow network-bind (local tcp \"localhost:*\"))\n(allow network-inbound (local tcp \"localhost:*\"))\n(allow mach-lookup (global-name \"com.apple.dnssd.service\") (global-name \"com.apple.trustd.agent\") (global-name \"com.apple.SecurityServer\"))"
+    },
+    {
+      "id": "offline-loopback-listeners",
+      "description": "Offline confinement with inherited loopback listener ports",
+      "input": {
+        "network": {
+          "mode": "none"
+        },
+        "readRoots": [
+          "/usr",
+          "/bin"
+        ],
+        "writableDirs": [
+          "/workspace/app"
+        ],
+        "strictDenyWriteRoots": [],
+        "defaultDenyParentRoots": [],
+        "readOnlyPaths": [],
+        "allowedLoopbackPorts": [],
+        "allowLocalLoopback": false,
+        "loopbackListenerPorts": [
+          50001,
+          50002
+        ]
+      },
+      "expectedProfile": "(version 1)\n(deny default)\n(allow process-exec process-fork sysctl-read file-read-metadata)\n(allow file-read* (literal \"/\"))\n(allow signal (target same-sandbox))\n(allow file-read* file-map-executable (subpath \"/usr\") (subpath \"/bin\"))\n(allow file-read* file-map-executable file-write* (subpath \"/workspace/app\"))\n(allow file-write-data (literal \"/dev/null\"))\n(allow pseudo-tty)\n(allow file-read-data file-write-data file-ioctl (literal \"/dev/ptmx\"))\n(allow file-read-data file-write-data file-ioctl (require-all (regex #\"^/dev/ttys[0-9]+$\") (extension \"com.apple.sandbox.pty\")))\n(deny file-link)\n(allow file-link (subpath \"/workspace/app\"))\n(deny file-write* (literal \"/workspace/app\"))\n(deny network*)\n(allow network-outbound (remote tcp \"localhost:50001\") (remote tcp \"localhost:50002\"))\n(allow network-inbound (local tcp \"localhost:50001\") (local tcp \"localhost:50002\"))"
+    },
+    {
+      "id": "loopback-mode-with-unix-sockets",
+      "description": "Isolated loopback network mode with private AF_UNIX socket dir",
+      "input": {
+        "network": {
+          "mode": "loopback"
+        },
+        "readRoots": [
+          "/usr",
+          "/bin"
+        ],
+        "writableDirs": [
+          "/workspace/app",
+          "/tmp/cadre-scratch/inv-3"
+        ],
+        "strictDenyWriteRoots": [],
+        "defaultDenyParentRoots": [],
+        "readOnlyPaths": [],
+        "allowedLoopbackPorts": [],
+        "allowLocalLoopback": false,
+        "unixSocketDir": "/tmp/cadre-scratch/inv-3/sock"
+      },
+      "expectedProfile": "(version 1)\n(deny default)\n(allow process-exec process-fork sysctl-read file-read-metadata)\n(allow file-read* (literal \"/\"))\n(allow signal (target same-sandbox))\n(allow file-read* file-map-executable (subpath \"/usr\") (subpath \"/bin\"))\n(allow file-read* file-map-executable file-write* (subpath \"/workspace/app\") (subpath \"/tmp/cadre-scratch/inv-3\"))\n(allow file-write-data (literal \"/dev/null\"))\n(allow pseudo-tty)\n(allow file-read-data file-write-data file-ioctl (literal \"/dev/ptmx\"))\n(allow file-read-data file-write-data file-ioctl (require-all (regex #\"^/dev/ttys[0-9]+$\") (extension \"com.apple.sandbox.pty\")))\n(deny file-link)\n(allow file-link (subpath \"/workspace/app\") (subpath \"/tmp/cadre-scratch/inv-3\"))\n(deny file-write* (literal \"/workspace/app\") (literal \"/tmp/cadre-scratch/inv-3\"))\n(deny network*)\n(allow network-bind (local ip \"localhost:*\"))\n(allow network-inbound (local ip \"localhost:*\"))\n(allow network-outbound (remote ip \"localhost:*\"))\n(allow system-socket (socket-domain AF_UNIX))\n(allow network-bind (local unix-socket (subpath \"/tmp/cadre-scratch/inv-3/sock\")))\n(allow network-outbound (remote unix-socket (subpath \"/tmp/cadre-scratch/inv-3/sock\")))"
+    },
+    {
+      "id": "protected-roots-and-ro-overlays",
+      "description": "Protected roots, defaultDenyParentRoots, strictDenyWriteRoots, and nested readOnlyPaths",
+      "input": {
+        "network": {
+          "mode": "online",
+          "allowedLoopbackPorts": [
+            9222
+          ]
+        },
+        "readRoots": [
+          "/usr",
+          "/bin",
+          "/opt/homebrew"
+        ],
+        "writableDirs": [
+          "/Users/dev/project/worktree",
+          "/tmp/cadre-scratch/inv-4"
+        ],
+        "strictDenyWriteRoots": [
+          "/Users/dev/.ssh",
+          "/Users/dev/.aws"
+        ],
+        "defaultDenyParentRoots": [
+          "/Users/dev/project"
+        ],
+        "readOnlyPaths": [
+          "/Users/dev/project/worktree/.git",
+          "/Users/dev/project/worktree/readonly"
+        ],
+        "allowedLoopbackPorts": [
+          9222
+        ],
+        "allowLocalLoopback": false,
+        "loopbackListenerPorts": [
+          54321
+        ]
+      },
+      "expectedProfile": "(version 1)\n(deny default)\n(allow process-exec process-fork sysctl-read file-read-metadata)\n(allow file-read* (literal \"/\"))\n(allow signal (target same-sandbox))\n(allow file-read* file-map-executable (subpath \"/usr\") (subpath \"/bin\") (subpath \"/opt/homebrew\"))\n(deny file-write* (subpath \"/Users/dev/project\"))\n(allow file-read* file-map-executable file-write* (subpath \"/Users/dev/project/worktree\") (subpath \"/tmp/cadre-scratch/inv-4\"))\n(allow file-write-data (literal \"/dev/null\"))\n(allow pseudo-tty)\n(allow file-read-data file-write-data file-ioctl (literal \"/dev/ptmx\"))\n(allow file-read-data file-write-data file-ioctl (require-all (regex #\"^/dev/ttys[0-9]+$\") (extension \"com.apple.sandbox.pty\")))\n(deny file-link)\n(allow file-link (subpath \"/Users/dev/project/worktree\") (subpath \"/tmp/cadre-scratch/inv-4\"))\n(deny file-write* (literal \"/Users/dev/project/worktree\") (literal \"/tmp/cadre-scratch/inv-4\") (subpath \"/Users/dev/.ssh\") (subpath \"/Users/dev/.aws\") (subpath \"/Users/dev/project/worktree/.git\") (subpath \"/Users/dev/project/worktree/readonly\"))\n(deny file-link (subpath \"/Users/dev/.ssh\") (subpath \"/Users/dev/.aws\") (subpath \"/Users/dev/project/worktree/.git\") (subpath \"/Users/dev/project/worktree/readonly\"))\n(allow network-outbound (remote tcp \"*:443\") (remote tcp \"localhost:9222\") (remote tcp \"localhost:54321\") (literal \"/private/var/run/mDNSResponder\"))\n(allow network-inbound (local tcp \"localhost:54321\"))\n(allow mach-lookup (global-name \"com.apple.dnssd.service\") (global-name \"com.apple.trustd.agent\") (global-name \"com.apple.SecurityServer\"))"
+    }
+  ]
+}
