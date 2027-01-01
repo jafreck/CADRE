@@ -1,0 +1,682 @@
+//! Comprehensive integration tests for `cadre-workspace` (`GitWorkspace`, `WorkspaceLease`,
+//! `SeedCache`, `.git` tamper verification, `Drop` cleanup, `prune_orphans`, flag-injection
+//! defense, and true multi-process concurrency).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use cadre_workspace::{
+    CheckoutMode, CheckoutStrategy, CommitAuthor, DisposeOptions, GitClient, GitWorkspace,
+    GitWorkspaceConfig, PruneOrphansOptions, SeedPromoteOptions, SeedSpec, canonical_path,
+    make_tree_removable,
+};
+
+fn make_temp_dir(prefix: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    canonical_path(&dir)
+}
+
+fn cleanup_dir(dir: &Path) {
+    make_tree_removable(dir);
+    let _ = fs::remove_dir_all(dir);
+}
+
+async fn init_repo(dir: &Path) -> String {
+    fs::create_dir_all(dir).unwrap();
+    let git = GitClient::new();
+    git.run_in_cwd(dir, &["init", "-b", "main"], &BTreeMap::new())
+        .await
+        .unwrap();
+    fs::write(dir.join("README.md"), b"hello\n").unwrap();
+    git.add_all(dir).await.unwrap();
+    git.commit(
+        dir,
+        "init",
+        &CommitAuthor {
+            name: "Test".to_owned(),
+            email: "test@local".to_owned(),
+        },
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn detached_leases_hydrate_build_seeds_support_concurrency_and_dispose_cleanly() {
+    let root = make_temp_dir("cadre-ws-detached");
+    let repo_dir = root.join("repo");
+    let state_dir = root.join("state");
+    let head_sha = init_repo(&repo_dir).await;
+
+    let workspace =
+        GitWorkspace::new(GitWorkspaceConfig::new(&repo_dir, &state_dir).with_run_id("det-run"));
+
+    // Pre-populate a build cache seed under <state_dir>/cache-seeds.
+    let seed_src = root.join("seed-src");
+    fs::create_dir_all(&seed_src).unwrap();
+    fs::write(seed_src.join("deps.bin"), b"cached-artifact").unwrap();
+    let build_cache = workspace.build_seed_cache().await.unwrap();
+    assert!(
+        build_cache
+            .promote_from("cargo", "key-1", &seed_src, &SeedPromoteOptions::default())
+            .await
+            .unwrap()
+    );
+
+    // Invalid lease_id rejected with WORKSPACE_INVALID_REF.
+    let bad_lease_err = workspace
+        .checkout(CheckoutMode::Detached {
+            commit: head_sha.clone(),
+            lease_id: Some("../bad".to_owned()),
+            seed: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(bad_lease_err.code(), "WORKSPACE_INVALID_REF");
+
+    // Nonexistent commit fails cleanly with WORKSPACE_GIT_FAILED and leaves no lease dir.
+    let bad_sha_err = workspace
+        .checkout(CheckoutMode::Detached {
+            commit: "0000000000000000000000000000000000000000".to_owned(),
+            lease_id: Some("lease-missing".to_owned()),
+            seed: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(bad_sha_err.code(), "WORKSPACE_GIT_FAILED");
+    assert!(!workspace.worktrees_root().join("lease-missing").exists());
+
+    // Concurrent detached leases with build seed hydration.
+    let (l1, l2) = tokio::try_join!(
+        workspace.checkout(CheckoutMode::Detached {
+            commit: head_sha.clone(),
+            lease_id: Some("lease-a".to_owned()),
+            seed: Some(SeedSpec {
+                namespace: "cargo".to_owned(),
+                key: "key-1".to_owned(),
+                env_var: Some("CARGO_TARGET_DIR".to_owned()),
+                strip_paths: Vec::new(),
+            }),
+        }),
+        workspace.checkout(CheckoutMode::Detached {
+            commit: head_sha.clone(),
+            lease_id: Some("lease-b".to_owned()),
+            seed: None,
+        }),
+    )
+    .unwrap();
+
+    let cache_dir = l1.cache_dir().expect("cache_dir should be populated");
+    assert_eq!(
+        l1.env().get("CARGO_TARGET_DIR").map(String::as_str),
+        Some(cache_dir.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        fs::read_to_string(cache_dir.join("deps.bin")).unwrap(),
+        "cached-artifact"
+    );
+    assert_eq!(
+        fs::read_to_string(l2.path().join("README.md")).unwrap(),
+        "hello\n"
+    );
+    #[cfg(target_os = "macos")]
+    assert!(
+        l1.used_cow_checkout() && l2.used_cow_checkout(),
+        "macOS APFS checkout should use CoW commit seed"
+    );
+
+    // dispose() preserves worktrees_root while leases are active.
+    workspace.dispose(&DisposeOptions::default()).await.unwrap();
+    assert!(l1.path().exists());
+
+    let l1_path = l1.path().to_path_buf();
+    l1.release().await.unwrap();
+    l2.release().await.unwrap();
+    assert!(!l1_path.exists());
+
+    // Default dispose() removes worktrees while keeping persistent seeds.
+    workspace.dispose(&DisposeOptions::default()).await.unwrap();
+    assert!(!workspace.worktrees_root().exists());
+    assert!(state_dir.join("checkout-seeds").exists());
+
+    // dispose(remove_seeds: true) cleans entire state_dir.
+    workspace
+        .dispose(&DisposeOptions { remove_seeds: true })
+        .await
+        .unwrap();
+    assert!(!state_dir.exists());
+
+    cleanup_dir(&root);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn branch_checkout_create_commit_exclude_persist_resume_and_reprovision() {
+    let root = make_temp_dir("cadre-ws-branch");
+    let repo_dir = root.join("repo");
+    let state_dir = root.join("state");
+    let head_sha = init_repo(&repo_dir).await;
+
+    let workspace = GitWorkspace::new(
+        GitWorkspaceConfig::new(&repo_dir, &state_dir)
+            .with_run_id("branch-run")
+            .with_checkout_strategy(CheckoutStrategy::GitWorktree),
+    );
+
+    let lease = workspace
+        .checkout(CheckoutMode::Branch {
+            name: "feat/test".to_owned(),
+            base_ref: Some(head_sha.clone()),
+            resume: false,
+            worktree_path: None,
+            seed: None,
+        })
+        .await
+        .unwrap();
+    assert!(!lease.used_cow_checkout());
+    assert_eq!(lease.base_commit(), head_sha);
+
+    // Clean worktree -> commit_changes returns Ok(None).
+    assert_eq!(
+        lease.commit_changes("empty", None, &[]).await.unwrap(),
+        None
+    );
+
+    // Commit with exclude_paths leaves excluded file unstaged and honors custom author.
+    fs::write(lease.path().join("keep.txt"), b"kept\n").unwrap();
+    fs::write(lease.path().join("skip.txt"), b"skipped\n").unwrap();
+    let custom_author = CommitAuthor {
+        name: "Custom Agent".to_owned(),
+        email: "agent@cadre.local".to_owned(),
+    };
+    let new_sha = lease
+        .commit_changes("add kept", Some(&custom_author), &["skip.txt"])
+        .await
+        .unwrap()
+        .expect("dirty tree should produce a commit SHA");
+    assert_eq!(new_sha.len(), 40);
+
+    let show_out = workspace
+        .git()
+        .run_in_cwd(
+            lease.path(),
+            &["show", "--stat", "--format=%an <%ae>", &new_sha],
+            &BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+    assert!(show_out.stdout.contains("Custom Agent <agent@cadre.local>"));
+    assert!(show_out.stdout.contains("keep.txt"));
+    assert!(!show_out.stdout.contains("skip.txt"));
+
+    // Persist branch worktree so a later session can resume it.
+    let wt_path = lease.persist();
+    assert!(wt_path.is_dir());
+
+    // Resume existing branch worktree.
+    let resumed = workspace
+        .checkout(CheckoutMode::Branch {
+            name: "feat/test".to_owned(),
+            base_ref: None,
+            resume: true,
+            worktree_path: Some(wt_path.clone()),
+            seed: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(resumed.base_commit(), new_sha);
+    assert_eq!(
+        fs::read_to_string(resumed.path().join("keep.txt")).unwrap(),
+        "kept\n"
+    );
+    let wt_path = resumed.persist();
+
+    // Non-resume on existing branch + existing dir re-provisions cleanly.
+    let reprovisioned = workspace
+        .checkout(CheckoutMode::Branch {
+            name: "feat/test".to_owned(),
+            base_ref: None,
+            resume: false,
+            worktree_path: Some(wt_path),
+            seed: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(reprovisioned.base_commit(), new_sha);
+    assert!(!reprovisioned.path().join("skip.txt").exists());
+    reprovisioned.release().await.unwrap();
+
+    // Also verify existing-branch checkout under `CheckoutStrategy::Auto` (CoW commit-seed)
+    // checks out the branch's tip commit rather than resetting to source HEAD.
+    let cow_workspace = GitWorkspace::new(
+        GitWorkspaceConfig::new(&repo_dir, &state_dir)
+            .with_run_id("branch-cow-run")
+            .with_checkout_strategy(CheckoutStrategy::Auto),
+    );
+    let cow_branch = cow_workspace
+        .checkout(CheckoutMode::Branch {
+            name: "feat/test".to_owned(),
+            base_ref: None,
+            resume: false,
+            worktree_path: None,
+            seed: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(cow_branch.base_commit(), new_sha);
+    assert_eq!(
+        fs::read_to_string(cow_branch.path().join("keep.txt")).unwrap(),
+        "kept\n"
+    );
+    cow_branch.release().await.unwrap();
+    cow_workspace
+        .dispose(&DisposeOptions::default())
+        .await
+        .unwrap();
+
+    workspace
+        .dispose(&DisposeOptions { remove_seeds: true })
+        .await
+        .unwrap();
+
+    cleanup_dir(&root);
+}
+
+#[tokio::test]
+async fn isolated_commit_has_single_commit_history_and_detects_dot_git_tampering() {
+    let root = make_temp_dir("cadre-ws-isolated");
+    let repo_dir = root.join("repo");
+    let state_dir = root.join("state");
+    let _c1 = init_repo(&repo_dir).await;
+
+    let git = GitClient::new();
+    fs::write(repo_dir.join("README.md"), b"second commit\n").unwrap();
+    git.add_all(&repo_dir).await.unwrap();
+    let c2 = git
+        .commit(&repo_dir, "second", &CommitAuthor::default())
+        .await
+        .unwrap();
+
+    let workspace =
+        GitWorkspace::new(GitWorkspaceConfig::new(&repo_dir, &state_dir).with_run_id("iso-run"));
+
+    // Valid isolated checkout: exactly 1 commit in history, readable files, no leaked .index-*.
+    let content = workspace
+        .with_isolated_commit(c2.clone(), None, |lease| {
+            let path = lease.path().to_path_buf();
+            let git_client = workspace.git().clone();
+            async move {
+                let count = git_client
+                    .run_in_cwd(&path, &["rev-list", "--count", "HEAD"], &BTreeMap::new())
+                    .await?;
+                assert_eq!(count.stdout.trim(), "1");
+                Ok(fs::read_to_string(path.join("README.md")).unwrap())
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(content, "second commit\n");
+
+    let commits_dir = state_dir.join("checkout-seeds/commits");
+    if commits_dir.is_dir() {
+        let leaked_index: Vec<String> = fs::read_dir(&commits_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".index-") || n.starts_with(".stage-"))
+            .collect();
+        assert!(
+            leaked_index.is_empty(),
+            "leaked temp files: {leaked_index:?}"
+        );
+    }
+
+    // Tampering .git pointer content triggers WORKSPACE_TAMPER_DETECTED automatically.
+    let err_modified = workspace
+        .with_isolated_commit(c2.clone(), None, |lease| {
+            let dot_git = lease.path().join(".git");
+            async move {
+                fs::remove_file(&dot_git).unwrap();
+                fs::write(&dot_git, b"gitdir: /evil\n").unwrap();
+                Ok(())
+            }
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err_modified.code(), "WORKSPACE_TAMPER_DETECTED");
+
+    // Deleting .git pointer triggers WORKSPACE_TAMPER_DETECTED.
+    let err_deleted = workspace
+        .with_isolated_commit(c2.clone(), None, |lease| {
+            let dot_git = lease.path().join(".git");
+            async move {
+                fs::remove_file(&dot_git).unwrap();
+                Ok(())
+            }
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err_deleted.code(), "WORKSPACE_TAMPER_DETECTED");
+
+    // Replacing .git pointer with a directory triggers WORKSPACE_TAMPER_DETECTED
+    // both on validate() AND on commit_changes().
+    let lease = workspace
+        .checkout(CheckoutMode::IsolatedCommit {
+            commit: c2,
+            seed: None,
+        })
+        .await
+        .unwrap();
+    let dot_git = lease.path().join(".git");
+    fs::remove_file(&dot_git).unwrap();
+    fs::create_dir_all(&dot_git).unwrap();
+    assert_eq!(
+        lease.validate().await.unwrap_err().code(),
+        "WORKSPACE_TAMPER_DETECTED"
+    );
+    assert_eq!(
+        lease
+            .commit_changes("should fail", None, &[])
+            .await
+            .unwrap_err()
+            .code(),
+        "WORKSPACE_TAMPER_DETECTED"
+    );
+    lease.release().await.unwrap();
+
+    cleanup_dir(&root);
+}
+
+#[tokio::test]
+async fn prune_orphans_respects_active_leases_branches_and_max_age() {
+    let root = make_temp_dir("cadre-ws-prune");
+    let repo_dir = root.join("repo");
+    let state_dir = root.join("state");
+    let head_sha = init_repo(&repo_dir).await;
+
+    let workspace =
+        GitWorkspace::new(GitWorkspaceConfig::new(&repo_dir, &state_dir).with_run_id("prune-run"));
+
+    let active_lease = workspace
+        .checkout(CheckoutMode::Detached {
+            commit: head_sha.clone(),
+            lease_id: Some("active-lease".to_owned()),
+            seed: None,
+        })
+        .await
+        .unwrap();
+
+    let branch_lease = workspace
+        .checkout(CheckoutMode::Branch {
+            name: "feat/keep-me".to_owned(),
+            base_ref: Some(head_sha),
+            resume: false,
+            worktree_path: None,
+            seed: None,
+        })
+        .await
+        .unwrap();
+    let branch_path = branch_lease.persist();
+
+    let orphan_private = workspace.worktrees_root().join("private-crashed-123");
+    let orphan_lease = workspace.worktrees_root().join("lease-crashed-456");
+    fs::create_dir_all(&orphan_private).unwrap();
+    fs::create_dir_all(&orphan_lease).unwrap();
+
+    // Large max_age skips freshly created orphan directories.
+    let skipped = workspace
+        .prune_orphans(&PruneOrphansOptions {
+            include_branches: false,
+            max_age: Some(Duration::from_secs(3600)),
+        })
+        .await
+        .unwrap();
+    assert_eq!(skipped, Vec::<PathBuf>::new());
+    assert!(orphan_private.exists());
+    assert!(orphan_lease.exists());
+
+    // Default prune removes orphans while preserving active lease and persisted branch-*.
+    let mut pruned = workspace
+        .prune_orphans(&PruneOrphansOptions::default())
+        .await
+        .unwrap();
+    pruned.sort();
+    let mut expected = vec![orphan_lease.clone(), orphan_private.clone()];
+    expected.sort();
+    assert_eq!(pruned, expected);
+    assert!(!orphan_private.exists());
+    assert!(!orphan_lease.exists());
+    assert!(active_lease.path().exists());
+    assert!(branch_path.exists());
+
+    // include_branches: true also removes persisted branch-* while preserving active lease.
+    let pruned_branches = workspace
+        .prune_orphans(&PruneOrphansOptions {
+            include_branches: true,
+            max_age: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pruned_branches, vec![branch_path.clone()]);
+    assert!(!branch_path.exists());
+    assert!(active_lease.path().exists());
+
+    active_lease.release().await.unwrap();
+    workspace
+        .dispose(&DisposeOptions { remove_seeds: true })
+        .await
+        .unwrap();
+    cleanup_dir(&root);
+}
+
+#[tokio::test]
+async fn dropping_unreleased_lease_cleans_up_directory_and_rejects_flag_injection() {
+    let root = make_temp_dir("cadre-ws-drop");
+    let repo_dir = root.join("repo");
+    let state_dir = root.join("state");
+    let head_sha = init_repo(&repo_dir).await;
+
+    let workspace =
+        GitWorkspace::new(GitWorkspaceConfig::new(&repo_dir, &state_dir).with_run_id("drop-run"));
+
+    // Flag-injection attempts rejected with WORKSPACE_INVALID_REF.
+    assert_eq!(
+        workspace
+            .checkout(CheckoutMode::Detached {
+                commit: "--upload-pack=evil".to_owned(),
+                lease_id: None,
+                seed: None,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        "WORKSPACE_INVALID_REF"
+    );
+    assert_eq!(
+        workspace
+            .checkout(CheckoutMode::Branch {
+                name: "--detach".to_owned(),
+                base_ref: Some(head_sha.clone()),
+                resume: false,
+                worktree_path: None,
+                seed: None,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        "WORKSPACE_INVALID_REF"
+    );
+
+    // Dropping leases without calling release().await cleans up their directories on disk.
+    let detached_root: PathBuf;
+    let isolated_root: PathBuf;
+    {
+        let detached = workspace
+            .checkout(CheckoutMode::Detached {
+                commit: head_sha.clone(),
+                lease_id: Some("dropped-det".to_owned()),
+                seed: None,
+            })
+            .await
+            .unwrap();
+        detached_root = detached.lease_root().to_path_buf();
+        assert!(detached_root.exists());
+
+        let isolated = workspace
+            .checkout(CheckoutMode::IsolatedCommit {
+                commit: head_sha,
+                seed: None,
+            })
+            .await
+            .unwrap();
+        isolated_root = isolated.lease_root().to_path_buf();
+        assert!(isolated_root.exists());
+    }
+
+    assert!(
+        !detached_root.exists(),
+        "Drop must remove detached lease root"
+    );
+    assert!(
+        !isolated_root.exists(),
+        "Drop must remove isolated lease root"
+    );
+
+    // Allow spawned background `git worktree prune` task a moment to complete.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    cleanup_dir(&root);
+}
+
+/// Child-process worker invoked by `multiprocess_git_workspace_checkout_is_race_free`.
+#[test]
+#[ignore = "helper entry point spawned by multiprocess_git_workspace_checkout_is_race_free"]
+fn multiprocess_workspace_worker() {
+    let Ok(repo_dir) = std::env::var("CADRE_WS_TEST_REPO") else {
+        return;
+    };
+    let state_dir = PathBuf::from(std::env::var("CADRE_WS_TEST_STATE").unwrap());
+    let head_sha = std::env::var("CADRE_WS_TEST_HEAD").unwrap();
+    let worker_id = std::env::var("CADRE_WS_TEST_WORKER").unwrap();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async move {
+        let workspace = GitWorkspace::new(
+            GitWorkspaceConfig::new(PathBuf::from(repo_dir), state_dir)
+                .with_run_id(format!("mp-run-{worker_id}")),
+        );
+
+        // 1. Acquire and release 2 detached leases racing on the shared commit seed & repo lock.
+        for iter in 0..2usize {
+            let lease = workspace
+                .checkout(CheckoutMode::Detached {
+                    commit: head_sha.clone(),
+                    lease_id: Some(format!("w{worker_id}-det-{iter}")),
+                    seed: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                fs::read_to_string(lease.path().join("README.md")).unwrap(),
+                "hello\n"
+            );
+            lease.validate().await.unwrap();
+            lease.release().await.unwrap();
+        }
+
+        // 2. Create a worker-specific branch, commit a file, and release cleanly.
+        let branch_name = format!("mp/worker-{worker_id}");
+        let branch_lease = workspace
+            .checkout(CheckoutMode::Branch {
+                name: branch_name,
+                base_ref: Some(head_sha.clone()),
+                resume: false,
+                worktree_path: None,
+                seed: None,
+            })
+            .await
+            .unwrap();
+        fs::write(
+            branch_lease.path().join(format!("worker-{worker_id}.txt")),
+            format!("from worker {worker_id}\n"),
+        )
+        .unwrap();
+        let committed = branch_lease
+            .commit_changes(&format!("worker {worker_id} commit"), None, &[])
+            .await
+            .unwrap();
+        assert!(committed.is_some());
+        branch_lease.release().await.unwrap();
+
+        // 3. Isolated single-commit checkout with automatic validation.
+        let text = workspace
+            .with_isolated_commit(head_sha, None, |lease| {
+                let p = lease.path().join("README.md");
+                async move { Ok(fs::read_to_string(p).unwrap()) }
+            })
+            .await
+            .unwrap();
+        assert_eq!(text, "hello\n");
+    });
+}
+
+#[tokio::test]
+async fn multiprocess_git_workspace_checkout_is_race_free() {
+    let root = make_temp_dir("cadre-ws-multiproc");
+    let repo_dir = root.join("repo");
+    let state_dir = root.join("state");
+    let head_sha = init_repo(&repo_dir).await;
+
+    let exe = std::env::current_exe().unwrap();
+    let workers = 4usize;
+    let mut children = Vec::with_capacity(workers);
+
+    for worker in 0..workers {
+        let child = Command::new(&exe)
+            .args([
+                "--exact",
+                "multiprocess_workspace_worker",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("CADRE_WS_TEST_REPO", &repo_dir)
+            .env("CADRE_WS_TEST_STATE", &state_dir)
+            .env("CADRE_WS_TEST_HEAD", &head_sha)
+            .env("CADRE_WS_TEST_WORKER", worker.to_string())
+            .spawn()
+            .expect("failed to spawn workspace worker");
+        children.push(child);
+    }
+
+    for mut child in children {
+        let status = child.wait().unwrap();
+        assert!(status.success(), "workspace worker failed: {status}");
+    }
+
+    // Verify all worker branches were created cleanly and no worktrees remain leaked.
+    let git = GitClient::new();
+    let git_dir = git.resolve_git_dir(&repo_dir).await.unwrap();
+    for worker in 0..workers {
+        let branch = format!("mp/worker-{worker}");
+        assert!(
+            git.branch_exists(&git_dir, &branch).await.unwrap(),
+            "missing branch {branch} after multi-process run"
+        );
+    }
+
+    let remaining = git.worktree_list(&git_dir).await.unwrap();
+    assert_eq!(
+        remaining.len(),
+        1,
+        "expected only main repo worktree remaining, found {remaining:?}"
+    );
+
+    cleanup_dir(&root);
+}
