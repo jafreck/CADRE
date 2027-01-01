@@ -1,0 +1,45 @@
+{
+  "schemaVersion": 1,
+  "profiles": [
+    {
+      "id": "claude_acp",
+      "displayName": "Claude Code (ACP)",
+      "description": "Anthropic Claude Code running over the generic Agent Client Protocol adapter package",
+      "command": "npx",
+      "args": ["-y", "@zed-industries/claude-agent-acp"],
+      "defaultEnv": {},
+      "defaultReadRoots": [],
+      "defaultSessionMeta": {}
+    },
+    {
+      "id": "copilot_acp",
+      "displayName": "GitHub Copilot (ACP)",
+      "description": "GitHub Copilot CLI speaking the generic Agent Client Protocol",
+      "command": "copilot",
+      "args": ["--acp"],
+      "defaultEnv": {},
+      "defaultReadRoots": [],
+      "defaultSessionMeta": {}
+    },
+    {
+      "id": "deepseek_acp",
+      "displayName": "DeepSeek (ACP)",
+      "description": "DeepSeek CLI (dsh) speaking the generic Agent Client Protocol",
+      "command": "dsh",
+      "args": ["--acp"],
+      "defaultEnv": {},
+      "defaultReadRoots": [],
+      "defaultSessionMeta": {}
+    },
+    {
+      "id": "antigravity_acp",
+      "displayName": "Antigravity (ACP)",
+      "description": "Antigravity CLI (agy) speaking the generic Agent Client Protocol",
+      "command": "agy",
+      "args": ["--acp"],
+      "defaultEnv": {},
+      "defaultReadRoots": [],
+      "defaultSessionMeta": {}
+    }
+  ]
+}
