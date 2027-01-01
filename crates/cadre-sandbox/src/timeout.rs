@@ -192,8 +192,10 @@ impl ThreeAxisTimeoutController {
     /// recorded, subsequent timeout checks or `cancel()` calls will not overwrite it.
     pub async fn wait_for_trigger(&self) -> TimeoutTrigger {
         loop {
-            // Register notification BEFORE inspecting state so we never miss a wakeup.
-            let notified = self.shared.notify.notified();
+            // Pin and enable the notification waiter BEFORE inspecting state so a
+            // concurrent `notify_waiters()` between unlock and first poll can never be lost.
+            let mut notified = std::pin::pin!(self.shared.notify.notified());
+            notified.as_mut().enable();
             let earliest = {
                 let mut guard = self
                     .shared
@@ -350,5 +352,63 @@ mod tests {
                 ..
             } if r == "user aborted"
         ));
+    }
+
+    #[tokio::test]
+    async fn cancel_wakes_wait_for_trigger_with_default_policy() {
+        let ctrl = ThreeAxisTimeoutController::new(TimeoutPolicy::default());
+        let handle = ctrl.handle();
+        let waiter = tokio::spawn(async move { ctrl.wait_for_trigger().await });
+
+        tokio::task::yield_now().await;
+        assert!(handle.cancel(Some("no-deadline cancel".to_owned())));
+
+        let trigger = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("wait_for_trigger hung after cancel with TimeoutPolicy::default()")
+            .unwrap();
+        assert!(matches!(
+            trigger,
+            TimeoutTrigger::Cancelled {
+                reason: Some(ref r),
+                ..
+            } if r == "no-deadline cancel"
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_cancel_racing_wait_for_trigger_never_deadlocks() {
+        use std::sync::Barrier;
+
+        for iter in 0..200 {
+            let ctrl = ThreeAxisTimeoutController::new(TimeoutPolicy::default());
+            let handle = ctrl.handle();
+            let barrier = Arc::new(Barrier::new(2));
+            let b2 = Arc::clone(&barrier);
+
+            let cancel_thread = std::thread::spawn(move || {
+                b2.wait();
+                handle.cancel(Some(format!("race-{iter}")));
+            });
+
+            let waiter = tokio::spawn(async move {
+                barrier.wait();
+                ctrl.wait_for_trigger().await
+            });
+
+            let trigger = tokio::time::timeout(Duration::from_secs(5), waiter)
+                .await
+                .unwrap_or_else(|_| panic!("lost wakeup deadlock on iteration {iter}"))
+                .unwrap();
+            cancel_thread.join().unwrap();
+
+            assert!(matches!(
+                trigger,
+                TimeoutTrigger::Cancelled {
+                    reason: Some(ref r),
+                    ..
+                } if r == &format!("race-{iter}")
+            ));
+        }
     }
 }
