@@ -434,4 +434,50 @@ describe('@cadre-dev/workspace (Rust-backed)', () => {
     await lease.release();
     await workspace.dispose({ removeSeeds: true });
   });
+
+  it('keeps repeated persist() idempotent, rejects persist() after release(), and supports await using GitWorkspace', async () => {
+    const root = await makeTempDir('cadre-node-ws-persist-dispose-');
+    const repoDir = join(root, 'repo');
+    const stateDir = join(root, 'state');
+    const { headCommit } = await initTestRepo(repoDir);
+
+    let disposedWorktreesRoot = '';
+    {
+      await using ws = new GitWorkspace({
+        repoRoot: repoDir,
+        stateDir,
+        runId: 'async-dispose-run',
+      });
+      disposedWorktreesRoot = ws.worktreesRoot;
+
+      // 1. Repeated persist() is idempotent
+      const persistLease = await ws.checkout({
+        mode: 'detached',
+        commit: headCommit,
+      });
+      const firstPersist = persistLease.persist();
+      const secondPersist = persistLease.persist();
+      expect(secondPersist).toBe(firstPersist);
+      expect(persistLease.isReleased).toBe(true);
+      await ws.removeWorktree(firstPersist);
+
+      // 2. persist() after release() fails with WORKSPACE_INVALID_REF
+      const releasedLease = await ws.checkout({
+        mode: 'detached',
+        commit: headCommit,
+      });
+      await releasedLease.release();
+      expect(releasedLease.isReleased).toBe(true);
+      try {
+        releasedLease.persist();
+        expect.unreachable('expected WORKSPACE_INVALID_REF when calling persist() after release()');
+      } catch (err) {
+        expect(err).toBeInstanceOf(WorkspaceError);
+        expect((err as WorkspaceError).code).toBe('WORKSPACE_INVALID_REF');
+      }
+    }
+
+    // Exiting the `await using ws` block called `ws.dispose()`, cleaning up the run worktrees root.
+    await expect(lstat(disposedWorktreesRoot)).rejects.toThrow();
+  });
 });

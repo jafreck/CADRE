@@ -614,4 +614,211 @@ describe('@cadre-dev/framework/sandbox (Rust-backed)', () => {
     expect(res.stdout.trim()).toBe('ok');
     expect(await readFile(join(work, 'out.txt'), 'utf8')).toBe('from-docker');
   });
+
+  it('rejects missing paths and directories in resolveHelperPath with typed SandboxError and ignores whitespace helperPath', async () => {
+    const tempDir = await makeTempDir('cadre-node-sb-helper-dir-');
+    const scratch = join(tempDir, 'scratch');
+    await mkdir(scratch, { recursive: true });
+
+    for (const badPath of ['/nonexistent-cadre-helper-xyz', tempDir]) {
+      try {
+        resolveHelperPath(badPath);
+        expect.unreachable(`expected SANDBOX_HELPER_MISSING for ${badPath}`);
+      } catch (err) {
+        expect(err).toBeInstanceOf(SandboxError);
+        expect((err as SandboxError).code).toBe('SANDBOX_HELPER_MISSING');
+      }
+    }
+
+    // Empty / whitespace helperPath falls back to bundled sibling helper discovery (matching Rust).
+    const whitespaceHelperSandbox = new Sandbox({
+      mode: 'auto',
+      scratchBaseDir: scratch,
+      helperPath: '   ',
+    });
+    const resolved = whitespaceHelperSandbox.resolveHelperPath();
+    expect(resolved.toLowerCase()).toContain('cadre-helper');
+  });
+
+  it('deterministically tears down child processes when streaming onOutput or isProgress throws', async () => {
+    const root = await makeTempDir('cadre-node-sb-stream-throw-');
+    const scratch = join(root, 'scratch');
+    await mkdir(scratch, { recursive: true });
+
+    const group = new ProcessGroup();
+    const sandbox = new Sandbox({
+      mode: 'disabled',
+      scratchBaseDir: scratch,
+      processGroup: group,
+    });
+
+    const ac = new AbortController();
+    const outputBoom = new Error('onOutput boom');
+    await expect(
+      sandbox.exec({
+        ...nodeEval(`
+          process.stdout.write('chunk-1\\n');
+          setInterval(() => process.stdout.write('tick\\n'), 50);
+        `),
+        cwd: root,
+        signal: ac.signal,
+        onOutput() {
+          throw outputBoom;
+        },
+      }),
+    ).rejects.toBe(outputBoom);
+
+    expect(group.trackedCount).toBe(0);
+
+    const progressBoom = new Error('isProgress boom');
+    await expect(
+      sandbox.exec({
+        ...nodeEval(`
+          process.stdout.write('chunk-2\\n');
+          setInterval(() => process.stdout.write('tick\\n'), 50);
+        `),
+        cwd: root,
+        isProgress() {
+          throw progressBoom;
+        },
+      }),
+    ).rejects.toBe(progressBoom);
+
+    expect(group.trackedCount).toBe(0);
+  });
+
+  it('uses first-writer-wins for cancelReason between child.cancel() and AbortSignal', async () => {
+    const root = await makeTempDir('cadre-node-sb-cancel-fww-');
+    const scratch = join(root, 'scratch');
+    await mkdir(scratch, { recursive: true });
+
+    const sandbox = new Sandbox({
+      mode: 'disabled',
+      scratchBaseDir: scratch,
+    });
+
+    const ac = new AbortController();
+    const firstReason = { source: 'explicit-cancel', seq: 1 };
+    const laterAbortReason = { source: 'abort-signal', seq: 2 };
+
+    const child = await sandbox.spawn({
+      ...nodeEval(`setTimeout(() => {}, 30_000)`),
+      cwd: root,
+      signal: ac.signal,
+    });
+
+    child.cancel(firstReason);
+    ac.abort(laterAbortReason);
+
+    const result = await child.wait();
+    expect(result.cancelled).toBe(true);
+    expect(result.cancelReason).toBe(firstReason);
+  });
+
+  it('bounds post-exit stdout draining when a grandchild keeps stdout open and trickles bytes', async () => {
+    const root = await makeTempDir('cadre-node-sb-grandchild-');
+    const scratch = join(root, 'scratch');
+    await mkdir(scratch, { recursive: true });
+
+    const sandbox = new Sandbox({
+      mode: 'disabled',
+      scratchBaseDir: scratch,
+    });
+
+    // Parent spawns a detached grandchild inheriting stdout that trickles bytes every 40ms
+    // for 4 seconds, while the parent exits immediately.
+    const started = Date.now();
+    const child = await sandbox.spawn({
+      ...nodeEval(`
+        const { spawn } = require('node:child_process');
+        const gc = spawn(
+          process.execPath,
+          ['-e', 'let n = 0; const t = setInterval(() => { process.stdout.write("."); if (++n >= 100) { clearInterval(t); process.exit(0); } }, 40);'],
+          { detached: true, stdio: ['ignore', 'inherit', 'ignore'] },
+        );
+        gc.unref();
+        process.stdout.write('parent-done\\n');
+        process.exit(0);
+      `),
+      cwd: root,
+    });
+
+    const chunks: Buffer[] = [];
+    const [res] = await Promise.all([
+      child.wait(),
+      (async () => {
+        for await (const chunk of child.stdout) {
+          chunks.push(chunk);
+        }
+      })(),
+    ]);
+
+    const elapsedMs = Date.now() - started;
+    expect(res.exitCode).toBe(0);
+    expect(Buffer.concat(chunks).toString('utf8')).toContain('parent-done');
+    // Must stop around POST_EXIT_DRAIN_MAX (1s) instead of waiting ~4s for the grandchild.
+    expect(elapsedMs).toBeLessThan(3_000);
+  });
+
+  it('supports env unset via null and maxBuffer: 0 on both buffered and streaming exec()', async () => {
+    const root = await makeTempDir('cadre-node-sb-env-buf-');
+    const scratch = join(root, 'scratch');
+    await mkdir(scratch, { recursive: true });
+
+    const sandbox = new Sandbox({
+      mode: 'disabled',
+      scratchBaseDir: scratch,
+    });
+
+    const sentinelKey = 'CADRE_TEST_UNSET_ENV_SENTINEL';
+    const prevValue = process.env[sentinelKey];
+    process.env[sentinelKey] = 'inherited-secret';
+    try {
+      const envRes = await sandbox.exec({
+        ...nodeEval(`process.stdout.write(JSON.stringify({ present: Object.prototype.hasOwnProperty.call(process.env, ${JSON.stringify(sentinelKey)}), kept: process.env.CADRE_TEST_KEPT_ENV }))`),
+        cwd: root,
+        env: {
+          [sentinelKey]: null,
+          CADRE_TEST_KEPT_ENV: 'present-value',
+        },
+      });
+      expect(envRes.exitCode).toBe(0);
+      expect(JSON.parse(envRes.stdout)).toEqual({
+        present: false,
+        kept: 'present-value',
+      });
+    } finally {
+      if (prevValue === undefined) {
+        delete process.env[sentinelKey];
+      } else {
+        process.env[sentinelKey] = prevValue;
+      }
+    }
+
+    // maxBuffer: 0 on non-streaming exec()
+    const zeroBufRes = await sandbox.exec({
+      ...nodeEval(`process.stdout.write('stdout-data'); process.stderr.write('stderr-data');`),
+      cwd: root,
+      maxBuffer: 0,
+    });
+    expect(zeroBufRes.exitCode).toBe(0);
+    expect(zeroBufRes.stdout).toBe('');
+    expect(zeroBufRes.stderr).toBe('');
+
+    // maxBuffer: 0 on streaming exec() still invokes onOutput while returning empty buffers
+    const streamed: string[] = [];
+    const zeroBufStreamRes = await sandbox.exec({
+      ...nodeEval(`process.stdout.write('streamed-out'); process.stderr.write('streamed-err');`),
+      cwd: root,
+      maxBuffer: 0,
+      onOutput(chunk) {
+        streamed.push(chunk);
+      },
+    });
+    expect(zeroBufStreamRes.exitCode).toBe(0);
+    expect(zeroBufStreamRes.stdout).toBe('');
+    expect(zeroBufStreamRes.stderr).toBe('');
+    expect(streamed.join('')).toContain('streamed-out');
+    expect(streamed.join('')).toContain('streamed-err');
+  });
 });
