@@ -1,8 +1,14 @@
 //! Layer 1 OS confinement, process lifecycle, and optional Docker driver for CADRE.
 
 pub mod error;
+pub mod types;
 
 pub use error::SandboxError;
+pub use types::{
+    ConfinementCheckResult, ExecRequest, ExecResult, LoopbackListener, NetworkPolicy, OutputStream,
+    SandboxCapabilities, SandboxMechanism, SandboxMode, ScratchFile, ShellMode, SpawnRequest,
+    TimeoutAxis, TimeoutPolicy,
+};
 
 /// Crate version string.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
