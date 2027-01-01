@@ -436,6 +436,130 @@ export interface NativeGitWorkspaceConstructor {
   ): NativeGitWorkspace;
 }
 
+export interface NativeDagNode {
+  id: string;
+  dependsOn?: string[];
+  weight?: number;
+}
+
+export interface NativeDagPlanOptions {
+  nodes: NativeDagNode[];
+  label?: string;
+  completed?: string[];
+}
+
+export interface NativeDagNodeMetrics {
+  weight: number;
+  criticalPathTail: number;
+  remainingSerialSteps: number;
+  downstreamIds: string[];
+  downstreamCount: number;
+}
+
+export interface NativeDagPlan {
+  topologicalOrder: string[];
+  readyOrder: string[];
+  nodes: Record<string, NativeDagNodeMetrics>;
+  maxDependencyDepth: number;
+  maxConcurrentNodes: number;
+  effectiveParallelWidth: number;
+  serializationRatio: number;
+}
+
+export interface NativeLanePoolConfig {
+  defaultConcurrency?: number;
+  lanes?: Record<string, number>;
+}
+
+export interface NativeLaneStats {
+  capacity?: number | null;
+  activeSlots: number;
+  queued: number;
+}
+
+export interface NativeExactDecimalWire {
+  coefficient: string;
+  places: number;
+}
+
+export interface NativeSlotPriority {
+  criticalPathTail: number;
+  remainingSerialSteps: number;
+  downstreamCount: number;
+  weight: number;
+  declarationOrder: number;
+  exactTail?: NativeExactDecimalWire;
+  exactWeight?: NativeExactDecimalWire;
+}
+
+export interface NativeSlotRequest {
+  lane: string;
+  slots: number;
+  priority: NativeSlotPriority;
+  tag?: string;
+}
+
+export interface NativeSlotLease {
+  waiterId: number;
+  leaseId: number;
+  lane: string;
+  slots: number;
+  tag?: string;
+}
+
+export type NativeSlotRequestOutcome =
+  | { status: 'granted'; lease: NativeSlotLease }
+  | { status: 'queued'; waiterId: number };
+
+export interface NativeBatchSubmitResult {
+  waiterIds: number[];
+  granted: NativeSlotLease[];
+}
+
+export interface NativeCancelWaiterResult {
+  cancelled: boolean;
+  granted: NativeSlotLease[];
+}
+
+export interface NativeLanePool {
+  laneNames(): string[];
+  laneCapacity(lane: string): number | null;
+  availableSlots(lane: string): number | null;
+  laneStats(lane: string): NativeLaneStats;
+  requestSlot(request: NativeSlotRequest): NativeSlotRequestOutcome;
+  submitBatch(requests: NativeSlotRequest[]): NativeBatchSubmitResult;
+  releaseSlot(leaseId: number): NativeSlotLease[];
+  releaseAndSubmit(leaseId: number, requests: NativeSlotRequest[]): NativeBatchSubmitResult;
+  cancelWaiter(waiterId: number): NativeCancelWaiterResult;
+  updateWaiterPriority(waiterId: number, priority: NativeSlotPriority): NativeSlotLease[];
+}
+
+export interface NativeLanePoolConstructor {
+  new (config?: NativeLanePoolConfig | null): NativeLanePool;
+}
+
+export interface NativeRunEngine {
+  step(event: Record<string, unknown>): Array<Record<string, unknown>>;
+  snapshot(): Record<string, unknown>;
+  readonly isFinished: boolean;
+  statusAt(executionPath: string): string | null;
+  statuses(): Record<string, string>;
+  resolveLexicalPath(scopePath: string[], targetId: string): string | null;
+}
+
+export interface NativeRunEngineConstructor {
+  new (definition: Record<string, unknown>, options?: Record<string, unknown> | null): NativeRunEngine;
+  fromCheckpoint(
+    definition: Record<string, unknown>,
+    snapshot: Record<string, unknown>,
+    options?: Record<string, unknown> | null,
+  ): NativeRunEngine;
+}
+
+export type NativeRetryDecision =
+  | { decision: 'retryAfter'; delayMs: number; attempt: number; infra: boolean }
+  | { decision: 'exhausted' };
+
 export interface CadreNativeBindings {
   nativeInfo(): NativeInfo;
   NativeCancelToken: NativeCancelTokenConstructor;
@@ -450,6 +574,26 @@ export interface CadreNativeBindings {
   NativeCowFs: NativeCowFsStatic;
   NativeSeedCache: NativeSeedCacheConstructor;
   NativeGitWorkspace: NativeGitWorkspaceConstructor;
+  planDag(options: NativeDagPlanOptions): NativeDagPlan;
+  isValidGraphSegment(segment: string): boolean;
+  validateGraphCheckpoint(definition: Record<string, unknown>, snapshot: Record<string, unknown>): void;
+  invalidateGraphCheckpoint(
+    snapshot: Record<string, unknown>,
+    segmentsToInvalidate: string[],
+    metadataKeysToInvalidate?: string[] | null,
+    forceResetStatus?: boolean | null,
+    updatedAt?: string | null,
+  ): Record<string, unknown>;
+  evaluateRetryDecision(
+    policy: Record<string, unknown>,
+    logicalAttemptsCompleted: number,
+    infraRetriesUsed: number,
+    isTransient: boolean,
+    shouldRetryLogical: boolean,
+    retryAfterMs?: number | null,
+  ): NativeRetryDecision;
+  NativeLanePool: NativeLanePoolConstructor;
+  NativeRunEngine: NativeRunEngineConstructor;
 }
 
 // ============================================================================
