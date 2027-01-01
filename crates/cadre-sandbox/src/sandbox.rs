@@ -1040,20 +1040,20 @@ mod tests {
 
         let req = if cfg!(windows) {
             SpawnRequest::new("cmd.exe", &work)
-                .args(["/d", "/c", "echo %PRESET_ONLY%|%PRESET_OVERRIDE%|%PATH%"])
+                .args(["/d", "/c", "echo %PRESET_ONLY%::%PRESET_OVERRIDE%::%PATH%"])
                 .env_var("PRESET_OVERRIDE", "new")
         } else {
             SpawnRequest::new("/bin/sh", &work)
                 .args([
                     "-c",
-                    "printf '%s|%s|%s' \"$PRESET_ONLY\" \"$PRESET_OVERRIDE\" \"$PATH\"",
+                    "printf '%s::%s::%s' \"$PRESET_ONLY\" \"$PRESET_OVERRIDE\" \"$PATH\"",
                 ])
                 .env_var("PRESET_OVERRIDE", "new")
         };
 
         let res = sandbox.exec(ExecRequest::from_spawn(req)).await.unwrap();
         assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr);
-        let parts: Vec<&str> = res.stdout.trim().splitn(3, '|').collect();
+        let parts: Vec<&str> = res.stdout.trim().splitn(3, "::").collect();
         assert_eq!(parts[0], "from-preset");
         assert_eq!(parts[1], "new");
         assert!(
@@ -1139,8 +1139,10 @@ mod tests {
         assert_eq!(err.code(), "SANDBOX_CANCELLED");
 
         let captured = driver.captured_reads.lock().unwrap().clone();
-        let canonical_shell = fs::canonicalize(&custom_shell).unwrap();
-        let canonical_dir = fs::canonicalize(&shell_dir).unwrap();
+        let canonical_shell =
+            crate::policy::strip_verbatim_prefix(fs::canonicalize(&custom_shell).unwrap());
+        let canonical_dir =
+            crate::policy::strip_verbatim_prefix(fs::canonicalize(&shell_dir).unwrap());
         assert!(
             captured
                 .iter()

@@ -333,18 +333,45 @@ mod tests {
                 .contains(&fs::canonicalize(&rustup_tc).unwrap())
         );
 
+        let can_symlink = {
+            let probe_link = root.join("symlink-probe");
+            match symlink_dir(&cache_dir, &probe_link) {
+                Ok(()) => {
+                    let _ = fs::remove_dir(&probe_link).or_else(|_| fs::remove_file(&probe_link));
+                    true
+                }
+                Err(err)
+                    if cfg!(windows)
+                        && (err.kind() == std::io::ErrorKind::PermissionDenied
+                            || err.raw_os_error() == Some(1314)) =>
+                {
+                    eprintln!(
+                        "note: skipping symlink assertions in \
+                         rust_cargo_offline_wires_expected_roots_and_symlinks \
+                         (Windows symlink privilege not held: {err})"
+                    );
+                    false
+                }
+                Err(err) => panic!("unexpected symlink_dir failure: {err}"),
+            }
+        };
+
         let scratch_cargo = root.join("scratch-cargo");
         fs::create_dir_all(&scratch_cargo).unwrap();
         let mut extra_reads = Vec::new();
         wire_cargo_offline_registry(&fake_home, &scratch_cargo, &mut extra_reads);
-        assert_eq!(extra_reads.len(), 1);
-        assert!(
-            scratch_cargo
-                .join("registry")
-                .join("cache")
-                .join("index.crates.io-0123456789abcdef")
-                .exists()
-        );
+        if can_symlink {
+            assert_eq!(extra_reads.len(), 1);
+            assert!(
+                scratch_cargo
+                    .join("registry")
+                    .join("cache")
+                    .join("index.crates.io-0123456789abcdef")
+                    .exists()
+            );
+        } else {
+            assert_eq!(extra_reads, Vec::<PathBuf>::new());
+        }
 
         let _ = fs::remove_dir_all(&root);
     }
