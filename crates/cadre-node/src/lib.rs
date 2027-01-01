@@ -3,6 +3,7 @@
 pub mod cancel;
 pub mod error;
 pub mod sandbox;
+pub mod workspace;
 
 use napi_derive::napi;
 
@@ -15,6 +16,12 @@ pub use sandbox::{
     NativeScratchFile, NativeSpawnRequest, NativeTimeoutPolicy, NativeToolchainPreset,
     resolve_sandbox_helper_path, toolchain_preset_combine, toolchain_preset_macos_sdk,
     toolchain_preset_node, toolchain_preset_rust_cargo_offline, validate_docker_driver_options,
+};
+pub use workspace::{
+    NativeCacheKeyInput, NativeCheckoutMode, NativeCloneOptions, NativeCloneOutcome,
+    NativeCommitAuthor, NativeCowFs, NativeDisposeOptions, NativeGitWorkspace,
+    NativeGitWorkspaceConfig, NativePruneOrphansOptions, NativeSeedApplyOptions, NativeSeedCache,
+    NativeSeedPromoteOptions, NativeSeedSpec, NativeWorkspaceLease,
 };
 
 /// Crate version string.
