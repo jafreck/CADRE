@@ -72,8 +72,9 @@ jobs:
             cdylib: libcadre_node.so
             helper_bin: cadre-helper
             cross: true
+          # Native Windows 11 ARM64 runner so MSVC ARM64 build tools and link libraries are preinstalled.
           - triple: win32-arm64-msvc
-            os: windows-latest
+            os: windows-11-arm
             rust_target: aarch64-pc-windows-msvc
             helper_target: aarch64-pc-windows-msvc
             cdylib: cadre_node.dll
@@ -239,6 +240,7 @@ jobs:
             echo "::error::Tag '${TAG_NAME}' does not match Cargo workspace version '${CARGO_VER}'"
             exit 1
           fi
+          echo "CARGO_VER=${CARGO_VER}" >> "$GITHUB_ENV"
 
       - name: Publish Rust crates in dependency order
         env:
@@ -246,16 +248,28 @@ jobs:
         run: |
           publish_crate() {
             local crate="$1"
-            echo "Publishing ${crate}..."
-            cargo publish -p "${crate}" --locked || {
-              echo "Checking if ${crate} is already published..."
-              cargo info "${crate}" | grep -q "version:"
-            }
+            local wait_after="${2:-0}"
+            local url="https://crates.io/api/v1/crates/${crate}/${CARGO_VER}"
+            local status
+            status=$(curl -sS -o /dev/null -w '%{http_code}' \
+              -H "User-Agent: cadre-release-workflow (https://github.com/jafreck/CADRE)" \
+              "${url}")
+            if [ "${status}" = "200" ]; then
+              echo "${crate}@${CARGO_VER} is already published on crates.io; skipping."
+              return 0
+            fi
+            if [ "${status}" != "404" ]; then
+              echo "::error::Unexpected HTTP ${status} checking crates.io for ${crate}@${CARGO_VER}"
+              return 1
+            fi
+            echo "Publishing ${crate}@${CARGO_VER}..."
+            cargo publish -p "${crate}" --locked
+            if [ "${wait_after}" -gt 0 ]; then
+              sleep "${wait_after}"
+            fi
           }
-          publish_crate cadre-helper
-          sleep 20
-          publish_crate cadre-sandbox
-          sleep 30
+          publish_crate cadre-helper 20
+          publish_crate cadre-sandbox 30
           publish_crate cadre-workspace
           publish_crate cadre-graph
           publish_crate cadre-agent
