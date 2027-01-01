@@ -952,13 +952,16 @@ impl GitWorkspace {
                         .remove_worktree_by_path(&git_dir, &target_path)
                         .await?;
                 }
-                let kind = if branch_exists {
-                    WorktreeAddKind::ExistingBranch(&name)
+                let (kind, checkout_ref) = if branch_exists {
+                    (
+                        WorktreeAddKind::ExistingBranch(&name),
+                        format!("refs/heads/{name}"),
+                    )
                 } else {
-                    WorktreeAddKind::NewBranch(&name)
+                    (WorktreeAddKind::NewBranch(&name), base_ref_owned)
                 };
                 self.inner
-                    .checkout_worktree(&git_dir, &base_ref_owned, &target_path, kind)
+                    .checkout_worktree(&git_dir, &checkout_ref, &target_path, kind)
                     .await?
             };
 
