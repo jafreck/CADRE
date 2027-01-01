@@ -194,7 +194,8 @@ fn make_dir_writable(path: &Path) {
 #[cfg(not(unix))]
 #[allow(clippy::permissions_set_readonly_false)]
 fn make_dir_writable(path: &Path) {
-    if let Ok(mut perms) = fs::metadata(path).map(|m| m.permissions()) {
+    if let Ok(meta) = fs::metadata(path) {
+        let mut perms = meta.permissions();
         perms.set_readonly(false);
         let _ = fs::set_permissions(path, perms);
     }
@@ -937,13 +938,13 @@ fn set_path_mtime(path: &Path, mtime: SystemTime) {
     };
     let (secs, nanos) = match mtime.duration_since(UNIX_EPOCH) {
         Ok(dur) => (
-            i64::try_from(dur.as_secs()).unwrap_or(i64::MAX),
-            i64::from(dur.subsec_nanos()),
+            libc::time_t::try_from(dur.as_secs()).unwrap_or(libc::time_t::MAX),
+            libc::c_long::from(i32::try_from(dur.subsec_nanos()).unwrap_or(0)),
         ),
         Err(err) => {
             let dur = err.duration();
-            let secs = i64::try_from(dur.as_secs()).unwrap_or(0);
-            let sub = i64::from(dur.subsec_nanos());
+            let secs = libc::time_t::try_from(dur.as_secs()).unwrap_or(0);
+            let sub = libc::c_long::from(i32::try_from(dur.subsec_nanos()).unwrap_or(0));
             if sub == 0 {
                 (-secs, 0)
             } else {
