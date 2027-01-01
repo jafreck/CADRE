@@ -3,6 +3,16 @@
 version = 4
 
 [[package]]
+name = "cadre-agent"
+version = "0.1.0"
+dependencies = [
+ "cadre-sandbox",
+ "serde",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
 name = "cadre-helper"
 version = "0.1.0"
 

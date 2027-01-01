@@ -4,6 +4,7 @@ members = [
     "crates/cadre-helper",
     "crates/cadre-sandbox",
     "crates/cadre-workspace",
+    "crates/cadre-agent",
 ]
 exclude = [
     "packages/framework/native/windows-sandbox",
