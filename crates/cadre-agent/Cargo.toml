@@ -22,5 +22,9 @@ uuid.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 
+[[test]]
+name = "acp_integration"
+harness = false
+
 [lints]
 workspace = true
