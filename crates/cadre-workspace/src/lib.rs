@@ -4,6 +4,7 @@ pub mod cow;
 pub mod error;
 pub mod git;
 pub mod lock;
+pub mod workspace;
 
 pub use cow::{
     CacheKeyInput, CloneOptions, CloneOutcome, CowFs, DEFAULT_CLONE_TIMEOUT, ReflinkMode,
@@ -17,6 +18,10 @@ pub use git::{
     create_isolated_git_env, validate_branch_name, validate_commit_ref, validate_commit_sha,
 };
 pub use lock::{AsyncFileLock, AsyncFileLockGuard, FileLock, FileLockGuard, LockOptions};
+pub use workspace::{
+    CheckoutMode, CheckoutStrategy, DisposeOptions, GitWorkspace, GitWorkspaceConfig,
+    PruneOrphansOptions, SeedSpec, WorkspaceLease,
+};
 
 /// Crate version string.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
