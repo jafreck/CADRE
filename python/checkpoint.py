@@ -27,8 +27,9 @@ class Durability:
 
     async def load(self) -> wire.Durable:
         snapshot = await self.store.load(self.run_key)
-        portable(snapshot)
-        portable(self.recovery)
+        # Allow the enclosing snapshot and outputs/metadata maps.
+        portable(snapshot, max_depth=50)
+        portable(self.recovery, max_depth=49)
         return {
             "workflowId": self.workflow_id, "version": self.version, "runKey": self.run_key,
             "writer": str(uuid4()), "replaySafe": list(self.replay_safe),
@@ -48,7 +49,7 @@ class PersistenceError(RuntimeError):
     pass
 
 
-def portable(value: object) -> None:
+def portable(value: object, *, max_depth: int = 48) -> None:
     stack: set[int] = set()
 
     def visit(item: object) -> None:
@@ -61,7 +62,7 @@ def portable(value: object) -> None:
             if abs(item) <= 2**53 - 1 and (item != 0 or math.copysign(1, item) > 0):
                 return
             raise ValueError("Non-portable JSON number")
-        if id(item) in stack or len(stack) >= 48:
+        if id(item) in stack or len(stack) >= max_depth:
             raise ValueError("Expected acyclic portable JSON")
         stack.add(id(item))
         if type(item) is dict:

@@ -232,3 +232,22 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(PersistenceError) as failure:
                 await run.result()
             self.assertIsInstance(failure.exception.__cause__, OSError)
+
+    async def test_deep_decimal_result_round_trips_without_replay(self) -> None:
+        durable = Durability("demo", "1", "job", Store())
+        value: object = 1.8248425710452698e-127
+        for _ in range(48):
+            value = [value]
+        calls = 0
+
+        async def nested(_: Context) -> object:
+            nonlocal calls
+            calls += 1
+            return value
+
+        task = Task("nested", nested)
+        for _ in range(2):
+            async with Session(BINARY) as session:
+                run = await session.start([task], durable=durable)
+                self.assertEqual((await run.result()).output(task), value)
+        self.assertEqual(calls, 1)

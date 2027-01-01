@@ -181,3 +181,17 @@ test("a competing write cannot dispatch or report success", async () => {
   await assert.rejects(run.result, (e: unknown) => e instanceof PersistenceError && e.cause === conflict);
   assert.equal(launched, false);
 });
+
+test("reloading preserves a deep portable result down to the last bit", async () => {
+  const durable = { ...identity, store: memoryStore() };
+  let value: unknown = 1.8248425710452698e-127;
+  for (let depth = 0; depth < 48; depth++) value = [value];
+  let calls = 0;
+  const nested = task("nested", () => { calls++; return value; });
+  for (let pass = 0; pass < 2; pass++) {
+    await using session = await Session.open(binary);
+    const run = await session.start([nested], { durable });
+    assert.deepEqual((await run.result).output(nested), value);
+  }
+  assert.equal(calls, 1);
+});

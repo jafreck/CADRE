@@ -31,14 +31,14 @@ export class UncertainAttempt extends Error {
 export class PersistenceError extends Error {}
 
 // Validate before JSON.stringify can erase keys, call toJSON or replace values.
-export function portable(value: unknown): void {
+export function portable(value: unknown, maxDepth = 48): void {
   const stack = new Set<object>();
   function visit(item: unknown): void {
     if (item === null || typeof item === "boolean") return;
     if (typeof item === "string" && item.isWellFormed()) return;
     if (typeof item === "number" && Number.isFinite(item) && !Object.is(item, -0) &&
         (!Number.isInteger(item) || Number.isSafeInteger(item))) return;
-    if (typeof item !== "object" || stack.has(item) || stack.size >= 48) {
+    if (typeof item !== "object" || stack.has(item) || stack.size >= maxDepth) {
       throw new TypeError("Expected acyclic portable JSON");
     }
     const array = Array.isArray(item);
@@ -66,8 +66,9 @@ export function portable(value: unknown): void {
 export async function load(options: Durability): Promise<Durable> {
   const { workflowId, version, runKey, store, replaySafe = [], recovery = null } = options;
   const snapshot = await store.load(runKey);
-  portable(snapshot);
-  portable(recovery);
+  // A stored value is nested under snapshot.outputs or snapshot.metadata.
+  portable(snapshot, 50);
+  portable(recovery, 49);
   return { workflowId, version, runKey, writer: randomUUID(), replaySafe: [...replaySafe], snapshot, recovery };
 }
 

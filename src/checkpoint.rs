@@ -95,10 +95,10 @@ pub(crate) enum Resume {
     Uncertain(Attempt),
 }
 
-fn portable(value: &Value) -> bool {
+fn portable(value: &Value, depth: usize) -> bool {
     match value {
-        Value::Array(items) => items.iter().all(portable),
-        Value::Object(map) => map.values().all(portable),
+        Value::Array(items) => depth < 48 && items.iter().all(|v| portable(v, depth + 1)),
+        Value::Object(map) => depth < 48 && map.values().all(|v| portable(v, depth + 1)),
         Value::Number(n) => n
             .as_f64()
             .is_some_and(|n| n.abs() <= 9_007_199_254_740_991.0),
@@ -228,7 +228,7 @@ impl Snapshot {
             .metadata
             .values()
             .chain(self.outputs.values())
-            .all(portable)
+            .all(|v| portable(v, 0))
         {
             return Err("non-portable checkpoint value");
         }
