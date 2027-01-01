@@ -1,44 +1,24 @@
 # Cadre: greenfield Rust runtime and SDK implementation plan
 
-**Status:** Design proposal for review. Implementation is paused.  
-**Replaces if adopted:** [Pattern 1 implementation plan](./pattern-1-implementation-plan.md)  
-**Optional reference, not a baseline:** [paused prototype at c5829a8098](https://github.com/jafreck/CADRE/tree/c5829a8098f2afd6d481f934a97573f10d8ad587)  
-**First integration consumer:** `jafreck/cadre-factory` at [6dc39c0](https://github.com/jafreck/cadre-factory/tree/6dc39c0)
+Build one Rust workflow engine with Node.js and Python SDKs. Start with an [empty implementation tree](#starting-branch). Prove scheduling and recovery before adding agents, Git, or platform-specific code.
 
-### Review summary
-
-The first decision is whether Rust can own scheduling and recovery without turning the Python and Node bindings into two more workflow engines. Prove that with two callbacks and one shared slot. Defer the provider catalog, crate split, and platform expansion until that experiment succeeds.
-
-| Decision | Recommendation | What would change it |
-| --- | --- | --- |
-| Where should workflow behavior live? | One deterministic Rust core. SDKs execute closures and persist snapshots. | If either SDK has to interpret a loop, retry, or checkpoint, revise the callback contract before adding features. |
-| What can survive a restart? | Portable values and explicit artifact references. Native objects are session-local. | Add another encoding only for a demonstrated durable use case with cross-language fixtures. |
-| What should survive the prototype? | Behaviors, not APIs. Extract useful test scenarios or small components only when simpler than replacement. | Require independent evidence of correctness and lower maintenance cost before retaining a subsystem. |
-
-The [implementation sequence](#8-implementation-sequence-and-acceptance-gates) defines when to proceed. The [prototype appendix](#appendix-optional-evidence-from-the-prototype) is optional. The last two commits add test evidence and lockfile metadata, not new production behavior.
+**Stop for human review three times:** after both SDKs run the same workflow, after crash recovery works, and after the first end-to-end Factory workflow. [Section 8](#mandatory-design-reviews) defines the evidence, decisions, and conditions for stopping early.
 
 ## 1. Outcome and scope
 
 Cadre lets an application run ordinary code, confined commands, and coding agents in the same bounded workflow. The application decides what work to do. Cadre decides when it can run, how to stop it, and which completed work can be reused after a crash.
 
-**Start from an empty design. The entire paused rewrite is disposable.** No crate, dependency, wire format, SDK, test, or build pipeline on the branch is a prerequisite. The plan must work if none of that code is imported. A clean implementation is preferable to a compatibility layer, but rewriting a small, correct component just to make it new is not a goal.
-
 Ship one Rust runtime executable per supported platform, usable from both Node.js and Python without a language-specific native extension. A workflow expressed in either SDK must have the same scheduling, recovery, and cancellation behavior. Rust callers should be able to drive the same core in process without a server.
 
-**First demonstration:** a host callback produces a value, a dependent callback consumes it, and two competing runs share a single slot. Run this through the same Rust executable from Node and Python, then interrupt and resume it. This proves the hardest boundary without requiring an agent, Git, confinement drivers, or a provider account.
+### Starting branch
 
-### How to decide what survives
+**Use a new branch from `main` with an empty implementation tree, not an orphan branch.** A shared Git ancestor keeps diffs, review, and eventual integration straightforward. Coupling comes from files and dependencies in the build, not from Git ancestry.
 
-Define the smallest interface and a failing behavior test for the next milestone **before** evaluating prototype code. Compare reuse, extraction, a standard library or established dependency, and a fresh implementation against that same test. Count the dependencies, special cases, duplicated state, ongoing maintenance, and platform verification each option requires, not the lines already written.
+1. When implementation is authorized, create a dedicated branch in a separate clean worktree. Leave `main` and other worktrees untouched.
+2. Make the first commit a standalone cleanup on that branch. Retain only the license, required governance and contributor instructions, and this plan. Start without application code, SDKs, tests, manifests, lockfiles, generated artifacts, build scripts, or product-specific CI and publishing workflows.
+3. Review subsequent changes against that clean starting commit, so removal noise never obscures the design. Add one Cargo package and only the tooling needed for milestone 0. Introduce SDK projects and CI checks as their milestones require them.
 
-| Choice | When to use it | Example |
-| --- | --- | --- |
-| Reuse unchanged | It fits the new contract directly and passes the independent behavior tests. | An OS-specific child-reaping routine that already provides the required lifetime guarantee. |
-| Extract | A small part is useful without bringing its surrounding architecture. | Git integrity checks without a cache subsystem, or ACP message decoding without the runner. |
-| Replace | Keeping it would require adapters, parallel models, weaker guarantees, or more moving parts than starting fresh. | A new invocation loop rather than wrapping a runner that cannot cancel while its event queue is full. |
-| Omit | No release scenario requires it. | A standalone profile package, copy-on-write caching, or built-in log storage without a demonstrated need. |
-
-Do not maintain old and new paths side by side for parity. Preserve useful failure cases as black-box tests, not assertions about old internals. Make this choice locally as each capability is built; a porting inventory or a second full prototype is not a milestone.
+Each milestone must build and run from a fresh checkout without sibling worktrees, local binaries, or unpublished packages. Define a behavior test before choosing an implementation. A focused component may be reused if it passes that test without compatibility shims or pulling in an unrelated subsystem. Otherwise implement the smaller solution or omit the feature.
 
 ### Proposed design and non-negotiable behavior
 
@@ -50,7 +30,7 @@ The requirements are observable: consistent scheduling across languages, bounded
 - A scheduler owns its runs and lanes. No shared mutable lane pool inside individual engines, wakeup callbacks across locks, or second scheduling implementation.
 - Isolation defaults to a clean environment and no network. Applications authorize capabilities explicitly.
 - Start with ACP (Agent Client Protocol) for the first agent integration. Advertise only providers whose required behavior has been demonstrated.
-- No legacy API compatibility promise, line-count target, fixed RPC method count, or requirement to ship all providers at once.
+- Public APIs follow demonstrated use cases. Do not target a line count, RPC method count, or provider count.
 
 ## 2. Architecture and ownership
 
@@ -253,7 +233,7 @@ Define release, cancellation, EOF, and pruning behavior for each supported mode.
 
 ### Agent integration: one authorized invocation
 
-Start with a function that takes a confined process, a prompt, a cancellation signal, and an optional event consumer. Return one outcome with launch state, stop reason, reported usage and cost when available, and structured errors. Use an established ACP client if it can operate on the confined streams and satisfy the tests below. Otherwise implement just the required protocol subset in Rust. There is no requirement for an `AgentRunner` object, a `cadre-agent` crate, or its current dependency graph.
+Start with a function that takes a confined process, a prompt, a cancellation signal, and an optional event consumer. Return one outcome with launch state, stop reason, reported usage and cost when available, and structured errors. Use an established ACP client if it can operate on the confined streams and satisfy the tests below. Otherwise implement just the required protocol subset in Rust.
 
 Each call launches **at most one** agent process. Only the scheduler or direct caller can authorize another attempt. Correlate the graph attempt, request, events, and terminal outcome with the invocation ID. If direct calls and graph tasks share a provider quota, track cooldown deadlines once per session and key, outside the individual protocol exchange. Use the same invocation path with or without an event subscriber. Leave log storage to the application unless a concrete requirement justifies a built-in sink.
 
@@ -268,7 +248,7 @@ Each call launches **at most one** agent process. Only the scheduler or direct c
 | Settlement | Reserve before the call, release unlaunched reservations, and settle launched attempts once. Reconcile unknown outcomes after transport loss before retrying. |
 | Observability | Omit sensitive payloads from diagnostics by default. A failed observer must not erase usage or relaunch an agent. |
 
-Use **one test-only ACP peer** for the Rust library, runtime pipe tests, and both SDKs. Either extract the prototype's worker independently of its runner or write a smaller peer from the scenarios above. Launch it as an ordinary executable and compare observable events, outcomes, and side effects, not Rust types or test-harness internals. Do not ship it in runtime packages.
+Use **one test-only ACP peer** for the Rust library, runtime pipe tests, and both SDKs. Launch it as an ordinary executable and compare observable events, outcomes, and side effects, not Rust types or test-harness internals. Do not ship it in runtime packages.
 
 Add malformed replies and rate limits with retry hints. Use a controlled clock for cooldown arithmetic and explicit readiness signals for process cancellation. Prove a cooldown delays the same key, not another key, and cancelling a waiting call starts no process. Keep a bounded wall-clock guard for a hung subprocess; do not rely on sleep durations to establish event order.
 
@@ -294,17 +274,29 @@ Initial target matrix: macOS arm64/x64, Linux arm64/x64, Windows x64. Specify su
 
 ## 8. Implementation sequence and acceptance gates
 
-Each milestone ends in a runnable demonstration. A failing gate changes the design before the next layer expands it.
+Each milestone ends in a runnable demonstration. Do not start dependent work until the exit criteria pass. Fix local defects and rerun the demonstration without waiting for review. Only the three marked milestones require scheduled approval.
 
 | Milestone | Work | Exit gate |
 | --- | --- | --- |
 | **0. Specify the smallest workflow** | Write one trace for two dependent tasks, a competing run, one slot, and cancellation. Implement deterministic Rust transitions with no provider, OS driver, or transport dependency. | A virtual-clock test proves input resolution, priority, cancellation, and single release of each grant. |
-| **1. Prove both SDKs** | Add minimal framing, handshake, shutdown, and callback dispatch. Run the trace through one binary from Node and Python. | Both SDKs produce the same results and ordering without interpreting paths or scheduling tasks. A cancelled waiter consumes no slot. |
-| **2. Prove durability** | Add a transactional test store, revisioned saves, flush, restart, invalidation, and version rejection. Use a fake external effect. | Interrupt inside a callback after a committed flush. Resume in a fresh session, reconcile uncertain work, and inject failed writes and lost acknowledgements. No duplicate effect or false success. |
+| **1. Prove both SDKs** | Add minimal framing, handshake, shutdown, and callback dispatch. Run the trace through one binary from Node and Python. | Both SDKs produce the same results and ordering without interpreting paths or scheduling tasks. A cancelled waiter consumes no slot. **Stop for review A.** |
+| **2. Prove durability** | Add a transactional test store, revisioned saves, flush, restart, invalidation, and version rejection. Use a fake external effect. | Interrupt inside a callback after a committed flush. Resume in a fresh session, reconcile uncertain work, and inject failed writes and lost acknowledgements. No duplicate effect or false success. **Stop for review B.** |
 | **3. Prove confined execution** | Implement one process backend, then drive one test-only ACP peer directly and inside a scheduled task. Qualify a real provider separately. | Both SDKs agree on event order, cancellation, and usage for deltas and totals. A separate mandatory native-driver job proves allowed and denied writes, offline execution, and descendant cleanup under stalled output. |
-| **4. Prove Factory's hardest workflow** | Add branch checkout and commit, bounded loop recovery, aggregate verification errors, and a test budget ledger. | Complete the reference workflow below in both SDKs, including restart after a real Git commit. No SDK-specific scheduler, path parser, or checkpoint builder is needed. |
-| **5. Expand from concrete scenarios** | Exercise dynamic fan-out and private checkouts in an isolated scan. Add branch selection, retry/backoff, multi-slot grants, direct scheduling, or public streaming handles only against named use cases. | Each exposed feature has an independent consumer scenario and cross-language acceptance case. Defer any unused surface rather than porting it. |
+| **4. Prove the Factory workflow** | Add branch checkout and commit, bounded loop recovery, aggregate verification errors, and a test budget ledger. | Complete the reference workflow below in both SDKs, including restart after a real Git commit. No SDK-specific scheduler, path parser, or checkpoint builder is needed. **Stop for review C.** |
+| **5. Expand from concrete scenarios** | Exercise dynamic fan-out and private checkouts in an isolated scan. Add branch selection, retry/backoff, multi-slot grants, direct scheduling, or public streaming handles only against approved use cases. | Each exposed feature has an independent consumer scenario and cross-language acceptance case. Omit unused surface. |
 | **6. Release** | Document the supported subset, finalize the schema and packaging, and exercise candidate artifacts in clean environments. | Every advertised platform passes confinement, packaging, and lifecycle gates. Both installed SDKs run the quickstart and at least one documented agent integration is qualified. |
+
+### Mandatory design reviews
+
+At each stop, present a runnable example, the evidence below, and the smallest unresolved design tradeoff. **Wait for explicit approval from the project owner before starting the next milestone.** Passing tests alone is not approval. The owner can approve, narrow scope, require a redesign, or stop the work. If the design changes, repeat the affected demonstration before proceeding.
+
+| Stop | Evidence to present | Decision before continuing |
+| --- | --- | --- |
+| **A. SDK boundary** after 1, before persistence | Show both user programs and their normalized event traces for two dependent callbacks, competing runs, and cancellation on one slot. Identify where every scheduling decision is made. | Can both SDKs stay thin with this protocol? If either reconstructs graph state, interprets paths, or makes scheduling decisions, change the boundary before persisting it. |
+| **B. Recovery** after 2, before real processes or Git | Show stored revisions and an effect ledger for crashes before commit, after commit but before acknowledgement, and after an effect but before its result was saved. Demonstrate how an uncertain attempt is surfaced. | Is it unambiguous what can replay and what needs reconciliation? Reject silent data loss, automatic replay of uncertain effects, or a flush that succeeds before commit. |
+| **C. End-to-end viability** after 4, before expanding scope | Show the Factory example in both SDKs, a native confinement report, a cancelled process tree, and the commit, invocation, and publication records across restart. List the capabilities the example actually used. | Does the public API support the workflow without private hooks or duplicate orchestration? Approve a specific release scope, cut unnecessary features, or revise the design before adding platforms and providers. |
+
+**Stop early if a design assumption fails.** Do not wait for a scheduled review if the only apparent solution changes an approved boundary, weakens isolation or durability, requires unbounded buffering, or creates a second source of truth. Pause dependent work, show the smallest reproducer and the violated guarantee, and propose the simplest alternative. Resume only after the owner decides. An ordinary bug with a local fix is not a design escalation.
 
 ### Reference workflow: implement, verify, repair, publish
 
@@ -316,7 +308,7 @@ Use a temporary Git repository, a deterministic fake agent, and a transactional 
 4. Interrupt once after a committed checkpoint and once after an external effect but before its acknowledgement. Reopen the branch, reconcile the effect, invalidate incomplete verification, and resume without repeating acknowledged work.
 5. Publish through an idempotent fake sink only after successful verification and a base-revision check. Confirm one publication, no leaked reservations or slots, and the expected number of launches. Repeat with exhausted repair budget and verify no publication.
 
-This scenario defines the outcome, not a compatibility target for Factory's current API. Its queue, tracker logic, pricing policy, and SQLite schema stay outside Cadre.
+Factory owns its queue, tracker logic, pricing policy, and storage schema. Cadre must support this scenario without embedding those application decisions.
 
 ## 9. Verification and release criteria
 
@@ -333,32 +325,3 @@ This scenario defines the outcome, not a compatibility target for Factory's curr
 Measure cold startup, callback round trips, peak buffering under a slow consumer, cancellation latency, and checkpoint size on representative workflows. Record the baseline and investigate regressions. Do not substitute line counts for these measurements.
 
 **Release rule:** ship only when a fresh consumer can install either SDK, run the reference workflow, interrupt it, and recover without knowing the wire format or reimplementing graph semantics.
-
-## Appendix: optional evidence from the prototype
-
-These are leads for extracting tests or code, not a backlog. Skipping this appendix must not block any milestone.
-
-### What changed in the final two commits
-
-[7d6edd8f](https://github.com/jafreck/CADRE/commit/7d6edd8f1637f40630cf12010b900d977c68522d) adds eight Rust integration scenarios. The [test executable doubles as its own ACP worker](https://github.com/jafreck/CADRE/blob/c5829a8098f2afd6d481f934a97573f10d8ad587/crates/cadre-agent/tests/acp_integration.rs#L28-L66). The useful part is the peer's observable behavior; neither the custom test harness nor the current Rust runner is required.
-
-| Prototype scenario | Use in the new plan | Evidence still needed |
-| --- | --- | --- |
-| Streaming and token accounting | Exercise text, tools, usage, and a terminal response. | Cross-language ordering, cumulative totals, repeated final usage, and missing usage. |
-| Permissions and unsupported RPC | Preserve denial precedence and clean rejection of unsupported requests. | Verify OS enforcement independently of agent cooperation. |
-| Cooperative and forced cancellation | Exercise both peers through the same public API. | Cancel while delivery is blocked and observe actual descendant exit before reusing capacity. |
-| Shared cooldown and retry hints | Check that two calls sharing a quota wait. | Verify unrelated keys continue and cancelled waiters never launch. |
-| Three timeout axes and direct JSONL logs | Use silent, noisy, and slow consumers as failure cases. | Require a total deadline and bounded observation, not three public timeout settings or a built-in log sink. |
-| Confinement probe | Pair a successful permitted write with a denied write. | The [prototype can fall back to disabled confinement](https://github.com/jafreck/CADRE/blob/c5829a8098f2afd6d481f934a97573f10d8ad587/crates/cadre-agent/tests/acp_integration.rs#L134-L167). If running that suite for evidence, set `CADRE_REQUIRE_CONFINEMENT=1`. |
-
-[c5829a80](https://github.com/jafreck/CADRE/commit/c5829a8098f2afd6d481f934a97573f10d8ad587) records dependencies for the two prototype agent crates in `Cargo.lock`. It does not change the product contract. Resolve the greenfield dependency graph from the chosen implementation; do not copy the prototype graph as a requirement.
-
-### Other optional references
-
-| Reference at `c5829a8098` | Useful evidence | Do not inherit by default |
-| --- | --- | --- |
-| [Sandbox](https://github.com/jafreck/CADRE/tree/c5829a8098/crates/cadre-sandbox) | Platform probes, process-tree cleanup, scratch and filesystem cases | Environment inheritance, online defaults, all drivers and configuration knobs |
-| [Workspace](https://github.com/jafreck/CADRE/tree/c5829a8098/crates/cadre-workspace) | Interrupted checkout, Git metadata checks, active lease and pruning cases | Lease types, cache design, custom locking implementation |
-| [Agent](https://github.com/jafreck/CADRE/tree/c5829a8098/crates/cadre-agent) | ACP messages and error classification | Runner lifecycle, dependency list, log sink, additive usage merging, wire structs |
-| [Launch templates](https://github.com/jafreck/CADRE/blob/c5829a8098/profiles/agents.json) | Candidate commands for Claude, Copilot, DeepSeek, and Antigravity | A provider support promise, runtime installation, manifest format, profile crate |
-| [Python graph scenarios](https://github.com/jafreck/CADRE/blob/c5829a8098/bindings/python/tests/test_graph.py) | Examples of dynamic expansion, cancellation, retry, and recovery | Native extension, host-side orchestration, old API or checkpoint compatibility |
