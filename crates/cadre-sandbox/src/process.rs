@@ -25,6 +25,12 @@ use crate::types::{ExecResult, OutputStream, ShellMode, TimeoutAxis, TimeoutPoli
 /// Default grace period between `SIGTERM` and `SIGKILL` during teardown.
 pub const DEFAULT_KILL_GRACE: Duration = Duration::from_millis(1_500);
 
+/// Idle grace per read after child exit before giving up on a pipe held open by a grandchild.
+const POST_EXIT_DRAIN_IDLE_GRACE: Duration = Duration::from_millis(100);
+
+/// Hard upper bound on post-exit pipe draining so noisy descendants cannot stall `exec()`.
+const POST_EXIT_DRAIN_MAX: Duration = Duration::from_secs(1);
+
 /// Optional async cleanup hook executed if a child times out or is cancelled
 /// (e.g., `docker rm -f <container>`).
 pub type PostKillHook = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
@@ -426,38 +432,65 @@ fn send_unix_group_signal(process_id: u32, sig: libc::c_int) {
 }
 
 #[cfg(unix)]
-fn remap_inherited_fds_in_child(raw_fds: &[RawFd]) -> std::io::Result<()> {
+fn remap_inherited_fds_in_child(
+    raw_fds: &[RawFd],
+    staged: &mut [RawFd],
+    count: i32,
+) -> std::io::Result<()> {
     if raw_fds.is_empty() {
         return Ok(());
     }
-    let count = i32::try_from(raw_fds.len()).map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "too many inherited FDs")
-    })?;
-    let min_stage = 3i32.saturating_add(count);
-    let mut staged = Vec::with_capacity(raw_fds.len());
+    if staged.len() < raw_fds.len() {
+        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    let Some(min_stage) = 3i32.checked_add(count) else {
+        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+    };
 
+    // 1. Stage every inherited FD >= 3 + count with CLOEXEC (zero heap allocation).
+    let mut staged_len = 0usize;
     for &src in raw_fds {
         // SAFETY: `src` is an open descriptor inherited across fork before exec.
         let dup = unsafe { libc::fcntl(src, libc::F_DUPFD_CLOEXEC, min_stage) };
         if dup < 0 {
             let err = std::io::Error::last_os_error();
-            for fd in staged {
+            for &fd in &staged[..staged_len] {
                 unsafe {
                     libc::close(fd);
                 }
             }
             return Err(err);
         }
-        staged.push(dup);
+        staged[staged_len] = dup;
+        staged_len += 1;
     }
 
-    for (idx, &src) in staged.iter().enumerate() {
-        let target = 3i32.saturating_add(i32::try_from(idx).unwrap_or(0));
+    // 2. Close all original inherited descriptors before populating `3..3+N`.
+    for &src in raw_fds {
+        // SAFETY: Every staged FD was freshly allocated while `raw_fds` were open,
+        // so `src` cannot collide with any descriptor in `staged[..staged_len]`.
+        unsafe {
+            libc::close(src);
+        }
+    }
+
+    // 3. Map each staged FD onto `3 + idx`, clearing CLOEXEC.
+    for (idx, &src) in staged[..staged_len].iter().enumerate() {
+        let Ok(offset) = i32::try_from(idx) else {
+            let err = std::io::Error::from_raw_os_error(libc::EINVAL);
+            for &fd in &staged[..staged_len] {
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+            return Err(err);
+        };
+        let target = 3 + offset;
         // SAFETY: `src >= 3 + count > target`, so `dup2` duplicates and clears CLOEXEC on `target`.
         let rc = unsafe { libc::dup2(src, target) };
         if rc < 0 {
             let err = std::io::Error::last_os_error();
-            for fd in staged {
+            for &fd in &staged[..staged_len] {
                 unsafe {
                     libc::close(fd);
                 }
@@ -466,7 +499,8 @@ fn remap_inherited_fds_in_child(raw_fds: &[RawFd]) -> std::io::Result<()> {
         }
     }
 
-    for fd in staged {
+    // 4. Close temporary staged descriptors.
+    for &fd in &staged[..staged_len] {
         unsafe {
             libc::close(fd);
         }
@@ -651,17 +685,25 @@ impl ConfinedChild {
         }
 
         #[cfg(unix)]
-        let raw_inherited: Vec<RawFd> = request
-            .inherited_fds
-            .iter()
-            .map(AsRawFd::as_raw_fd)
-            .collect();
+        let (fds_for_child, mut staged_fds, inherited_count) = {
+            let raw: Vec<RawFd> = request
+                .inherited_fds
+                .iter()
+                .map(AsRawFd::as_raw_fd)
+                .collect();
+            let count = i32::try_from(raw.len())
+                .ok()
+                .filter(|&c| 3i32.checked_add(c).is_some())
+                .ok_or_else(|| SandboxError::ProcessFailed("too many inherited FDs".to_owned()))?;
+            let staged = vec![-1 as RawFd; raw.len()];
+            (raw, staged, count)
+        };
 
         #[cfg(unix)]
         {
-            let fds_for_child = raw_inherited;
             // SAFETY: Runs between `fork()` and `exec()` in the child process using
-            // only async-signal-safe syscalls (`setpgid`, `prctl`, `fcntl`, `dup2`, `close`).
+            // only async-signal-safe syscalls (`setpgid`, `prctl`, `fcntl`, `dup2`, `close`)
+            // and zero heap allocations (staging buffer is pre-allocated above).
             unsafe {
                 cmd.pre_exec(move || {
                     if libc::setpgid(0, 0) != 0 {
@@ -671,7 +713,7 @@ impl ConfinedChild {
                     {
                         let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
                     }
-                    remap_inherited_fds_in_child(&fds_for_child)?;
+                    remap_inherited_fds_in_child(&fds_for_child, &mut staged_fds, inherited_count)?;
                     Ok(())
                 });
             }
@@ -851,12 +893,15 @@ impl ConfinedChild {
             None
         };
 
+        let (exited_tx, exited_rx) = tokio::sync::watch::channel(false);
+
         let (stdout_task, stderr_task) = if let Some(opts) = capture {
             let stdout_handle = self.stdout.take().map(|pipe| {
                 let prog = progress.clone();
                 let is_progress = opts.is_progress.clone();
                 let on_output = opts.on_output.clone();
                 let max_buf = opts.max_buffer;
+                let exited_watch = exited_rx.clone();
                 tokio::spawn(async move {
                     drain_stream(
                         pipe,
@@ -865,6 +910,7 @@ impl ConfinedChild {
                         prog,
                         is_progress,
                         on_output,
+                        exited_watch,
                     )
                     .await
                 })
@@ -874,6 +920,7 @@ impl ConfinedChild {
                 let is_progress = opts.is_progress;
                 let on_output = opts.on_output;
                 let max_buf = opts.max_buffer;
+                let exited_watch = exited_rx;
                 tokio::spawn(async move {
                     drain_stream(
                         pipe,
@@ -882,6 +929,7 @@ impl ConfinedChild {
                         prog,
                         is_progress,
                         on_output,
+                        exited_watch,
                     )
                     .await
                 })
@@ -916,6 +964,7 @@ impl ConfinedChild {
         };
 
         self.exited.store(true, Ordering::SeqCst);
+        let _ = exited_tx.send(true);
 
         // Ensure no surviving process-group members remain on Unix after timeout/cancel.
         #[cfg(unix)]
@@ -926,14 +975,20 @@ impl ConfinedChild {
             send_unix_group_signal(p, libc::SIGKILL);
         }
 
-        if trigger.is_some()
-            && let Some(hook) = self.post_kill_hook.take()
-        {
-            hook().await;
+        if trigger.is_some() {
+            if let Some(hook) = self.post_kill_hook.take() {
+                hook().await;
+            }
+        } else {
+            self.post_kill_hook = None;
         }
 
-        if let Some(t) = stdin_task {
-            let _ = t.await;
+        if let Some(mut t) = stdin_task
+            && tokio::time::timeout(Duration::from_millis(50), &mut t)
+                .await
+                .is_err()
+        {
+            t.abort();
         }
         let stdout = match stdout_task {
             Some(t) => t.await.unwrap_or_default(),
@@ -985,6 +1040,20 @@ impl Drop for ConfinedChild {
             if let Some(ref mut child) = self.child {
                 let _ = child.start_kill();
             }
+            if let Some(hook) = self.post_kill_hook.take() {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(hook());
+                } else {
+                    std::thread::spawn(move || {
+                        if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                        {
+                            rt.block_on(hook());
+                        }
+                    });
+                }
+            }
         }
     }
 }
@@ -1032,14 +1101,45 @@ async fn drain_stream<R: AsyncRead + Unpin>(
     progress: ProgressHandle,
     is_progress: Option<ProgressPredicate>,
     on_output: Option<OutputCallback>,
+    mut child_exited: tokio::sync::watch::Receiver<bool>,
 ) -> String {
     let mut buffer = BoundedTailBuffer::new(max_buffer);
     let mut chunk = [0u8; 8192];
     let mut pending_utf8: Vec<u8> = Vec::new();
     let needs_decode = is_progress.is_some() || on_output.is_some();
+    let mut post_exit_deadline: Option<tokio::time::Instant> = None;
 
     loop {
-        match reader.read(&mut chunk).await {
+        let read_result = if let Some(hard_deadline) = post_exit_deadline {
+            let now = tokio::time::Instant::now();
+            if now >= hard_deadline {
+                break;
+            }
+            let wait_for = hard_deadline
+                .saturating_duration_since(now)
+                .min(POST_EXIT_DRAIN_IDLE_GRACE);
+            if let Ok(res) = tokio::time::timeout(wait_for, reader.read(&mut chunk)).await {
+                res
+            } else {
+                break;
+            }
+        } else if *child_exited.borrow() {
+            post_exit_deadline = Some(tokio::time::Instant::now() + POST_EXIT_DRAIN_MAX);
+            continue;
+        } else {
+            tokio::select! {
+                biased;
+                res = reader.read(&mut chunk) => res,
+                changed = child_exited.changed() => {
+                    if changed.is_ok() && *child_exited.borrow() {
+                        post_exit_deadline = Some(tokio::time::Instant::now() + POST_EXIT_DRAIN_MAX);
+                    }
+                    continue;
+                }
+            }
+        };
+
+        match read_result {
             Ok(0) | Err(_) => break,
             Ok(n) => {
                 let slice = &chunk[..n];
@@ -1533,6 +1633,134 @@ mod tests {
             res.stdout, res.stderr
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dropping_unawaited_child_triggers_post_kill_hook_and_normal_exit_does_not() {
+        let dir = make_temp_dir("cadre-proc-hook");
+        let (sleep_cmd, sleep_args, fast_cmd, fast_args) = if cfg!(windows) {
+            (
+                "cmd.exe".to_owned(),
+                vec![
+                    "/d".to_owned(),
+                    "/c".to_owned(),
+                    "ping -n 30 127.0.0.1 >NUL".to_owned(),
+                ],
+                "cmd.exe".to_owned(),
+                vec!["/d".to_owned(), "/c".to_owned(), "echo ok".to_owned()],
+            )
+        } else {
+            (
+                "/bin/sh".to_owned(),
+                vec!["-c".to_owned(), "sleep 30".to_owned()],
+                "/bin/sh".to_owned(),
+                vec!["-c".to_owned(), "echo ok".to_owned()],
+            )
+        };
+
+        // 1. Dropping an unawaited child must invoke `post_kill_hook`.
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        {
+            let mut child = ConfinedChild::spawn(ProcessSpawnRequest {
+                command: sleep_cmd,
+                args: sleep_args,
+                cwd: dir.clone(),
+                env: base_env(),
+                timeout: None,
+                kill_grace: Some(Duration::from_millis(50)),
+                #[cfg(unix)]
+                inherited_fds: Vec::new(),
+                process_group: None,
+            })
+            .unwrap();
+            child.set_post_kill_hook(Box::new(move || {
+                Box::pin(async move {
+                    let _ = tx.send(());
+                })
+            }));
+            // Dropped without calling `wait()` / `wait_with_output()`.
+        }
+        tokio::time::timeout(Duration::from_secs(2), rx)
+            .await
+            .expect("ConfinedChild::drop must trigger post_kill_hook")
+            .unwrap();
+
+        // 2. Normal exit must NOT invoke `post_kill_hook`.
+        let hook_ran = Arc::new(AtomicBool::new(false));
+        let hook_ran_clone = Arc::clone(&hook_ran);
+        let mut fast_child = ConfinedChild::spawn(ProcessSpawnRequest {
+            command: fast_cmd,
+            args: fast_args,
+            cwd: dir.clone(),
+            env: base_env(),
+            timeout: Some(TimeoutPolicy::from_millis(Some(5_000), None, None)),
+            kill_grace: None,
+            #[cfg(unix)]
+            inherited_fds: Vec::new(),
+            process_group: None,
+        })
+        .unwrap();
+        fast_child.set_post_kill_hook(Box::new(move || {
+            Box::pin(async move {
+                hook_ran_clone.store(true, Ordering::SeqCst);
+            })
+        }));
+        let res = fast_child
+            .wait_with_output(OutputCaptureOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(res.exit_code, 0);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !hook_ran.load(Ordering::SeqCst),
+            "post_kill_hook must not run after normal exit"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wait_with_output_does_not_hang_when_grandchild_holds_stdout_open() {
+        let dir = make_temp_dir("cadre-proc-grandchild-pipe");
+        let pid_file = dir.join("gc.pid");
+        // Grandchild inherits stdout/stderr and sleeps 30s while parent prints and exits immediately.
+        let script = format!(
+            "sleep 30 &\necho $! > \"{}\"\nprintf 'child-done'",
+            pid_file.display()
+        );
+        let child = ConfinedChild::spawn(ProcessSpawnRequest {
+            command: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), script],
+            cwd: dir.clone(),
+            env: base_env(),
+            timeout: Some(TimeoutPolicy::from_millis(Some(10_000), None, None)),
+            kill_grace: None,
+            inherited_fds: Vec::new(),
+            process_group: None,
+        })
+        .unwrap();
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(3),
+            child.wait_with_output(OutputCaptureOptions::default()),
+        )
+        .await
+        .expect("wait_with_output hung on grandchild keeping stdout open")
+        .unwrap();
+
+        assert_eq!(res.exit_code, 0);
+        assert_eq!(res.stdout, "child-done");
+
+        // Clean up the background sleep grandchild so tests leave no orphan process.
+        if let Ok(raw_pid) = fs::read_to_string(&pid_file)
+            && let Ok(gc_pid) = raw_pid.trim().parse::<i32>()
+        {
+            unsafe {
+                libc::kill(gc_pid, libc::SIGKILL);
+            }
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }
