@@ -5,12 +5,18 @@
 
 pub mod dag;
 pub mod error;
+pub mod lane_pool;
 
 pub use dag::{
     DagNode, DagNodeMetrics, DagPlan, DagPlanOptions, ExactDagAnalysis, ExactDecimal,
     analyze_weighted_dag, plan_dag,
 };
 pub use error::{FailureDetail, GraphError, GraphResult};
+pub use lane_pool::{
+    BatchSubmitResult, CancelWaiterResult, DEFAULT_LANE, ExactDecimalWire, LanePool,
+    LanePoolConfig, LaneStats, LeaseId, SlotLease, SlotPriority, SlotRequest, SlotRequestOutcome,
+    WaiterId, normalize_capacity_f64,
+};
 
 /// Crate version string.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
