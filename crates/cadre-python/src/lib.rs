@@ -1,5 +1,6 @@
 //! Python `PyO3` (`abi3-py310`) native bindings for CADRE core crates.
 
+pub mod agent;
 pub mod cancel;
 pub mod error;
 pub mod graph;
@@ -38,5 +39,6 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     sandbox::register(m)?;
     workspace::register(m)?;
     graph::register(m)?;
+    agent::register(m)?;
     Ok(())
 }

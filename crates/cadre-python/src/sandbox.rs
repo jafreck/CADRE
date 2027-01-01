@@ -1064,7 +1064,6 @@ pub struct PySandbox {
 
 impl PySandbox {
     /// Clone the underlying immutable [`Sandbox`] handle (cheap `Arc` clone).
-    #[allow(dead_code)]
     pub(crate) fn clone_inner(&self) -> Sandbox {
         self.inner.clone()
     }
