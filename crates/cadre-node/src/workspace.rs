@@ -662,6 +662,7 @@ pub struct NativeWorkspaceLease {
     cache_dir: Option<String>,
     env: HashMap<String, String>,
     released: Arc<AtomicBool>,
+    persisted: Arc<AtomicBool>,
 }
 
 impl NativeWorkspaceLease {
@@ -679,6 +680,7 @@ impl NativeWorkspaceLease {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         let released = Arc::new(AtomicBool::new(lease.is_released()));
+        let persisted = Arc::new(AtomicBool::new(false));
         Self {
             lease: Arc::new(AsyncMutex::new(Some(lease))),
             lease_id,
@@ -690,7 +692,29 @@ impl NativeWorkspaceLease {
             cache_dir,
             env,
             released,
+            persisted,
         }
+    }
+
+    fn persist_inner(&self) -> Result<String, WorkspaceError> {
+        let mut guard = self.lease.try_lock().map_err(|_| {
+            WorkspaceError::LockFailed(
+                "cannot persist workspace lease while another async lease operation is active"
+                    .to_owned(),
+            )
+        })?;
+        if let Some(lease) = guard.take() {
+            self.persisted.store(true, Ordering::SeqCst);
+            self.released.store(true, Ordering::SeqCst);
+            let retained = lease.persist();
+            return Ok(retained.to_string_lossy().into_owned());
+        }
+        if self.persisted.load(Ordering::SeqCst) {
+            return Ok(self.path.clone());
+        }
+        Err(WorkspaceError::InvalidRef(
+            "cannot persist workspace lease after it has already been released".to_owned(),
+        ))
     }
 }
 
@@ -796,18 +820,7 @@ impl NativeWorkspaceLease {
     /// Retain this worktree on disk (disarming RAII cleanup) and return the working tree path.
     #[napi]
     pub fn persist(&self) -> napi::Result<String> {
-        let mut guard = self.lease.try_lock().map_err(|_| {
-            encode_workspace_error(&WorkspaceError::LockFailed(
-                "cannot persist workspace lease while another async lease operation is active"
-                    .to_owned(),
-            ))
-        })?;
-        let Some(lease) = guard.take() else {
-            return Ok(self.path.clone());
-        };
-        self.released.store(true, Ordering::SeqCst);
-        let retained = lease.persist();
-        Ok(retained.to_string_lossy().into_owned())
+        self.persist_inner().map_err(|e| encode_workspace_error(&e))
     }
 
     /// Asynchronously tear down this workspace lease and clean up administrative metadata.
