@@ -1,3 +1,6 @@
+pub mod bwrap;
+pub mod seatbelt;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -12,7 +15,7 @@ use crate::types::{DriverKind, NetworkMode, SandboxMode, TimeoutPolicy};
 
 /// Fully resolved inputs handed to a confinement driver for process launch.
 #[derive(Debug)]
-pub(crate) struct DriverInvocation {
+pub struct DriverInvocation {
     pub command: String,
     pub args: Vec<String>,
     pub cwd: PathBuf,
@@ -101,8 +104,12 @@ pub(crate) fn spawn_with_driver(
             );
             spawn_direct(invocation, scratch, cancel)
         }
+        #[cfg(target_os = "linux")]
+        (DriverKind::Bwrap, _) => bwrap::spawn_bwrap(invocation, scratch, cancel),
+        #[cfg(target_os = "macos")]
+        (DriverKind::Seatbelt, _) => seatbelt::spawn_seatbelt(invocation, scratch, cancel),
         _ => Err(SandboxError::driver_unavailable(format!(
-            "driver {driver_kind:?} not yet registered"
+            "driver {driver_kind:?} is not supported on this platform"
         ))),
     }
 }
