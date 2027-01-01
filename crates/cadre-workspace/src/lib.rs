@@ -5,8 +5,10 @@ pub mod error;
 pub mod lock;
 
 pub use cow::{
-    CloneOptions, CloneOutcome, CowFs, DEFAULT_CLONE_TIMEOUT, ReflinkMode,
-    assert_canonical_real_dir, canonical_path, make_tree_removable,
+    CacheKeyInput, CloneOptions, CloneOutcome, CowFs, DEFAULT_CLONE_TIMEOUT, ReflinkMode,
+    SeedApplyOptions, SeedCache, SeedPromoteOptions, assert_canonical_real_dir, canonical_path,
+    compute_cache_seed_key, has_disallowed_seed_entries, hash_lockfiles, make_tree_removable,
+    sanitize_cloned_seed_tree,
 };
 pub use error::{CancellationToken, WorkspaceError};
 pub use lock::{AsyncFileLock, AsyncFileLockGuard, FileLock, FileLockGuard, LockOptions};

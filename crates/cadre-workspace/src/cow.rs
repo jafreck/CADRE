@@ -10,14 +10,19 @@
 //!   [`WorkspaceError::CowFailed`].
 
 use std::borrow::Cow;
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsString;
 use std::fs::{self, File, FileTimes};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use crate::error::{CancellationToken, WorkspaceError};
+use crate::lock::{AsyncFileLock, LockOptions};
 
 /// Default timeout applied to Copy-on-Write directory clones (30 seconds).
 pub const DEFAULT_CLONE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -972,6 +977,802 @@ fn set_path_mtime(_path: &Path, _mtime: SystemTime) {
     // Directory mtimes on Windows are best-effort; regular file mtimes are preserved via `File::set_times`.
 }
 
+// ============================================================================
+// Seed security, hashing, and content-addressed OS-locked `SeedCache`
+// ============================================================================
+
+/// Inputs hashed deterministically to compute a content-addressed seed cache key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheKeyInput {
+    /// Toolchain identifier (e.g., `"node-26"`, `"rustc-1.88.0"`).
+    pub toolchain_version: String,
+    /// Map of relative lockfile path -> SHA-256 hex content digest (sorted via `BTreeMap`).
+    pub lockfile_hashes: BTreeMap<String, String>,
+    /// Build profile identifier (e.g., `"debug"`, `"release"`).
+    pub build_profile: String,
+}
+
+/// Options controlling [`SeedCache::promote_from`].
+#[derive(Debug, Clone, Default)]
+pub struct SeedPromoteOptions {
+    /// Relative paths stripped from the staged seed tree before atomic promotion.
+    pub strip_paths: Vec<String>,
+    /// Skip [`sanitize_cloned_seed_tree`] (used internally for commit seeds that may
+    /// legitimately contain repository symlinks).
+    pub skip_sanitize: bool,
+    /// Options passed to [`CowFs::clone_dir`].
+    pub clone_options: CloneOptions,
+    /// Optional lock timeout / cancellation configuration.
+    pub lock_options: LockOptions,
+}
+
+/// Options controlling [`SeedCache::seed_to`].
+#[derive(Debug, Clone, Default)]
+pub struct SeedApplyOptions {
+    /// Relative paths stripped from the destination tree after cloning.
+    pub strip_paths: Vec<String>,
+    /// Skip [`has_disallowed_seed_entries`] validation before cloning.
+    pub skip_validation: bool,
+    /// Options passed to [`CowFs::clone_dir`].
+    pub clone_options: CloneOptions,
+    /// Optional lock timeout / cancellation configuration.
+    pub lock_options: LockOptions,
+}
+
+/// Validate a single path segment (`namespace`, `key`, `lease_id`, etc.) against
+/// directory traversal, separators, and NUL bytes.
+pub(crate) fn validate_path_segment(segment: &str, label: &str) -> Result<(), WorkspaceError> {
+    if segment.is_empty()
+        || segment == "."
+        || segment == ".."
+        || segment.contains("..")
+        || segment.contains('/')
+        || segment.contains('\\')
+        || segment.contains('\0')
+    {
+        return Err(WorkspaceError::SeedUnsafe(format!(
+            "invalid {label} segment: {segment:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate that `rel_path` is strictly relative and stays strictly inside `root_dir`.
+pub(crate) fn resolve_relative_within_root(
+    root_dir: &Path,
+    rel_path: &str,
+    label: &str,
+) -> Result<PathBuf, WorkspaceError> {
+    if rel_path.is_empty()
+        || rel_path.contains('\0')
+        || rel_path.starts_with('/')
+        || rel_path.starts_with('\\')
+        || Path::new(rel_path).is_absolute()
+        || (rel_path.len() >= 2
+            && rel_path.as_bytes()[0].is_ascii_alphabetic()
+            && rel_path.as_bytes()[1] == b':')
+    {
+        return Err(WorkspaceError::SeedUnsafe(format!(
+            "invalid {label} path (must be relative within root): {rel_path:?}"
+        )));
+    }
+
+    let normalized_root = normalize_lexical(root_dir);
+    let mut candidate = normalized_root.clone();
+    for segment in rel_path.split(['/', '\\']) {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if !candidate.pop() || !candidate.starts_with(&normalized_root) {
+                    return Err(WorkspaceError::SeedUnsafe(format!(
+                        "invalid {label} path (escapes root): {rel_path:?}"
+                    )));
+                }
+            }
+            part => candidate.push(part),
+        }
+    }
+
+    if candidate == normalized_root || !candidate.starts_with(&normalized_root) {
+        return Err(WorkspaceError::SeedUnsafe(format!(
+            "invalid {label} path (escapes root): {rel_path:?}"
+        )));
+    }
+    Ok(candidate)
+}
+
+/// Compute the deterministic SHA-256 hex seed cache key matching `@cadre-dev/workspace` semantics.
+///
+/// Serializes `{"toolchainVersion":...,"lockfileHashes":{...sorted...},"buildProfile":...}`
+/// and returns its lowercase hex SHA-256 digest.
+pub fn compute_cache_seed_key(input: &CacheKeyInput) -> String {
+    let payload = serde_json::to_string(input).expect("CacheKeyInput serialization is infallible");
+    let mut hasher = Sha256::new();
+    hasher.update(payload.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// Hash a list of relative lockfile paths inside `worktree_dir` with SHA-256.
+///
+/// Missing files are omitted; paths escaping `worktree_dir` or absolute paths return
+/// [`WorkspaceError::SeedUnsafe`].
+#[tracing::instrument(
+    name = "workspace.seed.hash_lockfiles",
+    level = "debug",
+    skip(lockfiles),
+    fields(worktree_dir = %worktree_dir.display(), count = lockfiles.len())
+)]
+pub async fn hash_lockfiles(
+    worktree_dir: &Path,
+    lockfiles: &[&str],
+) -> Result<BTreeMap<String, String>, WorkspaceError> {
+    let base_dir = normalize_lexical(worktree_dir);
+    let paths: Vec<(String, PathBuf)> = lockfiles
+        .iter()
+        .map(|rel| {
+            let full = resolve_relative_within_root(&base_dir, rel, "lockfile")?;
+            Ok(((*rel).to_owned(), full))
+        })
+        .collect::<Result<Vec<_>, WorkspaceError>>()?;
+
+    tokio::task::spawn_blocking(move || {
+        let mut result = BTreeMap::new();
+        for (rel, full) in paths {
+            match fs::read(&full) {
+                Ok(bytes) => {
+                    let mut hasher = Sha256::new();
+                    hasher.update(&bytes);
+                    result.insert(rel, hex::encode(hasher.finalize()));
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(err) => {
+                    return Err(WorkspaceError::io(
+                        format!("failed to read lockfile {}", full.display()),
+                        &err,
+                    ));
+                }
+            }
+        }
+        Ok(result)
+    })
+    .await
+    .map_err(|err| WorkspaceError::IoError(format!("hash_lockfiles task failed: {err}")))?
+}
+
+/// Validate and normalize permissions on a freshly cloned build-cache seed tree.
+///
+/// Rejects (with [`WorkspaceError::SeedUnsafe`]):
+/// - symlink or non-directory roots
+/// - any symbolic link (including relative, absolute, dangling, or escaping symlinks)
+/// - any `.git` directory or marker entry inside the seed tree
+/// - hardlinks (`nlink > 1` on Unix)
+/// - setuid/setgid/sticky mode bits (`mode & 0o7000 != 0` on Unix)
+/// - non-regular/non-directory special entries (FIFOs, sockets, devices)
+///
+/// Normalizes permissions on Unix: directories to `0o700`, executable files to `0o700`,
+/// non-executable files to `0o600`.
+pub fn sanitize_cloned_seed_tree(root: &Path) -> Result<(), WorkspaceError> {
+    let root_meta = fs::symlink_metadata(root).map_err(|err| {
+        WorkspaceError::SeedUnsafe(format!(
+            "cannot inspect seed root {}: {err}",
+            root.display()
+        ))
+    })?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(WorkspaceError::SeedUnsafe(format!(
+            "seed root {} is not a real directory",
+            root.display()
+        )));
+    }
+    sanitize_seed_dir_perms(root, &root_meta)?;
+
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(current_dir) = stack.pop() {
+        let entries = fs::read_dir(&current_dir).map_err(|err| {
+            WorkspaceError::SeedUnsafe(format!(
+                "failed to read seed directory {}: {err}",
+                current_dir.display()
+            ))
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|err| {
+                WorkspaceError::SeedUnsafe(format!(
+                    "failed to iterate seed directory {}: {err}",
+                    current_dir.display()
+                ))
+            })?;
+            if let Some(child_dir) = sanitize_seed_entry(&entry)? {
+                stack.push(child_dir);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn sanitize_seed_dir_perms(path: &Path, meta: &fs::Metadata) -> Result<(), WorkspaceError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (meta.permissions().mode() & 0o7000) != 0 {
+            return Err(WorkspaceError::SeedUnsafe(format!(
+                "disallowed special mode bits on {}",
+                path.display()
+            )));
+        }
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|err| {
+            WorkspaceError::SeedUnsafe(format!(
+                "failed to chmod seed dir {}: {err}",
+                path.display()
+            ))
+        })?;
+    }
+    #[cfg(not(unix))]
+    let _ = (path, meta);
+    Ok(())
+}
+
+fn sanitize_seed_entry(entry: &fs::DirEntry) -> Result<Option<PathBuf>, WorkspaceError> {
+    let entry_path = entry.path();
+    if entry.file_name() == ".git" {
+        return Err(WorkspaceError::SeedUnsafe(format!(
+            "disallowed .git entry in seed tree: {}",
+            entry_path.display()
+        )));
+    }
+
+    let meta = fs::symlink_metadata(&entry_path).map_err(|err| {
+        WorkspaceError::SeedUnsafe(format!(
+            "failed to lstat seed entry {}: {err}",
+            entry_path.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(WorkspaceError::SeedUnsafe(format!(
+            "disallowed symlink in seed tree: {}",
+            entry_path.display()
+        )));
+    }
+
+    if meta.is_dir() {
+        sanitize_seed_dir_perms(&entry_path, &meta)?;
+        Ok(Some(entry_path))
+    } else if meta.is_file() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let mode = meta.permissions().mode();
+            if (mode & 0o7000) != 0 {
+                return Err(WorkspaceError::SeedUnsafe(format!(
+                    "disallowed special mode bits on {}",
+                    entry_path.display()
+                )));
+            }
+            if meta.nlink() > 1 {
+                return Err(WorkspaceError::SeedUnsafe(format!(
+                    "disallowed hardlink (nlink={}) in seed tree: {}",
+                    meta.nlink(),
+                    entry_path.display()
+                )));
+            }
+            let new_mode = if (mode & 0o100) != 0 { 0o700 } else { 0o600 };
+            fs::set_permissions(&entry_path, fs::Permissions::from_mode(new_mode)).map_err(
+                |err| {
+                    WorkspaceError::SeedUnsafe(format!(
+                        "failed to chmod seed file {}: {err}",
+                        entry_path.display()
+                    ))
+                },
+            )?;
+        }
+        Ok(None)
+    } else {
+        Err(WorkspaceError::SeedUnsafe(format!(
+            "disallowed special entry in seed tree: {}",
+            entry_path.display()
+        )))
+    }
+}
+
+/// Read-only inspection checking whether `root` contains any entry disallowed in a
+/// build-cache seed (symlinks, `.git`, hardlinks, special files, setuid/setgid/sticky
+/// bits, non-owner-rwx directories on Unix, or missing/unreadable paths).
+pub fn has_disallowed_seed_entries(root: &Path) -> bool {
+    let Ok(root_meta) = fs::symlink_metadata(root) else {
+        return true;
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = root_meta.permissions().mode();
+        if (mode & 0o7000) != 0 || (mode & 0o700) != 0o700 {
+            return true;
+        }
+    }
+
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(current_dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&current_dir) else {
+            return true;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return true;
+            };
+            if entry.file_name() == ".git" {
+                return true;
+            }
+            let entry_path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&entry_path) else {
+                return true;
+            };
+            if meta.file_type().is_symlink() {
+                return true;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if (meta.permissions().mode() & 0o7000) != 0 {
+                    return true;
+                }
+            }
+            if meta.is_dir() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if (meta.permissions().mode() & 0o700) != 0o700 {
+                        return true;
+                    }
+                }
+                stack.push(entry_path);
+            } else if meta.is_file() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if meta.nlink() > 1 {
+                        return true;
+                    }
+                }
+            } else {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn strip_confined_paths_sync(
+    root_dir: &Path,
+    strip_paths: &[String],
+) -> Result<(), WorkspaceError> {
+    if strip_paths.is_empty() {
+        return Ok(());
+    }
+    let real_root = fs::canonicalize(root_dir)
+        .map(strip_verbatim_prefix)
+        .map_err(|err| {
+            WorkspaceError::IoError(format!(
+                "failed to canonicalize {}: {err}",
+                root_dir.display()
+            ))
+        })?;
+
+    for rel_path in strip_paths {
+        let candidate = resolve_relative_within_root(&real_root, rel_path, "stripPath")?;
+        let rel = candidate.strip_prefix(&real_root).map_err(|_| {
+            WorkspaceError::SeedUnsafe(format!("invalid stripPath (escapes root): {rel_path:?}"))
+        })?;
+        let parts: Vec<OsString> = rel
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(p) => Some(p.to_os_string()),
+                _ => None,
+            })
+            .collect();
+
+        let mut current = real_root.clone();
+        let mut skip_entry = false;
+        for part in parts.iter().take(parts.len().saturating_sub(1)) {
+            current.push(part);
+            match fs::symlink_metadata(&current) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(WorkspaceError::SeedUnsafe(format!(
+                            "stripPath traverses non-directory or symlink ancestor: {rel_path:?}"
+                        )));
+                    }
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    skip_entry = true;
+                    break;
+                }
+                Err(err) => {
+                    return Err(WorkspaceError::io(
+                        format!("failed to lstat ancestor {}", current.display()),
+                        &err,
+                    ));
+                }
+            }
+        }
+        if skip_entry {
+            continue;
+        }
+
+        match fs::symlink_metadata(&candidate) {
+            Ok(_) => {
+                remove_tree_sync(&candidate).map_err(|err| {
+                    WorkspaceError::io(
+                        format!("failed to strip path {}", candidate.display()),
+                        &err,
+                    )
+                })?;
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+            Err(err) => {
+                return Err(WorkspaceError::io(
+                    format!("failed to inspect strip target {}", candidate.display()),
+                    &err,
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn dir_is_non_empty(dir: &Path) -> bool {
+    fs::read_dir(dir)
+        .ok()
+        .and_then(|mut iter| iter.next())
+        .is_some()
+}
+
+fn snapshot_dir_entries(dir: &Path) -> Result<HashSet<OsString>, WorkspaceError> {
+    let entries = fs::read_dir(dir).map_err(|err| {
+        WorkspaceError::io(format!("failed to read directory {}", dir.display()), &err)
+    })?;
+    let mut set = HashSet::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            WorkspaceError::io(
+                format!("failed to iterate directory {}", dir.display()),
+                &err,
+            )
+        })?;
+        set.insert(entry.file_name());
+    }
+    Ok(set)
+}
+
+fn clean_created_children_sync(dest_dir: &Path, pre_existing: &HashSet<OsString>) {
+    let Ok(entries) = fs::read_dir(dest_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !pre_existing.contains(&entry.file_name()) {
+            let _ = remove_tree_sync(&entry.path());
+        }
+    }
+}
+
+/// Content-addressed immutable Copy-on-Write seed cache guarded by per-key cross-process OS locks.
+#[derive(Debug, Clone)]
+pub struct SeedCache {
+    root_dir: PathBuf,
+    locks_dir: PathBuf,
+}
+
+impl SeedCache {
+    /// Create a seed cache rooted at `root_dir`, storing OS lockfiles under `<root_dir>/.locks`.
+    pub fn new(root_dir: impl Into<PathBuf>) -> Self {
+        let root_dir = normalize_lexical(&root_dir.into());
+        let locks_dir = root_dir.join(".locks");
+        Self {
+            root_dir,
+            locks_dir,
+        }
+    }
+
+    /// Create a seed cache rooted at `root_dir` with OS lockfiles stored under `locks_dir`
+    /// (e.g., `<state_dir>/locks`).
+    pub fn with_locks_dir(root_dir: impl Into<PathBuf>, locks_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            root_dir: normalize_lexical(&root_dir.into()),
+            locks_dir: normalize_lexical(&locks_dir.into()),
+        }
+    }
+
+    /// Root directory of this seed store.
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
+    }
+
+    /// Lockfile directory used to serialize concurrent promotions and applications.
+    pub fn locks_dir(&self) -> &Path {
+        &self.locks_dir
+    }
+
+    fn key_lock(&self, namespace: &str, key: &str) -> AsyncFileLock {
+        AsyncFileLock::for_key(&self.locks_dir, &format!("seed:{namespace}"), key)
+    }
+
+    /// Compute and validate the canonical target path `<root_dir>/<namespace>/<key>`.
+    pub fn get_seed_path(&self, namespace: &str, key: &str) -> Result<PathBuf, WorkspaceError> {
+        validate_path_segment(namespace, "namespace")?;
+        validate_path_segment(key, "key")?;
+        let seed_path = normalize_lexical(&self.root_dir.join(namespace).join(key));
+        if seed_path == self.root_dir || !seed_path.starts_with(&self.root_dir) {
+            return Err(WorkspaceError::SeedUnsafe(format!(
+                "seed path escapes cache root: {namespace}/{key}"
+            )));
+        }
+        Ok(seed_path)
+    }
+
+    /// Returns `true` iff a non-empty canonical seed directory exists for `(namespace, key)`.
+    pub async fn has_seed(&self, namespace: &str, key: &str) -> Result<bool, WorkspaceError> {
+        let seed_path = self.get_seed_path(namespace, key)?;
+        tokio::task::spawn_blocking(move || {
+            assert_canonical_real_dir(&seed_path) && dir_is_non_empty(&seed_path)
+        })
+        .await
+        .map_err(|err| WorkspaceError::IoError(format!("has_seed task failed: {err}")))
+    }
+
+    /// Atomically promote `source_dir` into the immutable seed cache under `(namespace, key)`.
+    ///
+    /// Acquires a per-key cross-process OS lock, clones `source_dir` into a unique temp staging
+    /// directory, sanitizes the staged tree (unless `opts.skip_sanitize`), strips any
+    /// `opts.strip_paths`, and atomically swaps the staged tree into place.
+    ///
+    /// Returns `Ok(false)` if `source_dir` does not exist, is not a canonical real directory,
+    /// or is empty.
+    #[tracing::instrument(
+        name = "workspace.seed.promote_from",
+        level = "debug",
+        skip(self, opts),
+        fields(namespace = %namespace, key = %key, source_dir = %source_dir.display())
+    )]
+    pub async fn promote_from(
+        &self,
+        namespace: &str,
+        key: &str,
+        source_dir: &Path,
+        opts: &SeedPromoteOptions,
+    ) -> Result<bool, WorkspaceError> {
+        let seed_path = self.get_seed_path(namespace, key)?;
+        let _guard = self
+            .key_lock(namespace, key)
+            .acquire_with_options(&opts.lock_options)
+            .await?;
+
+        let resolved_source = normalize_lexical(source_dir);
+        let source_valid = tokio::task::spawn_blocking({
+            let src = resolved_source.clone();
+            move || assert_canonical_real_dir(&src) && dir_is_non_empty(&src)
+        })
+        .await
+        .map_err(|err| WorkspaceError::IoError(format!("promote_from check failed: {err}")))?;
+        if !source_valid {
+            return Ok(false);
+        }
+
+        let namespace_dir = seed_path
+            .parent()
+            .ok_or_else(|| WorkspaceError::SeedUnsafe("seed path has no parent".to_owned()))?
+            .to_path_buf();
+
+        let ns_ready = tokio::task::spawn_blocking({
+            let ns_dir = namespace_dir.clone();
+            move || -> Result<bool, WorkspaceError> {
+                fs::create_dir_all(&ns_dir).map_err(|err| {
+                    WorkspaceError::io(
+                        format!("failed to create seed namespace dir {}", ns_dir.display()),
+                        &err,
+                    )
+                })?;
+                Ok(assert_canonical_real_dir(&ns_dir))
+            }
+        })
+        .await
+        .map_err(|err| WorkspaceError::IoError(format!("namespace setup task failed: {err}")))??;
+        if !ns_ready {
+            return Ok(false);
+        }
+
+        let tmp_dir = namespace_dir.join(format!("{key}.tmp-{}", Uuid::new_v4()));
+
+        // Clone source_dir -> tmp_dir via CowFs.
+        if let Err(err) = CowFs::clone_dir(&resolved_source, &tmp_dir, &opts.clone_options).await {
+            let cleanup = tmp_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || remove_tree_sync(&cleanup)).await;
+            return Err(err);
+        }
+
+        let skip_sanitize = opts.skip_sanitize;
+        let strip_paths = opts.strip_paths.clone();
+        let key_owned = key.to_owned();
+
+        tokio::task::spawn_blocking(move || -> Result<bool, WorkspaceError> {
+            let inner = (|| -> Result<bool, WorkspaceError> {
+                if !skip_sanitize {
+                    sanitize_cloned_seed_tree(&tmp_dir)?;
+                }
+                strip_confined_paths_sync(&tmp_dir, &strip_paths)?;
+
+                let old_dir = if path_exists_lstat(&seed_path) {
+                    let old = namespace_dir.join(format!("{key_owned}.old-{}", Uuid::new_v4()));
+                    fs::rename(&seed_path, &old).map_err(|err| {
+                        WorkspaceError::io(
+                            format!(
+                                "failed to rotate existing seed {} -> {}",
+                                seed_path.display(),
+                                old.display()
+                            ),
+                            &err,
+                        )
+                    })?;
+                    Some(old)
+                } else {
+                    None
+                };
+
+                if let Err(err) = fs::rename(&tmp_dir, &seed_path) {
+                    if let Some(ref old) = old_dir {
+                        let _ = fs::rename(old, &seed_path);
+                    }
+                    return Err(WorkspaceError::io(
+                        format!(
+                            "failed to promote staged seed {} -> {}",
+                            tmp_dir.display(),
+                            seed_path.display()
+                        ),
+                        &err,
+                    ));
+                }
+
+                if let Some(old) = old_dir {
+                    let _ = remove_tree_sync(&old);
+                }
+                Ok(true)
+            })();
+
+            if inner.is_err() {
+                let _ = remove_tree_sync(&tmp_dir);
+            }
+            inner
+        })
+        .await
+        .map_err(|err| {
+            WorkspaceError::IoError(format!("promote_from finalize task failed: {err}"))
+        })?
+    }
+
+    /// Hydrate `dest_dir` from the cached seed `(namespace, key)` via [`CowFs::clone_dir`].
+    ///
+    /// Acquires a per-key cross-process OS lock, validates the seed tree (unless
+    /// `opts.skip_validation`), clones into `dest_dir` while preserving unrelated
+    /// pre-existing files, and strips `opts.strip_paths` (rolling back newly created
+    /// children on any error).
+    ///
+    /// Returns `Ok(false)` if the seed does not exist, is empty, or `dest_dir` is not
+    /// a canonical real directory.
+    #[tracing::instrument(
+        name = "workspace.seed.seed_to",
+        level = "debug",
+        skip(self, opts),
+        fields(namespace = %namespace, key = %key, dest_dir = %dest_dir.display())
+    )]
+    pub async fn seed_to(
+        &self,
+        namespace: &str,
+        key: &str,
+        dest_dir: &Path,
+        opts: &SeedApplyOptions,
+    ) -> Result<bool, WorkspaceError> {
+        let seed_path = self.get_seed_path(namespace, key)?;
+        let _guard = self
+            .key_lock(namespace, key)
+            .acquire_with_options(&opts.lock_options)
+            .await?;
+
+        let resolved_dest = normalize_lexical(dest_dir);
+        let skip_validation = opts.skip_validation;
+
+        let pre_existing = tokio::task::spawn_blocking({
+            let seed = seed_path.clone();
+            let dest = resolved_dest.clone();
+            move || -> Result<Option<HashSet<OsString>>, WorkspaceError> {
+                if !assert_canonical_real_dir(&seed) || !assert_canonical_real_dir(&dest) {
+                    return Ok(None);
+                }
+                if !dir_is_non_empty(&seed) {
+                    return Ok(None);
+                }
+                if !skip_validation && has_disallowed_seed_entries(&seed) {
+                    return Err(WorkspaceError::SeedUnsafe(format!(
+                        "cached seed {} contains disallowed entries",
+                        seed.display()
+                    )));
+                }
+                snapshot_dir_entries(&dest).map(Some)
+            }
+        })
+        .await
+        .map_err(|err| WorkspaceError::IoError(format!("seed_to precheck failed: {err}")))??;
+
+        let Some(pre_existing) = pre_existing else {
+            return Ok(false);
+        };
+
+        if let Err(err) = CowFs::clone_dir(&seed_path, &resolved_dest, &opts.clone_options).await {
+            let dest_cleanup = resolved_dest.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                clean_created_children_sync(&dest_cleanup, &pre_existing);
+            })
+            .await;
+            return Err(err);
+        }
+
+        if !opts.strip_paths.is_empty() {
+            let strip_paths = opts.strip_paths.clone();
+            let dest_strip = resolved_dest.clone();
+            let strip_res = tokio::task::spawn_blocking(move || {
+                let res = strip_confined_paths_sync(&dest_strip, &strip_paths);
+                if res.is_err() {
+                    clean_created_children_sync(&dest_strip, &pre_existing);
+                }
+                res
+            })
+            .await
+            .map_err(|err| WorkspaceError::IoError(format!("seed_to strip task failed: {err}")))?;
+            strip_res?;
+        }
+
+        Ok(true)
+    }
+
+    /// Remove a cached seed `(namespace, key)` safely under its per-key OS lock.
+    #[tracing::instrument(
+        name = "workspace.seed.remove_seed",
+        level = "debug",
+        skip(self),
+        fields(namespace = %namespace, key = %key)
+    )]
+    pub async fn remove_seed(&self, namespace: &str, key: &str) -> Result<(), WorkspaceError> {
+        let seed_path = self.get_seed_path(namespace, key)?;
+        let _guard = self.key_lock(namespace, key).acquire().await?;
+        tokio::task::spawn_blocking(move || {
+            remove_tree_sync(&seed_path).map_err(|err| {
+                WorkspaceError::io(
+                    format!("failed to remove seed {}", seed_path.display()),
+                    &err,
+                )
+            })
+        })
+        .await
+        .map_err(|err| WorkspaceError::IoError(format!("remove_seed task failed: {err}")))?
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1193,5 +1994,401 @@ mod tests {
         assert!(!assert_canonical_real_dir(&root.join("missing")));
 
         let _ = remove_tree_sync(&root);
+    }
+
+    #[tokio::test]
+    async fn hash_lockfiles_and_compute_cache_seed_key_match_ts_semantics() {
+        let dir = make_temp_dir("cadre-seed-hash");
+        fs::write(dir.join("package-lock.json"), b"{\"lockfileVersion\":3}").unwrap();
+
+        let hashes = hash_lockfiles(&dir, &["package-lock.json", "missing.lock"])
+            .await
+            .unwrap();
+        let keys: Vec<&String> = hashes.keys().collect();
+        assert_eq!(keys, vec!["package-lock.json"]);
+
+        let escape_err = hash_lockfiles(&dir, &["../escape.lock"]).await.unwrap_err();
+        assert_eq!(escape_err.code(), "WORKSPACE_SEED_UNSAFE");
+        assert!(escape_err.to_string().contains("escapes root"));
+
+        let abs_err = hash_lockfiles(&dir, &["/abs/path.lock"]).await.unwrap_err();
+        assert_eq!(abs_err.code(), "WORKSPACE_SEED_UNSAFE");
+        assert!(abs_err.to_string().contains("relative within root"));
+
+        let k1 = compute_cache_seed_key(&CacheKeyInput {
+            toolchain_version: "node-26".to_owned(),
+            lockfile_hashes: BTreeMap::from([
+                ("b".to_owned(), "2".to_owned()),
+                ("a".to_owned(), "1".to_owned()),
+            ]),
+            build_profile: "release".to_owned(),
+        });
+        let k2 = compute_cache_seed_key(&CacheKeyInput {
+            toolchain_version: "node-26".to_owned(),
+            lockfile_hashes: BTreeMap::from([
+                ("a".to_owned(), "1".to_owned()),
+                ("b".to_owned(), "2".to_owned()),
+            ]),
+            build_profile: "release".to_owned(),
+        });
+        assert_eq!(k1, k2);
+        // Verify exact SHA-256 parity with JS JSON.stringify({toolchainVersion,lockfileHashes,buildProfile}).
+        let expected_json = r#"{"toolchainVersion":"node-26","lockfileHashes":{"a":"1","b":"2"},"buildProfile":"release"}"#;
+        let mut h = Sha256::new();
+        h.update(expected_json.as_bytes());
+        assert_eq!(k1, hex::encode(h.finalize()));
+
+        let _ = remove_tree_sync(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn seed_cache_promotes_overwrites_seeds_strips_and_validates_security() {
+        let dir = make_temp_dir("cadre-seed-cache");
+        let src = dir.join("src");
+        let dest = dir.join("dest");
+        let cache_dir = dir.join("cache");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(src.join("artifact.txt"), b"compiled-v1").unwrap();
+        fs::write(src.join("sub/tmp.lock"), b"strip-me").unwrap();
+        fs::write(src.join("run.sh"), b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(src.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let cache = SeedCache::new(&cache_dir);
+
+        // Invalid namespace / key segments are rejected with WORKSPACE_SEED_UNSAFE.
+        for bad in ["", ".", "..", "a/b", "a\\b", "bad\0seg"] {
+            assert_eq!(
+                cache.get_seed_path(bad, "k").unwrap_err().code(),
+                "WORKSPACE_SEED_UNSAFE"
+            );
+            assert_eq!(
+                cache.get_seed_path("ns", bad).unwrap_err().code(),
+                "WORKSPACE_SEED_UNSAFE"
+            );
+        }
+
+        // Empty or nonexistent source returns Ok(false).
+        let empty_src = dir.join("empty");
+        fs::create_dir_all(&empty_src).unwrap();
+        assert!(
+            !cache
+                .promote_from(
+                    "build",
+                    "k-empty",
+                    &empty_src,
+                    &SeedPromoteOptions::default()
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            !cache
+                .promote_from(
+                    "build",
+                    "k-missing",
+                    &dir.join("nope"),
+                    &SeedPromoteOptions::default()
+                )
+                .await
+                .unwrap()
+        );
+        assert!(!cache.has_seed("build", "key1").await.unwrap());
+
+        // Promote v1 with nested stripPaths + missing stripPath ignored.
+        assert!(
+            cache
+                .promote_from(
+                    "build",
+                    "key1",
+                    &src,
+                    &SeedPromoteOptions {
+                        strip_paths: vec!["sub/tmp.lock".to_owned(), "nonexistent/file".to_owned()],
+                        ..SeedPromoteOptions::default()
+                    }
+                )
+                .await
+                .unwrap()
+        );
+        assert!(cache.has_seed("build", "key1").await.unwrap());
+
+        // Overwrite existing seed (exercises atomic oldDir swap & cleanup).
+        fs::write(src.join("artifact.txt"), b"compiled-v2").unwrap();
+        assert!(
+            cache
+                .promote_from(
+                    "build",
+                    "key1",
+                    &src,
+                    &SeedPromoteOptions {
+                        strip_paths: vec!["sub/tmp.lock".to_owned()],
+                        ..SeedPromoteOptions::default()
+                    }
+                )
+                .await
+                .unwrap()
+        );
+
+        // Seed to destination and verify v2 + preexisting preservation + stripped file absent.
+        fs::write(dest.join("preexisting.txt"), b"keep").unwrap();
+        assert!(
+            cache
+                .seed_to("build", "key1", &dest, &SeedApplyOptions::default())
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            fs::read_to_string(dest.join("artifact.txt")).unwrap(),
+            "compiled-v2"
+        );
+        assert_eq!(
+            fs::read_to_string(dest.join("preexisting.txt")).unwrap(),
+            "keep"
+        );
+        assert!(!dest.join("sub/tmp.lock").exists());
+
+        // Seeding with escaping stripPath returns WORKSPACE_SEED_UNSAFE and rolls back created files.
+        let dest2 = dir.join("dest2");
+        fs::create_dir_all(&dest2).unwrap();
+        fs::write(dest2.join("preexisting.txt"), b"keep").unwrap();
+        let err = cache
+            .seed_to(
+                "build",
+                "key1",
+                &dest2,
+                &SeedApplyOptions {
+                    strip_paths: vec!["../escape".to_owned()],
+                    ..SeedApplyOptions::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "WORKSPACE_SEED_UNSAFE");
+        assert_eq!(
+            fs::read_to_string(dest2.join("preexisting.txt")).unwrap(),
+            "keep"
+        );
+        assert!(!dest2.join("artifact.txt").exists());
+
+        // Missing seed or non-directory dest returns Ok(false).
+        assert!(
+            !cache
+                .seed_to("build", "missing", &dest2, &SeedApplyOptions::default())
+                .await
+                .unwrap()
+        );
+        assert!(
+            !cache
+                .seed_to(
+                    "build",
+                    "key1",
+                    &dir.join("nope"),
+                    &SeedApplyOptions::default()
+                )
+                .await
+                .unwrap()
+        );
+
+        cache.remove_seed("build", "key1").await.unwrap();
+        assert!(!cache.has_seed("build", "key1").await.unwrap());
+
+        let _ = remove_tree_sync(&dir);
+    }
+
+    #[tokio::test]
+    async fn seed_sanitization_rejects_symlinks_hardlinks_and_dot_git() {
+        let dir = make_temp_dir("cadre-seed-sanitize");
+        let regular_file = dir.join("file.txt");
+        fs::write(&regular_file, b"hi").unwrap();
+
+        assert_eq!(
+            sanitize_cloned_seed_tree(&regular_file).unwrap_err().code(),
+            "WORKSPACE_SEED_UNSAFE"
+        );
+        assert!(has_disallowed_seed_entries(&regular_file));
+        assert!(has_disallowed_seed_entries(&dir.join("missing")));
+
+        // `.git` directory or file inside seed tree is rejected.
+        let git_dir = dir.join("with-git");
+        fs::create_dir_all(git_dir.join(".git")).unwrap();
+        fs::write(git_dir.join(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
+        assert_eq!(
+            sanitize_cloned_seed_tree(&git_dir).unwrap_err().code(),
+            "WORKSPACE_SEED_UNSAFE"
+        );
+        assert!(has_disallowed_seed_entries(&git_dir));
+
+        #[cfg(unix)]
+        {
+            // Symlink rejected (absolute & relative).
+            let sym_dir = dir.join("sym-dir");
+            fs::create_dir_all(&sym_dir).unwrap();
+            std::os::unix::fs::symlink(&regular_file, sym_dir.join("abs-link")).unwrap();
+            assert_eq!(
+                sanitize_cloned_seed_tree(&sym_dir).unwrap_err().code(),
+                "WORKSPACE_SEED_UNSAFE"
+            );
+            assert!(has_disallowed_seed_entries(&sym_dir));
+
+            // Hardlink (nlink > 1) rejected.
+            let hl_dir = dir.join("hl-dir");
+            fs::create_dir_all(&hl_dir).unwrap();
+            fs::write(hl_dir.join("a.txt"), b"x").unwrap();
+            fs::hard_link(hl_dir.join("a.txt"), hl_dir.join("b.txt")).unwrap();
+            assert_eq!(
+                sanitize_cloned_seed_tree(&hl_dir).unwrap_err().code(),
+                "WORKSPACE_SEED_UNSAFE"
+            );
+            assert!(has_disallowed_seed_entries(&hl_dir));
+
+            // Promoting an unsafe source rejects with WORKSPACE_SEED_UNSAFE and leaves no seed.
+            let cache = SeedCache::new(dir.join("cache"));
+            let promote_err = cache
+                .promote_from("build", "bad-sym", &sym_dir, &SeedPromoteOptions::default())
+                .await
+                .unwrap_err();
+            assert_eq!(promote_err.code(), "WORKSPACE_SEED_UNSAFE");
+            assert!(!cache.has_seed("build", "bad-sym").await.unwrap());
+        }
+
+        let _ = remove_tree_sync(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn seed_cache_handles_concurrent_same_process_promotions_and_applies() {
+        let dir = make_temp_dir("cadre-seed-concurrent");
+        let cache = SeedCache::new(dir.join("cache"));
+
+        let mut handles = Vec::new();
+        for worker in 0..8usize {
+            let cache_clone = cache.clone();
+            let dir_clone = dir.clone();
+            handles.push(tokio::spawn(async move {
+                let src = dir_clone.join(format!("src-{worker}"));
+                let dst = dir_clone.join(format!("dst-{worker}"));
+                fs::create_dir_all(&src).unwrap();
+                fs::create_dir_all(&dst).unwrap();
+                let payload = format!("worker-{worker}-payload");
+                fs::write(src.join("artifact.txt"), &payload).unwrap();
+
+                assert!(
+                    cache_clone
+                        .promote_from("ns", "shared-key", &src, &SeedPromoteOptions::default())
+                        .await
+                        .unwrap()
+                );
+                assert!(
+                    cache_clone
+                        .seed_to("ns", "shared-key", &dst, &SeedApplyOptions::default())
+                        .await
+                        .unwrap()
+                );
+                let observed = fs::read_to_string(dst.join("artifact.txt")).unwrap();
+                assert!(
+                    observed.starts_with("worker-") && observed.ends_with("-payload"),
+                    "corrupted seed payload observed: {observed:?}"
+                );
+            }));
+        }
+
+        for h in handles {
+            h.await.unwrap();
+        }
+        assert!(cache.has_seed("ns", "shared-key").await.unwrap());
+
+        let _ = remove_tree_sync(&dir);
+    }
+
+    /// Child-process worker invoked by `multiprocess_seed_cache_promotion_and_apply_is_race_free`.
+    #[test]
+    #[ignore = "helper entry point spawned by multiprocess_seed_cache_promotion_and_apply_is_race_free"]
+    fn multiprocess_seed_cache_worker() {
+        let Ok(cache_root) = std::env::var("CADRE_SEED_TEST_ROOT") else {
+            return;
+        };
+        let worker_id = std::env::var("CADRE_SEED_TEST_WORKER").unwrap();
+        let base_dir = PathBuf::from(std::env::var("CADRE_SEED_TEST_BASE").unwrap());
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let cache = SeedCache::new(PathBuf::from(cache_root));
+            for iter in 0..5usize {
+                let src = base_dir.join(format!("src-{worker_id}-{iter}"));
+                let dst = base_dir.join(format!("dst-{worker_id}-{iter}"));
+                fs::create_dir_all(&src).unwrap();
+                fs::create_dir_all(&dst).unwrap();
+                fs::write(src.join("meta.txt"), format!("w={worker_id};i={iter}")).unwrap();
+                fs::write(src.join("blob.bin"), vec![0xABu8; 4096]).unwrap();
+
+                assert!(
+                    cache
+                        .promote_from("mp", "shared", &src, &SeedPromoteOptions::default())
+                        .await
+                        .unwrap()
+                );
+                assert!(
+                    cache
+                        .seed_to("mp", "shared", &dst, &SeedApplyOptions::default())
+                        .await
+                        .unwrap()
+                );
+                let meta = fs::read_to_string(dst.join("meta.txt")).unwrap();
+                assert!(meta.starts_with("w=") && meta.contains(";i="));
+                assert_eq!(fs::read(dst.join("blob.bin")).unwrap().len(), 4096);
+            }
+        });
+    }
+
+    #[test]
+    fn multiprocess_seed_cache_promotion_and_apply_is_race_free() {
+        let dir = make_temp_dir("cadre-seed-multiproc");
+        let cache_root = dir.join("cache");
+        let exe = std::env::current_exe().unwrap();
+
+        let mut children = Vec::new();
+        for worker in 0..4usize {
+            let child = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "cow::tests::multiprocess_seed_cache_worker",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("CADRE_SEED_TEST_ROOT", &cache_root)
+                .env("CADRE_SEED_TEST_BASE", &dir)
+                .env("CADRE_SEED_TEST_WORKER", worker.to_string())
+                .spawn()
+                .expect("failed to spawn seed cache worker");
+            children.push(child);
+        }
+
+        for mut child in children {
+            let status = child.wait().unwrap();
+            assert!(status.success(), "seed cache worker failed: {status}");
+        }
+
+        // Verify no leftover `.tmp-*` or `.old-*` staging directories in namespace dir.
+        let ns_dir = cache_root.join("mp");
+        let leftovers: Vec<String> = fs::read_dir(&ns_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-") || name.contains(".old-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "leftover temp staging dirs after concurrent multi-process promotion: {leftovers:?}"
+        );
+        assert!(ns_dir.join("shared/meta.txt").is_file());
+
+        let _ = remove_tree_sync(&dir);
     }
 }
