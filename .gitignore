@@ -13,3 +13,15 @@ coverage/
 bindings/node/native/native/
 bindings/node/*/dist/
 bindings/node/node_modules/
+
+# Python bindings / local virtualenv & build artifacts
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+bindings/python/**/*.so
+bindings/python/**/*.pyd
+bindings/python/src/cadre/_bin/
+bindings/python/cadre/_bin/
+bindings/python/dist/
+bindings/python/target/
