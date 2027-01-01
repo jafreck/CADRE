@@ -29,7 +29,9 @@ use crate::policy::{
 };
 use crate::presets::{ToolchainPreset, host_home_dir, wire_cargo_offline_registry};
 use crate::process::{ConfinedChild, OutputCaptureOptions, ProcessGroup, resolve_shell_command};
-use crate::scratch::{ScratchGuard, build_confined_env, make_tree_removable, seed_scratch_files};
+use crate::scratch::{
+    ScratchGuard, build_confined_env, env_get, make_tree_removable, seed_scratch_files,
+};
 use crate::types::{
     ConfinementCheckResult, ExecRequest, ExecResult, NetworkPolicy, SandboxCapabilities,
     SandboxMechanism, SandboxMode, ShellMode, SpawnRequest, TimeoutPolicy,
@@ -524,9 +526,7 @@ impl Sandbox {
         // Wire opt-in offline Cargo registry cache symlinks ONLY when opted in via preset.
         if self.inner.combined_preset.cargo_offline_registry {
             let cargo_offline = !request.network.is_online()
-                || env
-                    .get("CARGO_NET_OFFLINE")
-                    .is_some_and(|v| v == "true" || v == "1");
+                || env_get(&env, "CARGO_NET_OFFLINE").is_some_and(|v| v == "true" || v == "1");
             if cargo_offline && let Some(home) = host_home_dir() {
                 wire_cargo_offline_registry(&home, &scratch_paths.cargo_home_dir, &mut extra_reads);
             }
@@ -537,8 +537,7 @@ impl Sandbox {
         // Grant read access to the resolved target executable (or custom shell binary)
         // and its parent directory so tools/shells outside SYSTEM_READ_ROOTS can execute.
         if matches!(request.shell, ShellMode::None | ShellMode::Custom(_)) {
-            let path_dirs: Vec<PathBuf> = env
-                .get("PATH")
+            let path_dirs: Vec<PathBuf> = env_get(&env, "PATH")
                 .map(|raw| std::env::split_paths(raw).collect())
                 .unwrap_or_default();
             if let Some(real_cmd) = resolve_executable_realpath(&target_command, &path_dirs) {

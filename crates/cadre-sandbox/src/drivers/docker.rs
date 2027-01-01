@@ -20,6 +20,7 @@ use crate::drivers::{
 use crate::error::SandboxError;
 use crate::policy::{is_strictly_inside, normalize_lexical};
 use crate::process::{ConfinedChild, OutputCaptureOptions, ProcessSpawnRequest};
+use crate::scratch::{env_key_eq, env_set_with_case};
 use crate::types::{SandboxCapabilities, SandboxMechanism, TimeoutPolicy};
 
 /// Container `ulimit` resource restriction (`--ulimit <type>=<soft>:<hard>`).
@@ -270,7 +271,7 @@ impl DockerSandboxDriver {
         // Pass `-e KEY` without `=VALUE` so values are inherited from the docker CLI env
         // instead of leaking credentials into host process argv / `ps`.
         for key in prepared.env.keys() {
-            if key != "PATH" {
+            if !env_key_eq(key, "PATH", cfg!(windows)) {
                 args.push("-e".to_owned());
                 args.push(key.clone());
             }
@@ -285,6 +286,19 @@ impl DockerSandboxDriver {
         args.extend(prepared.target_args.iter().cloned());
         args
     }
+}
+
+fn merge_docker_child_env(
+    mut host_env: BTreeMap<String, String>,
+    prepared_env: &BTreeMap<String, String>,
+    case_insensitive: bool,
+) -> BTreeMap<String, String> {
+    for (k, v) in prepared_env {
+        if !env_key_eq(k, "PATH", case_insensitive) {
+            env_set_with_case(&mut host_env, k.clone(), v.clone(), case_insensitive);
+        }
+    }
+    host_env
 }
 
 async fn remove_container_best_effort(
@@ -429,12 +443,8 @@ impl SandboxDriver for DockerSandboxDriver {
             let short_id = &Uuid::new_v4().simple().to_string()[..12];
             let container_name = format!("cadre-sbx-{short_id}");
 
-            let mut child_env: BTreeMap<String, String> = std::env::vars().collect();
-            for (k, v) in &prepared.env {
-                if k != "PATH" {
-                    child_env.insert(k.clone(), v.clone());
-                }
-            }
+            let child_env =
+                merge_docker_child_env(std::env::vars().collect(), &prepared.env, cfg!(windows));
 
             let run_args = self.build_run_args(&prepared, Some(&container_name), &nested_read_only);
             let mut child = ConfinedChild::spawn(ProcessSpawnRequest {
@@ -642,5 +652,36 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-e", "API_TOKEN"]));
         assert!(!args.windows(2).any(|w| w == ["-e", "PATH"]));
         assert!(!args.iter().any(|a| a.contains("super-secret-value")));
+    }
+
+    #[test]
+    fn docker_child_env_merge_skips_path_and_dedups_case_insensitively() {
+        let host_env = BTreeMap::from([
+            ("Path".to_owned(), "C:\\Windows\\System32".to_owned()),
+            ("Temp".to_owned(), "C:\\HostTemp".to_owned()),
+        ]);
+        let prepared_env = BTreeMap::from([
+            ("Path".to_owned(), "/container/bin".to_owned()),
+            ("PATH".to_owned(), "/other/bin".to_owned()),
+            ("TEMP".to_owned(), "C:\\SandboxTemp".to_owned()),
+            ("API_TOKEN".to_owned(), "secret".to_owned()),
+        ]);
+
+        let merged = merge_docker_child_env(host_env, &prepared_env, true);
+        assert_eq!(
+            merged.get("Path").map(String::as_str),
+            Some("C:\\Windows\\System32")
+        );
+        assert!(!merged.contains_key("PATH"));
+        let temp_keys: Vec<&String> = merged
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case("TEMP"))
+            .collect();
+        assert_eq!(temp_keys, vec!["TEMP"]);
+        assert_eq!(
+            merged.get("TEMP").map(String::as_str),
+            Some("C:\\SandboxTemp")
+        );
+        assert_eq!(merged.get("API_TOKEN").map(String::as_str), Some("secret"));
     }
 }

@@ -208,20 +208,112 @@ pub fn cleanup_invocation_scratch(invocation_dir: &Path) {
     let _ = fs::remove_dir_all(invocation_dir);
 }
 
+/// Returns true iff `a` and `b` match as environment variable keys under `case_insensitive`.
+pub fn env_key_eq(a: &str, b: &str, case_insensitive: bool) -> bool {
+    if case_insensitive {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+/// Look up an environment variable key in `env`, matching ASCII case-insensitively
+/// when `case_insensitive` is true.
+pub fn env_get_with_case<'a>(
+    env: &'a BTreeMap<String, String>,
+    key: &str,
+    case_insensitive: bool,
+) -> Option<&'a str> {
+    if !case_insensitive {
+        return env.get(key).map(String::as_str);
+    }
+    if let Some(val) = env.get(key) {
+        return Some(val.as_str());
+    }
+    env.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.as_str())
+}
+
+/// Set an environment variable in `env`. When `case_insensitive` is true, any existing
+/// keys that ASCII case-insensitively match `key` are removed first so no duplicate
+/// colliding entries remain.
+pub fn env_set_with_case(
+    env: &mut BTreeMap<String, String>,
+    key: String,
+    value: String,
+    case_insensitive: bool,
+) {
+    if case_insensitive {
+        env_remove_with_case(env, &key, true);
+    }
+    env.insert(key, value);
+}
+
+/// Remove an environment variable from `env`. When `case_insensitive` is true, all
+/// existing keys that ASCII case-insensitively match `key` are removed.
+pub fn env_remove_with_case(env: &mut BTreeMap<String, String>, key: &str, case_insensitive: bool) {
+    if !case_insensitive {
+        env.remove(key);
+        return;
+    }
+    env.retain(|k, _| !k.eq_ignore_ascii_case(key));
+}
+
+/// Platform-aware wrapper around [`env_get_with_case`] using `cfg!(windows)`.
+pub fn env_get<'a>(env: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    env_get_with_case(env, key, cfg!(windows))
+}
+
+/// Platform-aware wrapper around [`env_set_with_case`] using `cfg!(windows)`.
+pub fn env_set(env: &mut BTreeMap<String, String>, key: String, value: String) {
+    env_set_with_case(env, key, value, cfg!(windows));
+}
+
+/// Platform-aware wrapper around [`env_remove_with_case`] using `cfg!(windows)`.
+pub fn env_remove(env: &mut BTreeMap<String, String>, key: &str) {
+    env_remove_with_case(env, key, cfg!(windows));
+}
+
+/// Returns true iff `key` is a VS Code / Electron terminal variable stripped from child envs,
+/// matching ASCII case-insensitively when `case_insensitive` is true.
+pub fn is_vscode_env_key_with_case(key: &str, case_insensitive: bool) -> bool {
+    if case_insensitive {
+        key.as_bytes()
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"VSCODE_"))
+            || key.eq_ignore_ascii_case("ELECTRON_RUN_AS_NODE")
+            || key.eq_ignore_ascii_case("TERM_PROGRAM")
+            || key.eq_ignore_ascii_case("TERM_PROGRAM_VERSION")
+            || key.eq_ignore_ascii_case("COLORTERM")
+    } else {
+        key.starts_with("VSCODE_")
+            || matches!(
+                key,
+                "ELECTRON_RUN_AS_NODE" | "TERM_PROGRAM" | "TERM_PROGRAM_VERSION" | "COLORTERM"
+            )
+    }
+}
+
 /// Returns true iff `key` is a VS Code / Electron terminal variable stripped from child envs.
 pub fn is_vscode_env_key(key: &str) -> bool {
-    key.starts_with("VSCODE_")
-        || matches!(
-            key,
-            "ELECTRON_RUN_AS_NODE" | "TERM_PROGRAM" | "TERM_PROGRAM_VERSION" | "COLORTERM"
-        )
+    is_vscode_env_key_with_case(key, cfg!(windows))
+}
+
+/// Strip VS Code / Electron / terminal host variables from an environment map,
+/// using explicit case-sensitivity semantics.
+pub fn strip_vscode_env_with_case(
+    env: BTreeMap<String, String>,
+    case_insensitive: bool,
+) -> BTreeMap<String, String> {
+    env.into_iter()
+        .filter(|(k, _)| !is_vscode_env_key_with_case(k, case_insensitive))
+        .collect()
 }
 
 /// Strip VS Code / Electron / terminal host variables from an environment map.
 pub fn strip_vscode_env(env: BTreeMap<String, String>) -> BTreeMap<String, String> {
-    env.into_iter()
-        .filter(|(k, _)| !is_vscode_env_key(k))
-        .collect()
+    strip_vscode_env_with_case(env, cfg!(windows))
 }
 
 fn build_confined_path(extra_path: &[PathBuf]) -> String {
@@ -254,7 +346,11 @@ fn build_confined_path(extra_path: &[PathBuf]) -> String {
         .unwrap_or_default()
 }
 
-fn insert_windows_baseline_env(env: &mut BTreeMap<String, String>, scratch: &InvocationScratch) {
+fn insert_windows_baseline_env(
+    env: &mut BTreeMap<String, String>,
+    scratch: &InvocationScratch,
+    case_insensitive: bool,
+) {
     if !cfg!(windows) {
         return;
     }
@@ -262,7 +358,6 @@ fn insert_windows_baseline_env(env: &mut BTreeMap<String, String>, scratch: &Inv
         "SystemRoot",
         "WINDIR",
         "ComSpec",
-        "COMSPEC",
         "PATHEXT",
         "SystemDrive",
         "ProgramFiles",
@@ -272,40 +367,49 @@ fn insert_windows_baseline_env(env: &mut BTreeMap<String, String>, scratch: &Inv
         "ProgramData",
     ] {
         if let Ok(val) = std::env::var(key) {
-            env.insert(key.to_owned(), val);
+            env_set_with_case(env, key.to_owned(), val, case_insensitive);
         }
     }
-    env.insert(
+    env_set_with_case(
+        env,
         "USERPROFILE".to_owned(),
         scratch.home_dir.to_string_lossy().into_owned(),
+        case_insensitive,
     );
-    env.insert(
+    env_set_with_case(
+        env,
         "TEMP".to_owned(),
         scratch.tmp_dir.to_string_lossy().into_owned(),
+        case_insensitive,
     );
-    env.insert(
+    env_set_with_case(
+        env,
         "TMP".to_owned(),
         scratch.tmp_dir.to_string_lossy().into_owned(),
+        case_insensitive,
     );
-    env.insert(
+    env_set_with_case(
+        env,
         "APPDATA".to_owned(),
         scratch.config_dir.to_string_lossy().into_owned(),
+        case_insensitive,
     );
-    env.insert(
+    env_set_with_case(
+        env,
         "LOCALAPPDATA".to_owned(),
         scratch.data_dir.to_string_lossy().into_owned(),
+        case_insensitive,
     );
 }
 
-/// Build the baseline isolated environment for a confined invocation.
-///
-/// Toolchain-specific environment variables (e.g., `RUSTUP_HOME`, `DEVELOPER_DIR`)
-/// are only merged when supplied via `preset_env`.
-pub fn build_confined_env(
+/// Build the baseline isolated environment for a confined invocation with explicit
+/// case-sensitivity semantics for key merges and removals.
+pub fn build_confined_env_with_case(
     scratch: &InvocationScratch,
     extra_path: &[PathBuf],
     preset_env: &BTreeMap<String, String>,
     overrides: &BTreeMap<String, Option<String>>,
+    case_insensitive: bool,
 ) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     env.insert("PATH".to_owned(), build_confined_path(extra_path));
@@ -321,48 +425,73 @@ pub fn build_confined_env(
     env.insert("GIT_OPTIONAL_LOCKS".to_owned(), "0".to_owned());
     env.insert("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned());
 
-    insert_windows_baseline_env(&mut env, scratch);
+    insert_windows_baseline_env(&mut env, scratch, case_insensitive);
 
-    env.insert(
+    env_set_with_case(
+        &mut env,
         "HOME".to_owned(),
         scratch.home_dir.to_string_lossy().into_owned(),
+        case_insensitive,
     );
-    env.insert(
+    env_set_with_case(
+        &mut env,
         "TMPDIR".to_owned(),
         scratch.tmp_dir.to_string_lossy().into_owned(),
+        case_insensitive,
     );
-    env.insert(
+    env_set_with_case(
+        &mut env,
         "XDG_CACHE_HOME".to_owned(),
         scratch.cache_dir.to_string_lossy().into_owned(),
+        case_insensitive,
     );
-    env.insert(
+    env_set_with_case(
+        &mut env,
         "XDG_CONFIG_HOME".to_owned(),
         scratch.config_dir.to_string_lossy().into_owned(),
+        case_insensitive,
     );
-    env.insert(
+    env_set_with_case(
+        &mut env,
         "XDG_DATA_HOME".to_owned(),
         scratch.data_dir.to_string_lossy().into_owned(),
+        case_insensitive,
     );
-    env.insert(
+    env_set_with_case(
+        &mut env,
         "CARGO_HOME".to_owned(),
         scratch.cargo_home_dir.to_string_lossy().into_owned(),
+        case_insensitive,
     );
 
     for (k, v) in preset_env {
-        env.insert(k.clone(), v.clone());
+        env_set_with_case(&mut env, k.clone(), v.clone(), case_insensitive);
     }
     for (k, v) in overrides {
         match v {
             Some(val) => {
-                env.insert(k.clone(), val.clone());
+                env_set_with_case(&mut env, k.clone(), val.clone(), case_insensitive);
             }
             None => {
-                env.remove(k);
+                env_remove_with_case(&mut env, k, case_insensitive);
             }
         }
     }
-    env.remove("NODE_V8_COVERAGE");
+    env_remove_with_case(&mut env, "NODE_V8_COVERAGE", case_insensitive);
     env
+}
+
+/// Build the baseline isolated environment for a confined invocation.
+///
+/// Toolchain-specific environment variables (e.g., `RUSTUP_HOME`, `DEVELOPER_DIR`)
+/// are only merged when supplied via `preset_env`.
+pub fn build_confined_env(
+    scratch: &InvocationScratch,
+    extra_path: &[PathBuf],
+    preset_env: &BTreeMap<String, String>,
+    overrides: &BTreeMap<String, Option<String>>,
+) -> BTreeMap<String, String> {
+    build_confined_env_with_case(scratch, extra_path, preset_env, overrides, cfg!(windows))
 }
 
 #[cfg(test)]
@@ -451,6 +580,104 @@ mod tests {
         ]));
         assert_eq!(stripped.len(), 1);
         assert_eq!(stripped.get("KEEP_ME").map(String::as_str), Some("yes"));
+
+        guard.cleanup();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn env_helpers_deduplicate_and_remove_case_insensitively() {
+        let mut env = BTreeMap::from([
+            ("Path".to_owned(), "C:\\Windows".to_owned()),
+            ("PATH".to_owned(), "C:\\Duplicate".to_owned()),
+            ("Other".to_owned(), "keep".to_owned()),
+        ]);
+
+        assert_eq!(env_get_with_case(&env, "path", true), Some("C:\\Duplicate"));
+        env_set_with_case(&mut env, "PATH".to_owned(), "C:\\Merged".to_owned(), true);
+        let path_keys: Vec<&String> = env
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case("PATH"))
+            .collect();
+        assert_eq!(path_keys, vec!["PATH"]);
+        assert_eq!(env_get_with_case(&env, "Path", true), Some("C:\\Merged"));
+
+        env_remove_with_case(&mut env, "path", true);
+        assert!(env_get_with_case(&env, "PATH", true).is_none());
+        assert_eq!(env.get("Other").map(String::as_str), Some("keep"));
+
+        // Case-sensitive mode keeps distinct casings separate.
+        let mut cs_env = BTreeMap::from([("Path".to_owned(), "one".to_owned())]);
+        env_set_with_case(&mut cs_env, "PATH".to_owned(), "two".to_owned(), false);
+        assert_eq!(cs_env.len(), 2);
+        assert_eq!(env_get_with_case(&cs_env, "Path", false), Some("one"));
+        assert_eq!(env_get_with_case(&cs_env, "PATH", false), Some("two"));
+        env_remove_with_case(&mut cs_env, "path", false);
+        assert_eq!(cs_env.len(), 2);
+    }
+
+    #[test]
+    fn strip_vscode_env_handles_case_insensitivity_and_utf8() {
+        let input = BTreeMap::from([
+            ("vscode_ipc_hook".to_owned(), "1".to_owned()),
+            ("Vscode_Pid".to_owned(), "42".to_owned()),
+            ("electron_run_as_node".to_owned(), "1".to_owned()),
+            ("Term_Program".to_owned(), "vscode".to_owned()),
+            ("term_program_version".to_owned(), "1.99".to_owned()),
+            ("colorterm".to_owned(), "truecolor".to_owned()),
+            ("café_var".to_owned(), "keep".to_owned()),
+            ("KEEP_ME".to_owned(), "yes".to_owned()),
+        ]);
+
+        let case_insensitive = strip_vscode_env_with_case(input.clone(), true);
+        assert_eq!(case_insensitive.len(), 2);
+        assert_eq!(
+            case_insensitive.get("KEEP_ME").map(String::as_str),
+            Some("yes")
+        );
+        assert_eq!(
+            case_insensitive.get("café_var").map(String::as_str),
+            Some("keep")
+        );
+
+        let case_sensitive = strip_vscode_env_with_case(input, false);
+        assert_eq!(case_sensitive.len(), 8);
+    }
+
+    #[test]
+    fn confined_env_case_insensitive_overrides_and_unsets_leave_no_duplicates() {
+        let base = make_temp_dir("cadre-env-ci-test");
+        let guard = ScratchGuard::create(&base).unwrap();
+        let preset_env = BTreeMap::from([
+            ("Preset_Key".to_owned(), "old".to_owned()),
+            ("Remove_Me".to_owned(), "bye".to_owned()),
+        ]);
+        let overrides = BTreeMap::from([
+            ("Path".to_owned(), Some("/custom/path".to_owned())),
+            ("PRESET_KEY".to_owned(), Some("new".to_owned())),
+            ("remove_me".to_owned(), None),
+            ("git_terminal_prompt".to_owned(), None),
+            ("node_v8_coverage".to_owned(), Some("/tmp/cov".to_owned())),
+        ]);
+
+        let env = build_confined_env_with_case(guard.paths(), &[], &preset_env, &overrides, true);
+        let path_keys: Vec<&String> = env
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case("PATH"))
+            .collect();
+        assert_eq!(path_keys, vec!["Path"]);
+        assert_eq!(env_get_with_case(&env, "PATH", true), Some("/custom/path"));
+
+        let preset_keys: Vec<&String> = env
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case("PRESET_KEY"))
+            .collect();
+        assert_eq!(preset_keys, vec!["PRESET_KEY"]);
+        assert_eq!(env_get_with_case(&env, "preset_key", true), Some("new"));
+
+        assert!(env_get_with_case(&env, "REMOVE_ME", true).is_none());
+        assert!(env_get_with_case(&env, "GIT_TERMINAL_PROMPT", true).is_none());
+        assert!(env_get_with_case(&env, "NODE_V8_COVERAGE", true).is_none());
 
         guard.cleanup();
         let _ = fs::remove_dir_all(&base);

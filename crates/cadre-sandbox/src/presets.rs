@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::policy::resolve_executable_realpath;
+use crate::scratch::env_set;
 
 /// Composable toolchain configuration explicitly opted into by callers.
 #[must_use]
@@ -189,7 +190,7 @@ impl ToolchainPreset {
                 }
             }
             for (k, v) in &preset.env {
-                combined.env.insert(k.clone(), v.clone());
+                env_set(&mut combined.env, k.clone(), v.clone());
             }
             combined.cargo_offline_registry |= preset.cargo_offline_registry;
         }

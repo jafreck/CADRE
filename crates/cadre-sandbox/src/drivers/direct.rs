@@ -4,12 +4,47 @@
 //! VS Code env stripping, and 3-axis monotonic timeouts without OS confinement.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use crate::drivers::{BoxFuture, PreparedSpawn, SandboxDriver, prepend_path_entries};
 use crate::error::SandboxError;
 use crate::process::{ConfinedChild, ProcessSpawnRequest};
-use crate::scratch::strip_vscode_env;
+use crate::scratch::{
+    env_get_with_case, env_remove_with_case, env_set_with_case, strip_vscode_env_with_case,
+};
 use crate::types::{SandboxCapabilities, SandboxMechanism};
+
+fn build_direct_env(
+    host_env: BTreeMap<String, String>,
+    extra_path: &[PathBuf],
+    preset_env: &BTreeMap<String, String>,
+    overrides: &BTreeMap<String, Option<String>>,
+    case_insensitive: bool,
+) -> BTreeMap<String, String> {
+    let mut env = strip_vscode_env_with_case(host_env, case_insensitive);
+    if !extra_path.is_empty() {
+        let merged = prepend_path_entries(
+            env_get_with_case(&env, "PATH", case_insensitive),
+            extra_path,
+        );
+        env_set_with_case(&mut env, "PATH".to_owned(), merged, case_insensitive);
+    }
+    for (k, v) in preset_env {
+        env_set_with_case(&mut env, k.clone(), v.clone(), case_insensitive);
+    }
+    for (k, v) in overrides {
+        match v {
+            Some(val) => {
+                env_set_with_case(&mut env, k.clone(), val.clone(), case_insensitive);
+            }
+            None => {
+                env_remove_with_case(&mut env, k, case_insensitive);
+            }
+        }
+    }
+    env_remove_with_case(&mut env, "NODE_V8_COVERAGE", case_insensitive);
+    env
+}
 
 /// Unconfined host execution driver.
 #[derive(Debug, Default, Clone, Copy)]
@@ -51,26 +86,13 @@ impl SandboxDriver for DirectDriver {
                 ));
             }
 
-            let mut env: BTreeMap<String, String> = strip_vscode_env(std::env::vars().collect());
-            if !prepared.extra_path.is_empty() {
-                let merged =
-                    prepend_path_entries(env.get("PATH").map(String::as_str), &prepared.extra_path);
-                env.insert("PATH".to_owned(), merged);
-            }
-            for (k, v) in &prepared.env {
-                env.insert(k.clone(), v.clone());
-            }
-            for (k, v) in &prepared.request.env {
-                match v {
-                    Some(val) => {
-                        env.insert(k.clone(), val.clone());
-                    }
-                    None => {
-                        env.remove(k);
-                    }
-                }
-            }
-            env.remove("NODE_V8_COVERAGE");
+            let env = build_direct_env(
+                std::env::vars().collect(),
+                &prepared.extra_path,
+                &prepared.env,
+                &prepared.request.env,
+                cfg!(windows),
+            );
 
             ConfinedChild::spawn(ProcessSpawnRequest {
                 command: prepared.target_command,
@@ -185,5 +207,91 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), "SANDBOX_DRIVER_UNAVAILABLE");
+    }
+
+    #[test]
+    fn direct_env_case_insensitive_preserves_extra_path_and_avoids_duplicate_keys() {
+        let existing_dir = PathBuf::from("/existing/bin");
+        let extra_dir = PathBuf::from("/extra/tool/bin");
+        let existing_path = std::env::join_paths([&existing_dir])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let host_env = BTreeMap::from([
+            ("Path".to_owned(), existing_path.clone()),
+            ("vscode_ipc_hook".to_owned(), "1".to_owned()),
+            ("Node_V8_Coverage".to_owned(), "/tmp/cov".to_owned()),
+            (
+                "ComSpec".to_owned(),
+                "C:\\Windows\\System32\\cmd.exe".to_owned(),
+            ),
+            ("KeepMe".to_owned(), "orig".to_owned()),
+        ]);
+        let preset_env = BTreeMap::from([
+            ("KEEPME".to_owned(), "preset".to_owned()),
+            ("Preset_Only".to_owned(), "yes".to_owned()),
+        ]);
+        let overrides = BTreeMap::from([
+            ("keepme".to_owned(), Some("override".to_owned())),
+            ("comspec".to_owned(), None),
+        ]);
+
+        // 1. `Path` + `extra_path` merges extra_path ahead of existing Path with no duplicate keys.
+        let merged = build_direct_env(
+            host_env.clone(),
+            std::slice::from_ref(&extra_dir),
+            &preset_env,
+            &overrides,
+            true,
+        );
+        let path_keys: Vec<&String> = merged
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case("PATH"))
+            .collect();
+        assert_eq!(path_keys, vec!["PATH"]);
+        let path_parts: Vec<PathBuf> = std::env::split_paths(merged.get("PATH").unwrap()).collect();
+        assert_eq!(path_parts, vec![extra_dir.clone(), existing_dir]);
+        assert!(env_get_with_case(&merged, "VSCODE_IPC_HOOK", true).is_none());
+        assert!(env_get_with_case(&merged, "NODE_V8_COVERAGE", true).is_none());
+        assert!(env_get_with_case(&merged, "ComSpec", true).is_none());
+        let keep_keys: Vec<&String> = merged
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case("KEEPME"))
+            .collect();
+        assert_eq!(keep_keys, vec!["keepme"]);
+        assert_eq!(merged.get("keepme").map(String::as_str), Some("override"));
+        assert_eq!(env_get_with_case(&merged, "PRESET_ONLY", true), Some("yes"));
+
+        // 2. Explicit `Path` override replaces merged `PATH` without duplicates.
+        let overridden_path = build_direct_env(
+            host_env.clone(),
+            std::slice::from_ref(&extra_dir),
+            &BTreeMap::new(),
+            &BTreeMap::from([("Path".to_owned(), Some("/only/here".to_owned()))]),
+            true,
+        );
+        let overridden_keys: Vec<&String> = overridden_path
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case("PATH"))
+            .collect();
+        assert_eq!(overridden_keys, vec!["Path"]);
+        assert_eq!(
+            overridden_path.get("Path").map(String::as_str),
+            Some("/only/here")
+        );
+
+        // 3. Explicit `path` unset removes `PATH` completely even when host had `Path` + `extra_path`.
+        let unset_path = build_direct_env(
+            host_env,
+            std::slice::from_ref(&extra_dir),
+            &BTreeMap::new(),
+            &BTreeMap::from([("path".to_owned(), None)]),
+            true,
+        );
+        assert!(
+            !unset_path.keys().any(|k| k.eq_ignore_ascii_case("PATH")),
+            "expected no PATH-equivalent keys after case-insensitive unset: {unset_path:?}"
+        );
     }
 }

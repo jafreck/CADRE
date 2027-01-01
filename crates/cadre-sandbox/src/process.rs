@@ -19,6 +19,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
 use crate::error::SandboxError;
+use crate::scratch::env_get;
 use crate::timeout::{ProgressHandle, ThreeAxisTimeoutController, TimeoutTrigger};
 use crate::types::{ExecResult, OutputStream, ShellMode, TimeoutAxis, TimeoutPolicy};
 
@@ -650,11 +651,7 @@ impl ConfinedChild {
         fields(command = %request.command, cwd = %request.cwd.display())
     )]
     pub fn spawn(request: ProcessSpawnRequest) -> Result<Self, SandboxError> {
-        let comspec = request
-            .env
-            .get("ComSpec")
-            .or_else(|| request.env.get("COMSPEC"))
-            .map(String::as_str);
+        let comspec = env_get(&request.env, "ComSpec");
         let invocation =
             resolve_spawn_invocation(&request.command, &request.args, cfg!(windows), comspec);
 
