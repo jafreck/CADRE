@@ -4,10 +4,10 @@
 //! single-commit private repositories behind a single [`GitWorkspace::checkout`]
 //! entry point backed by OS file locks and Copy-on-Write commit/build seeds.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -18,7 +18,8 @@ use uuid::Uuid;
 
 use crate::cow::{
     CloneOptions, CowFs, DEFAULT_CLONE_TIMEOUT, ReflinkMode, SeedApplyOptions, SeedCache,
-    SeedPromoteOptions, canonical_path, normalize_lexical, remove_tree_sync,
+    SeedPromoteOptions, canonical_path, canonicalize_deepest_ancestor, normalize_lexical,
+    remove_tree_sync,
 };
 use crate::error::{CancellationToken, WorkspaceError};
 use crate::git::{
@@ -232,7 +233,7 @@ struct WorkspaceInner {
     resolved_git_dir: OnceCell<PathBuf>,
     commit_seed_cache: OnceCell<SeedCache>,
     build_seed_cache: OnceCell<SeedCache>,
-    active_entries: Mutex<HashSet<String>>,
+    active_entries: Mutex<HashMap<String, usize>>,
 }
 
 impl WorkspaceInner {
@@ -293,31 +294,40 @@ impl WorkspaceInner {
     }
 
     fn register_active(&self, entry_name: &str) {
-        self.active_entries
+        let mut entries = self
+            .active_entries
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(entry_name.to_owned());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *entries.entry(entry_name.to_owned()).or_insert(0) += 1;
     }
 
     fn unregister_active(&self, entry_name: &str) {
-        self.active_entries
+        let mut entries = self
+            .active_entries
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(entry_name);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = entries.get_mut(entry_name) {
+            if *count <= 1 {
+                entries.remove(entry_name);
+            } else {
+                *count -= 1;
+            }
+        }
     }
 
     fn active_count(&self) -> usize {
         self.active_entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
+            .values()
+            .sum()
     }
 
     fn is_active(&self, entry_name: &str) -> bool {
         self.active_entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(entry_name)
+            .contains_key(entry_name)
     }
 
     async fn ensure_commit_seed(
@@ -656,7 +666,7 @@ impl GitWorkspace {
                 resolved_git_dir: OnceCell::new(),
                 commit_seed_cache: OnceCell::new(),
                 build_seed_cache: OnceCell::new(),
-                active_entries: Mutex::new(HashSet::new()),
+                active_entries: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -820,8 +830,7 @@ impl GitWorkspace {
                 if let Some(min_age) = max_age
                     && let Ok(meta) = fs::symlink_metadata(&entry_path)
                     && let Ok(modified) = meta.modified()
-                    && let Ok(age) = now.duration_since(modified)
-                    && age < min_age
+                    && now.duration_since(modified).unwrap_or(Duration::ZERO) < min_age
                 {
                     continue;
                 }
@@ -967,18 +976,26 @@ impl GitWorkspace {
         let git_dir = self.inner.git_dir().await?.clone();
         let sanitized_dir_name = format!("branch-{}", sanitize_branch_dir_name(&name));
         let cache_entry_name = format!("cache-{sanitized_dir_name}");
-        let mut active_entry_names = Vec::with_capacity(2);
         let target_path = if let Some(custom) = worktree_path {
             normalize_lexical(&custom)
         } else {
-            let wt_root = ensure_private_dir(&self.inner.worktrees_root).await?;
-            active_entry_names.push(sanitized_dir_name.clone());
-            wt_root.join(&sanitized_dir_name)
+            self.inner.worktrees_root.join(&sanitized_dir_name)
         };
-        active_entry_names.push(cache_entry_name.clone());
 
-        if let Some(parent) = target_path.parent() {
-            ensure_private_dir(parent).await?;
+        let mut active_entry_names = Vec::with_capacity(2);
+        if let Some(entry_name) = tokio::task::spawn_blocking({
+            let wt_root = self.inner.worktrees_root.clone();
+            let target = target_path.clone();
+            move || first_entry_under_root(&wt_root, &target)
+        })
+        .await
+        .map_err(|err| {
+            WorkspaceError::IoError(format!("resolve worktree path task failed: {err}"))
+        })? {
+            active_entry_names.push(entry_name);
+        }
+        if !active_entry_names.contains(&cache_entry_name) {
+            active_entry_names.push(cache_entry_name.clone());
         }
 
         for entry in &active_entry_names {
@@ -996,6 +1013,9 @@ impl GitWorkspace {
         let mut created_worktree = false;
         let mut created_branch = false;
         let setup_res = async {
+            if let Some(parent) = target_path.parent() {
+                ensure_private_dir(parent).await?;
+            }
             let branch_exists = self.inner.git.branch_exists(&git_dir, &name).await?;
             let dir_exists = tokio::task::spawn_blocking({
                 let p = target_path.clone();
@@ -1483,6 +1503,40 @@ fn sanitize_branch_dir_name(branch: &str) -> String {
     } else {
         out
     }
+}
+
+fn first_entry_under_root(root: &Path, target: &Path) -> Option<String> {
+    let canon_root = canonicalize_deepest_ancestor(root);
+    let canon_target = canonicalize_deepest_ancestor(target);
+    let root_components: Vec<Component<'_>> = canon_root.components().collect();
+    let target_components: Vec<Component<'_>> = canon_target.components().collect();
+    if target_components.len() <= root_components.len() {
+        return None;
+    }
+    let prefix_matches = root_components
+        .iter()
+        .zip(target_components.iter())
+        .all(|(r, t)| {
+            #[cfg(any(target_os = "macos", windows))]
+            {
+                r.as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&t.as_os_str().to_string_lossy())
+            }
+            #[cfg(not(any(target_os = "macos", windows)))]
+            {
+                r == t
+            }
+        });
+    if !prefix_matches {
+        return None;
+    }
+    target_components[root_components.len()..]
+        .iter()
+        .find_map(|comp| match comp {
+            Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+            _ => None,
+        })
 }
 
 async fn ensure_private_dir(dir: &Path) -> Result<PathBuf, WorkspaceError> {

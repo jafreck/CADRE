@@ -3,10 +3,10 @@
 //! defense, and true multi-process concurrency).
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File, FileTimes};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use cadre_workspace::{
     CancellationToken, CheckoutMode, CheckoutStrategy, CommitAuthor, DisposeOptions, GitClient,
@@ -1128,5 +1128,227 @@ async fn isolated_commit_validate_rejects_symlinked_shallow_file() {
     assert_eq!(err.code(), "WORKSPACE_TAMPER_DETECTED");
 
     lease.release().await.unwrap();
+    cleanup_dir(&root);
+}
+
+#[tokio::test]
+async fn prune_orphans_preserves_resumed_branch_with_explicit_worktree_path() {
+    let root = make_temp_dir("cadre-ws-prune-resumed-path");
+    let repo_dir = root.join("repo");
+    let state_dir = root.join("state");
+    let head_sha = init_repo(&repo_dir).await;
+
+    // On Unix, also exercise a symlinked `worktrees_root` so canonicalized deepest-ancestor
+    // matching is tested against canonical `persisted_path`.
+    #[cfg(unix)]
+    let configured_wt_root = {
+        let real_wt_root = state_dir.join("real-worktrees/run-1");
+        fs::create_dir_all(&real_wt_root).unwrap();
+        let link_wt_root = state_dir.join("link-worktrees");
+        std::os::unix::fs::symlink(&real_wt_root, &link_wt_root).unwrap();
+        link_wt_root
+    };
+    #[cfg(not(unix))]
+    let configured_wt_root = state_dir.join("worktrees/run-1");
+
+    let workspace = GitWorkspace::new(
+        GitWorkspaceConfig::new(&repo_dir, &state_dir)
+            .with_run_id("resume-prune-run")
+            .with_worktrees_root(&configured_wt_root)
+            .with_checkout_strategy(CheckoutStrategy::GitWorktree),
+    );
+
+    let initial = workspace
+        .checkout(CheckoutMode::Branch {
+            name: "feat/resumed-active".to_owned(),
+            base_ref: Some(head_sha),
+            resume: false,
+            worktree_path: None,
+            seed: None,
+        })
+        .await
+        .unwrap();
+    let marker = initial.path().join("wip.txt");
+    fs::write(&marker, b"live-work").unwrap();
+    let persisted_path = initial.persist();
+
+    // Resume with explicit `worktree_path: Some(persisted_path)`.
+    let resumed = workspace
+        .checkout(CheckoutMode::Branch {
+            name: "feat/resumed-active".to_owned(),
+            base_ref: None,
+            resume: true,
+            worktree_path: Some(persisted_path.clone()),
+            seed: None,
+        })
+        .await
+        .unwrap();
+
+    // While the resumed lease is active, even `include_branches: true` MUST preserve it.
+    let pruned_while_active = workspace
+        .prune_orphans(&PruneOrphansOptions {
+            include_branches: true,
+            max_age: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pruned_while_active, Vec::<PathBuf>::new());
+    assert!(persisted_path.is_dir());
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "live-work");
+
+    // After persisting again (no longer active), `include_branches: true` prunes it.
+    let _ = resumed.persist();
+    let pruned_after_persist = workspace
+        .prune_orphans(&PruneOrphansOptions {
+            include_branches: true,
+            max_age: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pruned_after_persist.len(), 1);
+    assert!(!persisted_path.exists());
+
+    cleanup_dir(&root);
+}
+
+#[tokio::test]
+async fn prune_orphans_preserves_custom_worktree_paths_inside_worktrees_root_with_refcounting() {
+    let root = make_temp_dir("cadre-ws-prune-custom-path");
+    let repo_dir = root.join("repo");
+    let state_dir = root.join("state");
+    let head_sha = init_repo(&repo_dir).await;
+
+    let workspace = GitWorkspace::new(
+        GitWorkspaceConfig::new(&repo_dir, &state_dir)
+            .with_run_id("custom-prune-run")
+            .with_checkout_strategy(CheckoutStrategy::GitWorktree),
+    );
+
+    // 1. Single custom nested path inside `worktrees_root` (not prefixed with `branch-`).
+    let custom_wt = workspace.worktrees_root().join("custom-slot/nested/wt-one");
+    let custom_lease = workspace
+        .checkout(CheckoutMode::Branch {
+            name: "feat/custom-inside".to_owned(),
+            base_ref: Some(head_sha.clone()),
+            resume: false,
+            worktree_path: Some(custom_wt),
+            seed: None,
+        })
+        .await
+        .unwrap();
+    assert!(custom_lease.path().is_dir());
+
+    // Plant an unrelated orphan alongside it to ensure pruning still works for real orphans.
+    let orphan_dir = workspace.worktrees_root().join("stale-orphan");
+    fs::create_dir_all(&orphan_dir).unwrap();
+
+    // Default `prune_orphans()` must remove `stale-orphan` but preserve `custom-slot/...`.
+    let pruned = workspace
+        .prune_orphans(&PruneOrphansOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(pruned, vec![orphan_dir.clone()]);
+    assert!(!orphan_dir.exists());
+    assert!(custom_lease.path().is_dir());
+
+    custom_lease.release().await.unwrap();
+    // Clean up now-empty parent directories inside `worktrees_root` via prune.
+    let _ = workspace
+        .prune_orphans(&PruneOrphansOptions::default())
+        .await
+        .unwrap();
+
+    // 2. Two concurrent leases sharing the same top-level entry under `worktrees_root`
+    //    verify refcounting: releasing the first must NOT expose the second to pruning.
+    let shared_a = workspace.worktrees_root().join("shared-group/wt-a");
+    let shared_b = workspace.worktrees_root().join("shared-group/wt-b");
+    let lease_a = workspace
+        .checkout(CheckoutMode::Branch {
+            name: "feat/shared-a".to_owned(),
+            base_ref: Some(head_sha.clone()),
+            resume: false,
+            worktree_path: Some(shared_a),
+            seed: None,
+        })
+        .await
+        .unwrap();
+    let lease_b = workspace
+        .checkout(CheckoutMode::Branch {
+            name: "feat/shared-b".to_owned(),
+            base_ref: Some(head_sha),
+            resume: false,
+            worktree_path: Some(shared_b),
+            seed: None,
+        })
+        .await
+        .unwrap();
+    let lease_b_path = lease_b.path().to_path_buf();
+
+    lease_a.release().await.unwrap();
+
+    let pruned_while_b_active = workspace
+        .prune_orphans(&PruneOrphansOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(pruned_while_b_active, Vec::<PathBuf>::new());
+    assert!(
+        lease_b_path.is_dir(),
+        "shared top-level entry must remain active while second lease is still live"
+    );
+
+    lease_b.release().await.unwrap();
+    let pruned_after_both = workspace
+        .prune_orphans(&PruneOrphansOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        pruned_after_both,
+        vec![workspace.worktrees_root().join("shared-group")]
+    );
+
+    cleanup_dir(&root);
+}
+
+#[tokio::test]
+async fn prune_orphans_max_age_guards_against_future_mtime_clock_skew() {
+    let root = make_temp_dir("cadre-ws-prune-clock-skew");
+    let repo_dir = root.join("repo");
+    let state_dir = root.join("state");
+    let _head_sha = init_repo(&repo_dir).await;
+
+    let workspace = GitWorkspace::new(
+        GitWorkspaceConfig::new(&repo_dir, &state_dir)
+            .with_run_id("clock-skew-run")
+            .with_checkout_strategy(CheckoutStrategy::GitWorktree),
+    );
+    fs::create_dir_all(workspace.worktrees_root()).unwrap();
+
+    let future_entry = workspace.worktrees_root().join("future-orphan");
+    let file = File::create(&future_entry).unwrap();
+    let future_time = SystemTime::now() + Duration::from_secs(120);
+    file.set_times(FileTimes::new().set_modified(future_time))
+        .unwrap();
+    drop(file);
+
+    // With `max_age > 0`, a future-dated entry (minor clock skew) must be treated as
+    // age 0 and NOT pruned.
+    let pruned = workspace
+        .prune_orphans(&PruneOrphansOptions {
+            include_branches: false,
+            max_age: Some(Duration::from_secs(60)),
+        })
+        .await
+        .unwrap();
+    assert_eq!(pruned, Vec::<PathBuf>::new());
+    assert!(future_entry.exists());
+
+    // With `max_age: None`, it is pruned normally.
+    let pruned_all = workspace
+        .prune_orphans(&PruneOrphansOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(pruned_all, vec![future_entry.clone()]);
+    assert!(!future_entry.exists());
+
     cleanup_dir(&root);
 }
