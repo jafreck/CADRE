@@ -1,8 +1,13 @@
 //! Native Copy-on-Write seed caches and isolated Git workspaces for CADRE.
 
+pub mod cow;
 pub mod error;
 pub mod lock;
 
+pub use cow::{
+    CloneOptions, CloneOutcome, CowFs, DEFAULT_CLONE_TIMEOUT, ReflinkMode,
+    assert_canonical_real_dir, canonical_path, make_tree_removable,
+};
 pub use error::{CancellationToken, WorkspaceError};
 pub use lock::{AsyncFileLock, AsyncFileLockGuard, FileLock, FileLockGuard, LockOptions};
 
