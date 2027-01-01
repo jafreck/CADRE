@@ -1,8 +1,69 @@
-# Cadre: confined execution
+# Cadre: Review C
 
 One in-memory Rust scheduler, one slot per session, two host SDKs. This is the
-Linux execution slice of the [implementation plan](docs/greenfield-rust-plan.md),
+Factory workflow slice of the [implementation plan](docs/greenfield-rust-plan.md),
 not a published package.
+
+## Review C: implement, verify, repair, publish
+
+From the checkout root on Linux with stable Rust, Git, Node.js 26, Python 3.12
+and the native prerequisites below:
+
+```sh
+make review-c
+```
+
+The [harness](tests/factory.py) runs [Node](node/factory.ts) and
+[Python](python/factory.py) against disposable repositories and a SQLite
+ledger. No real model, account, network connection or publication target
+is needed. The agents are deterministic; the checkouts, commits, offline
+commands, process deaths and restarts are real.
+
+1. A scan holds the first slot. Once it settles, the higher-priority
+   implementation wins over the queued second scan. Factory reserves and
+   settles each launch and flushes `lastGoodCommitSha` after committing.
+2. The host exits inside verification after a committed flush. A new session
+   reopens the branch at that exact head and invalidates the interrupted,
+   replay-safe check, retaining the implementation.
+3. Two read-only commands rendezvous using file locks, so sequential execution
+   cannot pass. Both failures reach one repair callback. Rust runs the pair
+   again after the repair commit and admits publication only after convergence.
+4. The application checks the live base and head, then exits after inserting
+   the fake publication but before acknowledging it. On restart, it reconciles
+   the operation key against the sink instead of publishing again.
+
+Inspect `target/factory-node.json` and `target/factory-python.json` for
+revisions, confinement proofs, branch heads, invocation charges, both check
+results and publication receipts. Each run also covers no remaining iteration,
+failed repair, exhausted application budget and rejected launch. None may
+publish. `target/process-tree.json` records the detached descendant lock
+checks on explicit cancellation, stdin EOF and forced runtime exit. Child PIDs
+are relative to the private PID namespace. The temporary Git repositories are
+removed after validation; their commit IDs in these reports are not Cadre commits.
+
+### Scope and ownership
+
+Pass an optional third `repository` argument to the SDK session alongside a
+writable policy with a dedicated, separate checkout parent. Use trusted local
+Git repositories, not arbitrary uploaded Git metadata or configuration.
+`workspace({action: ...})` supports checkout, inspect, commit, release and
+explicit prune. One session owns one persistent linked checkout. The Linux
+advisory lock covers the entire common Git directory, not just one branch;
+other Git users are not forced to honor it. Short branch names use ASCII
+letters, digits, hyphens and underscores. Resume requires the expected head.
+Checkout validates the repository, branch, original base and ancestry.
+Inspect again before publication. Git operations are exclusive and finish
+before graceful teardown; after abrupt loss, reconcile the actual checkout.
+Release, cancellation and EOF do not remove worktrees. Prune requires a
+matching inactive checkout and uses Git's non-forced removal, retaining the branch.
+
+The durable loop is deliberately narrow: one verification body, exactly two
+commands in `ctx.check`, one repair callback and a bound of 1 to 8 iterations.
+Rust owns the join, failed-check history, remaining attempts and next callback.
+The SDK registers callbacks; it never parses operation keys. A repair does not
+inherit replay safety from the check. Factory owns budget policy and the
+idempotent sink. Unconfirmed transport outcomes must be reconciled, not
+refunded or retried automatically.
 
 ## Linux native execution
 
@@ -137,9 +198,9 @@ system or use idempotency keys.
 
 `invalidate` names a revision and exact task ID. Rust clears that result and
 its transitive consumers, retaining unrelated outputs and run-level metadata.
-`reset` clears all progress and metadata. Both require resolved attempts and
-commit before dispatch. IDs containing `/` are still opaque; there are no
-composite nodes in this slice.
+`reset` clears all progress and metadata. Both commit before dispatch.
+An unresolved attempt blocks reset and invalidation except for invalidating
+the exact replay-safe interrupted task. IDs containing `/` are opaque.
 
 ## Boundary
 
@@ -160,7 +221,8 @@ composite nodes in this slice.
   not arbitrary user code. Runtime loss fails outstanding work without replay
   in that session.
 
-The v1 `tasks` and `checkpoints` capabilities cover flat, fail-fast graphs.
+The v1 `tasks` and `checkpoints` capabilities cover fail-fast task graphs
+and bounded verification recovery.
 There are at most 64 concurrent runs, 1 to 64 tasks per graph and 1 to 64 UTF-8 bytes
 per task ID. Each request or event must fit in 64 KiB including the newline;
 larger graphs are rejected, not chunked. Ephemeral outputs never cross the pipe.
@@ -175,12 +237,13 @@ enforces the wire bounds. `cadre-runtime schema` prints the source schema.
 ```sh
 npm ci --prefix node --ignore-scripts
 make check
+make review-c  # separate mandatory Linux gate; includes make native-check
 make wire  # also requires uv; regenerates both checked-in wire modules
 git diff --exit-code -- node/src/wire.ts python/wire.py
 ```
 
-`make check` includes both demonstrations, Rust formatting, Clippy, Rust and
+`make check` includes Reviews A and B, Rust formatting, Clippy, Rust and
 pipe tests, TypeScript compilation, Pyright, and both SDK suites. The SDK tests
 also use a [deliberately broken peer](tests/peer.py) for lifecycle faults.
-Review all changes relative to the clean starting commit `38769d0` or just
-milestone 2 relative to Review A at `a8a0f59`.
+Review all changes relative to the clean starting commit `38769d0`, or
+milestones 3 and 4 relative to Review B at `772609b`.

@@ -1,7 +1,7 @@
 runtime := $(CURDIR)/target/debug/cadre-runtime
 tools := node/node_modules/.bin
 
-.PHONY: review-a review-b build check native-check wire
+.PHONY: review-a review-b review-c build check native-check wire
 review-a: build
 	node node/review-a.ts "$(runtime)" > target/node.trace
 	python3 python/review_a.py "$(runtime)" > target/python.trace
@@ -11,6 +11,9 @@ review-a: build
 
 review-b: build
 	python3 tests/crash_matrix.py
+
+review-c: native-check
+	PYTHONPATH=python python3 tests/factory.py
 
 build:
 	cargo build --locked
@@ -26,6 +29,7 @@ check: review-a review-b
 
 native-check: build
 	cargo test --locked --test confinement
+	timeout 40s env PYTHONPATH=python python3 tests/workspace.py
 	timeout 30s python3 tests/native_pipe.py
 	timeout 30s node node/native.ts > target/native-node.trace
 	timeout 30s python3 python/native.py > target/native-python.trace

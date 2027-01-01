@@ -1,35 +1,13 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import { Session, task, UncertainAttempt, PersistenceError, type CheckpointStore } from "./src/cadre.ts";
+import { Session, task, UncertainAttempt, PersistenceError } from "./src/cadre.ts";
+import { fixtureStore } from "./fixture.ts";
 import type { Recovery } from "./src/wire.ts";
 
 const [, , binary, path, fault] = process.argv;
 if (!binary || !path) throw new Error("Expected runtime and test database paths");
 const db = new DatabaseSync(path);
-const store: CheckpointStore = {
-  async load(key) {
-    const row = db.prepare("SELECT snapshot FROM saves WHERE run_key=? ORDER BY revision DESC LIMIT 1").get(key);
-    return row ? JSON.parse(String(row.snapshot)) : null;
-  },
-  async save(key, expected, snapshot) {
-    const rev = snapshot.revision;
-    db.exec("BEGIN IMMEDIATE");
-    try {
-      db.prepare("INSERT INTO saves VALUES (?, ?, ?, ?)").run(key, expected, rev, JSON.stringify(snapshot));
-      if (fault === "before-commit" && rev === 1) process.exit(75);
-      if (fault === `fail-${rev}`) throw new Error("injected write failure");
-      db.exec("COMMIT");
-    } catch (error) {
-      db.exec("ROLLBACK");
-      throw error;
-    }
-    if ((fault === "lost-launch-ack" && rev === 1) || (fault === "lost-flush-ack" && rev === 2)
-        || (fault === "lost-result-ack" && rev === 3)) {
-      process.exit(75);
-    }
-    return rev;
-  },
-};
+const store = fixtureStore(db, fault);
 
 const publish = task("publish", async ({ checkpoint }) => {
   assert(checkpoint);

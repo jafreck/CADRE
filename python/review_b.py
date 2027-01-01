@@ -6,31 +6,10 @@ import sys
 
 import wire
 from cadre import Context, Durability, PersistenceError, Session, Task, UncertainAttempt
+from fixture import Store
 
 binary, path, fault = sys.argv[1:]
 db = sqlite3.connect(path, isolation_level=None)
-
-
-class Store:
-    async def load(self, run_key: str) -> wire.Snapshot | None:
-        row = db.execute("SELECT snapshot FROM saves WHERE run_key=? ORDER BY revision DESC LIMIT 1",
-                         (run_key,)).fetchone()
-        return json.loads(row[0]) if row else None
-
-    async def save(self, run_key: str, expected_revision: int, snapshot: wire.Snapshot) -> int:
-        rev = snapshot["revision"]
-        with db:
-            db.execute("BEGIN IMMEDIATE")
-            db.execute("INSERT INTO saves VALUES (?, ?, ?, ?)",
-                       (run_key, expected_revision, rev, json.dumps(snapshot, separators=(",", ":"))))
-            if fault == "before-commit" and rev == 1:
-                os._exit(75)
-            if fault == f"fail-{rev}":
-                raise OSError("injected write failure")
-        if ((fault == "lost-launch-ack" and rev == 1) or (fault == "lost-flush-ack" and rev == 2)
-                or (fault == "lost-result-ack" and rev == 3)):
-            os._exit(75)
-        return rev
 
 
 async def publish(ctx: Context) -> int:
@@ -52,7 +31,7 @@ async def publish(ctx: Context) -> int:
 async def execute(recovery: wire.Recovery | None = None) -> int:
     task = Task("publish", publish)
     async with Session(binary) as session:
-        durable = Durability("demo", "v1", "job", Store(), recovery=recovery)
+        durable = Durability("demo", "v1", "job", Store(db, fault), recovery=recovery)
         run = await session.start([task], durable=durable)
         return (await run.result()).output(task)
 
