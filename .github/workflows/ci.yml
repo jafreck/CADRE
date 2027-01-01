@@ -115,12 +115,25 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run Clippy (all features)
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      - name: Run Rust workspace tests
+      - name: Run Rust workspace tests (default features)
+        env:
+          CADRE_REQUIRE_CONFINEMENT: "1"
+        run: cargo test --workspace
+      - name: Run Rust workspace tests (all features)
         env:
           CADRE_REQUIRE_CONFINEMENT: "1"
         run: cargo test --workspace --all-features
-      - name: Build compact cadre-helper release binary
-        run: cargo build --release -p cadre-helper
+      - name: Build compact cadre-helper release binary and verify <350 KB budget
+        shell: bash
+        run: |
+          cargo build --profile helper-release -p cadre-helper
+          BIN="target/helper-release/cadre-helper"
+          if [ -f "${BIN}.exe" ]; then
+            BIN="${BIN}.exe"
+          fi
+          SIZE=$(wc -c < "$BIN" | tr -d '[:space:]')
+          echo "cadre-helper binary size: ${SIZE} bytes (limit: 358400 bytes)"
+          test "$SIZE" -lt 358400
 
   build-and-test:
     needs: [build-and-test-matrix, rust-workspace-matrix]
