@@ -1,5 +1,6 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use cadre_runtime::CheckFailure;
 use cadre_runtime::execution::{AgentOutcome, Execution, Status, Update};
 use std::sync::Arc;
 use tokio::sync::oneshot;
@@ -15,6 +16,7 @@ pub enum Data {
 
 pub enum Work {
     Verify,
+    Check(Box<[Launch; 2]>),
     Exec(Launch),
     Agent(Launch, Agent, bool),
 }
@@ -23,6 +25,13 @@ struct Job {
     invocation: Option<u32>,
     cancel: Option<oneshot::Sender<()>>,
     key: Option<String>,
+    processes: usize,
+}
+
+enum Completed {
+    Process(io::Result<(Execution, u32)>),
+    Checked(io::Result<Verification>),
+    Workspace(Box<Workspace>, io::Result<Info>),
 }
 
 #[derive(Default)]
@@ -43,11 +52,35 @@ impl Cooldowns {
 #[derive(Default)]
 pub struct Jobs {
     live: BTreeMap<u32, Job>,
-    workers: JoinSet<(u32, io::Result<(Execution, u32)>)>,
+    workers: JoinSet<(u32, Completed)>,
     cooldowns: Cooldowns,
+    pub workspace: Option<Workspace>,
 }
 
 impl Jobs {
+    pub fn manage(&mut self, id: u32, operation: Operation, invocation: Option<u32>) -> Vec<Reply> {
+        if self.active() {
+            return vec![invalid(id, "BUSY", "workspace in use")];
+        }
+        let Some(mut workspace) = self.workspace.take() else {
+            return vec![invalid(id, "NOT_AUTHORIZED", "no workspace grant")];
+        };
+        self.live.insert(
+            id,
+            Job {
+                invocation,
+                cancel: None,
+                key: None,
+                processes: 0,
+            },
+        );
+        // Keep exclusive ownership through the Git operation, even on cancellation.
+        self.workers.spawn(async move {
+            let result = workspace.apply(operation).await;
+            (id, Completed::Workspace(Box::new(workspace), result))
+        });
+        vec![]
+    }
     pub fn active(&self) -> bool {
         !self.live.is_empty()
     }
@@ -78,7 +111,8 @@ impl Jobs {
         sandbox: Arc<Sandbox>,
         tx: Writer,
     ) -> Vec<Reply> {
-        if self.live.len() >= 4 {
+        let processes = if matches!(work, Work::Check(_)) { 2 } else { 1 };
+        if self.live.values().map(|j| j.processes).sum::<usize>() + processes > 4 {
             return vec![invalid(id, "BUSY", "process limit reached")];
         }
         let key = match &work {
@@ -102,22 +136,54 @@ impl Jobs {
                 invocation,
                 cancel: Some(cancel),
                 key,
+                processes,
             },
         );
-        self.workers
-            .spawn(async move { (id, execute(sandbox, work, id, stop, delay, tx).await) });
+        self.workers.spawn(async move {
+            let done = match work {
+                Work::Check(commands) => Completed::Checked(check(&sandbox, *commands, stop).await),
+                _ => Completed::Process(execute(sandbox, work, id, stop, delay, tx).await),
+            };
+            (id, done)
+        });
         Vec::new()
     }
 
     pub async fn next(&mut self, clock: Instant) -> io::Result<Vec<Reply>> {
         let (id, result) = self.workers.join_next().await.expect("active worker")?;
         let job = self.live.remove(&id).unwrap();
-        let Ok((outcome, mut seq)) = result else {
-            return Ok(vec![invalid(
-                id,
-                "EXECUTION_FAILED",
-                "confinement, policy, launch or teardown failed",
-            )]);
+        let (outcome, mut seq) = match result {
+            Completed::Workspace(manager, info) => {
+                self.workspace = Some(*manager);
+                return Ok(vec![match info {
+                    Ok(workspace) => Reply::Ok {
+                        id,
+                        result: ResultBody::Workspace { workspace },
+                    },
+                    Err(e) => invalid(
+                        id,
+                        "WORKSPACE_FAILED",
+                        match e.kind() {
+                            io::ErrorKind::NotFound => "missing checkout or Git metadata",
+                            _ => "checkout, lease, branch or expected revision check failed",
+                        },
+                    ),
+                }]);
+            }
+            Completed::Checked(Ok(verification)) => {
+                return Ok(vec![Reply::Ok {
+                    id,
+                    result: ResultBody::Checked { verification },
+                }]);
+            }
+            Completed::Process(Ok(result)) => result,
+            _ => {
+                return Ok(vec![invalid(
+                    id,
+                    "EXECUTION_FAILED",
+                    "confinement, policy, launch or teardown failed",
+                )]);
+            }
         };
         if let Some(key) = job.key
             && let Some(delay) = outcome.report.agent.as_ref().and_then(|a| a.retry_after_ms)
@@ -149,6 +215,45 @@ impl Jobs {
     }
 }
 
+async fn check(
+    sandbox: &Sandbox,
+    mut commands: [Launch; 2],
+    mut stop: oneshot::Receiver<()>,
+) -> io::Result<Verification> {
+    for command in &mut commands {
+        if command.writable == Some(true) || command.network == Some(true) {
+            return Err(io::Error::other("checks must be offline and read-only"));
+        }
+        command.writable = Some(false);
+        command.network = Some(false);
+        sandbox.resolve(command)?;
+    }
+    let [a, b] = commands;
+    let (stop_a, rx_a) = oneshot::channel();
+    let (stop_b, rx_b) = oneshot::channel();
+    let pair = async { tokio::join!(sandbox.exec(a, Some(rx_a)), sandbox.exec(b, Some(rx_b))) };
+    tokio::pin!(pair);
+    let (a, b) = tokio::select! {
+        result=&mut pair=>result,
+        _=&mut stop=>{
+            let _=stop_a.send(());
+            let _=stop_b.send(());
+            pair.await
+        }
+    };
+    let mut failures = vec![];
+    for (index, result) in [a?, b?].into_iter().enumerate() {
+        let report = result.report;
+        if report.status != Status::Completed {
+            failures.push(CheckFailure {
+                index: index as u8,
+                reason: format!("{:?} exit {:?}", report.status, report.exit_code),
+            });
+        }
+    }
+    Ok(Verification { failures })
+}
+
 async fn execute(
     sandbox: Arc<Sandbox>,
     work: Work,
@@ -159,6 +264,7 @@ async fn execute(
 ) -> io::Result<(Execution, u32)> {
     let mut seq = 0;
     let execution = match work {
+        Work::Check(_) => unreachable!(),
         Work::Verify => Execution {
             report: sandbox.verify().await?,
             stdout: vec![],

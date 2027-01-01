@@ -2,8 +2,12 @@
 //! durable runs additionally commit portable copies before exposing results.
 mod checkpoint;
 pub mod execution;
+pub mod workspace;
 use checkpoint::Resume;
-pub use checkpoint::{Attempt, Durable, Recovery, Snapshot, State, Values};
+pub use checkpoint::{
+    Attempt, CheckFailure, Durable, Recovery, Snapshot, State, Values, Verification,
+    VerificationLoop,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -77,6 +81,8 @@ pub struct Context {
     pub attempt: Attempt,
     pub revision: u32,
     pub metadata: Values,
+    pub iteration: u8,
+    pub failures: Vec<CheckFailure>,
 }
 
 #[derive(Debug, PartialEq, Serialize, JsonSchema)]
@@ -253,7 +259,7 @@ impl Scheduler {
                 tasks,
                 durable,
             } => {
-                if self.runs.len() >= 64 || self.last_run >= u32::MAX / 64 {
+                if self.runs.len() >= 64 || self.last_run >= u32::MAX / (64 * 16) {
                     return Err("scheduler run limit reached");
                 }
                 let mut state = Run::new(priority, tasks)?;
@@ -368,7 +374,8 @@ impl Scheduler {
                 {
                     return Err("wrong callback output mode");
                 }
-                let task = self.active.take().unwrap().task.id;
+                let granted = self.active.take().unwrap().task;
+                let task = granted.id.clone();
                 if let Some(message) = state.persistence_error.take() {
                     actions.push(self.finish(run, Outcome::PersistenceError { message }));
                 } else if state.cancelled {
@@ -379,8 +386,12 @@ impl Scheduler {
                     } else {
                         let Completion { value, changes } = output.unwrap();
                         snapshot.metadata.extend(changes);
-                        state.outputs.insert(task.clone(), invocation);
-                        snapshot.complete(task, value);
+                        snapshot.complete(task.clone(), value);
+                        if snapshot.outputs.contains_key(&task) {
+                            state.outputs.insert(task, invocation);
+                        } else if snapshot.state == State::Ready {
+                            state.pending.push(granted);
+                        }
                     }
                     self.save(run, Barrier::Progress, &mut actions);
                 } else if let Some(message) = error {
@@ -567,20 +578,25 @@ impl Scheduler {
             .iter()
             .map(|id| (id.clone(), outputs[id]))
             .collect();
+        let mut callback = task.id.clone();
         let durable = self.runs[&run].snapshot.as_ref().map(|s| {
             let State::Running { attempt } = &s.state else {
                 unreachable!()
             };
+            let (name, iteration, failures) = s.step(&task.id);
+            callback = name.to_owned();
             Context {
                 attempt: attempt.clone(),
                 revision: s.revision,
                 metadata: s.metadata.clone(),
+                iteration,
+                failures,
             }
         });
         (
             run,
             Action::Invoke {
-                callback: task.id.clone(),
+                callback,
                 invocation: grant.invocation,
                 bindings,
                 durable,

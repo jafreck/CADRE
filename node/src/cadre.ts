@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { isAbsolute } from "node:path";
 import type { Action, Agent, Completion, Data, Launch, Policy, Problem, Reply, Report, Request, ResultBody, Update } from "./wire.ts";
+import type { Info, Operation, Verification } from "./wire.ts";
 export type { Agent, Launch, Policy, Update } from "./wire.ts";
 import { checkpointView, load, PersistenceError, portable, UncertainAttempt,
   type Checkpoint, type CheckpointStore, type Durability } from "./checkpoint.ts";
@@ -31,6 +32,8 @@ export interface Context extends Outputs {
   readonly checkpoint: Checkpoint | undefined;
   exec(launch: Launch): Promise<Execution>;
   agent(launch: Launch, agent: Agent, onUpdate?: Observer): Promise<Execution>;
+  check(commands: [Launch, Launch]): Promise<Verification>;
+  workspace(operation: Operation): Promise<Info>;
 }
 
 type Observer = (event: Update) => void | Promise<void>;
@@ -153,15 +156,17 @@ export class Session implements AsyncDisposable {
     });
   }
 
-  static async open(binary: string, policy?: Policy): Promise<Session> {
+  static async open(binary: string, policy?: Policy, repository?: string): Promise<Session> {
     const session = new Session(binary);
     const timer = setTimeout(() => session.#fail(new Error("Runtime hello timed out")), 5000);
     try {
       const hello = await session.#send({
-        ...session.#header(), method: "runtime.hello", params: { protocolVersion: 1, policy: policy ?? null },
+        ...session.#header(), method: "runtime.hello",
+        params: { protocolVersion: 1, policy: policy ?? null, repository: repository ?? null },
       });
       if (hello.protocolVersion !== 1 || hello.maxFrameBytes !== limit ||
-          !hello.capabilities?.includes("tasks") || (policy && !hello.capabilities.includes("sandbox"))) {
+          !hello.capabilities?.includes("tasks") || (policy && !hello.capabilities.includes("sandbox")) ||
+          (repository && !hello.capabilities.includes("workspace"))) {
         throw new Error("Incompatible runtime");
       }
       session.#checkpoints = hello.capabilities.includes("checkpoints");
@@ -179,6 +184,26 @@ export class Session implements AsyncDisposable {
     const { execution } = await this.#send({ ...this.#header(), method: "sandbox.verify", params: {} });
     if (!execution?.proof) throw new Error("Missing confinement proof");
     return execution;
+  }
+
+  workspace(operation: Operation) {
+    return this.#workspace(operation, null);
+  }
+
+  async #workspace(operation: Operation, invocation: number | null) {
+    if (this.#closing) throw new Error("Session is closing");
+    const { workspace } = await this.#send({ ...this.#header(), method: "workspace.apply",
+      params: { operation, invocation } });
+    if (!workspace) throw new Error("Missing workspace result");
+    return workspace;
+  }
+
+  async #check(commands: [Launch, Launch], invocation: number) {
+    if (this.#closing) throw new Error("Session is closing");
+    const { verification } = await this.#send({ ...this.#header(), method: "sandbox.check",
+      params: { commands, invocation } });
+    if (!verification) throw new Error("Missing verification result");
+    return verification;
   }
 
   exec(launch: Launch, signal?: AbortSignal) {
@@ -226,7 +251,8 @@ export class Session implements AsyncDisposable {
     const durable = options.durable ? await load(options.durable) : null;
     if (this.#closing) throw new Error("Session is closing");
     signal?.throwIfAborted();
-    const run = new Callbacks(tasks, options.durable?.store);
+    const repairs = options.durable?.loops?.map(loop => loop.repair) ?? [];
+    const run = new Callbacks([...tasks, ...repairs], options.durable?.store);
     const { handleId } = await this.#send({
       ...this.#header(), method: "graph.start",
       params: { priority, durable, tasks: tasks.map(t => ({ id: t.id, dependencies: t.dependencies.map(d => d.id) })) },
@@ -254,7 +280,7 @@ export class Session implements AsyncDisposable {
     const frame = Buffer.from(JSON.stringify(request) + "\n");
     if (frame.length > limit) throw new Error("Request exceeds 64 KiB");
     // Bound queued starts; leave room for responses, cancellation and close.
-    if ((run || stream || request.method === "sandbox.verify") &&
+    if ((run || stream || ["sandbox.verify", "sandbox.check", "workspace.apply"].includes(request.method)) &&
         (this.#pending.size >= 64 || this.#child.stdin.writableLength + frame.length > 4 * limit)) {
       throw new Error("Runtime request queue full");
     }
@@ -368,8 +394,8 @@ export class Session implements AsyncDisposable {
         });
       return pending.promise;
     });
-    const children = new Set<Promise<Execution>>();
-    const track = (job: Promise<Execution>) => {
+    const children = new Set<Promise<unknown>>();
+    const track = <T>(job: Promise<T>) => {
       children.add(job);
       const settled = () => children.delete(job);
       job.then(settled, settled);
@@ -379,6 +405,8 @@ export class Session implements AsyncDisposable {
     const ctx: Context = { ...run.view(event.bindings), signal, checkpoint: checkpoint?.view,
       exec: launch => track(this.#process(launch, null, invocation, signal)),
       agent: (launch, agent, observe) => track(this.#process(launch, agent, invocation, signal, observe)),
+      check: commands => track(this.#check(commands, invocation)),
+      workspace: operation => track(this.#workspace(operation, invocation)),
     };
     let error: string | null = null;
     let output: Completion | null = null;

@@ -24,9 +24,59 @@ fn config(snapshot: Option<Snapshot>) -> Durable {
         run_key: "key".into(),
         writer: "worker".into(),
         replay_safe: vec![],
+        loops: vec![],
         snapshot,
         recovery: None,
     }
+}
+
+#[test]
+fn only_the_body_is_replay_safe_and_the_final_failure_cannot_schedule_another_repair() {
+    let mut d = config(None);
+    d.replay_safe.push("publish".into());
+    d.loops.push(cadre_runtime::VerificationLoop {
+        body: "publish".into(),
+        repair: "repair".into(),
+        max_iterations: 2,
+    });
+    let mut s = Scheduler::default();
+    save(&mut s, start(d.clone()));
+    step(&mut s, saved(1));
+    let failures = json!({"failures":[{"index":0,"reason":"lint"},{"index":1,"reason":"test"}]});
+    save(&mut s, respond(1, failures.clone()));
+    d.snapshot = Some(save(&mut s, saved(2)));
+    assert!(matches!(
+        &step(&mut Scheduler::default(), start(d.clone()))[..],
+        [(
+            1,
+            Action::Finish {
+                outcome: Outcome::Uncertain { .. }
+            }
+        )]
+    ));
+    d.recovery = Some(Recovery::Invalidate {
+        task: "publish".into(),
+        revision: 3,
+    });
+    assert!(Scheduler::default().advance(0, start(d)).is_err());
+    assert!(matches!(&step(&mut s,saved(3))[..],
+            [(1,Action::Invoke{callback,durable:Some(ctx),..})] if callback=="repair" && ctx.failures.len()==2));
+    save(&mut s, respond(2, json!(null)));
+    save(&mut s, saved(4));
+    assert!(matches!(&step(&mut s,saved(5))[..],
+            [(1,Action::Invoke{callback,durable:Some(ctx),..})] if callback=="publish" && ctx.iteration==2));
+    let failed = save(&mut s, respond(3, failures));
+    assert_eq!(failed.rounds["publish"].len(), 2);
+    assert!(matches!(
+        &step(&mut s, saved(6))[..],
+        [(
+            1,
+            Action::Finish {
+                outcome: Outcome::Failed { .. }
+            }
+        )]
+    ));
+    assert!(s.shutdown().is_empty());
 }
 
 fn start(d: Durable) -> Input {

@@ -22,7 +22,7 @@ use tokio::time::{Instant, sleep_until, timeout};
 const CAPTURE: usize = 65536;
 const DRAIN: Duration = Duration::from_secs(2);
 
-#[derive(Default, Deserialize, JsonSchema)]
+#[derive(Clone, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
     pub root: PathBuf,
@@ -377,7 +377,7 @@ impl Sandbox {
     }
 }
 
-async fn capture(mut stream: impl AsyncRead + Unpin) -> io::Result<(Vec<u8>, bool)> {
+pub(crate) async fn capture(mut stream: impl AsyncRead + Unpin) -> io::Result<(Vec<u8>, bool)> {
     let mut bytes = Vec::new();
     (&mut stream)
         .take(CAPTURE as u64)

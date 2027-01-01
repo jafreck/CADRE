@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import cast
 
 import wire
-from checkpoint import Checkpoint, Durability, PersistenceError, UncertainAttempt
+from checkpoint import Checkpoint, Durability, PersistenceError, UncertainAttempt, VerificationLoop
 
 _LIMIT = 64 * 1024
 type Observer = Callable[[wire.Update], None]
@@ -85,6 +85,16 @@ class Context:
             raise RuntimeError("Not an invocation")
         return await self._owner[0]._process(launch, agent, self._owner[1], on_update)
 
+    async def check(self, commands: tuple[wire.Launch, wire.Launch]) -> wire.Verification:
+        if not self._owner:
+            raise RuntimeError("Not an invocation")
+        return await self._owner[0]._check(commands, self._owner[1])
+
+    async def workspace(self, operation: wire.Operation) -> wire.Info:
+        if not self._owner:
+            raise RuntimeError("Not an invocation")
+        return await self._owner[0]._workspace(operation, self._owner[1])
+
 
 class RuntimeFailure(RuntimeError):
     def __init__(self, problem: wire.Problem):
@@ -100,6 +110,8 @@ class Run:
         self._save_error: BaseException | None = None
         self._flushing: asyncio.Future[int] | None = None
         self._tasks = {task.id: task for task in tasks}
+        if durable:
+            self._tasks.update({loop.repair.id: loop.repair for loop in durable.loops})
         self._values: dict[int, object] = {}
         self._finished = asyncio.Event()
         self._cancelling = False
@@ -252,11 +264,12 @@ class Run:
 
 
 class Session:
-    def __init__(self, binary: str, policy: wire.Policy | None = None) -> None:
+    def __init__(self, binary: str, policy: wire.Policy | None = None, repository: str | None = None) -> None:
         if not Path(binary).is_absolute():
             raise ValueError("Expected an absolute runtime path")
         self._binary = binary
         self._policy = policy
+        self._repository = repository
         self._streams: dict[int, _Stream] = {}
         self._ids = itertools.count(1)
         self._pending: dict[int, tuple[asyncio.Future[wire.ResultBody], Run | None]] = {}
@@ -281,11 +294,12 @@ class Session:
             async with asyncio.timeout(5):
                 hello = await self._send({
                     "kind": "request", "id": next(self._ids), "method": "runtime.hello",
-                    "params": {"protocolVersion": 1, "policy": self._policy},
+                    "params": {"protocolVersion": 1, "policy": self._policy, "repository": self._repository},
                 })
             if (hello.get("protocolVersion") != 1 or hello.get("maxFrameBytes") != _LIMIT
                     or "tasks" not in hello.get("capabilities", [])
-                    or (self._policy and "sandbox" not in hello.get("capabilities", []))):
+                    or (self._policy and "sandbox" not in hello.get("capabilities", []))
+                    or (self._repository and "workspace" not in hello.get("capabilities", []))):
                 raise RuntimeError("Incompatible runtime")
             self._checkpoints = "checkpoints" in hello.get("capabilities", [])
             return self
@@ -300,6 +314,36 @@ class Session:
         if not report or not report.get("proof"):
             raise RuntimeError("Missing confinement proof")
         return report
+
+    async def _settle(self, request: wire.Request) -> wire.ResultBody:
+        if self._closing:
+            raise RuntimeError("Session is closing")
+        pending = self._send(request)
+        try:
+            return await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            self._stop_request(request["id"])
+            await pending
+            raise
+
+    async def workspace(self, operation: wire.Operation) -> wire.Info:
+        return await self._workspace(operation, None)
+
+    async def _workspace(self, operation: wire.Operation, invocation: int | None) -> wire.Info:
+        response = await self._settle({"kind": "request", "id": next(self._ids), "method": "workspace.apply",
+                                       "params": {"operation": operation, "invocation": invocation}})
+        info = response.get("workspace")
+        if not info:
+            raise RuntimeError("Missing workspace result")
+        return info
+
+    async def _check(self, commands: tuple[wire.Launch, wire.Launch], invocation: int) -> wire.Verification:
+        response = await self._settle({"kind": "request", "id": next(self._ids), "method": "sandbox.check",
+                                       "params": {"commands": list(commands), "invocation": invocation}})
+        verification = response.get("verification")
+        if not verification:
+            raise RuntimeError("Missing verification result")
+        return verification
 
     async def exec(self, launch: wire.Launch) -> Execution:
         return await self._process(launch, None, None, None)
@@ -389,7 +433,8 @@ class Session:
         if len(data) > _LIMIT:
             raise ValueError("Request exceeds 64 KiB")
         stdin = self._child.stdin
-        admission = run or request["method"] in ("sandbox.exec", "agent.run", "sandbox.verify")
+        admission = run or request["method"] in ("sandbox.exec", "agent.run", "sandbox.verify",
+                                                "sandbox.check", "workspace.apply")
         if admission and (len(self._pending) >= 64 or stdin.transport.get_write_buffer_size() + len(data) > 4 * _LIMIT):
             raise RuntimeError("Runtime request queue full")
         response = asyncio.get_running_loop().create_future()

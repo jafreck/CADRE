@@ -12,6 +12,21 @@ export type Request = (
       params: {
         policy?: Policy | null;
         protocolVersion: number;
+        repository?: string | null;
+      };
+    }
+  | {
+      method: "workspace.apply";
+      params: {
+        invocation?: number | null;
+        operation: Operation;
+      };
+    }
+  | {
+      method: "sandbox.check";
+      params: {
+        commands: [Launch, Launch];
+        invocation: number;
       };
     }
   | {
@@ -96,6 +111,30 @@ export type Request = (
   id: number;
   kind: "request";
 };
+export type Operation =
+  | {
+      action: "checkout";
+      base: string;
+      baseSha: string;
+      branch: string;
+      expectedHead?: string | null;
+    }
+  | {
+      action: "commit";
+      expectedHead: string;
+      message: string;
+    }
+  | {
+      action: "inspect";
+    }
+  | {
+      action: "release";
+    }
+  | {
+      action: "prune";
+      branch: string;
+      expectedHead: string;
+    };
 export type Recovery =
   | {
       action: "retry";
@@ -164,6 +203,8 @@ export type ResultBody =
       execution?: never;
       handleId?: never;
       invocation?: never;
+      verification?: never;
+      workspace?: never;
     }
   | {
       execution: Report;
@@ -172,6 +213,28 @@ export type ResultBody =
       handleId?: never;
       maxFrameBytes?: never;
       protocolVersion?: never;
+      verification?: never;
+      workspace?: never;
+    }
+  | {
+      verification: Verification;
+      capabilities?: never;
+      execution?: never;
+      handleId?: never;
+      invocation?: never;
+      maxFrameBytes?: never;
+      protocolVersion?: never;
+      workspace?: never;
+    }
+  | {
+      workspace: Info;
+      capabilities?: never;
+      execution?: never;
+      handleId?: never;
+      invocation?: never;
+      maxFrameBytes?: never;
+      protocolVersion?: never;
+      verification?: never;
     }
   | {
       handleId: number;
@@ -180,6 +243,8 @@ export type ResultBody =
       invocation?: never;
       maxFrameBytes?: never;
       protocolVersion?: never;
+      verification?: never;
+      workspace?: never;
     }
   | {
       [k: string]: never;
@@ -325,6 +390,10 @@ export interface Agent {
   require?: string[];
 }
 export interface Durable {
+  /**
+   * @default []
+   */
+  loops?: VerificationLoop[];
   recovery?: Recovery | null;
   replaySafe: string[];
   runKey: string;
@@ -332,6 +401,11 @@ export interface Durable {
   version: string;
   workflowId: string;
   writer: string;
+}
+export interface VerificationLoop {
+  body: string;
+  maxIterations: number;
+  repair: string;
 }
 export interface Snapshot {
   fingerprint: Fingerprint;
@@ -342,6 +416,9 @@ export interface Snapshot {
     [k: string]: unknown;
   };
   revision: number;
+  rounds?: {
+    [k: string]: Round[];
+  };
   runKey: string;
   schemaVersion: number;
   state: State;
@@ -350,6 +427,7 @@ export interface Snapshot {
   writer: string;
 }
 export interface Fingerprint {
+  loops?: VerificationLoop[];
   priority: number;
   replaySafe: string[];
   tasks: Task[];
@@ -357,6 +435,14 @@ export interface Fingerprint {
 export interface Task {
   dependencies: string[];
   id: string;
+}
+export interface Round {
+  failures: CheckFailure[];
+  repaired: boolean;
+}
+export interface CheckFailure {
+  index: number;
+  reason: string;
 }
 export interface Attempt {
   attemptId: string;
@@ -409,6 +495,15 @@ export interface Proof {
   protectedWriteDenied: boolean;
   workspaceWritable: boolean;
 }
+export interface Verification {
+  failures: CheckFailure[];
+}
+export interface Info {
+  baseSha: string;
+  branch: string;
+  clean: boolean;
+  head: string;
+}
 export interface Problem {
   code: string;
   domain: string;
@@ -416,6 +511,8 @@ export interface Problem {
 }
 export interface Context {
   attempt: Attempt;
+  failures: CheckFailure[];
+  iteration: number;
   metadata: {
     [k: string]: unknown;
   };

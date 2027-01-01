@@ -18,8 +18,38 @@ pub struct Durable {
     pub run_key: String,
     pub writer: String,
     pub replay_safe: Vec<String>,
+    #[serde(default)]
+    pub loops: Vec<VerificationLoop>,
     pub snapshot: Option<Snapshot>,
     pub recovery: Option<Recovery>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VerificationLoop {
+    pub body: String,
+    pub repair: String,
+    pub max_iterations: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CheckFailure {
+    pub index: u8,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Verification {
+    pub failures: Vec<CheckFailure>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Round {
+    failures: Vec<CheckFailure>,
+    repaired: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
@@ -71,6 +101,8 @@ pub struct Fingerprint {
     tasks: Vec<Task>,
     priority: i32,
     replay_safe: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    loops: Vec<VerificationLoop>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
@@ -85,6 +117,8 @@ pub struct Snapshot {
     pub writer: String,
     pub outputs: Values,
     pub metadata: Values,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rounds: BTreeMap<String, Vec<Round>>,
     pub state: State,
 }
 
@@ -106,6 +140,14 @@ fn portable(value: &Value, depth: usize) -> bool {
     }
 }
 
+fn valid_failures(failures: &[CheckFailure]) -> bool {
+    failures.len() <= 2
+        && failures.iter().all(|f| f.index < 2 && valid_id(&f.reason))
+        && failures
+            .windows(2)
+            .all(|pair| pair[0].index < pair[1].index)
+}
+
 fn valid_id(s: &str) -> bool {
     (1..=128).contains(&s.len()) && !s.trim().is_empty()
 }
@@ -122,6 +164,7 @@ impl Snapshot {
             run_key,
             writer,
             replay_safe,
+            loops,
             snapshot,
             recovery,
         } = options;
@@ -137,11 +180,24 @@ impl Snapshot {
         {
             return Err("unknown replay-safe task");
         }
+        let mut bodies = BTreeSet::new();
+        let mut names: BTreeSet<_> = tasks.iter().map(|task| &task.id).collect();
+        for policy in &loops {
+            if !(1..=8).contains(&policy.max_iterations)
+                || !tasks.iter().any(|t| t.id == policy.body)
+                || !bodies.insert(&policy.body)
+                || !names.insert(&policy.repair)
+                || !valid_id(&policy.repair)
+            {
+                return Err("invalid verification loop, bound or callback identity");
+            }
+        }
         // Compare the bounded definition itself, including tie order, rather than a hash.
         let fingerprint = Fingerprint {
             tasks: tasks.to_vec(),
             priority,
             replay_safe: replay_safe.into_iter().collect(),
+            loops,
         };
         let Some(mut saved) = snapshot else {
             if recovery.is_some() {
@@ -157,6 +213,7 @@ impl Snapshot {
                 revision: 0,
                 outputs: Values::new(),
                 metadata: Values::new(),
+                rounds: BTreeMap::new(),
                 state: State::Ready,
             };
             fresh.check_size()?;
@@ -196,6 +253,31 @@ impl Snapshot {
         };
         if self.outputs.keys().any(|id| !ready(id)) {
             return Err("checkpoint contains unknown or unreachable outputs");
+        }
+        for (body, rounds) in &self.rounds {
+            let policy = self.policy(body).ok_or("unknown checkpoint loop")?;
+            if !ready(body) || rounds.is_empty() || rounds.len() > policy.max_iterations as usize {
+                return Err("invalid verification history");
+            }
+            for (index, round) in rounds.iter().enumerate() {
+                if round.failures.is_empty()
+                    || !valid_failures(&round.failures)
+                    || (!round.repaired
+                        && (index + 1 != rounds.len() || self.outputs.contains_key(body)))
+                    || (index + 1 == policy.max_iterations as usize
+                        && (round.repaired
+                            || !matches!(&self.state,State::Failed{task,..} if task==body)))
+                {
+                    return Err("inconsistent verification history");
+                }
+            }
+        }
+        for policy in &self.fingerprint.loops {
+            if let Some(value) = self.outputs.get(&policy.body)
+                && value != &serde_json::json!({"failures":[]})
+            {
+                return Err("invalid completed verification");
+            }
         }
         if (self.outputs.len() == tasks.len()) != (self.state == State::Completed) {
             return Err("inconsistent checkpoint completion");
@@ -242,7 +324,29 @@ impl Snapshot {
         Ok(())
     }
 
+    fn policy(&self, task: &str) -> Option<&VerificationLoop> {
+        self.fingerprint.loops.iter().find(|p| p.body == task)
+    }
+
+    pub(crate) fn step<'a>(&'a self, task: &'a str) -> (&'a str, u8, Vec<CheckFailure>) {
+        let Some(policy) = self.policy(task) else {
+            return (task, 1, vec![]);
+        };
+        let rounds = self.rounds.get(task).map(Vec::as_slice).unwrap_or_default();
+        if let Some(last) = rounds.last()
+            && !last.repaired
+        {
+            return (&policy.repair, rounds.len() as u8, last.failures.clone());
+        }
+        (task, rounds.len() as u8 + 1, vec![])
+    }
+
     fn operation_key(&self, task: &str) -> String {
+        if self.policy(task).is_some() {
+            let (callback, iteration, _) = self.step(task);
+            return serde_json::json!([self.workflow_id, self.run_key, task, callback, iteration])
+                .to_string();
+        }
         serde_json::json!([self.workflow_id, self.run_key, task]).to_string()
     }
 
@@ -257,6 +361,44 @@ impl Snapshot {
     }
 
     pub(crate) fn complete(&mut self, task: String, value: Value) {
+        if let Some(policy) = self.policy(&task) {
+            let bound = policy.max_iterations;
+            if let Some(last) = self.rounds.get_mut(&task).and_then(|r| r.last_mut())
+                && !last.repaired
+            {
+                last.repaired = true;
+                self.state = State::Ready;
+                return;
+            }
+            let Ok(checks) = serde_json::from_value::<Verification>(value.clone()) else {
+                self.state = State::Failed {
+                    task,
+                    message: "verification requires a check report".into(),
+                };
+                return;
+            };
+            if !valid_failures(&checks.failures) {
+                self.state = State::Failed {
+                    task,
+                    message: "invalid check failures".into(),
+                };
+                return;
+            }
+            if !checks.failures.is_empty() {
+                let rounds = self.rounds.entry(task.clone()).or_default();
+                let message = format!("verification exhausted: {:?}", checks.failures);
+                rounds.push(Round {
+                    failures: checks.failures,
+                    repaired: false,
+                });
+                self.state = if rounds.len() == bound as usize {
+                    State::Failed { task, message }
+                } else {
+                    State::Ready
+                };
+                return;
+            }
+        }
         self.outputs.insert(task, value);
         self.state = if self.outputs.len() == self.fingerprint.tasks.len() {
             State::Completed
@@ -268,7 +410,11 @@ impl Snapshot {
     fn recover(&mut self, decision: Option<Recovery>) -> Result<Resume, &'static str> {
         let Some(decision) = decision else {
             if let State::Running { attempt } = &self.state {
-                if !self.fingerprint.replay_safe.contains(&attempt.task) {
+                if !self
+                    .fingerprint
+                    .replay_safe
+                    .contains(self.step(&attempt.task).0)
+                {
                     return Ok(Resume::Uncertain(attempt.clone()));
                 }
                 self.state = State::Ready;
@@ -300,7 +446,10 @@ impl Snapshot {
                 }
             }
             Recovery::Invalidate { task, .. } => {
-                if matches!(self.state, State::Running { .. }) {
+                if let State::Running { attempt } = &self.state
+                    && (attempt.task != task
+                        || !self.fingerprint.replay_safe.contains(self.step(&task).0))
+                {
                     return Err("reconcile outstanding attempt before invalidation");
                 }
                 if !self.fingerprint.tasks.iter().any(|t| t.id == task) {
@@ -319,6 +468,7 @@ impl Snapshot {
                     }
                 }
                 self.outputs.retain(|id, _| !removed.contains(id));
+                self.rounds.retain(|id, _| !removed.contains(id));
                 if !matches!(&self.state, State::Failed { task, .. } if !removed.contains(task)) {
                     self.state = State::Ready;
                 }
@@ -328,6 +478,7 @@ impl Snapshot {
                     return Err("reconcile outstanding attempt before reset");
                 }
                 self.outputs.clear();
+                self.rounds.clear();
                 self.metadata.clear();
                 self.state = State::Ready;
             }

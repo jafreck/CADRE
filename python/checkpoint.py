@@ -5,10 +5,20 @@ import math
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 from uuid import uuid4
 
 import wire
+
+if TYPE_CHECKING:
+    from cadre import Task
+
+
+@dataclass(frozen=True)
+class VerificationLoop:
+    body: Task[wire.Verification]
+    repair: Task[object]
+    max_iterations: int
 
 
 class CheckpointStore(Protocol):
@@ -24,16 +34,21 @@ class Durability:
     store: CheckpointStore
     replay_safe: tuple[str, ...] = ()
     recovery: wire.Recovery | None = None
+    loops: tuple[VerificationLoop, ...] = ()
 
     async def load(self) -> wire.Durable:
         snapshot = await self.store.load(self.run_key)
         # Allow the enclosing snapshot and outputs/metadata maps.
         portable(snapshot, max_depth=50)
         portable(self.recovery, max_depth=49)
+        if any(loop.repair.dependencies for loop in self.loops):
+            raise ValueError("Repair callbacks inherit the body's dependencies")
         return {
             "workflowId": self.workflow_id, "version": self.version, "runKey": self.run_key,
             "writer": str(uuid4()), "replaySafe": list(self.replay_safe),
             "snapshot": snapshot, "recovery": self.recovery,
+            "loops": [{"body": loop.body.id, "repair": loop.repair.id, "maxIterations": loop.max_iterations}
+                      for loop in self.loops],
         }
 
 
@@ -84,6 +99,8 @@ def portable(value: object, *, max_depth: int = 48) -> None:
 class Checkpoint:
     def __init__(self, data: wire.Context, flush: Callable[[dict[str, object]], Awaitable[int]]):
         self.attempt = data["attempt"]
+        self.iteration = data["iteration"]
+        self.failures = data["failures"]
         self.revision = data["revision"]
         self._metadata = data["metadata"]
         self._changes: dict[str, object] = {}

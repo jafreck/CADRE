@@ -1,5 +1,7 @@
 mod jobs;
+use cadre_runtime::Verification;
 use cadre_runtime::execution::{Agent, Launch, Policy, Report, Sandbox};
+use cadre_runtime::workspace::{Info, Operation, Workspace};
 use cadre_runtime::{Action, Completion, Durable, Input, Scheduler, Task, Values};
 use jobs::{Data, Jobs, Work};
 use schemars::{JsonSchema, generate::SchemaSettings};
@@ -35,6 +37,17 @@ enum Call {
     Hello {
         protocol_version: u32,
         policy: Option<Policy>,
+        repository: Option<std::path::PathBuf>,
+    },
+    #[serde(rename = "workspace.apply")]
+    Workspace {
+        operation: Operation,
+        invocation: Option<u32>,
+    },
+    #[serde(rename = "sandbox.check")]
+    Check {
+        commands: Box<[Launch; 2]>,
+        invocation: u32,
     },
     #[serde(rename = "runtime.stop")]
     Stop { request_id: u32 },
@@ -95,6 +108,12 @@ enum ResultBody {
     Executed {
         execution: Box<Report>,
         invocation: Option<u32>,
+    },
+    Checked {
+        verification: Verification,
+    },
+    Workspace {
+        workspace: Info,
     },
     Started {
         handle_id: u32,
@@ -179,6 +198,7 @@ impl Session {
         if let Call::Hello {
             protocol_version,
             policy,
+            repository,
         } = call
         {
             if self.hello || protocol_version != VERSION {
@@ -189,7 +209,20 @@ impl Session {
                 )];
             }
             let mut capabilities = vec!["tasks", "checkpoints"];
-            if let Some(policy) = policy {
+            if let Some(repo) = repository {
+                let Some(policy) = policy else {
+                    return vec![invalid(
+                        id,
+                        "INVALID_POLICY",
+                        "workspace requires sandbox policy",
+                    )];
+                };
+                let Ok(workspace) = Workspace::new(repo, policy) else {
+                    return vec![invalid(id, "INVALID_POLICY", "invalid workspace grant")];
+                };
+                self.jobs.workspace = Some(workspace);
+                capabilities.extend(["workspace", "sandbox", "acp"]);
+            } else if let Some(policy) = policy {
                 let Ok(sandbox) = Sandbox::new(policy) else {
                     return vec![invalid(
                         id,
@@ -225,8 +258,21 @@ impl Session {
                     result: ResultBody::Accepted {},
                 }];
             }
-            Call::Verify {} | Call::Exec { .. } | Call::Agent { .. } => {
-                let Some(sandbox) = self.sandbox.clone() else {
+            Call::Workspace {
+                operation,
+                invocation,
+            } => {
+                if invocation.is_some_and(|i| !self.scheduler.is_active(i)) {
+                    return vec![invalid(id, "STALE_INVOCATION", "invocation is not active")];
+                }
+                return self.jobs.manage(id, operation, invocation);
+            }
+            Call::Verify {} | Call::Exec { .. } | Call::Agent { .. } | Call::Check { .. } => {
+                let Some(sandbox) = self
+                    .sandbox
+                    .clone()
+                    .or_else(|| self.jobs.workspace.as_ref().and_then(Workspace::sandbox))
+                else {
                     return vec![invalid(
                         id,
                         "NOT_AUTHORIZED",
@@ -235,6 +281,10 @@ impl Session {
                 };
                 let (work, invocation) = match call {
                     Call::Verify {} => (Work::Verify, None),
+                    Call::Check {
+                        commands,
+                        invocation,
+                    } => (Work::Check(commands), Some(invocation)),
                     Call::Exec { launch, invocation } => (Work::Exec(launch), invocation),
                     Call::Agent {
                         launch,

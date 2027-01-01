@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type { Attempt, Context, Durable, Recovery, Snapshot } from "./wire.ts";
+import type { Attempt, CheckFailure, Context, Durable, Recovery, Snapshot, Verification } from "./wire.ts";
+import type { Task } from "./cadre.ts";
 
 export interface CheckpointStore {
   load(runKey: string): Promise<Snapshot | null>;
@@ -13,6 +14,7 @@ export interface Durability {
   store: CheckpointStore;
   replaySafe?: readonly string[];
   recovery?: Recovery;
+  loops?: readonly { body: Task<Verification>; repair: Task<unknown>; maxIterations: number }[];
 }
 
 export class UncertainAttempt extends Error {
@@ -69,11 +71,17 @@ export async function load(options: Durability): Promise<Durable> {
   // A stored value is nested under snapshot.outputs or snapshot.metadata.
   portable(snapshot, 50);
   portable(recovery, 49);
-  return { workflowId, version, runKey, writer: randomUUID(), replaySafe: [...replaySafe], snapshot, recovery };
+  const loops = options.loops?.map(({ body, repair, maxIterations }) => {
+    if (repair.dependencies.length) throw new Error("Repair callbacks inherit the body's dependencies");
+    return { body: body.id, repair: repair.id, maxIterations };
+  }) ?? [];
+  return { workflowId, version, runKey, writer: randomUUID(), replaySafe: [...replaySafe], snapshot, recovery, loops };
 }
 
 export interface Checkpoint {
   readonly attempt: Attempt;
+  readonly iteration: number;
+  readonly failures: readonly CheckFailure[];
   readonly revision: number;
   getMetadata(key: string): unknown;
   setMetadata(key: string, value: unknown): void;
@@ -84,6 +92,8 @@ export function checkpointView(data: Context, flush: (changes: Record<string, un
   const changes: Record<string, unknown> = Object.create(null);
   const view: Checkpoint = {
     attempt: data.attempt,
+    iteration: data.iteration,
+    failures: data.failures,
     get revision() { return data.revision; },
     getMetadata(key) {
       return structuredClone(Object.hasOwn(changes, key) ? changes[key] :
