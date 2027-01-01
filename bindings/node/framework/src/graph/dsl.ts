@@ -1,3 +1,5 @@
+import type { AgentRunner } from '../agent/runner.js';
+import { isTransientErrorKind, type AgentRequest, type AgentResponse } from '../agent/types.js';
 import type {
   BranchNode,
   ExpandNode,
@@ -8,6 +10,7 @@ import type {
   LoopNode,
   MaybePromise,
   NodeDependency,
+  RetryPolicy,
   RunWhen,
   TaskContext,
   TaskNode,
@@ -105,6 +108,92 @@ export function forEach<TContext = Record<string, unknown>, TItem = unknown>(con
     build: async (ctx) => {
       const items = typeof config.items === 'function' ? await config.items(ctx) : config.items;
       return items.map((item, idx) => config.build(item, idx, ctx));
+    },
+  });
+}
+
+/**
+ * Error thrown by [`agentTask`] when an agent invocation fails (`!response.ok`)
+ * and `throwOnFailure` is enabled (default).
+ */
+export class AgentTaskError extends Error {
+  readonly response: AgentResponse;
+  readonly code?: string;
+
+  constructor(response: AgentResponse) {
+    super(response.error?.message ?? `Agent '${response.adapter}' failed (${response.status})`);
+    this.name = 'AgentTaskError';
+    this.response = response;
+    if (response.error?.code) {
+      this.code = response.error.code;
+    }
+  }
+}
+
+export interface AgentTaskConfig<TContext = Record<string, unknown>, TOutput = AgentResponse> {
+  readonly id: string;
+  readonly name?: string;
+  readonly description?: string;
+  readonly dependsOn?: readonly NodeDependency[];
+  readonly weight?: number;
+  readonly runWhen?: RunWhen<TContext>;
+  readonly catch?: GraphNodeBase<TContext>['catch'];
+  readonly lane?: string;
+  readonly slots?: number;
+  readonly timeoutMs?: number;
+  readonly retry?: RetryPolicy;
+  readonly metadata?: Readonly<Record<string, unknown>>;
+  readonly runner: AgentRunner;
+  readonly request: AgentRequest | ((ctx: TaskContext<TContext>) => MaybePromise<AgentRequest>);
+  /** Transform the `AgentResponse` into a domain output (defaults to returning the `AgentResponse`). */
+  readonly mapResult?: (response: AgentResponse, ctx: TaskContext<TContext>) => MaybePromise<TOutput>;
+  /** When `true` (default), throws `AgentTaskError` if `!response.ok` so retries & failure propagation work automatically. */
+  readonly throwOnFailure?: boolean;
+}
+
+/**
+ * Pure combinator returning a standard `TaskNode` backed by `AgentRunner.run()`.
+ * Automatically forwards `ctx.signal` and wires transient agent error
+ * classification (`rate-limit` / `transport` + `retryAfterMs`) into `retry`.
+ */
+export function agentTask<TContext = Record<string, unknown>, TOutput = AgentResponse>(
+  config: AgentTaskConfig<TContext, TOutput>,
+): TaskNode<TContext, TOutput> {
+  const throwOnFailure = config.throwOnFailure ?? true;
+  const retry: RetryPolicy | undefined = config.retry
+    ? {
+        ...config.retry,
+        isTransient:
+          config.retry.isTransient
+          ?? ((err) =>
+            err instanceof AgentTaskError && isTransientErrorKind(err.response.error?.kind)),
+        retryAfterMs:
+          config.retry.retryAfterMs
+          ?? ((err) => (err instanceof AgentTaskError ? err.response.error?.retryAfterMs : undefined)),
+      }
+    : undefined;
+
+  return task<TContext, TOutput>({
+    id: config.id,
+    name: config.name,
+    description: config.description,
+    dependsOn: config.dependsOn,
+    weight: config.weight,
+    runWhen: config.runWhen,
+    catch: config.catch,
+    lane: config.lane,
+    slots: config.slots,
+    timeoutMs: config.timeoutMs,
+    retry,
+    metadata: config.metadata,
+    run: async (ctx) => {
+      const req = typeof config.request === 'function' ? await config.request(ctx) : config.request;
+      const mergedSignal = req.signal ? AbortSignal.any([ctx.signal, req.signal]) : ctx.signal;
+      const response = await config.runner.run({ ...req, signal: mergedSignal });
+      if (throwOnFailure && !response.ok) {
+        throw new AgentTaskError(response);
+      }
+      return (config.mapResult ? await config.mapResult(response, ctx) : response) as TOutput;
     },
   });
 }

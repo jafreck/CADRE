@@ -31,6 +31,17 @@ import { toNativeFsPolicy, type FsPolicyInput } from './policy.js';
 import { toNativePreset, type ToolchainPreset } from './presets.js';
 import { getNativeProcessGroup, type ProcessGroup } from './process-group.js';
 
+const NATIVE_SANDBOX_MAP = new WeakMap<Sandbox, NativeSandbox>();
+
+/** @internal Extract the underlying `NativeSandbox` handle for internal framework modules. */
+export function getNativeSandbox(sandbox: Sandbox): NativeSandbox {
+  const handle = NATIVE_SANDBOX_MAP.get(sandbox);
+  if (!handle) {
+    throw new SandboxError('SANDBOX_PROCESS_FAILED', 'Invalid Sandbox instance');
+  }
+  return handle;
+}
+
 /** Configuration for constructing an immutable [`Sandbox`]. */
 export interface SandboxOptions {
   /** Confinement mode (`"auto"` selects the native OS driver; `"disabled"` executes unconfined). */
@@ -250,6 +261,7 @@ export class Sandbox {
   constructor(options: SandboxOptions, _internalNative?: NativeSandbox) {
     if (_internalNative) {
       this.#native = _internalNative;
+      NATIVE_SANDBOX_MAP.set(this, this.#native);
       Object.freeze(this);
       return;
     }
@@ -284,6 +296,7 @@ export class Sandbox {
         nativeOpts,
         getNativeProcessGroup(options.processGroup),
       );
+      NATIVE_SANDBOX_MAP.set(this, this.#native);
     } catch (err) {
       throw toSandboxError(err);
     }

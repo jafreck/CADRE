@@ -24,6 +24,10 @@
       "types": "./dist/sandbox/index.d.ts",
       "default": "./dist/sandbox/index.js"
     },
+    "./agent": {
+      "types": "./dist/agent/index.d.ts",
+      "default": "./dist/agent/index.js"
+    },
     "./graph": {
       "types": "./dist/graph/index.d.ts",
       "default": "./dist/graph/index.js"
@@ -33,6 +37,9 @@
     "*": {
       "sandbox": [
         "dist/sandbox/index.d.ts"
+      ],
+      "agent": [
+        "dist/agent/index.d.ts"
       ],
       "graph": [
         "dist/graph/index.d.ts"

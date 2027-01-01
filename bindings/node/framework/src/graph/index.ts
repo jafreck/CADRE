@@ -9,6 +9,9 @@ export {
   expand,
   chain,
   forEach,
+  agentTask,
+  AgentTaskError,
+  type AgentTaskConfig,
 } from './dsl.js';
 export { planDag } from './dag.js';
 export { executeWithRetry, type RetryExecutionOutcome } from './retry.js';

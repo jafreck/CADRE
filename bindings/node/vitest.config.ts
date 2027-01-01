@@ -19,6 +19,10 @@ export default defineConfig({
         replacement: resolve(bindingsRoot, 'framework/dist/sandbox/index.js'),
       },
       {
+        find: /^@cadre-dev\/framework\/agent$/,
+        replacement: resolve(bindingsRoot, 'framework/dist/agent/index.js'),
+      },
+      {
         find: /^@cadre-dev\/framework\/graph$/,
         replacement: resolve(bindingsRoot, 'framework/dist/graph/index.js'),
       },
