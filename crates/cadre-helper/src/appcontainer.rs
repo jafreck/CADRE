@@ -550,180 +550,254 @@ mod win {
             && (!need_inherit || (inherit_mask & required_rights) == required_rights)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn apply_access(
-        path: &str,
-        sid: PSID,
-        all_app_packages_sid: PSID,
-        access_mode: ACCESS_MODE,
+    #[derive(Clone, Copy)]
+    enum AclMode {
+        Grant,
+        Deny {
+            inside_writable: bool,
+            preserve_read: bool,
+        },
+    }
+
+    #[derive(Clone, Copy)]
+    struct AclSpec {
+        mode: AclMode,
         dir_rights: u32,
         file_rights: u32,
         inherit: bool,
         required: bool,
-        inside_writable: bool,
-        preserve_read: bool,
+    }
+
+    unsafe fn get_named_dacl(path_w: &[u16]) -> Result<(*mut ACL, PSECURITY_DESCRIPTOR), String> {
+        let mut dacl: *mut ACL = null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                path_w.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                &mut dacl,
+                null_mut(),
+                &mut sd,
+            )
+        };
+        if status != 0 {
+            return Err(format!("GetNamedSecurityInfoW failed: {status}"));
+        }
+        Ok((dacl, sd))
+    }
+
+    fn build_acl_entries(
+        sid: PSID,
+        mode: AclMode,
+        rights: u32,
+        inheritance: u32,
+    ) -> Vec<EXPLICIT_ACCESS_W> {
+        let mut entries = Vec::with_capacity(3);
+        let access_mode = match mode {
+            AclMode::Grant => GRANT_ACCESS,
+            AclMode::Deny {
+                inside_writable,
+                preserve_read,
+            } => {
+                if inside_writable {
+                    entries.push(make_ea(sid, REVOKE_ACCESS, 0, inheritance));
+                    if preserve_read {
+                        entries.push(make_ea(
+                            sid,
+                            GRANT_ACCESS,
+                            FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | SYNCHRONIZE,
+                            inheritance,
+                        ));
+                    }
+                }
+                DENY_ACCESS
+            }
+        };
+        entries.push(make_ea(sid, access_mode, rights, inheritance));
+        entries
+    }
+
+    unsafe fn protect_dacl_before_deny(
+        path_w: &[u16],
+        sd: &mut PSECURITY_DESCRIPTOR,
+        old_dacl: &mut *mut ACL,
+    ) -> Result<(String, bool), String> {
+        let (sddl, was_protected) = unsafe { read_sddl(*sd)? };
+        if !was_protected {
+            let p_status = unsafe {
+                SetNamedSecurityInfoW(
+                    path_w.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    null_mut(),
+                    null_mut(),
+                    *old_dacl,
+                    null_mut(),
+                )
+            };
+            if p_status != 0 {
+                return Err(format!(
+                    "SetNamedSecurityInfoW(PROTECTED) failed: {p_status}"
+                ));
+            }
+            unsafe { LocalFree(*sd) };
+            *sd = null_mut();
+            *old_dacl = null_mut();
+            let (reloaded_dacl, reloaded_sd) = unsafe { get_named_dacl(path_w) }
+                .map_err(|e| format!("reload after PROTECT failed: {e}"))?;
+            *old_dacl = reloaded_dacl;
+            *sd = reloaded_sd;
+        }
+        Ok((sddl, was_protected))
+    }
+
+    unsafe fn write_dacl(
+        path_w: &[u16],
+        new_dacl: *mut ACL,
+        no_propagate: bool,
+        protect_dacl: bool,
+    ) -> Result<(), String> {
+        if no_propagate {
+            return unsafe { set_dacl_no_propagate(path_w, new_dacl) };
+        }
+        let set_flags = if protect_dacl {
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+        } else {
+            DACL_SECURITY_INFORMATION
+        };
+        let st = unsafe {
+            SetNamedSecurityInfoW(
+                path_w.as_ptr(),
+                SE_FILE_OBJECT,
+                set_flags,
+                null_mut(),
+                null_mut(),
+                new_dacl,
+                null_mut(),
+            )
+        };
+        if st == 0 {
+            Ok(())
+        } else {
+            Err(format!("SetNamedSecurityInfoW failed: {st}"))
+        }
+    }
+
+    unsafe fn apply_access_inner(
+        path: &str,
+        is_dir: bool,
+        sid: PSID,
+        all_app_packages_sid: PSID,
+        spec: AclSpec,
+        touched: &mut Vec<SavedAcl>,
+    ) -> Result<(), String> {
+        let inheritance = if is_dir && spec.inherit {
+            CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE
+        } else {
+            0
+        };
+        let rights = if is_dir {
+            spec.dir_rights
+        } else {
+            spec.file_rights
+        };
+        let path_w = to_wide(path);
+        let (mut old_dacl, mut sd) = unsafe { get_named_dacl(&path_w)? };
+
+        if matches!(spec.mode, AclMode::Grant)
+            && !spec.required
+            && unsafe {
+                dacl_grants_to_all_app_packages(
+                    old_dacl,
+                    all_app_packages_sid,
+                    sid,
+                    rights,
+                    is_dir && spec.inherit,
+                )
+            }
+        {
+            unsafe { LocalFree(sd) };
+            return Ok(());
+        }
+
+        let inside_writable = matches!(
+            spec.mode,
+            AclMode::Deny {
+                inside_writable: true,
+                ..
+            }
+        );
+        let mut saved_sddl: Option<String> = None;
+        let mut was_protected = false;
+        if inside_writable {
+            match unsafe { protect_dacl_before_deny(&path_w, &mut sd, &mut old_dacl) } {
+                Ok((sddl, prot)) => {
+                    saved_sddl = Some(sddl);
+                    was_protected = prot;
+                }
+                Err(err) => {
+                    if !sd.is_null() {
+                        unsafe { LocalFree(sd) };
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        let entries = build_acl_entries(sid, spec.mode, rights, inheritance);
+        let mut new_dacl: *mut ACL = null_mut();
+        let acl_status = unsafe {
+            SetEntriesInAclW(
+                u32::try_from(entries.len()).unwrap_or(0),
+                entries.as_ptr(),
+                old_dacl,
+                &mut new_dacl,
+            )
+        };
+        unsafe { LocalFree(sd) };
+        if acl_status != 0 {
+            return Err(format!("SetEntriesInAclW failed: {acl_status}"));
+        }
+
+        let no_propagate = !spec.inherit && is_dir;
+        let set_status = unsafe { write_dacl(&path_w, new_dacl, no_propagate, inside_writable) };
+        unsafe { LocalFree(new_dacl.cast()) };
+        set_status?;
+
+        touched.push(SavedAcl {
+            path: path.to_owned(),
+            sddl: saved_sddl,
+            was_protected,
+            no_propagate,
+        });
+        Ok(())
+    }
+
+    unsafe fn apply_access(
+        path: &str,
+        sid: PSID,
+        all_app_packages_sid: PSID,
+        spec: AclSpec,
         touched: &mut Vec<SavedAcl>,
     ) -> Result<(), String> {
         let Ok(meta) = fs::metadata(path) else {
             return Ok(());
         };
-        let is_dir = meta.is_dir();
-        let inheritance = if is_dir && inherit {
-            CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE
-        } else {
-            0
-        };
-        let path_w = to_wide(path);
-        let mut saved_sddl: Option<String> = None;
-        let mut was_protected = false;
-
-        let res = (|| -> Result<(), String> {
-            let mut old_dacl: *mut ACL = null_mut();
-            let mut sd: PSECURITY_DESCRIPTOR = null_mut();
-            let status = unsafe {
-                GetNamedSecurityInfoW(
-                    path_w.as_ptr(),
-                    SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION,
-                    null_mut(),
-                    null_mut(),
-                    &mut old_dacl,
-                    null_mut(),
-                    &mut sd,
-                )
-            };
-            if status != 0 {
-                return Err(format!("GetNamedSecurityInfoW failed: {status}"));
-            }
-            if access_mode == GRANT_ACCESS
-                && !required
-                && unsafe {
-                    dacl_grants_to_all_app_packages(
-                        old_dacl,
-                        all_app_packages_sid,
-                        sid,
-                        if is_dir { dir_rights } else { file_rights },
-                        is_dir && inherit,
-                    )
-                }
-            {
-                unsafe { LocalFree(sd) };
-                return Ok(());
-            }
-            if access_mode == DENY_ACCESS && inside_writable {
-                let (sddl, prot) = unsafe { read_sddl(sd)? };
-                saved_sddl = Some(sddl);
-                was_protected = prot;
-                if !prot {
-                    let p_status = unsafe {
-                        SetNamedSecurityInfoW(
-                            path_w.as_ptr(),
-                            SE_FILE_OBJECT,
-                            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                            null_mut(),
-                            null_mut(),
-                            old_dacl,
-                            null_mut(),
-                        )
-                    };
-                    if p_status != 0 {
-                        unsafe { LocalFree(sd) };
-                        return Err(format!(
-                            "SetNamedSecurityInfoW(PROTECTED) failed: {p_status}"
-                        ));
-                    }
-                    unsafe { LocalFree(sd) };
-                    sd = null_mut();
-                    old_dacl = null_mut();
-                    let r_status = unsafe {
-                        GetNamedSecurityInfoW(
-                            path_w.as_ptr(),
-                            SE_FILE_OBJECT,
-                            DACL_SECURITY_INFORMATION,
-                            null_mut(),
-                            null_mut(),
-                            &mut old_dacl,
-                            null_mut(),
-                            &mut sd,
-                        )
-                    };
-                    if r_status != 0 {
-                        return Err(format!("GetNamedSecurityInfoW(reload) failed: {r_status}"));
-                    }
-                }
-            }
-
-            let mut entries: Vec<EXPLICIT_ACCESS_W> = Vec::new();
-            if access_mode == DENY_ACCESS && inside_writable {
-                entries.push(make_ea(sid, REVOKE_ACCESS, 0, inheritance));
-                if preserve_read {
-                    entries.push(make_ea(
-                        sid,
-                        GRANT_ACCESS,
-                        FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | SYNCHRONIZE,
-                        inheritance,
-                    ));
-                }
-            }
-            entries.push(make_ea(
+        match unsafe {
+            apply_access_inner(
+                path,
+                meta.is_dir(),
                 sid,
-                access_mode,
-                if is_dir { dir_rights } else { file_rights },
-                inheritance,
-            ));
-
-            let mut new_dacl: *mut ACL = null_mut();
-            let acl_status = unsafe {
-                SetEntriesInAclW(
-                    u32::try_from(entries.len()).unwrap_or(0),
-                    entries.as_ptr(),
-                    old_dacl,
-                    &mut new_dacl,
-                )
-            };
-            unsafe { LocalFree(sd) };
-            if acl_status != 0 {
-                return Err(format!("SetEntriesInAclW failed: {acl_status}"));
-            }
-            let set_status = if !inherit && is_dir {
-                unsafe { set_dacl_no_propagate(&path_w, new_dacl) }
-            } else {
-                let set_flags = if access_mode == DENY_ACCESS && inside_writable {
-                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
-                } else {
-                    DACL_SECURITY_INFORMATION
-                };
-                let st = unsafe {
-                    SetNamedSecurityInfoW(
-                        path_w.as_ptr(),
-                        SE_FILE_OBJECT,
-                        set_flags,
-                        null_mut(),
-                        null_mut(),
-                        new_dacl,
-                        null_mut(),
-                    )
-                };
-                if st == 0 {
-                    Ok(())
-                } else {
-                    Err(format!("SetNamedSecurityInfoW failed: {st}"))
-                }
-            };
-            unsafe { LocalFree(new_dacl.cast()) };
-            set_status?;
-            touched.push(SavedAcl {
-                path: path.to_owned(),
-                sddl: saved_sddl,
-                was_protected,
-                no_propagate: !inherit && is_dir,
-            });
-            Ok(())
-        })();
-
-        match res {
+                all_app_packages_sid,
+                spec,
+                touched,
+            )
+        } {
             Ok(()) => Ok(()),
-            Err(e) if required => Err(format!("Failed to apply ACL on {path}: {e}")),
+            Err(e) if spec.required => Err(format!("Failed to apply ACL on {path}: {e}")),
             Err(_) => Ok(()),
         }
     }
@@ -781,23 +855,9 @@ mod win {
             return;
         }
 
-        let mut old_dacl: *mut ACL = null_mut();
-        let mut sd: PSECURITY_DESCRIPTOR = null_mut();
-        if unsafe {
-            GetNamedSecurityInfoW(
-                path_w.as_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                null_mut(),
-                null_mut(),
-                &mut old_dacl,
-                null_mut(),
-                &mut sd,
-            )
-        } != 0
-        {
+        let Ok((old_dacl, sd)) = (unsafe { get_named_dacl(&path_w) }) else {
             return;
-        }
+        };
         let entry = make_ea(sid, REVOKE_ACCESS, 0, 0);
         let mut new_dacl: *mut ACL = null_mut();
         if unsafe { SetEntriesInAclW(1, &entry, old_dacl, &mut new_dacl) } == 0 {
@@ -920,7 +980,7 @@ mod win {
                     if cfg
                         .deny_write_roots
                         .iter()
-                        .any(|d| d.to_ascii_lowercase() == key)
+                        .any(|d| d.eq_ignore_ascii_case(&text))
                     {
                         continue;
                     }
@@ -937,13 +997,13 @@ mod win {
                     ancestor,
                     guard.app_container_sid,
                     guard.all_app_packages_sid,
-                    GRANT_ACCESS,
-                    traverse_rights,
-                    traverse_rights,
-                    false,
-                    false,
-                    false,
-                    false,
+                    AclSpec {
+                        mode: AclMode::Grant,
+                        dir_rights: traverse_rights,
+                        file_rights: traverse_rights,
+                        inherit: false,
+                        required: false,
+                    },
                     &mut guard.touched,
                 )?;
             }
@@ -952,13 +1012,13 @@ mod win {
                     root,
                     guard.app_container_sid,
                     guard.all_app_packages_sid,
-                    GRANT_ACCESS,
-                    read_rights,
-                    read_rights,
-                    true,
-                    false,
-                    false,
-                    false,
+                    AclSpec {
+                        mode: AclMode::Grant,
+                        dir_rights: read_rights,
+                        file_rights: read_rights,
+                        inherit: true,
+                        required: false,
+                    },
                     &mut guard.touched,
                 )?;
             }
@@ -967,13 +1027,13 @@ mod win {
                     root,
                     guard.app_container_sid,
                     guard.all_app_packages_sid,
-                    GRANT_ACCESS,
-                    list_rights,
-                    list_rights,
-                    false,
-                    false,
-                    false,
-                    false,
+                    AclSpec {
+                        mode: AclMode::Grant,
+                        dir_rights: list_rights,
+                        file_rights: list_rights,
+                        inherit: false,
+                        required: false,
+                    },
                     &mut guard.touched,
                 )?;
             }
@@ -982,13 +1042,13 @@ mod win {
                     root,
                     guard.app_container_sid,
                     guard.all_app_packages_sid,
-                    GRANT_ACCESS,
-                    write_rights,
-                    write_rights,
-                    true,
-                    true,
-                    false,
-                    false,
+                    AclSpec {
+                        mode: AclMode::Grant,
+                        dir_rights: write_rights,
+                        file_rights: write_rights,
+                        inherit: true,
+                        required: true,
+                    },
                     &mut guard.touched,
                 )?;
             }
@@ -1000,13 +1060,16 @@ mod win {
                     root,
                     guard.app_container_sid,
                     guard.all_app_packages_sid,
-                    DENY_ACCESS,
-                    deny_dir_rights,
-                    deny_file_rights,
-                    true,
-                    true,
-                    inside_writable,
-                    preserve_read,
+                    AclSpec {
+                        mode: AclMode::Deny {
+                            inside_writable,
+                            preserve_read,
+                        },
+                        dir_rights: deny_dir_rights,
+                        file_rights: deny_file_rights,
+                        inherit: true,
+                        required: true,
+                    },
                     &mut guard.touched,
                 )?;
             }
@@ -1164,7 +1227,7 @@ mod win {
                     attr_list_ptr,
                     0,
                     PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
-                    inherit_handles.as_mut_ptr().cast(),
+                    inherit_handles.as_ptr().cast(),
                     inherit_handles.len() * size_of::<HANDLE>(),
                     null_mut(),
                     null_mut(),

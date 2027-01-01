@@ -42,6 +42,7 @@ pub fn is_valid_listener_name(name: &str) -> bool {
 }
 
 /// Format a minimal JSON object mapping listener names to ports without `serde_json`.
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
 pub fn format_ports_json(entries: &[(&str, u16)]) -> String {
     let mut out = String::from("{");
     for (idx, (name, port)) in entries.iter().enumerate() {
@@ -56,6 +57,7 @@ pub fn format_ports_json(entries: &[(&str, u16)]) -> String {
     out
 }
 
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
 fn push_json_string(out: &mut String, value: &str) {
     out.push('"');
     for ch in value.chars() {
