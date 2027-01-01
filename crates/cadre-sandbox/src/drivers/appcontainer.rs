@@ -403,6 +403,7 @@ mod win_pipe {
     use std::mem::size_of;
     use std::os::windows::io::FromRawHandle;
     use std::ptr::null_mut;
+    use std::sync::Mutex;
 
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation,
@@ -411,6 +412,11 @@ mod win_pipe {
     use windows_sys::Win32::System::Pipes::CreatePipe;
 
     use crate::error::SandboxError;
+
+    /// Serializes creation of inheritable config pipe handles across `ConfinedChild::spawn`
+    /// and immediate parent close so concurrent AppContainer spawns cannot inherit each
+    /// other's config pipe read handles.
+    pub static CONFIG_PIPE_SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
     pub struct InheritedConfigPipe {
         pub read_handle: HANDLE,
@@ -454,7 +460,7 @@ mod win_pipe {
             self.read_handle as usize as u64
         }
 
-        pub fn close_read_and_write_frame(mut self, frame: Vec<u8>) {
+        pub fn close_read_handle(&mut self) {
             // SAFETY: Parent closes its copy of the inherited read handle right after spawn.
             unsafe {
                 if !self.read_handle.is_null() {
@@ -462,6 +468,10 @@ mod win_pipe {
                     self.read_handle = null_mut();
                 }
             }
+        }
+
+        pub fn spawn_frame_writer(mut self, frame: Vec<u8>) {
+            self.close_read_handle();
             if let Some(mut file) = self.write_file.take() {
                 std::thread::spawn(move || {
                     let _ = file.write_all(&frame);
@@ -473,15 +483,48 @@ mod win_pipe {
 
     impl Drop for InheritedConfigPipe {
         fn drop(&mut self) {
-            // SAFETY: Close read handle if spawn failed before handoff.
-            unsafe {
-                if !self.read_handle.is_null() {
-                    CloseHandle(self.read_handle);
-                    self.read_handle = null_mut();
-                }
-            }
+            self.close_read_handle();
         }
     }
+}
+
+#[cfg(windows)]
+fn spawn_appcontainer_windows(prepared: PreparedSpawn) -> Result<ConfinedChild, SandboxError> {
+    let helper = prepared.helper_path.as_ref().ok_or_else(|| {
+        SandboxError::HelperMissing(
+            "cadre-helper.exe is required for Windows AppContainer confinement".to_owned(),
+        )
+    })?;
+    let host_env: BTreeMap<String, String> = std::env::vars().collect();
+    let cfg = build_appcontainer_config(&prepared, &host_env);
+    let frame = encode_appcontainer_frame(&cfg)?;
+
+    let (child, pipe) = {
+        let _spawn_guard = win_pipe::CONFIG_PIPE_SPAWN_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut pipe = win_pipe::InheritedConfigPipe::create()?;
+        let handle_arg = pipe.read_handle_u64().to_string();
+
+        let child = ConfinedChild::spawn(ProcessSpawnRequest {
+            command: helper.to_string_lossy().into_owned(),
+            args: vec![
+                "appcontainer".to_owned(),
+                "--config-handle".to_owned(),
+                handle_arg,
+            ],
+            cwd: prepared.cwd,
+            env: prepared.env,
+            timeout: prepared.request.timeout,
+            kill_grace: prepared.request.kill_grace,
+            process_group: prepared.process_group,
+        })?;
+        pipe.close_read_handle();
+        (child, pipe)
+    };
+
+    pipe.spawn_frame_writer(frame);
+    Ok(child)
 }
 
 impl SandboxDriver for AppContainerDriver {
@@ -531,35 +574,7 @@ impl SandboxDriver for AppContainerDriver {
             }
             #[cfg(windows)]
             {
-                let helper = prepared.helper_path.as_ref().ok_or_else(|| {
-                    SandboxError::HelperMissing(
-                        "cadre-helper.exe is required for Windows AppContainer confinement"
-                            .to_owned(),
-                    )
-                })?;
-                let host_env: BTreeMap<String, String> = std::env::vars().collect();
-                let cfg = build_appcontainer_config(&prepared, &host_env);
-                let frame = encode_appcontainer_frame(&cfg)?;
-
-                let pipe = win_pipe::InheritedConfigPipe::create()?;
-                let handle_arg = pipe.read_handle_u64().to_string();
-
-                let child = ConfinedChild::spawn(ProcessSpawnRequest {
-                    command: helper.to_string_lossy().into_owned(),
-                    args: vec![
-                        "appcontainer".to_owned(),
-                        "--config-handle".to_owned(),
-                        handle_arg,
-                    ],
-                    cwd: prepared.cwd,
-                    env: prepared.env,
-                    timeout: prepared.request.timeout,
-                    kill_grace: prepared.request.kill_grace,
-                    process_group: prepared.process_group,
-                })?;
-
-                pipe.close_read_and_write_frame(frame);
-                Ok(child)
+                spawn_appcontainer_windows(prepared)
             }
         })
     }
