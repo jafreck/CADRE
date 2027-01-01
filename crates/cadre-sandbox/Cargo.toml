@@ -1,0 +1,21 @@
+[package]
+name = "cadre-sandbox"
+description = "Layer 1 OS confinement, process lifecycle, and Docker driver for CADRE"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+docker = []
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

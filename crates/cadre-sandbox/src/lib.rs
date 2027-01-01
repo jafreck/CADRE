@@ -1,0 +1,59 @@
+//! Layer 1 OS confinement, process lifecycle, and optional Docker driver for CADRE.
+
+pub mod error;
+
+pub use error::SandboxError;
+
+/// Crate version string.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Whether the optional `docker` driver feature is compiled into this build.
+pub const DOCKER_FEATURE_ENABLED: bool = cfg!(feature = "docker");
+
+/// Returns the active sandbox crate version inside a `tracing` span.
+#[tracing::instrument]
+pub fn crate_version() -> &'static str {
+    VERSION
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_codes_are_stable() {
+        let cases = [
+            (
+                SandboxError::PolicyDenied("root grant".into()),
+                "SANDBOX_POLICY_DENIED",
+            ),
+            (
+                SandboxError::DriverUnavailable("bwrap".into()),
+                "SANDBOX_DRIVER_UNAVAILABLE",
+            ),
+            (SandboxError::Timeout("total".into()), "SANDBOX_TIMEOUT"),
+            (
+                SandboxError::Cancelled("signal".into()),
+                "SANDBOX_CANCELLED",
+            ),
+            (
+                SandboxError::ProcessFailed("spawn".into()),
+                "SANDBOX_PROCESS_FAILED",
+            ),
+            (
+                SandboxError::HelperMissing("PATH".into()),
+                "SANDBOX_HELPER_MISSING",
+            ),
+        ];
+
+        for (err, expected) in cases {
+            assert_eq!(err.code(), expected);
+        }
+    }
+
+    #[test]
+    fn docker_feature_flag_matches_cfg() {
+        assert_eq!(DOCKER_FEATURE_ENABLED, cfg!(feature = "docker"));
+        assert_eq!(crate_version(), VERSION);
+    }
+}
