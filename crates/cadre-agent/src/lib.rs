@@ -7,6 +7,7 @@ pub mod error;
 pub mod log_sink;
 pub mod profiles;
 pub mod rate_limit;
+pub mod runner;
 pub mod transient;
 pub mod types;
 pub mod usage;
@@ -37,6 +38,7 @@ pub use rate_limit::{
     RateLimitClock, RateLimitGate, RateLimitGateOptions, RateLimitGateState, RateLimitPolicy,
     RateLimitSleeper, SystemClock, TokioSleeper,
 };
+pub use runner::{AgentEventStream, AgentRunner, AgentRunnerOptions};
 pub use transient::{
     ErrorClassification, TransientFailureDetail, classify_error_kind, is_transient_error_kind,
     parse_plain_text_token_usage, parse_retry_after_ms, parse_retry_after_ms_with_now,
