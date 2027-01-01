@@ -831,7 +831,11 @@ impl RunEngine {
     pub fn step(&mut self, event: EngineEvent) -> GraphResult<Vec<EngineAction>> {
         if self.finished {
             return match event {
-                EngineEvent::Cancel { .. } => Ok(Vec::new()),
+                EngineEvent::Cancel { .. } | EngineEvent::RetryTimerFired { .. } => Ok(Vec::new()),
+                EngineEvent::SlotGranted { lease_id, .. } => Ok(vec![EngineAction::ReleaseSlot {
+                    lease_id,
+                    execution_path: String::new(),
+                }]),
                 EngineEvent::FlushCheckpoint { timestamp } => {
                     self.touch_timestamp(timestamp.as_deref());
                     Ok(vec![EngineAction::SaveCheckpoint {
