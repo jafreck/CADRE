@@ -1,10 +1,10 @@
-name: Review A
+name: Cadre
 on: [push, pull_request]
 permissions:
   contents: read
 
 jobs:
-  sdk-boundary:
+  sdk-boundary-and-recovery:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

@@ -1,7 +1,7 @@
 runtime := $(CURDIR)/target/debug/cadre-runtime
 tools := node/node_modules/.bin
 
-.PHONY: review-a build check wire
+.PHONY: review-a review-b build check wire
 review-a: build
 	node node/review-a.ts "$(runtime)" > target/node.trace
 	python3 python/review_a.py "$(runtime)" > target/python.trace
@@ -9,16 +9,19 @@ review-a: build
 	diff -u tests/review-a.txt target/python.trace
 	cat target/node.trace
 
+review-b: build
+	python3 tests/crash_matrix.py
+
 build:
 	cargo build --locked
 
-check: review-a
+check: review-a review-b
 	cargo fmt --check
 	cargo clippy --locked --all-targets -- -D warnings
 	cargo test --locked
 	npm --prefix node run build
 	npm --prefix node test
-	$(tools)/pyright --pythonversion 3.12 python
+	$(tools)/pyright --pythonversion 3.12 python tests/crash_matrix.py
 	python3 -X dev -W error -m unittest discover -s python
 
 wire: build
