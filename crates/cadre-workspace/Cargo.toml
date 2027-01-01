@@ -1,0 +1,18 @@
+[package]
+name = "cadre-workspace"
+description = "Native Copy-on-Write seed caches and isolated Git workspaces for CADRE"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+cadre-sandbox.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/cadre-helper",
     "crates/cadre-sandbox",
+    "crates/cadre-workspace",
 ]
 exclude = [
     "packages/framework/native/windows-sandbox",
@@ -30,6 +31,7 @@ missing_panics_doc = "allow"
 must_use_candidate = "allow"
 
 [workspace.dependencies]
+cadre-sandbox = { path = "crates/cadre-sandbox" }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 tracing = "0.1"
