@@ -8,17 +8,15 @@ members = [
     "crates/cadre-graph",
     "crates/cadre-node",
 ]
-exclude = [
-    "packages/framework/native/windows-sandbox",
-]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
 authors = ["Jacob Freck"]
 repository = "https://github.com/jafreck/CADRE"
+readme = "README.md"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
@@ -34,10 +32,10 @@ missing_panics_doc = "allow"
 must_use_candidate = "allow"
 
 [workspace.dependencies]
-cadre-agent = { path = "crates/cadre-agent" }
-cadre-graph = { path = "crates/cadre-graph" }
-cadre-sandbox = { path = "crates/cadre-sandbox" }
-cadre-workspace = { path = "crates/cadre-workspace" }
+cadre-agent = { version = "1.0.0", path = "crates/cadre-agent" }
+cadre-graph = { version = "1.0.0", path = "crates/cadre-graph" }
+cadre-sandbox = { version = "1.0.0", path = "crates/cadre-sandbox" }
+cadre-workspace = { version = "1.0.0", path = "crates/cadre-workspace" }
 napi = { version = "3", default-features = false, features = ["napi4"] }
 napi-build = "2"
 napi-derive = "3"

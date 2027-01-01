@@ -1,6 +1,6 @@
 {
   "name": "@cadre-dev/workspace",
-  "version": "1.0.0-alpha.0",
+  "version": "1.0.0",
   "description": "Native Copy-on-Write seed caches and isolated Git workspaces backed by Rust core",
   "license": "MIT",
   "author": "Jacob Freck",
@@ -25,7 +25,7 @@
     "dist/"
   ],
   "dependencies": {
-    "@cadre-dev/native": "1.0.0-alpha.0"
+    "@cadre-dev/native": "1.0.0"
   },
   "scripts": {
     "build": "node -e \"for (const p of ['dist','tsconfig.tsbuildinfo']) require('node:fs').rmSync(p,{recursive:true,force:true})\" && tsc",

@@ -1,6 +1,6 @@
 {
   "name": "@cadre-dev/framework",
-  "version": "1.0.0-alpha.0",
+  "version": "1.0.0",
   "description": "CADRE agent orchestration framework backed by Rust core crates",
   "license": "MIT",
   "author": "Jacob Freck",
@@ -50,7 +50,7 @@
     "dist/"
   ],
   "dependencies": {
-    "@cadre-dev/native": "1.0.0-alpha.0"
+    "@cadre-dev/native": "1.0.0"
   },
   "scripts": {
     "build": "node -e \"for (const p of ['dist','tsconfig.tsbuildinfo']) require('node:fs').rmSync(p,{recursive:true,force:true})\" && tsc",

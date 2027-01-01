@@ -1,6 +1,6 @@
 {
   "name": "@cadre-dev/native",
-  "version": "1.0.0-alpha.0",
+  "version": "1.0.0",
   "description": "Native N-API v3 loader and cadre-helper resolver for CADRE Rust core",
   "license": "MIT",
   "author": "Jacob Freck",
