@@ -479,6 +479,9 @@ impl Sandbox {
 
         self.inner.driver.check_available().await?;
 
+        let mut combined_extra_path = self.inner.combined_preset.extra_path.clone();
+        combined_extra_path.extend(self.inner.extra_path.iter().cloned());
+
         if !self.confined() {
             return self
                 .inner
@@ -489,8 +492,8 @@ impl Sandbox {
                     target_command,
                     target_args,
                     fs: pre_check_fs,
-                    env: std::collections::BTreeMap::new(),
-                    extra_path: self.inner.extra_path.clone(),
+                    env: self.inner.combined_preset.env.clone(),
+                    extra_path: combined_extra_path,
                     invocation_dir: None,
                     scratch_dir: None,
                     home_dir: None,
@@ -507,9 +510,6 @@ impl Sandbox {
 
         let scratch_guard = ScratchGuard::create(&self.inner.scratch_base_dir)?;
         let scratch_paths = scratch_guard.paths().clone();
-
-        let mut combined_extra_path = self.inner.combined_preset.extra_path.clone();
-        combined_extra_path.extend(self.inner.extra_path.iter().cloned());
 
         let env = build_confined_env(
             &scratch_paths,
@@ -534,13 +534,14 @@ impl Sandbox {
 
         seed_scratch_files(&scratch_paths.home_dir, &scratch_entries)?;
 
-        // Grant read access to the resolved target executable & its directory (when non-shell).
-        if matches!(request.shell, ShellMode::None) {
+        // Grant read access to the resolved target executable (or custom shell binary)
+        // and its parent directory so tools/shells outside SYSTEM_READ_ROOTS can execute.
+        if matches!(request.shell, ShellMode::None | ShellMode::Custom(_)) {
             let path_dirs: Vec<PathBuf> = env
                 .get("PATH")
                 .map(|raw| std::env::split_paths(raw).collect())
                 .unwrap_or_default();
-            if let Some(real_cmd) = resolve_executable_realpath(&request.command, &path_dirs) {
+            if let Some(real_cmd) = resolve_executable_realpath(&target_command, &path_dirs) {
                 extra_reads.push(real_cmd.clone());
                 if let Some(parent) = real_cmd.parent() {
                     extra_reads.push(parent.to_path_buf());
@@ -1003,6 +1004,155 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err_base.code(), "SANDBOX_POLICY_DENIED");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn direct_sandbox_merges_preset_env_and_extra_path_with_request_overrides() {
+        use std::collections::BTreeMap;
+
+        let root = make_temp_dir("cadre-sbx-direct-preset");
+        let scratch = root.join("scratch");
+        let work = root.join("work");
+        let custom_bin = root.join("custom-bin");
+        fs::create_dir_all(&scratch).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&custom_bin).unwrap();
+
+        let preset = ToolchainPreset {
+            name: "test-preset".to_owned(),
+            extra_read_roots: Vec::new(),
+            extra_path: vec![custom_bin.clone()],
+            env: BTreeMap::from([
+                ("PRESET_ONLY".to_owned(), "from-preset".to_owned()),
+                ("PRESET_OVERRIDE".to_owned(), "old".to_owned()),
+            ]),
+            cargo_offline_registry: false,
+        };
+
+        let sandbox = Sandbox::new(
+            SandboxOptions::new(&scratch)
+                .mode(SandboxMode::Disabled)
+                .presets([preset]),
+        )
+        .unwrap();
+
+        let req = if cfg!(windows) {
+            SpawnRequest::new("cmd.exe", &work)
+                .args(["/d", "/c", "echo %PRESET_ONLY%|%PRESET_OVERRIDE%|%PATH%"])
+                .env_var("PRESET_OVERRIDE", "new")
+        } else {
+            SpawnRequest::new("/bin/sh", &work)
+                .args([
+                    "-c",
+                    "printf '%s|%s|%s' \"$PRESET_ONLY\" \"$PRESET_OVERRIDE\" \"$PATH\"",
+                ])
+                .env_var("PRESET_OVERRIDE", "new")
+        };
+
+        let res = sandbox.exec(ExecRequest::from_spawn(req)).await.unwrap();
+        assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr);
+        let parts: Vec<&str> = res.stdout.trim().splitn(3, '|').collect();
+        assert_eq!(parts[0], "from-preset");
+        assert_eq!(parts[1], "new");
+        assert!(
+            parts[2].contains(&custom_bin.to_string_lossy().into_owned()),
+            "expected PATH `{}` to contain `{}`",
+            parts[2],
+            custom_bin.display()
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn confined_custom_shell_grants_read_access_to_shell_binary() {
+        use crate::drivers::BoxFuture;
+        use std::sync::Mutex;
+
+        #[derive(Debug, Default)]
+        struct CaptureReadRootsDriver {
+            captured_reads: Mutex<Vec<PathBuf>>,
+        }
+
+        impl SandboxDriver for CaptureReadRootsDriver {
+            fn mechanism(&self) -> SandboxMechanism {
+                SandboxMechanism::Seatbelt
+            }
+
+            fn confined(&self) -> bool {
+                true
+            }
+
+            fn capabilities(&self) -> SandboxCapabilities {
+                SandboxCapabilities::default()
+            }
+
+            fn check_available(&self) -> BoxFuture<'_, Result<(), SandboxError>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn spawn(
+                &self,
+                prepared: PreparedSpawn,
+            ) -> BoxFuture<'_, Result<ConfinedChild, SandboxError>> {
+                *self.captured_reads.lock().unwrap() = prepared.fs.read_roots;
+                Box::pin(async { Err(SandboxError::Cancelled("captured".to_owned())) })
+            }
+        }
+
+        let root = make_temp_dir("cadre-sbx-custom-shell");
+        let scratch = root.join("scratch");
+        let work = root.join("work");
+        let shell_dir = root.join("custom-shell-bin");
+        fs::create_dir_all(&scratch).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&shell_dir).unwrap();
+
+        let custom_shell = shell_dir.join(if cfg!(windows) {
+            "my-shell.exe"
+        } else {
+            "my-shell"
+        });
+        fs::write(&custom_shell, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&custom_shell, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let driver = Arc::new(CaptureReadRootsDriver::default());
+        let sandbox = Sandbox::new(
+            SandboxOptions::new(&scratch).driver(Arc::clone(&driver) as Arc<dyn SandboxDriver>),
+        )
+        .unwrap();
+
+        let err = sandbox
+            .spawn(
+                SpawnRequest::new("echo hello", &work).shell(ShellMode::Custom(
+                    custom_shell.to_string_lossy().into_owned(),
+                )),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "SANDBOX_CANCELLED");
+
+        let captured = driver.captured_reads.lock().unwrap().clone();
+        let canonical_shell = fs::canonicalize(&custom_shell).unwrap();
+        let canonical_dir = fs::canonicalize(&shell_dir).unwrap();
+        assert!(
+            captured
+                .iter()
+                .any(|p| p == &custom_shell || p == &canonical_shell),
+            "expected custom shell binary in read_roots: {captured:?}"
+        );
+        assert!(
+            captured
+                .iter()
+                .any(|p| p == &shell_dir || p == &canonical_dir),
+            "expected custom shell parent dir in read_roots: {captured:?}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -236,6 +236,22 @@ pub fn is_path_inside(root: &Path, candidate: &Path) -> bool {
     is_path_inside_with_case(root, candidate, platform_case_insensitive())
 }
 
+/// Returns true iff `candidate` lies strictly inside `root` (never equal to `root`)
+/// using explicit case sensitivity.
+pub fn is_strictly_inside_with_case(root: &Path, candidate: &Path, case_insensitive: bool) -> bool {
+    let root_parts = normalized_components(root, case_insensitive);
+    let cand_parts = normalized_components(candidate, case_insensitive);
+    if root_parts.is_empty() || cand_parts.len() <= root_parts.len() {
+        return false;
+    }
+    cand_parts[..root_parts.len()] == root_parts[..]
+}
+
+/// Returns true iff `candidate` lies strictly inside `root` using host OS case rules.
+pub fn is_strictly_inside(root: &Path, candidate: &Path) -> bool {
+    is_strictly_inside_with_case(root, candidate, platform_case_insensitive())
+}
+
 /// Returns true iff `left` and `right` overlap (either contains or equals the other).
 pub fn paths_overlap_with_case(left: &Path, right: &Path, case_insensitive: bool) -> bool {
     is_path_inside_with_case(left, right, case_insensitive)
@@ -413,7 +429,7 @@ pub fn validate_unix_socket_dir(
     let writable_variants = expand_canonical_dirs(requested_writable);
     let allowed = writable_variants
         .iter()
-        .any(|root| root != &canonical && is_path_inside(root, &canonical));
+        .any(|root| is_strictly_inside(root, &canonical));
     if !allowed {
         return Err(SandboxError::PolicyDenied(format!(
             "Unix socket directory {} must be strictly inside a writable root",
@@ -837,6 +853,27 @@ mod tests {
         assert!(!is_path_inside_with_case(
             Path::new("/work/repo"),
             Path::new("/work/repo2/src"),
+            false
+        ));
+        // Strict-inside rejects equal paths even when casing differs in case-insensitive mode.
+        assert!(!is_strictly_inside_with_case(
+            Path::new("/Work/Repo"),
+            Path::new("/work/repo"),
+            true
+        ));
+        assert!(is_strictly_inside_with_case(
+            Path::new("/Work/Repo"),
+            Path::new("/work/repo/sub"),
+            true
+        ));
+        assert!(!is_strictly_inside_with_case(
+            Path::new("/Work/Repo"),
+            Path::new("/Work/Repo"),
+            false
+        ));
+        assert!(is_strictly_inside_with_case(
+            Path::new("/Work/Repo"),
+            Path::new("/Work/Repo/sub"),
             false
         ));
     }

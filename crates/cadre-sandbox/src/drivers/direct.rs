@@ -57,6 +57,9 @@ impl SandboxDriver for DirectDriver {
                     prepend_path_entries(env.get("PATH").map(String::as_str), &prepared.extra_path);
                 env.insert("PATH".to_owned(), merged);
             }
+            for (k, v) in &prepared.env {
+                env.insert(k.clone(), v.clone());
+            }
             for (k, v) in &prepared.request.env {
                 match v {
                     Some(val) => {

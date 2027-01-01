@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::drivers::{BoxFuture, PreparedSpawn, SandboxDriver, is_executable_at};
 use crate::error::SandboxError;
-use crate::policy::{is_path_inside, is_path_inside_with_case};
+use crate::policy::{is_path_inside_with_case, is_strictly_inside};
 use crate::process::{ConfinedChild, ProcessSpawnRequest};
 use crate::types::{SandboxCapabilities, SandboxMechanism};
 
@@ -296,7 +296,7 @@ fn collect_existing_ro_overlays(fs: &crate::policy::ResolvedFsPolicy) -> Vec<Pat
         .chain(fs.strict_deny_write_roots.iter().filter(|denied| {
             fs.writable_dirs
                 .iter()
-                .any(|w| *denied != w && is_path_inside(w, denied))
+                .any(|w| is_strictly_inside(w, denied))
         }))
     {
         if nested_set.insert(p.clone()) && std::fs::symlink_metadata(p).is_ok() {

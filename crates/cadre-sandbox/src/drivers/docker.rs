@@ -18,7 +18,7 @@ use crate::drivers::{
     build_container_probe_command,
 };
 use crate::error::SandboxError;
-use crate::policy::{is_path_inside, normalize_lexical};
+use crate::policy::{is_strictly_inside, normalize_lexical};
 use crate::process::{ConfinedChild, OutputCaptureOptions, ProcessSpawnRequest};
 use crate::types::{SandboxCapabilities, SandboxMechanism, TimeoutPolicy};
 
@@ -420,7 +420,7 @@ impl SandboxDriver for DockerSandboxDriver {
                     .fs
                     .requested_writable
                     .iter()
-                    .any(|w| denied != w && is_path_inside(w, denied));
+                    .any(|w| is_strictly_inside(w, denied));
                 if inside && std::fs::symlink_metadata(denied).is_ok() {
                     nested_read_only.push(denied.clone());
                 }
