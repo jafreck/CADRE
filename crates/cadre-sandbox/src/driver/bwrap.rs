@@ -1,18 +1,29 @@
+use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "linux")]
 use tokio::process::Command;
 #[cfg(target_os = "linux")]
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 
 use crate::driver::DriverInvocation;
+#[cfg(target_os = "linux")]
+use crate::driver::find_in_path;
 use crate::error::Result;
+use crate::path::path_is_within;
 #[cfg(target_os = "linux")]
 use crate::process::ConfinedChild;
 #[cfg(target_os = "linux")]
 use crate::scratch::InvocationScratch;
 use crate::types::NetworkMode;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BindMode {
+    ReadOnly,
+    ReadWrite,
+}
 
 /// OS runtime library and configuration paths required to launch POSIX executables
 /// inside a minimal Linux mount namespace. User homes and toolchains are never included.
@@ -90,48 +101,60 @@ pub fn build_bwrap_args(
         }
     }
 
-    // Explicit read-only roots (shallowest-first).
+    // Deduplicate policy mounts by exact destination with precedence:
+    // deny_write_roots > scratch_root > write_roots > read_roots, emitted shallowest-first.
+    let mut policy_mounts: BTreeMap<PathBuf, BindMode> = BTreeMap::new();
     for root in &invocation.fs_policy.read_roots {
         if path_exists(root) {
-            push_bind(&mut args, "--ro-bind", root);
+            policy_mounts.insert(root.clone(), BindMode::ReadOnly);
         }
     }
-
-    // Explicit read-write roots (overrides any enclosing read-only root).
     for root in &invocation.fs_policy.write_roots {
         if path_exists(root) {
-            push_bind(&mut args, "--bind", root);
+            policy_mounts.insert(root.clone(), BindMode::ReadWrite);
+        }
+    }
+    policy_mounts.insert(scratch_root.to_path_buf(), BindMode::ReadWrite);
+
+    for deny in &invocation.fs_policy.deny_write_roots {
+        if path_exists(deny) {
+            policy_mounts.insert(deny.clone(), BindMode::ReadOnly);
+        } else if invocation
+            .fs_policy
+            .write_roots
+            .iter()
+            .any(|w| path_is_within(deny, w))
+        {
+            // Mounting a tmpfs on a non-existent path inside a host bind mount causes bwrap
+            // to `mkdir` on the host (mutating the workspace) and fails with EROFS on ro parents.
+            warn!(
+                path = %deny.display(),
+                "skipping non-existent deny_write_root in bwrap to avoid mutating host filesystem"
+            );
         }
     }
 
-    // Per-invocation scratch root (always read-write, even if nested under /tmp).
-    push_bind(&mut args, "--bind", scratch_root);
-
-    // Deny-write overlays applied last so they strictly override enclosing write_roots.
-    for deny in &invocation.fs_policy.deny_write_roots {
-        if path_exists(deny) {
-            push_bind(&mut args, "--ro-bind", deny);
-        } else {
-            // For a non-existent path inside a writable root, mount an empty read-only
-            // tmpfs so writes fail with EROFS without touching the host.
-            args.push("--tmpfs".into());
-            args.push(deny.as_os_str().to_os_string());
-            args.push("--remount-ro".into());
-            args.push(deny.as_os_str().to_os_string());
-        }
+    let mut ordered_mounts: Vec<(PathBuf, BindMode)> = policy_mounts.into_iter().collect();
+    ordered_mounts.sort_by(|(a, _), (b, _)| {
+        a.components()
+            .count()
+            .cmp(&b.components().count())
+            .then_with(|| a.cmp(b))
+    });
+    for (path, mode) in ordered_mounts {
+        let flag = match mode {
+            BindMode::ReadOnly => "--ro-bind",
+            BindMode::ReadWrite => "--bind",
+        };
+        push_bind(&mut args, flag, &path);
     }
 
     // Working directory.
     args.push("--chdir".into());
     args.push(invocation.cwd.as_os_str().to_os_string());
 
-    // Exact environment via --clearenv + --setenv.
-    args.push("--clearenv".into());
-    for (k, v) in &invocation.env {
-        args.push("--setenv".into());
-        args.push(k.into());
-        args.push(v.into());
-    }
+    // Environment is passed privately via the child process's `environ` (mode 0400)
+    // in `spawn_bwrap` rather than via `--setenv` on `argv` (/proc/<pid>/cmdline).
 
     // Command separator and target invocation.
     args.push("--".into());
@@ -156,10 +179,12 @@ pub(crate) fn spawn_bwrap(
     cancel: CancellationToken,
 ) -> Result<ConfinedChild> {
     let bwrap_args = build_bwrap_args(invocation, scratch.root(), Path::exists)?;
+    let bwrap_bin = find_in_path("bwrap").unwrap_or_else(|| PathBuf::from("bwrap"));
 
-    let mut cmd = Command::new("bwrap");
+    let mut cmd = Command::new(bwrap_bin);
     cmd.args(bwrap_args);
     cmd.env_clear();
+    cmd.envs(&invocation.env);
 
     ConfinedChild::spawn_tokio_command(
         &mut cmd,
@@ -178,22 +203,31 @@ mod tests {
 
     use super::*;
     use crate::policy::ResolvedFsPolicy;
-    use crate::types::TimeoutPolicy;
+    use crate::types::{FsPolicy, TimeoutPolicy};
 
     fn sample_invocation(network: NetworkMode) -> DriverInvocation {
-        DriverInvocation {
-            command: "/bin/sh".to_string(),
-            args: vec!["-c".to_string(), "echo ok".to_string()],
-            cwd: PathBuf::from("/workspace"),
-            env: BTreeMap::from([("HOME".to_string(), "/tmp/cadre/inv-1/home".to_string())]),
-            fs_policy: ResolvedFsPolicy {
-                read_roots: vec![PathBuf::from("/data"), PathBuf::from("/workspace")],
+        let fs_policy = ResolvedFsPolicy::resolve(
+            &FsPolicy {
+                read_roots: vec![PathBuf::from("/data")],
                 write_roots: vec![PathBuf::from("/workspace")],
                 deny_write_roots: vec![
                     PathBuf::from("/workspace/.git"),
                     PathBuf::from("/workspace/new-locked"),
+                    PathBuf::from("/data/missing-ro"),
                 ],
             },
+            &[],
+        )
+        .unwrap();
+        DriverInvocation {
+            command: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), "echo ok".to_string()],
+            cwd: PathBuf::from("/workspace"),
+            env: BTreeMap::from([
+                ("HOME".to_string(), "/tmp/cadre/inv-1/home".to_string()),
+                ("API_SECRET".to_string(), "super-secret-value".to_string()),
+            ]),
+            fs_policy,
             network,
             pipe_stdin: false,
             timeout_policy: TimeoutPolicy::default(),
@@ -201,11 +235,13 @@ mod tests {
     }
 
     #[test]
-    fn bwrap_args_enforce_namespaces_network_and_deny_write_layering() {
+    fn bwrap_args_enforce_namespaces_network_dedup_mounts_and_no_env_in_argv() {
         let inv = sample_invocation(NetworkMode::None);
         let scratch = PathBuf::from("/tmp/cadre/inv-1");
-        let args =
-            build_bwrap_args(&inv, &scratch, |p| p != Path::new("/workspace/new-locked")).unwrap();
+        let args = build_bwrap_args(&inv, &scratch, |p| {
+            p != Path::new("/workspace/new-locked") && p != Path::new("/data/missing-ro")
+        })
+        .unwrap();
         let strs: Vec<String> = args
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
@@ -219,7 +255,13 @@ mod tests {
         assert!(strs.contains(&"--unshare-net".to_string()));
         assert!(!strs.contains(&"/etc/resolv.conf".to_string()));
 
-        // Existing deny_write_root must appear AFTER its parent write_root as --ro-bind.
+        // `/workspace` is in both read_roots and write_roots after resolve(); must ONLY be --bind once.
+        assert!(
+            !strs
+                .windows(3)
+                .any(|w| w == ["--ro-bind", "/workspace", "/workspace"]),
+            "write_root must not be redundantly --ro-bind mounted: {strs:?}"
+        );
         let write_pos = strs
             .windows(3)
             .position(|w| w == ["--bind", "/workspace", "/workspace"])
@@ -230,20 +272,17 @@ mod tests {
             .expect("existing deny_write ro-bind");
         assert!(deny_existing_pos > write_pos);
 
-        // Non-existent deny_write_root gets a read-only tmpfs overlay.
-        assert!(strs.windows(4).any(|w| w
-            == [
-                "--tmpfs",
-                "/workspace/new-locked",
-                "--remount-ro",
-                "/workspace/new-locked"
-            ]));
+        // Non-existent deny_write_roots must NOT emit --tmpfs/--remount-ro (would mkdir on host / EROFS).
+        assert!(!strs.contains(&"/workspace/new-locked".to_string()));
+        assert!(!strs.contains(&"/data/missing-ro".to_string()));
+        assert!(!strs.contains(&"--remount-ro".to_string()));
 
-        // Clean environment forwarding.
-        assert!(strs.contains(&"--clearenv".to_string()));
+        // Environment variables and secrets must NEVER appear in bwrap argv.
+        assert!(!strs.contains(&"--clearenv".to_string()));
+        assert!(!strs.contains(&"--setenv".to_string()));
         assert!(
-            strs.windows(3)
-                .any(|w| w == ["--setenv", "HOME", "/tmp/cadre/inv-1/home"])
+            !strs.iter().any(|s| s.contains("super-secret-value")),
+            "secret leaked into bwrap argv: {strs:?}"
         );
     }
 

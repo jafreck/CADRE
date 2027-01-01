@@ -10,9 +10,16 @@ use uuid::Uuid;
 
 use crate::driver::DriverInvocation;
 use crate::error::{Result, SandboxError};
+use crate::path::path_is_within;
 use crate::process::{ConfinedChild, TeardownHook};
 use crate::scratch::InvocationScratch;
 use crate::types::{DockerConfig, NetworkMode};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DockerMountMode {
+    ReadOnly,
+    ReadWrite,
+}
 
 /// Fully constructed `docker run` launch plan.
 #[derive(Debug, Clone)]
@@ -78,27 +85,46 @@ pub fn build_docker_plan(
         args.push(user.into());
     }
 
-    // Bind mount layering: read_roots -> write_roots -> scratch -> deny_write_roots.
+    // Deduplicate bind mounts by exact destination with precedence:
+    // deny_write_roots > scratch_root > write_roots > read_roots, emitted shallowest-first.
+    let mut mounts: BTreeMap<PathBuf, DockerMountMode> = BTreeMap::new();
     for root in &invocation.fs_policy.read_roots {
         if path_exists(root) {
-            push_bind_mount(&mut args, root, true)?;
+            mounts.insert(root.clone(), DockerMountMode::ReadOnly);
         }
     }
     for root in &invocation.fs_policy.write_roots {
         if path_exists(root) {
-            push_bind_mount(&mut args, root, false)?;
+            mounts.insert(root.clone(), DockerMountMode::ReadWrite);
         }
     }
-    push_bind_mount(&mut args, scratch_root, false)?;
+    mounts.insert(scratch_root.to_path_buf(), DockerMountMode::ReadWrite);
 
     for deny in &invocation.fs_policy.deny_write_roots {
         if path_exists(deny) {
-            push_bind_mount(&mut args, deny, true)?;
-        } else {
-            let dst = validate_mount_path(deny)?;
-            args.push("--mount".into());
-            args.push(format!("type=tmpfs,dst={dst},readonly").into());
+            mounts.insert(deny.clone(), DockerMountMode::ReadOnly);
+        } else if invocation
+            .fs_policy
+            .write_roots
+            .iter()
+            .any(|w| path_is_within(deny, w))
+        {
+            warn!(
+                path = %deny.display(),
+                "skipping non-existent deny_write_root in docker to avoid mutating host filesystem"
+            );
         }
+    }
+
+    let mut ordered_mounts: Vec<(PathBuf, DockerMountMode)> = mounts.into_iter().collect();
+    ordered_mounts.sort_by(|(a, _), (b, _)| {
+        a.components()
+            .count()
+            .cmp(&b.components().count())
+            .then_with(|| a.cmp(b))
+    });
+    for (path, mode) in ordered_mounts {
+        push_bind_mount(&mut args, &path, mode == DockerMountMode::ReadOnly)?;
     }
 
     // Working directory inside container.
@@ -219,12 +245,25 @@ pub(crate) fn spawn_docker(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
     use crate::policy::ResolvedFsPolicy;
-    use crate::types::TimeoutPolicy;
+    use crate::types::{FsPolicy, TimeoutPolicy};
+
+    fn extract_mount_destinations(args: &[String]) -> Vec<String> {
+        args.windows(2)
+            .filter(|w| w[0] == "--mount")
+            .filter_map(|w| {
+                w[1].split(',')
+                    .find_map(|part| part.strip_prefix("dst="))
+                    .map(ToOwned::to_owned)
+            })
+            .collect()
+    }
 
     #[test]
-    fn docker_plan_forwards_env_without_argv_secret_leaks_and_layers_mounts() {
+    fn docker_plan_forwards_env_without_argv_secret_leaks_and_deduplicates_mounts() {
         let docker = DockerConfig {
             image: "alpine:3.20".to_string(),
             docker_bin: None,
@@ -232,6 +271,16 @@ mod tests {
             extra_args: vec!["--read-only".to_string()],
             pull: false,
         };
+        // Resolve via `ResolvedFsPolicy::resolve()` so `write_roots` also appear in `read_roots`.
+        let fs_policy = ResolvedFsPolicy::resolve(
+            &FsPolicy {
+                read_roots: vec![PathBuf::from("/ro")],
+                write_roots: vec![PathBuf::from("/work")],
+                deny_write_roots: vec![PathBuf::from("/work/.git"), PathBuf::from("/work/missing")],
+            },
+            &[],
+        )
+        .unwrap();
         let inv = DriverInvocation {
             command: "/bin/sh".to_string(),
             args: vec!["-c".to_string(), "env".to_string()],
@@ -243,11 +292,7 @@ mod tests {
                 ),
                 ("HOME".to_string(), "/tmp/cadre/inv-1/home".to_string()),
             ]),
-            fs_policy: ResolvedFsPolicy {
-                read_roots: vec![PathBuf::from("/ro")],
-                write_roots: vec![PathBuf::from("/work")],
-                deny_write_roots: vec![PathBuf::from("/work/.git"), PathBuf::from("/work/missing")],
-            },
+            fs_policy,
             network: NetworkMode::None,
             pipe_stdin: true,
             timeout_policy: TimeoutPolicy::default(),
@@ -282,7 +327,17 @@ mod tests {
             "super-secret-token-value"
         );
 
-        // Existing deny_write_root is mounted readonly after write_root.
+        // Zero duplicate mount destinations (would fail Docker with `Duplicate mount point`).
+        let dsts = extract_mount_destinations(&strs);
+        let unique: BTreeSet<&String> = dsts.iter().collect();
+        assert_eq!(
+            dsts.len(),
+            unique.len(),
+            "duplicate Docker mount points detected: {dsts:?}"
+        );
+
+        // `/work` must be mounted read-write only once (no duplicate readonly mount).
+        assert!(!strs.contains(&"type=bind,src=/work,dst=/work,readonly".to_string()));
         let rw_pos = strs
             .iter()
             .position(|s| s == "type=bind,src=/work,dst=/work")
@@ -292,7 +347,58 @@ mod tests {
             .position(|s| s == "type=bind,src=/work/.git,dst=/work/.git,readonly")
             .unwrap();
         assert!(deny_pos > rw_pos);
-        assert!(strs.contains(&"type=tmpfs,dst=/work/missing,readonly".to_string()));
+        assert!(!strs.iter().any(|s| s.contains("/work/missing")));
+    }
+
+    #[test]
+    fn docker_mount_precedence_resolves_exact_collisions() {
+        let docker = DockerConfig {
+            image: "alpine:3.20".to_string(),
+            docker_bin: None,
+            user: None,
+            extra_args: vec![],
+            pull: false,
+        };
+        let fs_policy = ResolvedFsPolicy::resolve(
+            &FsPolicy {
+                read_roots: vec![PathBuf::from("/shared"), PathBuf::from("/scratch-same")],
+                write_roots: vec![PathBuf::from("/shared")],
+                deny_write_roots: vec![PathBuf::from("/shared")],
+            },
+            &[],
+        )
+        .unwrap();
+        let inv = DriverInvocation {
+            command: "/bin/sh".to_string(),
+            args: vec![],
+            cwd: PathBuf::from("/scratch-same"),
+            env: BTreeMap::new(),
+            fs_policy,
+            network: NetworkMode::None,
+            pipe_stdin: false,
+            timeout_policy: TimeoutPolicy::default(),
+        };
+
+        let plan = build_docker_plan(&docker, &inv, Path::new("/scratch-same"), |_| true).unwrap();
+        let strs: Vec<String> = plan
+            .args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+
+        let dsts = extract_mount_destinations(&strs);
+        let unique: BTreeSet<&String> = dsts.iter().collect();
+        assert_eq!(dsts.len(), unique.len(), "duplicate dsts: {dsts:?}");
+
+        // deny_write_roots beats write_roots & read_roots for `/shared`.
+        assert!(strs.contains(&"type=bind,src=/shared,dst=/shared,readonly".to_string()));
+        assert!(!strs.contains(&"type=bind,src=/shared,dst=/shared".to_string()));
+
+        // scratch_root beats read_roots for `/scratch-same`.
+        assert!(strs.contains(&"type=bind,src=/scratch-same,dst=/scratch-same".to_string()));
+        assert!(
+            !strs.contains(&"type=bind,src=/scratch-same,dst=/scratch-same,readonly".to_string())
+        );
     }
 
     #[test]
