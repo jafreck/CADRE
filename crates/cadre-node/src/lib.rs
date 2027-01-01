@@ -2,12 +2,18 @@
 
 pub mod cancel;
 pub mod error;
+pub mod graph;
 pub mod sandbox;
 pub mod workspace;
 
 use napi_derive::napi;
 
 pub use cancel::NativeCancelToken;
+pub use graph::{
+    NativeDagNode, NativeDagPlanOptions, NativeLanePool, NativeLanePoolConfig, NativeLaneStats,
+    NativeRunEngine, evaluate_retry_decision, invalidate_graph_checkpoint, is_valid_graph_segment,
+    plan_dag, validate_graph_checkpoint,
+};
 pub use sandbox::{
     NativeConfinedChild, NativeConfinementCheckResult, NativeDockerDriverOptions,
     NativeDockerResourceLimits, NativeDockerUlimit, NativeExecRequest, NativeExecResult,

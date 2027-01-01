@@ -16,6 +16,7 @@ cadre-agent.workspace = true
 cadre-graph.workspace = true
 cadre-sandbox = { workspace = true, features = ["docker"] }
 cadre-workspace.workspace = true
+indexmap = "2"
 napi = { workspace = true, features = ["napi9", "async", "tokio_rt", "serde-json"] }
 napi-derive.workspace = true
 serde.workspace = true
