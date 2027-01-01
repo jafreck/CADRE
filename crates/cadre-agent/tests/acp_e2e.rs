@@ -15,9 +15,9 @@ use cadre_agent::{
     AgentCancelHandle, AgentEffort, AgentEvent, AgentRequest, AgentRunStatus, AgentRunner,
     AgentRunnerOptions, AntigravityProfileOptions, ClaudeAdapterOptions, ClaudeStreamJsonAdapter,
     CopilotProfileOptions, CostEstimator, FileAgentLogSink, GenericAcpOptions, McpServerSpec,
-    ToolPolicy, antigravity, copilot, generic_acp,
+    RawStream, ToolPolicy, antigravity, copilot, generic_acp,
 };
-use cadre_sandbox::{Sandbox, SandboxMode, SandboxOptions};
+use cadre_sandbox::{Sandbox, SandboxMode, SandboxOptions, TimeoutAxis, TimeoutPolicy};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
@@ -53,6 +53,12 @@ fn run_fake_acp_server(mode: &str) {
 
         match method {
             "initialize" => {
+                if mode == "hang_initialize" {
+                    let _ = writeln!(std::io::stderr(), "INIT_RECEIVED");
+                    let _ = std::io::stderr().flush();
+                    std::thread::sleep(Duration::from_secs(30));
+                    return;
+                }
                 write_json_line(
                     &mut stdout,
                     &json!({
@@ -175,6 +181,88 @@ fn run_fake_acp_server(mode: &str) {
                     .pointer("/params/sessionId")
                     .and_then(Value::as_str)
                     .unwrap_or("sess-001");
+
+                if mode == "hang_inactivity" {
+                    std::thread::sleep(Duration::from_secs(30));
+                    return;
+                }
+
+                if mode == "hang_progress" {
+                    // Emit non-progress ACP stdout notifications faster than the inactivity budget
+                    // so inactivity resets continuously while progress still expires.
+                    for _ in 0..300 {
+                        write_json_line(
+                            &mut stdout,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": session_id,
+                                    "update": {
+                                        "sessionUpdate": "usage_update",
+                                        "used": 1,
+                                        "size": 100
+                                    }
+                                }
+                            }),
+                        );
+                        std::thread::sleep(Duration::from_millis(40));
+                    }
+                    return;
+                }
+
+                if mode == "hang_total" {
+                    // Emit progress notifications faster than inactivity & progress budgets
+                    // so only the total timeout fires.
+                    for i in 0..300 {
+                        write_json_line(
+                            &mut stdout,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": session_id,
+                                    "update": {
+                                        "sessionUpdate": "agent_thought_chunk",
+                                        "content": { "type": "text", "text": format!("step {i}") }
+                                    }
+                                }
+                            }),
+                        );
+                        std::thread::sleep(Duration::from_millis(40));
+                    }
+                    return;
+                }
+
+                if mode == "ignore_eof" {
+                    write_json_line(
+                        &mut stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": session_id,
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": "completed before eof hang" }
+                                }
+                            }
+                        }),
+                    );
+                    write_json_line(
+                        &mut stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "stopReason": "end_turn"
+                            }
+                        }),
+                    );
+                    // Ignore stdin EOF and stay alive until terminated by bounded reap grace.
+                    std::thread::sleep(Duration::from_secs(30));
+                    return;
+                }
 
                 if mode == "cancel" {
                     // Emit initial thought chunk, then wait for session/cancel notification.
@@ -573,6 +661,182 @@ async fn test_acp_graceful_session_cancel() {
     let resp = stream.finish().await.expect("finish after cancel");
     assert!(!resp.ok);
     assert_eq!(resp.status, AgentRunStatus::Cancelled);
+    assert_eq!(
+        resp.error.as_ref().map(|e| e.message.as_str()),
+        Some("cancelled by test"),
+        "graceful StopReason::Cancelled must preserve caller cancel_reason: {resp:?}"
+    );
+}
+
+async fn test_acp_three_axis_timeouts() {
+    let dir = tempfile::tempdir().unwrap();
+    let sandbox = test_sandbox(&dir.path().join("scratch"));
+    let work_dir = dir.path().join("work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let adapter = Arc::new(
+        generic_acp(GenericAcpOptions {
+            name: Some("acp-timeout".into()),
+            command: exe_path(),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let runner = AgentRunner::new(AgentRunnerOptions::single(adapter, sandbox)).unwrap();
+
+    // 1. Inactivity timeout fires on silent hang.
+    let mut req_inactivity = AgentRequest::new("hang silently", &work_dir);
+    req_inactivity.env.insert(
+        "CADRE_FAKE_AGENT_MODE".into(),
+        Some("hang_inactivity".into()),
+    );
+    req_inactivity.timeout = Some(TimeoutPolicy::from_millis(
+        Some(5_000),
+        Some(200),
+        Some(2_000),
+    ));
+    let resp_inactivity = tokio::time::timeout(
+        Duration::from_secs(5),
+        runner.run::<fn(AgentEvent)>(req_inactivity, None, None),
+    )
+    .await
+    .expect("inactivity timeout should unblock ACP execution promptly")
+    .expect("run result");
+    assert!(!resp_inactivity.ok);
+    assert_eq!(resp_inactivity.status, AgentRunStatus::TimedOut);
+    assert_eq!(resp_inactivity.timeout_axis, Some(TimeoutAxis::Inactivity));
+
+    // 2. Progress timeout fires when server sends only non-progress ACP stdout traffic
+    //    (proving stdout traffic resets inactivity without resetting progress).
+    let mut req_progress = AgentRequest::new("non-progress traffic", &work_dir);
+    req_progress
+        .env
+        .insert("CADRE_FAKE_AGENT_MODE".into(), Some("hang_progress".into()));
+    req_progress.timeout = Some(TimeoutPolicy::from_millis(
+        Some(5_000),
+        Some(250),
+        Some(450),
+    ));
+    let resp_progress = tokio::time::timeout(
+        Duration::from_secs(5),
+        runner.run::<fn(AgentEvent)>(req_progress, None, None),
+    )
+    .await
+    .expect("progress timeout should unblock ACP execution promptly")
+    .expect("run result");
+    assert!(!resp_progress.ok);
+    assert_eq!(resp_progress.status, AgentRunStatus::TimedOut);
+    assert_eq!(resp_progress.timeout_axis, Some(TimeoutAxis::Progress));
+
+    // 3. Total timeout fires even while server continuously emits progress events.
+    let mut req_total = AgentRequest::new("continuous progress", &work_dir);
+    req_total
+        .env
+        .insert("CADRE_FAKE_AGENT_MODE".into(), Some("hang_total".into()));
+    req_total.timeout = Some(TimeoutPolicy::from_millis(Some(450), Some(300), Some(300)));
+    let resp_total = tokio::time::timeout(
+        Duration::from_secs(5),
+        runner.run::<fn(AgentEvent)>(req_total, None, None),
+    )
+    .await
+    .expect("total timeout should unblock ACP execution promptly")
+    .expect("run result");
+    assert!(!resp_total.ok);
+    assert_eq!(resp_total.status, AgentRunStatus::TimedOut);
+    assert_eq!(resp_total.timeout_axis, Some(TimeoutAxis::Total));
+}
+
+async fn test_acp_pre_prompt_cancel_during_initialize() {
+    let dir = tempfile::tempdir().unwrap();
+    let sandbox = test_sandbox(&dir.path().join("scratch"));
+    let work_dir = dir.path().join("work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let adapter = Arc::new(
+        generic_acp(GenericAcpOptions {
+            name: Some("acp-init-cancel".into()),
+            command: exe_path(),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let runner = AgentRunner::new(AgentRunnerOptions::single(adapter, sandbox)).unwrap();
+
+    let mut req = AgentRequest::new("Never reaches prompt", &work_dir);
+    req.env.insert(
+        "CADRE_FAKE_AGENT_MODE".into(),
+        Some("hang_initialize".into()),
+    );
+
+    let (cancel_handle, _) = AgentCancelHandle::new();
+    let mut stream = runner.stream(req, Some(cancel_handle.clone())).unwrap();
+
+    // Wait for stderr sentinel proving the child is blocked inside `initialize`.
+    let saw_init = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = stream.next_event().await {
+            if let AgentEvent::Raw {
+                stream: RawStream::Stderr,
+                text,
+            } = ev
+                && text.contains("INIT_RECEIVED")
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .expect("timed out waiting for initialize sentinel");
+    assert!(saw_init);
+
+    cancel_handle.cancel(Some("cancelled during initialize".into()));
+    let resp = tokio::time::timeout(Duration::from_secs(5), async {
+        while stream.next_event().await.is_some() {}
+        stream.finish().await
+    })
+    .await
+    .expect("pre-prompt cancel must abort initialize promptly")
+    .expect("finish result");
+
+    assert!(!resp.ok);
+    assert_eq!(resp.status, AgentRunStatus::Cancelled);
+    assert_eq!(
+        resp.error.as_ref().map(|e| e.message.as_str()),
+        Some("cancelled during initialize")
+    );
+}
+
+async fn test_acp_server_ignoring_eof_after_end_turn_completes_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let sandbox = test_sandbox(&dir.path().join("scratch"));
+    let work_dir = dir.path().join("work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let adapter = Arc::new(
+        generic_acp(GenericAcpOptions {
+            name: Some("acp-ignore-eof".into()),
+            command: exe_path(),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let runner = AgentRunner::new(AgentRunnerOptions::single(adapter, sandbox)).unwrap();
+
+    let mut req = AgentRequest::new("Complete and ignore EOF", &work_dir);
+    req.env
+        .insert("CADRE_FAKE_AGENT_MODE".into(), Some("ignore_eof".into()));
+
+    let resp = tokio::time::timeout(
+        Duration::from_secs(8),
+        runner.run::<fn(AgentEvent)>(req, None, None),
+    )
+    .await
+    .expect("EOF reap grace must reap server ignoring stdin EOF")
+    .expect("run result");
+
+    assert!(resp.ok, "expected Completed despite ignored EOF: {resp:?}");
+    assert_eq!(resp.status, AgentRunStatus::Completed);
+    assert_eq!(resp.text, "completed before eof hang");
 }
 
 async fn test_mcp_loopback_port_allowed_under_confinement() {
@@ -681,6 +945,9 @@ fn main() {
         test_copilot_acp_e2e().await;
         test_antigravity_tool_policy_deny_and_meta().await;
         test_acp_graceful_session_cancel().await;
+        test_acp_three_axis_timeouts().await;
+        test_acp_pre_prompt_cancel_during_initialize().await;
+        test_acp_server_ignoring_eof_after_end_turn_completes_cleanly().await;
         test_mcp_loopback_port_allowed_under_confinement().await;
         test_fake_claude_cli_e2e().await;
     });

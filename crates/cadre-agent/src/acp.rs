@@ -42,6 +42,98 @@ const STDERR_TAIL_BYTES: usize = 256 * 1024;
 /// sending `session/cancel`, before escalating to `ConfinedChild::cancel()` (SIGTERM).
 const CANCEL_GRACE: Duration = Duration::from_millis(500);
 
+/// Grace window to wait for an ACP server process to exit after closing stdin (EOF)
+/// before terminating it cleanly.
+const EOF_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
+/// `AsyncRead` wrapper that notifies `ProgressHandle::note_activity()` whenever
+/// non-empty bytes are read from ACP stdout so active protocol traffic does not
+/// falsely trip the `inactivity` timeout while still requiring progress events
+/// to reset the `progress` timeout.
+struct ActivityTrackingReader<R> {
+    inner: R,
+    progress: cadre_sandbox::ProgressHandle,
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for ActivityTrackingReader<R> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let std::task::Poll::Ready(Ok(())) = &poll
+            && buf.filled().len() > before
+        {
+            self.progress.note_activity();
+        }
+        poll
+    }
+}
+
+/// Drop guard that cancels the spawned `ConfinedChild` if `AcpClient::execute`
+/// is dropped mid-flight before reaping completes.
+struct ChildDropCancelGuard {
+    progress: cadre_sandbox::ProgressHandle,
+    disarmed: bool,
+}
+
+impl ChildDropCancelGuard {
+    const fn new(progress: cadre_sandbox::ProgressHandle) -> Self {
+        Self {
+            progress,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for ChildDropCancelGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.progress
+                .cancel(Some("ACP invocation dropped".to_owned()));
+        }
+    }
+}
+
+/// Race a pre-prompt ACP RPC future against cooperative cancellation.
+/// Returns `Ok(None)` if cancelled (after escalating to `progress.cancel(reason)`).
+async fn race_with_cancel<T, F>(
+    fut: F,
+    cancel_rx: &mut tokio::sync::watch::Receiver<Option<String>>,
+    progress: &cadre_sandbox::ProgressHandle,
+) -> Result<Option<T>, agent_client_protocol::Error>
+where
+    F: std::future::Future<Output = Result<T, agent_client_protocol::Error>>,
+{
+    if let Some(reason) = cancel_rx.borrow().clone() {
+        progress.cancel(Some(reason));
+        return Ok(None);
+    }
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            biased;
+            res = &mut fut => return res.map(Some),
+            changed = cancel_rx.changed() => {
+                if changed.is_ok() {
+                    if let Some(reason) = cancel_rx.borrow().clone() {
+                        progress.cancel(Some(reason));
+                        return Ok(None);
+                    }
+                } else {
+                    return fut.await.map(Some);
+                }
+            }
+        }
+    }
+}
+
 /// Custom `session/prompt` request/response wrapper that preserves both ACP v1
 /// `stopReason` / `_meta` and the `usage` object returned directly on `PromptResponse`
 /// by Copilot, Antigravity, and `DeepSeek` ACP servers.
@@ -181,10 +273,9 @@ pub fn evaluate_tool_permission(policy: &ToolPolicy, tool_call: &ToolCallUpdate)
         return false;
     }
 
-    // 3. Explicit allowlist (when non-empty, tool must match at least one allow rule).
-    if let Some(ref allow) = policy.allow
-        && !allow.is_empty()
-    {
+    // 3. Explicit allowlist (when present, tool must match at least one allow rule;
+    //    `Some(vec![])` denies all tools, while `None` leaves tools unrestricted).
+    if let Some(ref allow) = policy.allow {
         return allow
             .iter()
             .any(|rule| matches_tool_rule(rule, name, title, kind));
@@ -506,10 +597,16 @@ impl AcpClient {
         })?;
         let stderr = child.take_stderr();
 
+        // Spawn `child.wait()` immediately so `ThreeAxisTimeoutController` actively
+        // enforces `total`, `inactivity`, and `progress` across the entire ACP session
+        // (terminating the child and closing pipes to unblock `connect_with`).
+        let mut wait_task = tokio::spawn(child.wait());
+        let mut drop_guard = ChildDropCancelGuard::new(progress.clone());
+
         // Drain stderr concurrently so the child never blocks on stderr pipe pressure.
         let events_for_stderr = runtime.events.clone();
         let progress_for_stderr = progress.clone();
-        let stderr_task = tokio::spawn(async move {
+        let mut stderr_task = tokio::spawn(async move {
             let mut tail = BoundedTailBuffer::new(Some(STDERR_TAIL_BYTES));
             if let Some(mut pipe) = stderr {
                 let mut buf = [0u8; 8192];
@@ -536,7 +633,11 @@ impl AcpClient {
         let progress_for_notif = progress.clone();
         let state_for_notif = Arc::clone(&state);
 
-        let transport = ByteStreams::new(stdin.compat_write(), stdout.compat());
+        let tracked_stdout = ActivityTrackingReader {
+            inner: stdout,
+            progress: progress.clone(),
+        };
+        let transport = ByteStreams::new(stdin.compat_write(), tracked_stdout.compat());
 
         let mut cancel_rx = runtime.cancel_rx.clone();
         let progress_for_run = progress.clone();
@@ -591,11 +692,19 @@ impl AcpClient {
                 on_receive_request!(),
             )
             .connect_with(transport, async move |cx| {
-                // 1. Initialize handshake
+                // 1. Initialize handshake (cancellable)
                 let init_req = InitializeRequest::new(ProtocolVersion::V1)
                     .client_info(Implementation::new("cadre", crate::VERSION))
                     .client_capabilities(ClientCapabilities::new());
-                let init_resp = cx.send_request(init_req).block_task().await?;
+                let Some(init_resp) = race_with_cancel(
+                    cx.send_request(init_req).block_task(),
+                    &mut cancel_rx,
+                    &progress_for_run,
+                )
+                .await?
+                else {
+                    return Ok((None, true));
+                };
 
                 // 2. Build session/new params (cwd, additionalDirectories, mcpServers, systemPrompt/_meta)
                 let mut meta = session_meta_base;
@@ -653,7 +762,15 @@ impl AcpClient {
                     new_sess_req = new_sess_req.meta(meta);
                 }
 
-                let session_resp = cx.send_request(new_sess_req).block_task().await?;
+                let Some(session_resp) = race_with_cancel(
+                    cx.send_request(new_sess_req).block_task(),
+                    &mut cancel_rx,
+                    &progress_for_run,
+                )
+                .await?
+                else {
+                    return Ok((None, true));
+                };
                 let session_id = session_resp.session_id.clone();
 
                 {
@@ -673,13 +790,29 @@ impl AcpClient {
                     && let Some(opt) = find_config_option(&active_options, "model", &["model"])
                     && current_select_value(opt) != Some(model_target.as_str())
                 {
+                    let config_id = opt.id.clone();
                     let set_req = SetSessionConfigOptionRequest::new(
                         session_id.clone(),
-                        opt.id.clone(),
+                        config_id.clone(),
                         SessionConfigOptionValue::value_id(model_target.clone()),
                     );
-                    if let Ok(updated) = cx.send_request(set_req).block_task().await {
-                        active_options = updated.config_options;
+                    match race_with_cancel(
+                        cx.send_request(set_req).block_task(),
+                        &mut cancel_rx,
+                        &progress_for_run,
+                    )
+                    .await
+                    {
+                        Ok(Some(updated)) => active_options = updated.config_options,
+                        Ok(None) => return Ok((None, true)),
+                        Err(err) => {
+                            tracing::warn!(
+                                config_id = %config_id.0,
+                                value = %model_target,
+                                error = %err,
+                                "ACP session/set_config_option failed; continuing with server default"
+                            );
+                        }
                     }
                 }
 
@@ -692,13 +825,29 @@ impl AcpClient {
                 {
                     let effort_str = effort_target.as_str();
                     if current_select_value(opt) != Some(effort_str) {
+                        let config_id = opt.id.clone();
                         let set_req = SetSessionConfigOptionRequest::new(
                             session_id.clone(),
-                            opt.id.clone(),
+                            config_id.clone(),
                             SessionConfigOptionValue::value_id(effort_str),
                         );
-                        if let Ok(updated) = cx.send_request(set_req).block_task().await {
-                            active_options = updated.config_options;
+                        match race_with_cancel(
+                            cx.send_request(set_req).block_task(),
+                            &mut cancel_rx,
+                            &progress_for_run,
+                        )
+                        .await
+                        {
+                            Ok(Some(updated)) => active_options = updated.config_options,
+                            Ok(None) => return Ok((None, true)),
+                            Err(err) => {
+                                tracing::warn!(
+                                    config_id = %config_id.0,
+                                    value = %effort_str,
+                                    error = %err,
+                                    "ACP session/set_config_option failed; continuing with server default"
+                                );
+                            }
                         }
                     }
                 }
@@ -711,13 +860,29 @@ impl AcpClient {
                     )
                     && current_select_value(opt) != Some(tier_target.as_str())
                 {
+                    let config_id = opt.id.clone();
                     let set_req = SetSessionConfigOptionRequest::new(
                         session_id.clone(),
-                        opt.id.clone(),
+                        config_id.clone(),
                         SessionConfigOptionValue::value_id(tier_target.clone()),
                     );
-                    if let Ok(updated) = cx.send_request(set_req).block_task().await {
-                        active_options = updated.config_options;
+                    match race_with_cancel(
+                        cx.send_request(set_req).block_task(),
+                        &mut cancel_rx,
+                        &progress_for_run,
+                    )
+                    .await
+                    {
+                        Ok(Some(updated)) => active_options = updated.config_options,
+                        Ok(None) => return Ok((None, true)),
+                        Err(err) => {
+                            tracing::warn!(
+                                config_id = %config_id.0,
+                                value = %tier_target,
+                                error = %err,
+                                "ACP session/set_config_option failed; continuing with server default"
+                            );
+                        }
                     }
                 }
 
@@ -735,8 +900,9 @@ impl AcpClient {
                 }
 
                 // 4. Send session/prompt and race against cooperative cancellation
-                if cancel_rx.borrow().is_some() {
+                if let Some(reason) = cancel_rx.borrow().clone() {
                     let _ = cx.send_notification(CancelNotification::new(session_id));
+                    progress_for_run.cancel(Some(reason));
                     return Ok((None, true));
                 }
 
@@ -749,24 +915,27 @@ impl AcpClient {
                 tokio::pin!(prompt_fut);
 
                 let mut was_cancelled = false;
-                let prompt_resp = tokio::select! {
-                    biased;
-                    res = &mut prompt_fut => Some(res?),
-                    changed = cancel_rx.changed() => {
-                        if changed.is_ok() && cancel_rx.borrow().is_some() {
-                            was_cancelled = true;
-                            let _ = cx.send_notification(CancelNotification::new(session_id));
-                            if let Ok(Ok(resp)) =
-                                tokio::time::timeout(CANCEL_GRACE, &mut prompt_fut).await
-                            {
-                                Some(resp)
+                let prompt_resp = loop {
+                    tokio::select! {
+                        biased;
+                        res = &mut prompt_fut => break Some(res?),
+                        changed = cancel_rx.changed() => {
+                            if changed.is_ok() {
+                                let cancel_reason = cancel_rx.borrow().clone();
+                                if let Some(reason) = cancel_reason {
+                                    was_cancelled = true;
+                                    let _ = cx.send_notification(CancelNotification::new(session_id.clone()));
+                                    if let Ok(Ok(resp)) =
+                                        tokio::time::timeout(CANCEL_GRACE, &mut prompt_fut).await
+                                    {
+                                        break Some(resp);
+                                    }
+                                    progress_for_run.cancel(Some(reason));
+                                    break None;
+                                }
                             } else {
-                                let reason = cancel_rx.borrow().clone();
-                                progress_for_run.cancel(reason);
-                                None
+                                break Some(prompt_fut.await?);
                             }
-                        } else {
-                            Some(prompt_fut.await?)
                         }
                     }
                 };
@@ -827,8 +996,31 @@ impl AcpClient {
             .await;
 
         // Dropping the connection above closes stdin, signaling EOF so the ACP agent exits cleanly.
-        let exec_res = child.wait().await?;
-        let stderr_text = stderr_task.await.unwrap_or_default();
+        // Bound the post-EOF reap wait so a server that ignores stdin EOF is terminated cleanly
+        // without misclassifying an already-completed turn (`EndTurn`) as `Cancelled`.
+        let mut eof_reap_triggered_cancel = false;
+        let exec_res =
+            if let Ok(join_res) = tokio::time::timeout(EOF_SHUTDOWN_GRACE, &mut wait_task).await {
+                join_res.map_err(|e| {
+                    AgentError::ProtocolError(format!("ACP child wait task panicked: {e}"))
+                })??
+            } else {
+                eof_reap_triggered_cancel =
+                    progress.cancel(Some("ACP server did not exit after stdin EOF".to_owned()));
+                wait_task.await.map_err(|e| {
+                    AgentError::ProtocolError(format!("ACP child wait task panicked: {e}"))
+                })??
+            };
+        drop_guard.disarm();
+
+        let stderr_text = if let Ok(Ok(s)) =
+            tokio::time::timeout(Duration::from_secs(1), &mut stderr_task).await
+        {
+            s
+        } else {
+            stderr_task.abort();
+            String::new()
+        };
 
         let st = state
             .lock()
@@ -845,7 +1037,8 @@ impl AcpClient {
             .duration_ms
             .max(u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX));
 
-        let cancelled = exec_res.cancelled
+        let child_cancelled_by_caller = exec_res.cancelled && !eof_reap_triggered_cancel;
+        let cancelled = child_cancelled_by_caller
             || runtime.cancel_rx.borrow().is_some()
             || matches!(protocol_result, Ok((_, true)))
             || matches!(
@@ -876,6 +1069,15 @@ impl AcpClient {
         }
 
         if cancelled {
+            let cancel_message = if eof_reap_triggered_cancel {
+                runtime.cancel_rx.borrow().clone()
+            } else {
+                exec_res
+                    .cancel_reason
+                    .or_else(|| runtime.cancel_rx.borrow().clone())
+            }
+            .unwrap_or_else(|| "Agent invocation cancelled".to_owned());
+
             return Ok(AgentResponse {
                 ok: false,
                 status: AgentRunStatus::Cancelled,
@@ -890,9 +1092,7 @@ impl AcpClient {
                 cost_usd,
                 tool_calls,
                 error: Some(AgentErrorDetail {
-                    message: exec_res
-                        .cancel_reason
-                        .unwrap_or_else(|| "Agent invocation cancelled".to_owned()),
+                    message: cancel_message,
                     kind: AgentErrorKind::Unknown,
                     retry_after_ms: None,
                     code: Some("AGENT_CANCELLED".to_owned()),
@@ -1099,6 +1299,7 @@ fn handle_session_notification(
     events: &crate::types::AgentEventSender,
     progress: &cadre_sandbox::ProgressHandle,
 ) {
+    progress.note_activity();
     let mut st = state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1335,5 +1536,22 @@ mod tests {
             ..Default::default()
         };
         assert!(!evaluate_tool_permission(&denylist_policy, &read_tc));
+    }
+
+    #[test]
+    fn empty_allowlist_fails_closed_for_all_tool_categories() {
+        let shell_tc = tool_update("Run cargo test", Some(ToolKind::Execute));
+        let write_tc = tool_update("Edit Cargo.toml", Some(ToolKind::Edit));
+        let read_tc = tool_update("Read Cargo.toml", Some(ToolKind::Read));
+        let delegate_tc = tool_update("invoke_subagent", Some(ToolKind::Other));
+
+        let empty_allow_policy = ToolPolicy {
+            allow: Some(vec![]),
+            ..Default::default()
+        };
+        assert!(!evaluate_tool_permission(&empty_allow_policy, &read_tc));
+        assert!(!evaluate_tool_permission(&empty_allow_policy, &write_tc));
+        assert!(!evaluate_tool_permission(&empty_allow_policy, &shell_tc));
+        assert!(!evaluate_tool_permission(&empty_allow_policy, &delegate_tc));
     }
 }

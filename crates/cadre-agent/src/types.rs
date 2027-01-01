@@ -558,9 +558,18 @@ impl AgentCancelHandle {
     }
 
     /// Trigger cooperative cancellation with an optional reason.
+    ///
+    /// Preserves the first cancellation reason if called multiple times.
     pub fn cancel(&self, reason: Option<String>) {
         let reason = reason.unwrap_or_else(|| "Agent invocation cancelled".to_owned());
-        let _ = self.tx.send(Some(reason));
+        self.tx.send_if_modified(|current| {
+            if current.is_some() {
+                false
+            } else {
+                *current = Some(reason);
+                true
+            }
+        });
     }
 
     /// Check whether cancellation has already been requested.

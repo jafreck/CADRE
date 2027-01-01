@@ -765,7 +765,14 @@ impl DeepSeekAcpAdapter {
         if let Some(ref patch) = patch_path {
             args.push("--patch".to_owned());
             args.push(patch.to_string_lossy().into_owned());
-            if let Some(parent) = patch.parent() {
+            let resolved_patch = if patch.is_absolute() {
+                patch.clone()
+            } else {
+                request.cwd.join(patch)
+            };
+            if let Some(parent) = resolved_patch.parent()
+                && !parent.as_os_str().is_empty()
+            {
                 extra_readable_roots.push(parent.to_path_buf());
             }
         }
@@ -935,6 +942,24 @@ mod tests {
             launch
                 .readable_roots
                 .contains(&PathBuf::from("/tmp/dsh-cfg"))
+        );
+
+        // Relative patchPath resolves against request.cwd and never inserts empty PathBuf.
+        let rel_adapter = deepseek(DeepSeekProfileOptions {
+            patch_path: Some(PathBuf::from("patch.yml")),
+            ..Default::default()
+        });
+        let rel_launch = rel_adapter.prepare_launch(&req, true).await.unwrap();
+        assert!(
+            rel_launch
+                .readable_roots
+                .contains(&PathBuf::from("/tmp/work"))
+        );
+        assert!(
+            rel_launch
+                .readable_roots
+                .iter()
+                .all(|p| !p.as_os_str().is_empty())
         );
     }
 }

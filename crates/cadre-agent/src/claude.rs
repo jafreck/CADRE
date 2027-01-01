@@ -1062,6 +1062,7 @@ impl AgentAdapter for ClaudeStreamJsonAdapter {
                 Some(AgentErrorDetail {
                     message: exec_res
                         .cancel_reason
+                        .or_else(|| runtime.cancel_rx.borrow().clone())
                         .unwrap_or_else(|| "Agent invocation cancelled".to_owned()),
                     kind: AgentErrorKind::Unknown,
                     retry_after_ms: None,
