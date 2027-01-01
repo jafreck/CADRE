@@ -76,6 +76,28 @@ async fn verify_succeeds_under_real_os_confinement() {
     assert!(result.passed, "expected verify.passed=true: {result:?}");
 }
 
+#[tokio::test]
+async fn verify_succeeds_even_when_temp_dir_is_in_write_roots() {
+    let base = TestDir::new("verify-temp-rw");
+    let Some(sandbox) = make_confined_sandbox(
+        &base,
+        FsPolicy {
+            read_roots: vec![],
+            write_roots: vec![std::env::temp_dir()],
+            deny_write_roots: vec![],
+        },
+    ) else {
+        return;
+    };
+
+    let result = sandbox.verify().await.expect("verify failed");
+    assert!(result.confined, "expected confined=true: {result:?}");
+    assert!(
+        result.passed,
+        "expected verify.passed=true even with temp_dir in write_roots: {result:?}"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn scratch_isolation_seeded_files_and_readonly_cleanup() {

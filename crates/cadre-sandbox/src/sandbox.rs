@@ -106,6 +106,11 @@ impl Sandbox {
                 "command must be non-empty and must not contain NUL bytes",
             ));
         }
+        if req.args.iter().any(|arg| arg.contains('\0')) {
+            return Err(SandboxError::invalid_config(
+                "command arguments must not contain NUL bytes",
+            ));
+        }
 
         let scratch = InvocationScratch::create(&self.config.scratch_base_dir, &req.scratch_files)?;
         let cwd = self
@@ -195,7 +200,8 @@ impl Sandbox {
         use_posix_shell: bool,
         timeout: TimeoutPolicy,
     ) -> Result<VerifyCheck> {
-        let probe = run_shell_probe(self, use_posix_shell, "exit 0", timeout).await;
+        let probe =
+            run_shell_probe(self, use_posix_shell, "exit 0", BTreeMap::new(), timeout).await;
         match probe {
             Ok(out) if out.exit_code == Some(0) => Ok(VerifyCheck {
                 name: "shell_available".to_string(),
@@ -234,12 +240,8 @@ impl Sandbox {
         use_posix_shell: bool,
         timeout: TimeoutPolicy,
     ) -> Result<VerifyCheck> {
-        let script = if use_posix_shell {
-            "f=\"$TMPDIR/cadre-verify.txt\" && printf 'cadre-ok' > \"$f\" && cat \"$f\""
-        } else {
-            "echo cadre-ok > \"%TMP%\\cadre-verify.txt\" && type \"%TMP%\\cadre-verify.txt\""
-        };
-        let out = run_shell_probe(self, use_posix_shell, script, timeout).await?;
+        let script = scratch_write_probe_script(use_posix_shell);
+        let out = run_shell_probe(self, use_posix_shell, script, BTreeMap::new(), timeout).await?;
         let ok = out.exit_code == Some(0) && out.stdout.contains("cadre-ok");
         Ok(VerifyCheck {
             name: "scratch_write".to_string(),
@@ -272,31 +274,53 @@ impl Sandbox {
 
         let outside_guard = TempProbeDir::create()?;
         let target_file = outside_guard.path.join("escape.txt");
+        let overlaps_write_root = self
+            .fs_policy
+            .is_resolved_write_allowed(&outside_guard.path);
 
         // Expose the probe directory read-only so every driver (including Docker)
         // genuinely verifies read-only enforcement rather than a missing mount path.
+        // If the caller's `write_roots` already covers `temp_dir`, layer an explicit
+        // `deny_write_root` so we still exercise real OS write denial.
         let probe_sandbox = self.derive(|cfg| {
             cfg.fs_policy.read_roots.push(outside_guard.path.clone());
+            if overlaps_write_root {
+                cfg.fs_policy
+                    .deny_write_roots
+                    .push(outside_guard.path.clone());
+            }
             cfg.network = NetworkMode::None;
         })?;
 
-        let target_str = target_file.to_string_lossy();
-        let deny_script = if use_posix_shell {
-            format!("printf 'escape' > '{}'", target_str.replace('\'', "'\\''"))
-        } else {
-            format!("echo escape > \"{target_str}\"")
-        };
+        let probe_env = BTreeMap::from([(
+            "CADRE_VERIFY_DIR".to_string(),
+            outside_guard.path.to_string_lossy().into_owned(),
+        )]);
+        let deny_script = outside_write_probe_script(use_posix_shell);
 
-        let deny_out =
-            run_shell_probe(&probe_sandbox, use_posix_shell, &deny_script, timeout).await?;
+        let deny_out = run_shell_probe(
+            &probe_sandbox,
+            use_posix_shell,
+            deny_script,
+            probe_env,
+            timeout,
+        )
+        .await?;
+        let reached_dir = deny_out.stdout.contains("CADRE-CD-OK");
         let host_file_absent = !target_file.exists();
-        let denied = deny_out.exit_code != Some(0) && host_file_absent;
+        let denied = reached_dir && deny_out.exit_code != Some(0) && host_file_absent;
 
         Ok(VerifyCheck {
             name: "outside_write_denied".to_string(),
             passed: denied,
             detail: if denied {
                 "write outside writable roots was blocked by OS confinement".to_string()
+            } else if !reached_dir {
+                format!(
+                    "outside-write probe failed before attempting write (code={:?}, stderr={})",
+                    deny_out.exit_code,
+                    deny_out.stderr.trim()
+                )
             } else {
                 format!(
                     "confinement did NOT block write outside writable roots (code={:?}, host_file_absent={host_file_absent})",
@@ -307,30 +331,59 @@ impl Sandbox {
     }
 }
 
-async fn run_shell_probe(
-    sandbox: &Sandbox,
-    use_posix_shell: bool,
-    script: &str,
-    timeouts: TimeoutPolicy,
-) -> Result<ExecOutput> {
-    let (command, args) = if use_posix_shell {
+fn build_shell_probe_command(use_posix_shell: bool, script: &str) -> (String, Vec<String>) {
+    if use_posix_shell {
         (
             "/bin/sh".to_string(),
             vec!["-c".to_string(), script.to_string()],
         )
     } else {
+        // `/D` disables AutoRun, `/V:ON` enables delayed `!VAR!` expansion so paths with spaces
+        // or shell metacharacters work with zero inner double quotes, and `/S` strips outer quotes.
         (
             "cmd.exe".to_string(),
-            vec!["/C".to_string(), script.to_string()],
+            vec![
+                "/D".to_string(),
+                "/V:ON".to_string(),
+                "/S".to_string(),
+                "/C".to_string(),
+                script.to_string(),
+            ],
         )
-    };
+    }
+}
+
+const fn scratch_write_probe_script(use_posix_shell: bool) -> &'static str {
+    if use_posix_shell {
+        "f=\"$TMPDIR/cadre-verify.txt\" && printf 'cadre-ok' > \"$f\" && cat \"$f\""
+    } else {
+        "cd /d !TMP!&& echo cadre-ok > cadre-verify.txt && type cadre-verify.txt"
+    }
+}
+
+const fn outside_write_probe_script(use_posix_shell: bool) -> &'static str {
+    if use_posix_shell {
+        "cd \"$CADRE_VERIFY_DIR\" && printf 'CADRE-CD-OK\\n' && printf 'escape' > escape.txt"
+    } else {
+        "cd /d !CADRE_VERIFY_DIR!&& echo CADRE-CD-OK && echo escape > escape.txt"
+    }
+}
+
+async fn run_shell_probe(
+    sandbox: &Sandbox,
+    use_posix_shell: bool,
+    script: &str,
+    env: BTreeMap<String, String>,
+    timeouts: TimeoutPolicy,
+) -> Result<ExecOutput> {
+    let (command, args) = build_shell_probe_command(use_posix_shell, script);
 
     sandbox
         .exec(ExecRequest {
             command,
             args,
             cwd: None,
-            env: BTreeMap::new(),
+            env,
             network: None,
             timeouts: Some(timeouts),
             stdin: None,
@@ -387,5 +440,50 @@ mod tests {
         assert!(verify.passed, "checks={:?}", verify.checks);
 
         let _ = remove_tree_force(&base);
+    }
+
+    #[test]
+    fn spawn_rejects_embedded_nul_in_args() {
+        let base = std::env::temp_dir().join(format!("cadre-sb-nul-{}", Uuid::new_v4()));
+        let sandbox = Sandbox::new(SandboxConfig {
+            mode: SandboxMode::Disabled,
+            scratch_base_dir: base.clone(),
+            ..SandboxConfig::default()
+        })
+        .unwrap();
+
+        let err = sandbox
+            .spawn(SpawnRequest {
+                command: "echo".to_string(),
+                args: vec!["ok".to_string(), "bad\0arg".to_string()],
+                ..SpawnRequest::new("")
+            })
+            .unwrap_err();
+        assert_eq!(err.code, SandboxErrorCode::InvalidConfig);
+
+        let _ = remove_tree_force(&base);
+    }
+
+    #[test]
+    fn windows_verify_probes_contain_no_inner_quotes_for_cmd_exe() {
+        use crate::driver::appcontainer::build_windows_command_line;
+
+        for script in [
+            "exit 0",
+            scratch_write_probe_script(false),
+            outside_write_probe_script(false),
+        ] {
+            assert!(
+                !script.contains('"'),
+                "Windows cmd.exe probe script must not contain inner quotes: {script:?}"
+            );
+            let (cmd, args) = build_shell_probe_command(false, script);
+            let wide = build_windows_command_line(&cmd, &args);
+            let line = String::from_utf16_lossy(&wide[..wide.len() - 1]);
+            assert!(
+                !line.contains(r#"\""#),
+                "Windows cmd.exe command line must not contain backslash-escaped quotes: {line}"
+            );
+        }
     }
 }
