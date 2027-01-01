@@ -83,6 +83,44 @@ fn review_a() {
 }
 
 #[test]
+fn equal_priority_prefers_longer_tails_then_enqueue_order_not_run_age() {
+    let mut s = Scheduler::default();
+    let chain = || start(0, vec![task("a", &[]), task("b", &["a"])]);
+    let one = || start(0, vec![task("a", &[])]);
+    let first = s.advance(0, chain()).unwrap().run;
+    let waiter = s.advance(0, one()).unwrap().run;
+    let second = s.advance(0, chain()).unwrap().run;
+    // Second's longer tail wins first. Then the waiter predates both ready b's.
+    for (tick, owner, next, callback, bindings) in [
+        (1, first, second, "a", BTreeMap::new()),
+        (2, second, waiter, "a", BTreeMap::new()),
+        (3, waiter, first, "b", BTreeMap::from([("a".into(), 1)])),
+        (4, first, second, "b", BTreeMap::from([("a".into(), 2)])),
+    ] {
+        let result = s.advance(tick.into(), done(owner, tick)).unwrap();
+        assert_eq!(
+            result.actions.last(),
+            Some(&(
+                next,
+                Action::Invoke {
+                    callback: callback.into(),
+                    invocation: tick + 1,
+                    bindings,
+                }
+            ))
+        );
+    }
+    assert_eq!(s.advance(5, done(second, 5)).unwrap().actions.len(), 1);
+    assert!(
+        s.advance(5, Input::Cancel(second))
+            .unwrap()
+            .actions
+            .is_empty()
+    );
+    assert!(s.shutdown().is_empty());
+}
+
+#[test]
 fn cancellation_retains_the_grant_until_settlement_and_rejects_stale_responses() {
     let mut s = Scheduler::default();
     let job = || start(0, vec![task("work", &[])]);
@@ -122,6 +160,7 @@ fn validate_before_dispatch_and_fail_without_running_dependents() {
     for graph in [
         vec![],
         vec![task("a", &[]), task("a", &[])],
+        vec![task("a", &[]), task("b", &["a", "a"])],
         vec![task("a", &["missing"])],
         vec![task("ok", &[]), task("a", &["b"]), task("b", &["a"])],
     ] {
