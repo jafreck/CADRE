@@ -15,10 +15,12 @@ import pytest
 from cadre.agent import (
     AgentEvent,
     AgentRequest,
+    AgentResponse,
     AgentRunner,
     CostEstimator,
     FileAgentLogSink,
     McpServerSpec,
+    ModelTokenCounts,
     RateLimitGate,
     TokenUsage,
     ToolPolicy,
@@ -593,3 +595,83 @@ async def test_fake_claude_stream_json_fallback_and_helpers(tmp_path: Path) -> N
 
     formatted = format_agent_event(AgentEvent.from_wire({"type": "text", "text": "hello"}))
     assert formatted is not None
+
+
+@pytest.mark.asyncio
+async def test_multi_model_cost_estimation_and_direct_agent_event_logging(tmp_path: Path) -> None:
+    # 1. Multi-model TokenUsage.to_wire() preserves `byModel` for CostEstimator.estimate_usage()
+    estimator = CostEstimator(
+        models={
+            "model-a": {"input": 0.01, "output": 0.02},
+            "model-b": {"input": 0.05, "output": 0.10},
+        },
+        pricing_unit="per-1k",
+        cache_discount=0.9,
+    )
+    usage = TokenUsage(
+        input=3000,
+        output=1500,
+        total=4500,
+        model="mixed",
+        by_model={
+            "model-a": ModelTokenCounts(input=1000, output=500),
+            "model-b": ModelTokenCounts(input=2000, output=1000, cache_read=1000),
+        },
+    )
+    wire = usage.to_wire()
+    assert wire["byModel"] == {
+        "model-a": {"input": 1000, "output": 500},
+        "model-b": {"input": 2000, "output": 1000, "cacheRead": 1000},
+    }
+    est = estimator.estimate_usage(usage)
+    # model-a: 1*0.01 + 0.5*0.02 = 0.02
+    # model-b: (1*0.05 + 1*0.05*0.1) + 1*0.10 = 0.055 + 0.10 = 0.155
+    # total: input_cost=0.065, output_cost=0.11, total_cost=0.175
+    assert est.input_cost == pytest.approx(0.065, abs=1e-6)
+    assert est.output_cost == pytest.approx(0.11, abs=1e-6)
+    assert est.total_cost == pytest.approx(0.175, abs=1e-6)
+
+    # 2. Directly constructed AgentEvent works with both format_agent_event() and FileAgentLogSink
+    direct_text = AgentEvent(type="text", text="hello")
+    formatted_direct = format_agent_event(direct_text)
+    assert formatted_direct is not None
+    assert "hello" in formatted_direct
+
+    log_dir = tmp_path / "direct_logs"
+    sink = FileAgentLogSink(log_dir)
+    handle = await sink.start("inv-direct", "fake", model="model-a", tags={"test": "direct"})
+    await handle.on_event(direct_text)
+    await handle.on_event(
+        AgentEvent(type="tool_start", call_id="c-1", name="read_file", args={"path": "README.md"})
+    )
+    await handle.on_event(AgentEvent(type="usage", usage=usage))
+    await handle.flush()
+
+    # 3. FileAgentLogHandle errors surface as typed AgentError with `.code` (never raw RuntimeError)
+    with pytest.raises(AgentError) as bad_ev_exc:
+        await handle.on_event(AgentEvent(type="text"))  # missing required `text`
+    assert bad_ev_exc.value.code == "AGENT_INVALID_CONFIG"
+
+    bad_resp = AgentResponse(
+        ok=True,
+        status="completed",
+        adapter="fake",
+        text="",
+        exit_code=0,
+        duration_ms=0,
+        usage=None,
+        tool_calls=(),
+        stderr="",
+        raw={"broken": True},
+    )
+    with pytest.raises(AgentError) as bad_close_exc:
+        await handle.close(response=bad_resp)
+    assert bad_close_exc.value.code == "AGENT_INVALID_CONFIG"
+
+    await handle.close()
+
+    jsonl_files = [p for p in log_dir.iterdir() if p.suffix == ".jsonl"]
+    assert len(jsonl_files) == 1
+    jsonl_text = jsonl_files[0].read_text(encoding="utf-8")
+    assert '"hello"' in jsonl_text
+    assert '"read_file"' in jsonl_text

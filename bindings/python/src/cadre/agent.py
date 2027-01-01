@@ -159,6 +159,19 @@ class ModelTokenCounts:
             thought=int(wire["thought"]) if wire.get("thought") is not None else None,
         )
 
+    def to_wire(self) -> dict[str, Any]:
+        wire: dict[str, Any] = {
+            "input": self.input,
+            "output": self.output,
+        }
+        if self.cache_read is not None:
+            wire["cacheRead"] = self.cache_read
+        if self.cache_write is not None:
+            wire["cacheWrite"] = self.cache_write
+        if self.thought is not None:
+            wire["thought"] = self.thought
+        return wire
+
 
 @dataclass(frozen=True)
 class TokenUsage:
@@ -225,6 +238,8 @@ class TokenUsage:
             wire["thought"] = self.thought
         if self.observed_model is not None:
             wire["observedModel"] = self.observed_model
+        if self.by_model is not None:
+            wire["byModel"] = {k: v.to_wire() for k, v in self.by_model.items()}
         if self.cost_usd is not None:
             wire["costUsd"] = self.cost_usd
         if self.status is not None:
@@ -295,6 +310,38 @@ class AgentEvent:
             stream=wire.get("stream"),
             raw=dict(wire),
         )
+
+    def to_wire(self) -> dict[str, Any]:
+        if self.raw:
+            return dict(self.raw)
+        wire: dict[str, Any] = {"type": self.type}
+        if self.text is not None:
+            wire["text"] = self.text
+        if self.delta is not None:
+            wire["delta"] = self.delta
+        if self.message_id is not None:
+            wire["messageId"] = self.message_id
+        if self.call_id is not None:
+            wire["callId"] = self.call_id
+        if self.name is not None:
+            wire["name"] = self.name
+        if self.args is not None:
+            wire["args"] = self.args
+        if self.ok is not None:
+            wire["ok"] = self.ok
+        if self.error is not None:
+            wire["error"] = self.error
+        if self.usage is not None:
+            wire["usage"] = self.usage.to_wire()
+        if self.message is not None:
+            wire["message"] = self.message
+        if self.kind is not None:
+            wire["kind"] = self.kind
+        if self.retry_after_ms is not None:
+            wire["retryAfterMs"] = self.retry_after_ms
+        if self.stream is not None:
+            wire["stream"] = self.stream
+        return wire
 
 
 @dataclass(frozen=True)
@@ -857,10 +904,16 @@ class FileAgentLogHandle:
         self._native = native_handle
 
     async def on_event(self, event: AgentEvent) -> None:
-        await asyncio.to_thread(self._native.on_event, event.raw)
+        try:
+            await asyncio.to_thread(self._native.on_event, event.to_wire())
+        except Exception as exc:
+            rethrow_cadre_error(exc, fallback_domain="agent", fallback_code="AGENT_INVALID_CONFIG")
 
     async def flush(self) -> None:
-        await asyncio.to_thread(self._native.flush)
+        try:
+            await asyncio.to_thread(self._native.flush)
+        except Exception as exc:
+            rethrow_cadre_error(exc, fallback_domain="agent", fallback_code="AGENT_INVALID_CONFIG")
 
     async def close(
         self,
@@ -868,11 +921,14 @@ class FileAgentLogHandle:
         response: AgentResponse | None = None,
         error: str | None = None,
     ) -> None:
-        await asyncio.to_thread(
-            self._native.close,
-            response.raw if response is not None else None,
-            error,
-        )
+        try:
+            await asyncio.to_thread(
+                self._native.close,
+                response.raw if response is not None else None,
+                error,
+            )
+        except Exception as exc:
+            rethrow_cadre_error(exc, fallback_domain="agent", fallback_code="AGENT_INVALID_CONFIG")
 
 
 class FileAgentLogSink:
@@ -893,14 +949,17 @@ class FileAgentLogSink:
         model: str | None = None,
         tags: Mapping[str, str] | None = None,
     ) -> FileAgentLogHandle:
-        handle = await asyncio.to_thread(
-            self._native.start,
-            invocation_id,
-            adapter,
-            model,
-            dict(tags) if tags is not None else None,
-        )
-        return FileAgentLogHandle(handle)
+        try:
+            handle = await asyncio.to_thread(
+                self._native.start,
+                invocation_id,
+                adapter,
+                model,
+                dict(tags) if tags is not None else None,
+            )
+            return FileAgentLogHandle(handle)
+        except Exception as exc:
+            rethrow_cadre_error(exc, fallback_domain="agent", fallback_code="AGENT_INVALID_CONFIG")
 
 
 # ============================================================================
@@ -1000,8 +1059,7 @@ class AgentRunStream:
         try:
             await self._result_future
         except AgentError:
-            if exc is None:
-                pass
+            pass
 
 
 def _consume_background_exception(task: asyncio.Task[Any]) -> None:
@@ -1158,7 +1216,7 @@ def extract_mcp_loopback_ports(mcp_servers: Mapping[str, McpServerSpec]) -> list
 
 def format_agent_event(event: AgentEvent) -> str | None:
     try:
-        return format_agent_event_py(event.raw)
+        return format_agent_event_py(event.to_wire())
     except Exception as exc:
         rethrow_cadre_error(exc, fallback_domain="agent", fallback_code="AGENT_INVALID_CONFIG")
 
