@@ -1402,24 +1402,117 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    #[ignore = "child probe invoked by inherited_fds_are_mapped_to_slots_3_plus_and_blocking"]
+    fn verify_inherited_listener_fds_child() {
+        use std::io::{Read, Write};
+        use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+        use std::os::fd::FromRawFd;
+
+        if std::env::var_os("CADRE_FD_VERIFY_CHILD").is_none() {
+            return;
+        }
+
+        let expected_names = std::env::var("CADRE_FD_VERIFY_EXPECTED_NAMES").unwrap();
+        let listen_fds: usize = std::env::var("LISTEN_FDS").unwrap().parse().unwrap();
+        let listen_fdnames = std::env::var("LISTEN_FDNAMES").unwrap();
+        assert_eq!(listen_fdnames, expected_names);
+        let names: Vec<&str> = listen_fdnames.split(':').collect();
+        assert_eq!(listen_fds, names.len());
+
+        let ports_raw = std::env::var("CADRE_LOOPBACK_PORTS").unwrap();
+        let ports: serde_json::Value = serde_json::from_str(&ports_raw).unwrap();
+
+        for (idx, name) in names.iter().enumerate() {
+            let fd: RawFd = 3 + i32::try_from(idx).unwrap();
+            let expected_port = u16::try_from(ports[*name].as_u64().unwrap()).unwrap();
+            assert!(expected_port > 0);
+
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            assert!(
+                flags >= 0,
+                "FD {fd} ({name}) is not open: {}",
+                std::io::Error::last_os_error()
+            );
+            assert_eq!(
+                flags & libc::O_NONBLOCK,
+                0,
+                "FD {fd} ({name}) must be blocking (O_NONBLOCK == 0)"
+            );
+
+            let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+            let mut len =
+                libc::socklen_t::try_from(std::mem::size_of::<libc::sockaddr_in>()).unwrap();
+            let rc = unsafe {
+                libc::getsockname(fd, (&raw mut addr).cast::<libc::sockaddr>(), &raw mut len)
+            };
+            assert_eq!(
+                rc,
+                0,
+                "getsockname failed on FD {fd} ({name}): {}",
+                std::io::Error::last_os_error()
+            );
+            assert_eq!(i32::from(addr.sin_family), libc::AF_INET);
+            assert_eq!(
+                Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr)),
+                Ipv4Addr::LOCALHOST
+            );
+            assert_eq!(u16::from_be(addr.sin_port), expected_port);
+
+            // SAFETY: FD `fd` was inherited as a valid listening TCP socket for this child.
+            let listener = unsafe { TcpListener::from_raw_fd(fd) };
+            let name_owned = (*name).to_owned();
+            let client_thread = std::thread::spawn(move || {
+                let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, expected_port)).unwrap();
+                stream
+                    .write_all(format!("ping:{name_owned}").as_bytes())
+                    .unwrap();
+                stream.shutdown(Shutdown::Write).unwrap();
+                let mut reply = String::new();
+                stream.read_to_string(&mut reply).unwrap();
+                assert_eq!(reply, format!("pong:{name_owned}"));
+            });
+            let (mut server_stream, _) = listener.accept().unwrap();
+            let mut req = String::new();
+            server_stream.read_to_string(&mut req).unwrap();
+            assert_eq!(req, format!("ping:{name}"));
+            server_stream
+                .write_all(format!("pong:{name}").as_bytes())
+                .unwrap();
+            drop(server_stream);
+            client_thread.join().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn inherited_fds_are_mapped_to_slots_3_plus_and_blocking() {
         use crate::loopback::LoopbackListenerSet;
         use crate::types::LoopbackListener;
 
         let dir = make_temp_dir("cadre-proc-fds");
-        let set = LoopbackListenerSet::open(&[LoopbackListener::new("svc")]).unwrap();
+        let set = LoopbackListenerSet::open(&[
+            LoopbackListener::new("svc"),
+            LoopbackListener::new("health"),
+        ])
+        .unwrap();
         let mut env = base_env();
         env.extend(set.environment());
+        env.insert("CADRE_FD_VERIFY_CHILD".to_owned(), "1".to_owned());
+        env.insert(
+            "CADRE_FD_VERIFY_EXPECTED_NAMES".to_owned(),
+            "svc:health".to_owned(),
+        );
         let fds = set.into_owned_fds();
+        let self_exe = std::env::current_exe().unwrap();
 
-        // Verify FD 3 is open and readable/inspectable inside child via /bin/sh redirection probe.
         let child = ConfinedChild::spawn(ProcessSpawnRequest {
-            command: "/bin/sh".to_owned(),
+            command: self_exe.to_string_lossy().into_owned(),
             args: vec![
-                "-c".to_owned(),
-                "test -n \"$LISTEN_FDS\" && [ \"$LISTEN_FDS\" = \"1\" ] && exec 3<&3 && echo ok"
-                    .to_owned(),
+                "--exact".to_owned(),
+                "process::tests::verify_inherited_listener_fds_child".to_owned(),
+                "--ignored".to_owned(),
+                "--nocapture".to_owned(),
             ],
             cwd: dir.clone(),
             env,
@@ -1434,8 +1527,11 @@ mod tests {
             .wait_with_output(OutputCaptureOptions::default())
             .await
             .unwrap();
-        assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr);
-        assert_eq!(res.stdout.trim(), "ok");
+        assert_eq!(
+            res.exit_code, 0,
+            "stdout: {}\nstderr: {}",
+            res.stdout, res.stderr
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

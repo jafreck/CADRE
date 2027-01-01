@@ -251,6 +251,88 @@ async fn confined_offline_network_blocks_host_loopback_connect() {
 }
 
 #[cfg(unix)]
+#[test]
+#[ignore = "child probe invoked by confined_loopback_listener_fd_handoff_works_in_offline_mode"]
+fn verify_confined_listener_fds_child() {
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+    use std::os::fd::{FromRawFd, RawFd};
+
+    if std::env::var_os("CADRE_FD_VERIFY_CHILD").is_none() {
+        return;
+    }
+
+    let expected_names = std::env::var("CADRE_FD_VERIFY_EXPECTED_NAMES").unwrap();
+    let listen_fds: usize = std::env::var("LISTEN_FDS").unwrap().parse().unwrap();
+    let listen_fdnames = std::env::var("LISTEN_FDNAMES").unwrap();
+    assert_eq!(listen_fdnames, expected_names);
+    let names: Vec<&str> = listen_fdnames.split(':').collect();
+    assert_eq!(listen_fds, names.len());
+
+    let ports_raw = std::env::var("CADRE_LOOPBACK_PORTS").unwrap();
+    let ports: serde_json::Value = serde_json::from_str(&ports_raw).unwrap();
+
+    for (idx, name) in names.iter().enumerate() {
+        let fd: RawFd = 3 + i32::try_from(idx).unwrap();
+        let expected_port = u16::try_from(ports[*name].as_u64().unwrap()).unwrap();
+        assert!(expected_port > 0, "listener `{name}` must report port > 0");
+
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert!(
+            flags >= 0,
+            "FD {fd} ({name}) is not open: {}",
+            std::io::Error::last_os_error()
+        );
+        assert_eq!(
+            flags & libc::O_NONBLOCK,
+            0,
+            "FD {fd} ({name}) must be blocking (O_NONBLOCK == 0)"
+        );
+
+        let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::sockaddr_in>()).unwrap();
+        let rc = unsafe {
+            libc::getsockname(fd, (&raw mut addr).cast::<libc::sockaddr>(), &raw mut len)
+        };
+        assert_eq!(
+            rc,
+            0,
+            "getsockname failed on FD {fd} ({name}): {}",
+            std::io::Error::last_os_error()
+        );
+        assert_eq!(i32::from(addr.sin_family), libc::AF_INET);
+        assert_eq!(
+            Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr)),
+            Ipv4Addr::LOCALHOST
+        );
+        assert_eq!(u16::from_be(addr.sin_port), expected_port);
+
+        // SAFETY: FD `fd` was inherited as a valid listening TCP socket for this child.
+        let listener = unsafe { TcpListener::from_raw_fd(fd) };
+        let name_owned = (*name).to_owned();
+        let client_thread = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, expected_port)).unwrap();
+            stream
+                .write_all(format!("ping:{name_owned}").as_bytes())
+                .unwrap();
+            stream.shutdown(Shutdown::Write).unwrap();
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply).unwrap();
+            assert_eq!(reply, format!("pong:{name_owned}"));
+        });
+        let (mut server_stream, _) = listener.accept().unwrap();
+        let mut req = String::new();
+        server_stream.read_to_string(&mut req).unwrap();
+        assert_eq!(req, format!("ping:{name}"));
+        server_stream
+            .write_all(format!("pong:{name}").as_bytes())
+            .unwrap();
+        drop(server_stream);
+        client_thread.join().unwrap();
+    }
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn confined_loopback_listener_fd_handoff_works_in_offline_mode() {
     let tmp = TempDir::new("cadre-it-listener");
@@ -261,31 +343,35 @@ async fn confined_loopback_listener_fd_handoff_works_in_offline_mode() {
     let Some(sandbox) = make_confined_sandbox(&scratch, FsPolicy::new()).await else {
         return;
     };
+    let self_exe = std::env::current_exe().unwrap();
 
-    // Offline confinement with an inherited pre-bound loopback listener (`svc`) at FD 3.
+    // Offline confinement with two inherited pre-bound loopback listeners at FDs 3 and 4.
     let res = sandbox
         .exec(ExecRequest::from_spawn(
-            SpawnRequest::new("/bin/sh", &work)
+            SpawnRequest::new(self_exe.to_string_lossy(), &work)
                 .args([
-                    "-c",
-                    "set -e; \
-                     [ \"$LISTEN_FDS\" = \"1\" ]; \
-                     [ \"$LISTEN_FDNAMES\" = \"svc\" ]; \
-                     test -n \"$CADRE_LOOPBACK_PORTS\"; \
-                     exec 3<&3; \
-                     printf '%s' \"$CADRE_LOOPBACK_PORTS\"",
+                    "--exact",
+                    "verify_confined_listener_fds_child",
+                    "--ignored",
+                    "--nocapture",
                 ])
+                .env_var("CADRE_FD_VERIFY_CHILD", "1")
+                .env_var("CADRE_FD_VERIFY_EXPECTED_NAMES", "svc:health")
                 .network(NetworkPolicy::none_with_listeners(vec![
                     LoopbackListener::new("svc"),
+                    LoopbackListener::new("health"),
                 ]))
-                .writable_roots([&work]),
+                .writable_roots([&work])
+                .readable_roots([&self_exe]),
         ))
         .await
         .unwrap();
 
-    assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr);
-    let ports: serde_json::Value = serde_json::from_str(res.stdout.trim()).unwrap();
-    assert!(ports["svc"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(
+        res.exit_code, 0,
+        "stdout: {}\nstderr: {}",
+        res.stdout, res.stderr
+    );
 }
 
 #[cfg(unix)]

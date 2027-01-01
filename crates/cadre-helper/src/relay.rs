@@ -3,7 +3,6 @@
 //!
 //! Zero async runtime, zero `serde_json` — uses only `std` + minimal `libc` on Unix.
 
-use std::fmt::Write as _;
 use std::io::Write;
 use std::process::ExitCode;
 
@@ -69,8 +68,11 @@ fn push_json_string(out: &mut String, value: &str) {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => {
-                let code = c as u32;
-                let _ = write!(out, "\\u{code:04x}");
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let code = (c as u32) as usize;
+                out.push_str("\\u00");
+                out.push(HEX[(code >> 4) & 0xF] as char);
+                out.push(HEX[code & 0xF] as char);
             }
             c => out.push(c),
         }
@@ -100,7 +102,7 @@ mod unix_impl {
     use super::{RelayAction, format_ports_json};
     use std::io::{self, Read, Write};
     use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream};
-    use std::os::fd::{AsRawFd, RawFd};
+    use std::os::fd::{IntoRawFd, RawFd};
     use std::os::unix::net::UnixStream;
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::path::Path;
@@ -315,12 +317,18 @@ mod unix_impl {
     }
 
     fn remap_fds_to_listen_slots(raw_fds: &[RawFd]) -> io::Result<()> {
+        if raw_fds.is_empty() {
+            return Ok(());
+        }
         let count = i32::try_from(raw_fds.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many listener FDs"))?;
-        let min_temp_fd = 3i32.saturating_add(count);
+        let min_temp_fd = 3i32
+            .checked_add(count)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "too many listener FDs"))?;
         let mut staged = Vec::with_capacity(raw_fds.len());
 
-        // Move every source FD >= min_temp_fd with CLOEXEC so dup2 cannot clobber another source.
+        // 1. Stage every source FD >= 3 + count with CLOEXEC so original FDs and
+        //    target slots `3..3+N` cannot collide.
         for &src in raw_fds {
             // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` duplicates a valid open FD.
             let dup = unsafe { libc::fcntl(src, libc::F_DUPFD_CLOEXEC, min_temp_fd) };
@@ -331,11 +339,26 @@ mod unix_impl {
                         libc::close(fd);
                     }
                 }
+                for &orig in raw_fds {
+                    unsafe {
+                        libc::close(orig);
+                    }
+                }
                 return Err(err);
             }
             staged.push(dup);
         }
 
+        // 2. Close all original FDs before populating `3..3+N`. Every staged FD was
+        //    allocated while `raw_fds` were open, so they are guaranteed disjoint.
+        for &orig in raw_fds {
+            // SAFETY: `orig` was surrendered via `IntoRawFd` and already staged.
+            unsafe {
+                libc::close(orig);
+            }
+        }
+
+        // 3. Map each staged descriptor onto slot `3 + idx`, clearing CLOEXEC.
         for (idx, &src) in staged.iter().enumerate() {
             let target = 3 + i32::try_from(idx).unwrap_or(0);
             // SAFETY: `src >= 3 + count > target`, so `dup2` always duplicates and clears CLOEXEC.
@@ -347,10 +370,17 @@ mod unix_impl {
                         libc::close(fd);
                     }
                 }
+                for prev in 0..idx {
+                    let prev_target = 3 + i32::try_from(prev).unwrap_or(0);
+                    unsafe {
+                        libc::close(prev_target);
+                    }
+                }
                 return Err(err);
             }
         }
 
+        // 4. Close temporary staged descriptors so only `3..3+N` remain open across exec.
         for fd in staged {
             // SAFETY: `fd` is our temporary duplicated descriptor.
             unsafe {
@@ -392,13 +422,13 @@ mod unix_impl {
             listeners.push(listener);
         }
 
-        let raw_fds: Vec<RawFd> = listeners.iter().map(AsRawFd::as_raw_fd).collect();
+        // Transfer ownership of raw FDs BEFORE remapping so `TcpListener::drop` cannot
+        // close remapped slots `3..3+N` when `bind()` allocated FDs starting at 3.
+        let raw_fds: Vec<RawFd> = listeners.into_iter().map(IntoRawFd::into_raw_fd).collect();
         if let Err(err) = remap_fds_to_listen_slots(&raw_fds) {
             let _ = writeln!(stderr, "failed to remap loopback listener FDs: {err}");
             return ExitCode::from(125);
         }
-        // Keep original TcpListeners dropped so only FDs 3..3+N remain open across exec.
-        drop(listeners);
 
         let ports_json = format_ports_json(&port_pairs);
         let listen_fds = names.len().to_string();
