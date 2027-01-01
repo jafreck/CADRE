@@ -2,6 +2,7 @@
 
 pub mod cow;
 pub mod error;
+pub mod git;
 pub mod lock;
 
 pub use cow::{
@@ -11,6 +12,10 @@ pub use cow::{
     sanitize_cloned_seed_tree,
 };
 pub use error::{CancellationToken, WorkspaceError};
+pub use git::{
+    CommitAuthor, DEFAULT_GIT_TIMEOUT, GIT_MAX_BUFFER_BYTES, GitClient, GitOutput, WorktreeInfo,
+    create_isolated_git_env, validate_branch_name, validate_commit_ref, validate_commit_sha,
+};
 pub use lock::{AsyncFileLock, AsyncFileLockGuard, FileLock, FileLockGuard, LockOptions};
 
 /// Crate version string.
