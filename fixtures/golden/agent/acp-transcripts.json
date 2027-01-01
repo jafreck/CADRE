@@ -1,0 +1,833 @@
+{
+  "sourceVersion": "0.25.0",
+  "baselineCommit": "c182b1a",
+  "protocol": "ACP v1 (JSON-RPC 2.0 over stdio NDJSON)",
+  "environmentNotes": {
+    "initializeLiveProbed": [
+      "copilot --acp --stdio (Copilot 1.0.129)",
+      "agy acp --stdio (Antigravity ACP Server 1.6.4)",
+      "dsh --profile acp (deepseek-harness-acp 0.0.1)"
+    ],
+    "deepseekApiKeySet": false,
+    "deepseekLiveUsageNote": "DEEPSEEK_API_KEY was unset in this environment; dsh initialize handshake was live-probed, while dsh session/prompt and PromptResponse.usage represent the target ACP v1 schema to be live-verified once DEEPSEEK_API_KEY is available."
+  },
+  "transcripts": [
+    {
+      "id": "copilot-acp-session",
+      "profile": "copilot",
+      "command": [
+        "copilot",
+        "--acp",
+        "--stdio"
+      ],
+      "description": "Copilot ACP v1 handshake (live-captured initialize), session/new with HTTP MCP + configOptions, tool permission request, streaming updates, assistant.usage, and PromptResponse.usage",
+      "messages": [
+        {
+          "direction": "client->agent",
+          "payload": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+              "protocolVersion": 1,
+              "clientInfo": {
+                "name": "cadre",
+                "version": "1.0.0"
+              },
+              "clientCapabilities": {}
+            }
+          }
+        },
+        {
+          "direction": "agent->client",
+          "liveCaptured": true,
+          "payload": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+              "protocolVersion": 1,
+              "agentCapabilities": {
+                "auth": {
+                  "logout": {}
+                },
+                "loadSession": true,
+                "mcpCapabilities": {
+                  "http": true,
+                  "sse": true
+                },
+                "promptCapabilities": {
+                  "image": true,
+                  "audio": false,
+                  "embeddedContext": true
+                },
+                "sessionCapabilities": {
+                  "close": {},
+                  "list": {}
+                }
+              },
+              "agentInfo": {
+                "name": "Copilot",
+                "title": "Copilot",
+                "version": "1.0.129"
+              },
+              "authMethods": [
+                {
+                  "id": "copilot-login",
+                  "name": "Log in with Copilot CLI",
+                  "description": "Run `copilot login` in the terminal",
+                  "_meta": {
+                    "terminal-auth": {
+                      "command": "copilot",
+                      "args": [
+                        "login"
+                      ],
+                      "label": "Copilot Login"
+                    }
+                  }
+                }
+              ],
+              "_meta": {
+                "steering": {
+                  "supported": true
+                },
+                "github.com/copilot": {
+                  "approveReadOnlyShellCommands": false
+                }
+              }
+            }
+          }
+        },
+        {
+          "direction": "client->agent",
+          "payload": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": {
+              "cwd": "/workspace/app",
+              "mcpServers": [
+                {
+                  "type": "http",
+                  "name": "docs",
+                  "url": "http://127.0.0.1:4000/mcp",
+                  "headers": []
+                }
+              ],
+              "_meta": {
+                "github.com/copilot": {
+                  "interactive": false
+                }
+              }
+            }
+          }
+        },
+        {
+          "direction": "agent->client",
+          "payload": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": {
+              "sessionId": "sess-copilot-001",
+              "configOptions": [
+                {
+                  "id": "model",
+                  "name": "Model",
+                  "category": "model",
+                  "type": "select",
+                  "currentValue": "gpt-5",
+                  "options": [
+                    {
+                      "value": "gpt-5",
+                      "name": "GPT-5"
+                    },
+                    {
+                      "value": "claude-sonnet-4.6",
+                      "name": "Claude Sonnet 4.6"
+                    }
+                  ]
+                },
+                {
+                  "id": "reasoning_effort",
+                  "name": "Reasoning Effort",
+                  "category": "thought_level",
+                  "type": "select",
+                  "currentValue": "medium",
+                  "options": [
+                    {
+                      "value": "low",
+                      "name": "Low"
+                    },
+                    {
+                      "value": "medium",
+                      "name": "Medium"
+                    },
+                    {
+                      "value": "high",
+                      "name": "High"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "direction": "client->agent",
+          "payload": {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/set_config_option",
+            "params": {
+              "sessionId": "sess-copilot-001",
+              "configId": "reasoning_effort",
+              "value": "high"
+            }
+          }
+        },
+        {
+          "direction": "agent->client",
+          "payload": {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "result": {
+              "configOptions": [
+                {
+                  "id": "model",
+                  "name": "Model",
+                  "category": "model",
+                  "type": "select",
+                  "currentValue": "gpt-5",
+                  "options": []
+                },
+                {
+                  "id": "reasoning_effort",
+                  "name": "Reasoning Effort",
+                  "category": "thought_level",
+                  "type": "select",
+                  "currentValue": "high",
+                  "options": []
+                }
+              ]
+            }
+          }
+        },
+        {
+          "direction": "client->agent",
+          "payload": {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "session/prompt",
+            "params": {
+              "sessionId": "sess-copilot-001",
+              "prompt": [
+                {
+                  "type": "text",
+                  "text": "Inspect Cargo.toml and summarize the workspace."
+                }
+              ]
+            }
+          }
+        },
+        {
+          "direction": "agent->client",
+          "payload": {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+              "sessionId": "sess-copilot-001",
+              "update": {
+                "sessionUpdate": "agent_thought_chunk",
+                "content": {
+                  "type": "text",
+                  "text": "Reading Cargo.toml to inspect workspace crates."
+                }
+              }
+            }
+          }
+        },
+        {
+          "direction": "agent->client",
+          "payload": {
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "session/request_permission",
+            "params": {
+              "sessionId": "sess-copilot-001",
+              "toolCall": {
+                "toolCallId": "tc-1",
+                "title": "Read Cargo.toml",
+                "kind": "read",
+                "rawInput": {
+                  "path": "Cargo.toml"
+                }
+              },
+              "options": [
+                {
+                  "optionId": "allow_once",
+                  "name": "Allow once",
+                  "kind": "allow_once"
+                },
+                {
+                  "optionId": "reject_once",
+                  "name": "Reject",
+                  "kind": "reject_once"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "direction": "client->agent",
+          "payload": {
+            "jsonrpc": "2.0",
+            "id": 101,
+            "result": {
+              "outcome": {
+                "outcome": "selected",
+                "optionId": "allow_once"
+              }
+            }
+          }
+        },
+        {
+          "direction": "agent->client",
+          "payload": {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+              "sessionId": "sess-copilot-001",
+              "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-1",
+                "title": "Read Cargo.toml",
+                "kind": "read",
+                "status": "in_progress"
+              }
+            }
+          }
+        },
+        {
+          "direction": "agent->client",
+          "payload": {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+              "sessionId": "sess-copilot-001",
+              "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-1",
+                "status": "completed"
+              }
+            }
+          }
+        },
+        {
+          "direction": "agent->client",
+          "payload": {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+              "sessionId": "sess-copilot-001",
+              "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {
+                  "type": "text",
+                  "text": "CADRE defines 5 core crates plus cadre-node."
+                }
+              }
+            }
+          }
+        },
+        {
+          "direction": "agent->client",
+          "payload": {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "result": {
+              "stopReason": "end_turn",
+              "usage": {
+                "inputTokens": 320,
+                "outputTokens": 48,
+                "cachedReadTokens": 120,
+                "cachedWriteTokens": 0,
+                "thoughtTokens": 24,
+                "totalTokens": 512
+              },
+              "_meta": {
+                "github.com/copilot": {
+                  "premiumRequests": 1,
+                  "assistant.usage": {
+                    "model": "gpt-5",
+                    "cost": 0.0042
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "antigravity-acp-session",
+      "profile": "antigravity",
+      "command": [
+        "agy",
+        "acp",
+        "--stdio"
+      ],
+      "description": "Antigravity ACP v1 handshake (live-captured initialize), systemPrompt.append _meta, contextTier + model configOptions, denied shell permission, and PromptResponse.usage",
+      "messages": [
+        {
+          "direction": "client->agent",
+          "payload": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+              "protocolVersion": 1,
+              "clientInfo": {
+                "name": "cadre",
+                "version": "1.0.0"
+              },
+              "clientCapabilities": {}
+            }
+          }
+        },
+        {
+          "direction": "agent->client",
+          "liveCaptured": true,
+          "payload": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+              "protocolVersion": 1,
+              "agentCapabilities": {
+                "loadSession": true,
+                "load_session": true,
+                "promptCapabilities": {
+                  "image": true,
+                  "audio": true,
+                  "embeddedContext": true
+                },
+                "sessionCapabilities": {
+                  "resume": {},
+                  "close": {},
+                  "load": {},
+                  "list": {},
+                  "additionalDirectories": {},
+                  "fork": {}
+                },
+                "session_capabilities": {
+                  "resume": {},
+                  "close": {},
+                  "load": {},
+                  "list": {},
+                  "additionalDirectories": {},
+                  "fork": {}
+                },
+                "mcpCapabilities": {
+                  "http": true
+                },
+                "mcp_capabilities": {
+                  "http": true
+                },
+                "auth": {
+                  "logout": {}
+                },
+                "_meta": {
+                  "antigravity": {
+                    "tier": true,
+                    "systemPrompt": {
+                      "append": true
+                    },
+                    "autoReview": true,
+                    "turnUsage": true
+                  }
+                }
+              },
+              "agentInfo": {
+                "name": "Antigravity ACP Server",
+                "version": "1.6.4"
+              },
+              "authMethods": [
+                {
+                  "id": "oauth-personal",
+                  "name": "Continue with Google",
+                  "description": "Log in with your Google account"
+                },
+                {
+                  "id": "gemini-api-key",
+                  "name": "Gemini API key",
+                  "description": "Use an API key with Gemini Developer API"
+                },
+                {
+                  "id": "agent-platform",
+                  "name": "Gemini Enterprise Agent Platform",
+                  "description": "Use Gemini Enterprise Agent Platform (formerly Vertex AI) with Application Default Credentials"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "direction": "client->agent",
+          "payload": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": {
+              "cwd": "/workspace/app",
+              "mcpServers": [],
+              "_meta": {
+                "antigravity": {
+                  "systemPrompt": {
+                    "append": "Return concise bullet points."
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "direction": "agent->client",
+          "payload": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": {
+              "sessionId": "sess-agy-001",
+              "configOptions": [
+                {
+                  "id": "model",
+                  "name": "Model",
+                  "category": "model",
+                  "type": "select",
+                  "currentValue": "gemini-2.5-pro",
+                  "options": [
+                    {
+                      "value": "gemini-2.5-pro",
+                      "name": "Gemini 2.5 Pro"
+                    }
+                  ]
+                },
+                {
+                  "id": "thought_level",
+                  "name": "Thought Level",
+                  "category": "thought_level",
+                  "type": "select",
+                  "currentValue": "high",
+                  "options": [
+                    {
+                      "value": "low",
+                      "name": "Low"
+                    },
+                    {
+                      "value": "high",
+                      "name": "High"
+                    }
+                  ]
+                },
+                {
+                  "id": "context_tier",
+                  "name": "Context Tier",
+                  "category": "contextTier",
+                  "type": "select",
+                  "currentValue": "standard",
+                  "options": [
+                    {
+                      "value": "standard",
+                      "name": "Standard"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "direction": "client->agent",
+          "payload": {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/prompt",
+            "params": {
+              "sessionId": "sess-agy-001",
+              "prompt": [
+                {
+                  "type": "text",
+                  "text": "Run tests without shell permission."
+                }
+              ]
+            }
+          }
+        },
+        {
+          "direction": "agent->client",
+          "payload": {
+            "jsonrpc": "2.0",
+            "id": 201,
+            "method": "session/request_permission",
+            "params": {
+              "sessionId": "sess-agy-001",
+              "toolCall": {
+                "toolCallId": "tc-shell-1",
+                "title": "Run cargo test",
+                "kind": "execute",
+                "rawInput": {
+                  "command": "cargo test"
+                }
+              },
+              "options": [
+                {
+                  "optionId": "allow_once",
+                  "name": "Allow once",
+                  "kind": "allow_once"
+                },
+                {
+                  "optionId": "reject_once",
+                  "name": "Reject",
+                  "kind": "reject_once"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "direction": "client->agent",
+          "payload": {
+            "jsonrpc": "2.0",
+            "id": 201,
+            "result": {
+              "outcome": {
+                "outcome": "selected",
+                "optionId": "reject_once"
+              }
+            }
+          }
+        },
+        {
+          "direction": "agent->client",
+          "payload": {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+              "sessionId": "sess-agy-001",
+              "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {
+                  "type": "text",
+                  "text": "Shell execution was denied by ToolPolicy."
+                }
+              }
+            }
+          }
+        },
+        {
+          "direction": "agent->client",
+          "payload": {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "result": {
+              "stopReason": "end_turn",
+              "usage": {
+                "inputTokens": 510,
+                "outputTokens": 32,
+                "cachedReadTokens": 200,
+                "cachedWriteTokens": 50,
+                "thoughtTokens": 64,
+                "totalTokens": 856
+              },
+              "_meta": {
+                "antigravity": {
+                  "turnUsage": {
+                    "model": "gemini-2.5-pro",
+                    "turns": 1
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "deepseek-acp-session",
+      "profile": "deepseek",
+      "command": [
+        "dsh",
+        "--profile",
+        "acp"
+      ],
+      "liveUsageVerified": false,
+      "description": "DeepSeek Harness ACP v1 handshake (live-captured initialize) plus schema transcript covering prompt streaming, usage, and graceful session/cancel",
+      "messages": [
+        {
+          "direction": "client->agent",
+          "payload": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+              "protocolVersion": 1,
+              "clientInfo": {
+                "name": "cadre",
+                "version": "1.0.0"
+              },
+              "clientCapabilities": {}
+            }
+          }
+        },
+        {
+          "direction": "agent->client",
+          "liveCaptured": true,
+          "payload": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+              "protocolVersion": 1,
+              "agentInfo": {
+                "name": "deepseek-harness-acp",
+                "version": "0.0.1"
+              },
+              "agentCapabilities": {
+                "mcpCapabilities": {
+                  "http": true
+                },
+                "promptCapabilities": {
+                  "image": false,
+                  "audio": false,
+                  "embeddedContext": false
+                },
+                "sessionCapabilities": {
+                  "close": {},
+                  "list": {},
+                  "resume": {}
+                }
+              },
+              "authMethods": []
+            }
+          }
+        },
+        {
+          "direction": "client->agent",
+          "payload": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": {
+              "cwd": "/workspace/app",
+              "mcpServers": []
+            }
+          }
+        },
+        {
+          "direction": "agent->client",
+          "payload": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": {
+              "sessionId": "sess-dsh-001",
+              "configOptions": [
+                {
+                  "id": "model",
+                  "name": "Model",
+                  "category": "model",
+                  "type": "select",
+                  "currentValue": "deepseek-reasoner",
+                  "options": [
+                    {
+                      "value": "deepseek-chat",
+                      "name": "DeepSeek Chat"
+                    },
+                    {
+                      "value": "deepseek-reasoner",
+                      "name": "DeepSeek Reasoner"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "direction": "client->agent",
+          "payload": {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/prompt",
+            "params": {
+              "sessionId": "sess-dsh-001",
+              "prompt": [
+                {
+                  "type": "text",
+                  "text": "Explain exact decimal weighting in planDag."
+                }
+              ]
+            }
+          }
+        },
+        {
+          "direction": "agent->client",
+          "payload": {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+              "sessionId": "sess-dsh-001",
+              "update": {
+                "sessionUpdate": "agent_thought_chunk",
+                "content": {
+                  "type": "text",
+                  "text": "Scaling decimal strings to a common power of ten avoids IEEE-754 rounding."
+                }
+              }
+            }
+          }
+        },
+        {
+          "direction": "agent->client",
+          "payload": {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+              "sessionId": "sess-dsh-001",
+              "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {
+                  "type": "text",
+                  "text": "planDag normalizes weights to scaled bigints for exact critical-path ordering."
+                }
+              }
+            }
+          }
+        },
+        {
+          "direction": "agent->client",
+          "payload": {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "result": {
+              "stopReason": "end_turn",
+              "usage": {
+                "inputTokens": 240,
+                "outputTokens": 45,
+                "cachedReadTokens": 80,
+                "cachedWriteTokens": 0,
+                "thoughtTokens": 38,
+                "totalTokens": 403
+              }
+            }
+          }
+        },
+        {
+          "direction": "client->agent",
+          "payload": {
+            "jsonrpc": "2.0",
+            "method": "session/cancel",
+            "params": {
+              "sessionId": "sess-dsh-001"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
