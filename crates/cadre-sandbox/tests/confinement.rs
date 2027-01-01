@@ -100,6 +100,32 @@ async fn verify_succeeds_even_when_temp_dir_is_in_write_roots() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn verify_succeeds_under_confinement_with_clean_empty_path() {
+    let base = TestDir::new("verify-empty-path");
+    let Some(base_sb) = make_confined_sandbox(&base, FsPolicy::default()) else {
+        return;
+    };
+
+    let sandbox = base_sb
+        .derive(|cfg| {
+            cfg.env = EnvPolicy::Clean {
+                pass_through: vec![],
+                set: BTreeMap::from([("PATH".to_string(), String::new())]),
+            };
+        })
+        .expect("derive empty-PATH sandbox");
+
+    let result = sandbox.verify().await.expect("verify failed");
+    assert!(result.confined, "expected confined=true: {result:?}");
+    assert!(result.shell_available, "checks={:?}", result.checks);
+    assert!(
+        result.passed,
+        "expected verify.passed=true with EnvPolicy::Clean and empty PATH: {result:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn scratch_isolation_seeded_files_and_readonly_cleanup() {
     let base = TestDir::new("scratch");
     let Some(sandbox) = make_confined_sandbox(&base, FsPolicy::default()) else {

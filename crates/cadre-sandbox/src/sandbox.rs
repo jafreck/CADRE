@@ -355,7 +355,7 @@ fn build_shell_probe_command(use_posix_shell: bool, script: &str) -> (String, Ve
 
 const fn scratch_write_probe_script(use_posix_shell: bool) -> &'static str {
     if use_posix_shell {
-        "f=\"$TMPDIR/cadre-verify.txt\" && printf 'cadre-ok' > \"$f\" && cat \"$f\""
+        "f=\"$TMPDIR/cadre-verify.txt\" && printf 'cadre-ok\\n' > \"$f\" && IFS= read -r v < \"$f\" && printf '%s\\n' \"$v\""
     } else {
         "cd /d !TMP!&& echo cadre-ok > cadre-verify.txt && type cadre-verify.txt"
     }
@@ -460,6 +460,30 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(err.code, SandboxErrorCode::InvalidConfig);
+
+        let _ = remove_tree_force(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn verify_succeeds_under_clean_env_with_empty_path() {
+        use crate::types::EnvPolicy;
+
+        let base = std::env::temp_dir().join(format!("cadre-sb-empty-path-{}", Uuid::new_v4()));
+        let sandbox = Sandbox::new(SandboxConfig {
+            mode: SandboxMode::Disabled,
+            env: EnvPolicy::Clean {
+                pass_through: vec![],
+                set: BTreeMap::from([("PATH".to_string(), String::new())]),
+            },
+            scratch_base_dir: base.clone(),
+            ..SandboxConfig::default()
+        })
+        .unwrap();
+
+        let verify = sandbox.verify().await.unwrap();
+        assert!(verify.shell_available, "checks={:?}", verify.checks);
+        assert!(verify.passed, "checks={:?}", verify.checks);
 
         let _ = remove_tree_force(&base);
     }
