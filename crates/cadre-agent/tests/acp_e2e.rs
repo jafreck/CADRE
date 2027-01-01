@@ -17,7 +17,9 @@ use cadre_agent::{
     CopilotProfileOptions, CostEstimator, FileAgentLogSink, GenericAcpOptions, McpServerSpec,
     RawStream, ToolPolicy, antigravity, copilot, generic_acp,
 };
-use cadre_sandbox::{Sandbox, SandboxMode, SandboxOptions, TimeoutAxis, TimeoutPolicy};
+use cadre_sandbox::{
+    ProcessGroup, Sandbox, SandboxMode, SandboxOptions, TimeoutAxis, TimeoutPolicy,
+};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
@@ -839,6 +841,67 @@ async fn test_acp_server_ignoring_eof_after_end_turn_completes_cleanly() {
     assert_eq!(resp.text, "completed before eof hang");
 }
 
+async fn test_dropping_agent_event_stream_mid_run_terminates_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let group = ProcessGroup::new();
+    let require_confinement = std::env::var("CADRE_REQUIRE_CONFINEMENT").as_deref() == Ok("1");
+    let sandbox = Arc::new(
+        Sandbox::new(
+            SandboxOptions::new(dir.path().join("scratch"))
+                .mode(if require_confinement {
+                    SandboxMode::Auto
+                } else {
+                    SandboxMode::Disabled
+                })
+                .process_group(group.clone()),
+        )
+        .expect("create sandbox with process group"),
+    );
+    let work_dir = dir.path().join("work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let adapter = Arc::new(
+        generic_acp(GenericAcpOptions {
+            name: Some("acp-drop".into()),
+            command: exe_path(),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let runner = AgentRunner::new(AgentRunnerOptions::single(adapter, sandbox)).unwrap();
+
+    let mut req = AgentRequest::new("Hang until stream dropped", &work_dir);
+    req.env
+        .insert("CADRE_FAKE_AGENT_MODE".into(), Some("cancel".into()));
+
+    let mut stream = runner.stream(req, None).unwrap();
+    let first_ev = tokio::time::timeout(Duration::from_secs(5), stream.next_event())
+        .await
+        .expect("timed out waiting for first thinking event")
+        .expect("expected thinking event");
+    assert!(matches!(first_ev, AgentEvent::Thinking { .. }));
+    assert_eq!(
+        group.active_count(),
+        1,
+        "child should be active while stream is live"
+    );
+
+    // Abandon the stream mid-run without calling finish() or cancel().
+    drop(stream);
+
+    let terminated = tokio::time::timeout(Duration::from_secs(5), async {
+        while group.active_count() > 0 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    assert!(
+        terminated.is_ok(),
+        "dropping AgentEventStream mid-run must cancel and terminate the child promptly (active={})",
+        group.active_count()
+    );
+}
+
 async fn test_mcp_loopback_port_allowed_under_confinement() {
     let dir = tempfile::tempdir().unwrap();
     let sandbox = test_sandbox(&dir.path().join("scratch"));
@@ -948,6 +1011,7 @@ fn main() {
         test_acp_three_axis_timeouts().await;
         test_acp_pre_prompt_cancel_during_initialize().await;
         test_acp_server_ignoring_eof_after_end_turn_completes_cleanly().await;
+        test_dropping_agent_event_stream_mid_run_terminates_child().await;
         test_mcp_loopback_port_allowed_under_confinement().await;
         test_fake_claude_cli_e2e().await;
     });

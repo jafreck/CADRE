@@ -28,7 +28,7 @@ import {
   agentTask,
   defineGraph,
 } from '@cadre-dev/framework/graph';
-import { Sandbox, ToolchainPresets } from '@cadre-dev/framework/sandbox';
+import { ProcessGroup, Sandbox, ToolchainPresets } from '@cadre-dev/framework/sandbox';
 
 const tempDirs: string[] = [];
 
@@ -415,6 +415,70 @@ describe('@cadre-dev/framework/agent', () => {
     const resp = await stream.result;
     expect(resp.ok).toBe(false);
     expect(resp.status).toBe('cancelled');
+    expect(resp.error?.message).toBe('user cancelled');
+  });
+
+  it('cancels and terminates child promptly when breaking early or throwing inside for-await stream', async () => {
+    const root = makeTempDir('cadre-agent-early-break-');
+    const scriptPath = join(root, 'fake-acp.cjs');
+    writeFileSync(scriptPath, FAKE_ACP_SCRIPT, 'utf8');
+    const group = new ProcessGroup();
+    const requireConfinement = process.env.CADRE_REQUIRE_CONFINEMENT === '1';
+    const sandbox = new Sandbox({
+      mode: requireConfinement ? 'auto' : 'disabled',
+      scratchBaseDir: join(root, 'scratch'),
+      extraReadRoots: [root],
+      presets: [ToolchainPresets.node()],
+      processGroup: group,
+    });
+
+    const runner = new AgentRunner({
+      adapters: {
+        fake: acp({ command: process.execPath, args: [scriptPath] }),
+      },
+      sandbox,
+    });
+
+    // 1. Breaking early out of `for await`
+    const breakStream = runner.stream({
+      prompt: 'Hang until break',
+      cwd: root,
+      env: { FAKE_ACP_MODE: 'cancel' },
+    });
+    for await (const ev of breakStream) {
+      if (ev.type === 'thinking') {
+        expect(group.trackedCount).toBe(1);
+        break;
+      }
+    }
+    const breakResp = await breakStream.result;
+    expect(breakResp.ok).toBe(false);
+    expect(breakResp.status).toBe('cancelled');
+    expect(breakResp.error?.message).toBe('Agent stream aborted');
+    expect(group.trackedCount).toBe(0);
+
+    // 2. Throwing inside `for await`
+    const throwStream = runner.stream({
+      prompt: 'Hang until throw',
+      cwd: root,
+      env: { FAKE_ACP_MODE: 'cancel' },
+    });
+    await expect(
+      (async () => {
+        for await (const ev of throwStream) {
+          if (ev.type === 'thinking') {
+            expect(group.trackedCount).toBe(1);
+            throw new Error('consumer failed');
+          }
+        }
+      })(),
+    ).rejects.toThrow('consumer failed');
+
+    const throwResp = await throwStream.result;
+    expect(throwResp.ok).toBe(false);
+    expect(throwResp.status).toBe('cancelled');
+    expect(throwResp.error?.message).toBe('Agent stream aborted');
+    expect(group.trackedCount).toBe(0);
   });
 
   it('runs ClaudeStreamJsonAdapter fallback end-to-end inside Sandbox', async () => {

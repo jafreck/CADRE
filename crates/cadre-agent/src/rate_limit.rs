@@ -51,26 +51,31 @@ impl RateLimitSleeper for TokioSleeper {
     ) -> BoxAgentFuture<'_, Result<(), AgentError>> {
         Box::pin(async move {
             let sleep_fut = tokio::time::sleep(Duration::from_millis(duration_ms));
+            tokio::pin!(sleep_fut);
             if let Some(mut rx) = cancel_rx {
                 if let Some(reason) = rx.borrow().clone() {
                     return Err(AgentError::Cancelled(reason));
                 }
-                tokio::select! {
-                    biased;
-                    changed = rx.changed() => {
-                        if changed.is_ok()
-                            && let Some(reason) = rx.borrow().clone()
-                        {
-                            return Err(AgentError::Cancelled(reason));
+                loop {
+                    tokio::select! {
+                        biased;
+                        changed = rx.changed() => {
+                            if changed.is_ok() {
+                                if let Some(reason) = rx.borrow().clone() {
+                                    return Err(AgentError::Cancelled(reason));
+                                }
+                            } else {
+                                // Cancel sender was dropped; finish sleeping instead of busy-spinning.
+                                sleep_fut.await;
+                                return Ok(());
+                            }
                         }
-                        Ok(())
+                        () = &mut sleep_fut => return Ok(()),
                     }
-                    () = sleep_fut => Ok(()),
                 }
-            } else {
-                sleep_fut.await;
-                Ok(())
             }
+            sleep_fut.await;
+            Ok(())
         })
     }
 }
@@ -488,5 +493,22 @@ mod tests {
         gate.reset();
         assert!(!gate.is_paused());
         assert_eq!(gate.state().consecutive_transport_failures, 0);
+    }
+
+    #[tokio::test]
+    async fn tokio_sleeper_waits_full_duration_when_cancel_sender_dropped() {
+        let (tx, rx) = watch::channel::<Option<String>>(None);
+        drop(tx);
+
+        let started = tokio::time::Instant::now();
+        TokioSleeper
+            .sleep(80, Some(rx))
+            .await
+            .expect("sleep should complete normally after cancel sender drops");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(60),
+            "TokioSleeper returned too early ({elapsed:?}); would busy-loop on dropped sender"
+        );
     }
 }

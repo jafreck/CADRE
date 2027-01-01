@@ -100,12 +100,23 @@ pub struct AgentEventStream {
     events_rx: mpsc::UnboundedReceiver<AgentEvent>,
     result_rx: Option<oneshot::Receiver<Result<AgentResponse, AgentError>>>,
     cancel_handle: AgentCancelHandle,
+    completed: bool,
+}
+
+impl Drop for AgentEventStream {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.cancel_handle
+                .cancel(Some("AgentEventStream dropped".to_owned()));
+        }
+    }
 }
 
 impl fmt::Debug for AgentEventStream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AgentEventStream")
             .field("cancelled", &self.cancel_handle.is_cancelled())
+            .field("completed", &self.completed)
             .finish_non_exhaustive()
     }
 }
@@ -127,15 +138,21 @@ impl AgentEventStream {
     }
 
     /// Await the terminal [`AgentResponse`] after (or without) consuming events.
+    ///
+    /// If the returned future is dropped mid-await before completion, `self` is dropped
+    /// with `completed == false`, cancelling the active invocation automatically.
     pub async fn finish(mut self) -> Result<AgentResponse, AgentError> {
         let Some(rx) = self.result_rx.take() else {
+            self.completed = true;
             return Err(AgentError::ProtocolError(
                 "AgentEventStream result already consumed".to_owned(),
             ));
         };
-        rx.await.map_err(|_| {
+        let result = rx.await.map_err(|_| {
             AgentError::ProtocolError("agent runner task terminated unexpectedly".to_owned())
-        })?
+        })?;
+        self.completed = true;
+        result
     }
 }
 
@@ -331,6 +348,7 @@ impl AgentRunner {
             events_rx: public_events_rx,
             result_rx: Some(result_rx),
             cancel_handle,
+            completed: false,
         })
     }
 

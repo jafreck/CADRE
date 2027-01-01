@@ -139,6 +139,7 @@ export class AgentRunStream implements AsyncIterable<AgentEvent> {
     }
     this.#iterated = true;
     const logHandle = this.#customLogHandle ? await this.#customLogHandle : undefined;
+    let streamEnded = false;
     try {
       while (true) {
         let raw: Record<string, unknown> | null;
@@ -147,7 +148,10 @@ export class AgentRunStream implements AsyncIterable<AgentEvent> {
         } catch (err) {
           rethrowAgentError(err);
         }
-        if (raw === null) break;
+        if (raw === null) {
+          streamEnded = true;
+          break;
+        }
         const event = normalizeAgentEvent(raw);
         if (logHandle) {
           await logHandle.onEvent(event);
@@ -156,6 +160,9 @@ export class AgentRunStream implements AsyncIterable<AgentEvent> {
         yield event;
       }
     } finally {
+      if (!streamEnded) {
+        this.#stream.cancel('Agent stream aborted');
+      }
       // Ensure result promise & signal cleanup finish even if consumer breaks early.
       void this.result.catch(() => undefined);
     }
