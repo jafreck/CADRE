@@ -35,6 +35,11 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Cache Rust workspace build
         uses: Swatinem/rust-cache@v2
 
@@ -104,6 +109,35 @@ jobs:
           CADRE_REQUIRE_CONFINEMENT: "1"
           CADRE_E2E_DOCKER: ${{ matrix.os == 'ubuntu-latest' && '1' || '0' }}
         run: npm test
+
+      - name: Build Python extension (abi3-py310) with bundled cadre-helper
+        shell: bash
+        run: |
+          python -m venv .venv
+          if [ -x ".venv/Scripts/python.exe" ]; then
+            VENV_PY=".venv/Scripts/python.exe"
+            VENV_MATURIN=".venv/Scripts/maturin.exe"
+          else
+            VENV_PY=".venv/bin/python"
+            VENV_MATURIN=".venv/bin/maturin"
+          fi
+          "$VENV_PY" -m pip install --upgrade pip maturin pytest pytest-asyncio
+          "$VENV_PY" bindings/python/scripts/stage_helper.py
+          (
+            cd bindings/python
+            VIRTUAL_ENV="$(cd ../.. && pwd)/.venv" "../../$VENV_MATURIN" develop
+          )
+
+      - name: Run Python confinement, workspace, graph, and agent parity tests
+        shell: bash
+        env:
+          CADRE_REQUIRE_CONFINEMENT: "1"
+        run: |
+          if [ -x ".venv/Scripts/pytest.exe" ]; then
+            .venv/Scripts/pytest.exe bindings/python/tests -v
+          else
+            .venv/bin/pytest bindings/python/tests -v
+          fi
 
   build-and-test:
     needs: [workspace-matrix]

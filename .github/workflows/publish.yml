@@ -1,11 +1,13 @@
-name: Publish Release (npm OIDC + crates.io)
+name: Publish Release (npm OIDC + crates.io + PyPI OIDC)
 
-# Triggered once when a GitHub Release (e.g. `v1.0.0`) is published.
+# Triggered once when a GitHub Release (e.g. `v1.1.0`) is published.
 # 1. Builds native `.node` + `cadre-helper` artifacts for all 8 Tier 1 & Tier 2 targets.
 # 2. Publishes all 8 `@cadre-dev/native-<triple>` packages via npm OIDC Trusted Publishing.
 # 3. Publishes `@cadre-dev/native` (with stamped optionalDependencies), `@cadre-dev/framework`,
 #    and `@cadre-dev/workspace` via npm OIDC Trusted Publishing.
 # 4. Publishes Rust crates to crates.io in dependency order.
+# 5. Builds `abi3-py310` Python wheels (bundling `cadre-helper`) + sdist via `maturin-action`
+#    and publishes to PyPI via OIDC Trusted Publishing.
 on:
   release:
     types: [published]
@@ -273,3 +275,144 @@ jobs:
           publish_crate cadre-workspace
           publish_crate cadre-graph
           publish_crate cadre-agent
+
+  build-python-wheels:
+    name: build-python-wheel (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64
+            helper_target: x86_64-unknown-linux-musl
+            manylinux: auto
+            zig: false
+          - os: ubuntu-latest
+            target: aarch64
+            helper_target: aarch64-unknown-linux-musl
+            manylinux: auto
+            zig: true
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            helper_target: aarch64-apple-darwin
+            manylinux: ""
+            zig: false
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            helper_target: x86_64-apple-darwin
+            manylinux: ""
+            zig: false
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            helper_target: x86_64-pc-windows-msvc
+            manylinux: ""
+            zig: false
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            helper_target: aarch64-pc-windows-msvc
+            manylinux: ""
+            zig: false
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Rust helper target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.helper_target }}
+
+      - name: Install Linux cross-compilation toolchains
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools gcc-aarch64-linux-gnu
+
+      - name: Install cargo-zigbuild for Linux ARM64 helper cross-compile
+        if: matrix.zig == true
+        uses: taiki-e/install-action@v2
+        with:
+          tool: zig,cargo-zigbuild
+
+      - name: Build and stage compact cadre-helper into bindings/python/src/cadre/_bin
+        shell: bash
+        run: |
+          if [ "${{ matrix.zig }}" = "true" ]; then
+            python bindings/python/scripts/stage_helper.py \
+              --profile helper-release \
+              --target "${{ matrix.helper_target }}" \
+              --zigbuild
+          else
+            python bindings/python/scripts/stage_helper.py \
+              --profile helper-release \
+              --target "${{ matrix.helper_target }}"
+          fi
+
+      - name: Build abi3-py310 Python wheel via maturin-action
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: bindings/python
+          target: ${{ matrix.target }}
+          args: --release --out dist ${{ matrix.zig && '--zig' || '' }}
+          manylinux: ${{ matrix.manylinux }}
+          sccache: false
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: python-wheel-${{ matrix.target }}
+          path: bindings/python/dist/*.whl
+          if-no-files-found: error
+
+  build-python-sdist:
+    name: build-python-sdist
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build Python sdist via maturin-action
+        uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          working-directory: bindings/python
+          args: --out dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: python-sdist
+          path: bindings/python/dist/*.tar.gz
+          if-no-files-found: error
+
+  publish-pypi:
+    name: publish-pypi
+    needs: [build-python-wheels, build-python-sdist]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write # Required for PyPI OIDC Trusted Publishing
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: python-*
+          path: dist-pypi
+          merge-multiple: true
+
+      - name: Publish Python wheels and sdist to PyPI via OIDC Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist-pypi
+          skip-existing: true
