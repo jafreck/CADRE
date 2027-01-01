@@ -1,14 +1,23 @@
 //! Layer 2 ACP-first agent runtime, launch profiles, and Claude `stream-json` fallback.
 
 pub mod error;
+pub mod transient;
 pub mod types;
+pub mod usage;
 
 pub use error::AgentError;
+pub use transient::{
+    ErrorClassification, TransientFailureDetail, classify_error_kind, is_transient_error_kind,
+    parse_plain_text_token_usage, parse_retry_after_ms, parse_retry_after_ms_with_now,
+};
 pub use types::{
     AdapterRuntime, AgentAdapter, AgentCancelHandle, AgentEffort, AgentErrorDetail, AgentErrorKind,
     AgentEvent, AgentEventSender, AgentFilesystemPolicy, AgentRequest, AgentResponse,
     AgentRunStatus, AgentToolCallSummary, BoxAgentFuture, McpServerSpec, ModelTokenCounts,
     PreparedLaunch, RawStream, TokenUsage, ToolPolicy, UsageStatus, extract_mcp_loopback_ports,
+};
+pub use usage::{
+    UsageEvidence, accumulate_turn_usage, build_token_usage, read_counters, read_fresh_aggregate,
 };
 
 /// Crate version string.
