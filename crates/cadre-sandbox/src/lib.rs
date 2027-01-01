@@ -1,6 +1,7 @@
 //! Layer 1 OS confinement, process lifecycle, and optional Docker driver for CADRE.
 
 pub mod error;
+pub mod loopback;
 pub mod policy;
 pub mod presets;
 pub mod scratch;
@@ -8,6 +9,7 @@ pub mod timeout;
 pub mod types;
 
 pub use error::SandboxError;
+pub use loopback::{LOOPBACK_LISTENER_PORTS_ENV, LoopbackListenerHandle, LoopbackListenerSet};
 pub use policy::{FsPolicy, FsRule, ResolvedFsPolicy};
 pub use presets::ToolchainPreset;
 pub use scratch::{InvocationScratch, ScratchGuard, make_tree_removable};
