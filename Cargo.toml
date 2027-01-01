@@ -6,6 +6,7 @@ members = [
     "crates/cadre-workspace",
     "crates/cadre-agent",
     "crates/cadre-graph",
+    "crates/cadre-node",
 ]
 exclude = [
     "packages/framework/native/windows-sandbox",
@@ -33,7 +34,13 @@ missing_panics_doc = "allow"
 must_use_candidate = "allow"
 
 [workspace.dependencies]
+cadre-agent = { path = "crates/cadre-agent" }
+cadre-graph = { path = "crates/cadre-graph" }
 cadre-sandbox = { path = "crates/cadre-sandbox" }
+cadre-workspace = { path = "crates/cadre-workspace" }
+napi = { version = "3", default-features = false, features = ["napi4"] }
+napi-build = "2"
+napi-derive = "3"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["rt", "sync", "time", "macros"] }

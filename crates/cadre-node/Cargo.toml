@@ -1,0 +1,26 @@
+[package]
+name = "cadre-node"
+description = "Node.js N-API v3 native bindings for CADRE core crates"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+cadre-agent.workspace = true
+cadre-graph.workspace = true
+cadre-sandbox = { workspace = true, features = ["docker"] }
+cadre-workspace.workspace = true
+napi.workspace = true
+napi-derive.workspace = true
+
+[build-dependencies]
+napi-build.workspace = true
+
+[lints]
+workspace = true
