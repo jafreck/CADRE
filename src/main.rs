@@ -44,7 +44,7 @@ enum Call {
 }
 
 #[derive(Serialize, JsonSchema)]
-#[serde(untagged, rename_all_fields = "camelCase")]
+#[serde(untagged, rename_all_fields = "camelCase", deny_unknown_fields)]
 enum ResultBody {
     Hello {
         protocol_version: u32,

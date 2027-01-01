@@ -1,1 +1,4 @@
 /target/
+/node/node_modules/
+/node/dist/
+__pycache__/

@@ -1,0 +1,14 @@
+{
+  "name": "cadre-review-a",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "json-schema-to-typescript": "18.5.0",
+    "pyright": "1.1.414",
+    "typescript": "7.1.2"
+  }
+}
