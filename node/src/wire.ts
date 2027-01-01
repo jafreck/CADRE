@@ -28,6 +28,7 @@ export type Request = (
   | {
       method: "graph.start";
       params: {
+        durable?: Durable | null;
         priority: number;
         tasks: Task[];
       };
@@ -38,12 +39,68 @@ export type Request = (
         error?: string | null;
         handleId: number;
         invocation: number;
+        output?: Completion | null;
+      };
+    }
+  | {
+      method: "graph.flush";
+      params: {
+        changes: {
+          [k: string]: unknown;
+        };
+        handleId: number;
+        invocation: number;
+      };
+    }
+  | {
+      method: "graph.saved";
+      params: {
+        committed?: number | null;
+        handleId: number;
+        revision: number;
       };
     }
 ) & {
   id: number;
   kind: "request";
 };
+export type Recovery =
+  | {
+      action: "retry";
+      attemptId: string;
+      revision: number;
+    }
+  | {
+      action: "complete";
+      attemptId: string;
+      revision: number;
+      value: unknown;
+    }
+  | {
+      action: "invalidate";
+      revision: number;
+      task: string;
+    }
+  | {
+      action: "reset";
+      revision: number;
+    };
+export type State =
+  | {
+      status: "ready";
+    }
+  | {
+      attempt: Attempt;
+      status: "running";
+    }
+  | {
+      status: "completed";
+    }
+  | {
+      message: string;
+      status: "failed";
+      task: string;
+    };
 export type Reply =
   | {
       id: number;
@@ -63,7 +120,7 @@ export type Reply =
     };
 export type ResultBody =
   | {
-      capabilities: [string];
+      capabilities: [string, string];
       maxFrameBytes: number;
       protocolVersion: number;
       handleId?: never;
@@ -83,8 +140,30 @@ export type Action =
         [k: string]: number;
       };
       callback: string;
+      durable?: Context | null;
       invocation: number;
       type: "invoke";
+    }
+  | {
+      type: "restore";
+      values: {
+        /**
+         * This interface was referenced by `Action`'s JSON-Schema definition
+         * via the `patternProperty` "^\d+$".
+         */
+        [k: string]: unknown;
+      };
+    }
+  | {
+      expectedRevision: number;
+      snapshot: Snapshot;
+      type: "saveCheckpoint";
+    }
+  | {
+      committed: boolean;
+      invocation: number;
+      revision: number;
+      type: "flushed";
     }
   | {
       invocation: number;
@@ -102,20 +181,80 @@ export type Outcome =
       status: "completed";
     }
   | {
-      invocation: number;
+      invocation?: number | null;
       message: string;
       status: "failed";
+    }
+  | {
+      message: string;
+      status: "persistenceError";
+    }
+  | {
+      attempt: Attempt;
+      metadata: {
+        [k: string]: unknown;
+      };
+      revision: number;
+      status: "uncertain";
     }
   | {
       status: "cancelled";
     };
 
+export interface Durable {
+  recovery?: Recovery | null;
+  replaySafe: string[];
+  runKey: string;
+  snapshot?: Snapshot | null;
+  version: string;
+  workflowId: string;
+  writer: string;
+}
+export interface Snapshot {
+  fingerprint: Fingerprint;
+  metadata: {
+    [k: string]: unknown;
+  };
+  outputs: {
+    [k: string]: unknown;
+  };
+  revision: number;
+  runKey: string;
+  schemaVersion: number;
+  state: State;
+  version: string;
+  workflowId: string;
+  writer: string;
+}
+export interface Fingerprint {
+  priority: number;
+  replaySafe: string[];
+  tasks: Task[];
+}
 export interface Task {
   dependencies: string[];
   id: string;
+}
+export interface Attempt {
+  attemptId: string;
+  operationKey: string;
+  task: string;
+}
+export interface Completion {
+  changes: {
+    [k: string]: unknown;
+  };
+  value: unknown;
 }
 export interface Problem {
   code: string;
   domain: string;
   message: string;
+}
+export interface Context {
+  attempt: Attempt;
+  metadata: {
+    [k: string]: unknown;
+  };
+  revision: number;
 }

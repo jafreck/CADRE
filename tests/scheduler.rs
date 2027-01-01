@@ -9,7 +9,11 @@ fn task(id: &str, dependencies: &[&str]) -> Task {
 }
 
 fn start(priority: i32, tasks: Vec<Task>) -> Input {
-    Input::Start { priority, tasks }
+    Input::Start {
+        priority,
+        tasks,
+        durable: None,
+    }
 }
 
 fn done(run: u32, invocation: u32) -> Input {
@@ -17,6 +21,7 @@ fn done(run: u32, invocation: u32) -> Input {
         run,
         invocation,
         error: None,
+        output: None,
     }
 }
 
@@ -37,6 +42,7 @@ fn review_a() {
                     callback,
                     invocation,
                     bindings,
+                    durable: None,
                 } => {
                     let mut line = format!("invoke {callback}");
                     let value = match callback.as_str() {
@@ -106,6 +112,7 @@ fn equal_priority_prefers_longer_tails_then_enqueue_order_not_run_age() {
                     callback: callback.into(),
                     invocation: tick + 1,
                     bindings,
+                    durable: None,
                 }
             ))
         );
@@ -188,6 +195,7 @@ fn validate_before_dispatch_and_fail_without_running_dependents() {
                 run: 1,
                 invocation: 1,
                 error: Some("oops".into()),
+                output: None,
             },
         )
         .unwrap();

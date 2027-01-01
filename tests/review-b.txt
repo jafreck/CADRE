@@ -1,0 +1,5 @@
+before-commit: [] -> [1:running,2:running,3:completed] effects=1
+lost-launch-ack: [1:running] -> uncertain -> retry -> [2:running,3:running,4:completed] effects=1
+after-flush: [1:running,2:running] -> uncertain -> retry -> [3:running,4:running,5:completed] effects=1
+after-effect: [1:running,2:running] -> uncertain -> reconcile -> [3:completed] effects=1
+lost-result-ack: [1:running,2:running,3:completed] -> restored effects=1

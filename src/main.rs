@@ -1,4 +1,4 @@
-use cadre_runtime::{Action, Input, Scheduler, Task};
+use cadre_runtime::{Action, Completion, Durable, Input, Scheduler, Task, Values};
 use schemars::{JsonSchema, generate::SchemaSettings};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -34,12 +34,29 @@ enum Call {
     #[serde(rename = "runtime.cancel")]
     Cancel { handle_id: u32 },
     #[serde(rename = "graph.start")]
-    Start { priority: i32, tasks: Vec<Task> },
+    Start {
+        priority: i32,
+        tasks: Vec<Task>,
+        durable: Option<Box<Durable>>,
+    },
     #[serde(rename = "graph.respond")]
     Respond {
         handle_id: u32,
         invocation: u32,
         error: Option<String>,
+        output: Option<Completion>,
+    },
+    #[serde(rename = "graph.flush")]
+    Flush {
+        handle_id: u32,
+        invocation: u32,
+        changes: Values,
+    },
+    #[serde(rename = "graph.saved")]
+    Saved {
+        handle_id: u32,
+        revision: u32,
+        committed: Option<u32>,
     },
 }
 
@@ -49,7 +66,7 @@ enum ResultBody {
     Hello {
         protocol_version: u32,
         max_frame_bytes: usize,
-        capabilities: [&'static str; 1],
+        capabilities: [&'static str; 2],
     },
     Started {
         handle_id: u32,
@@ -138,7 +155,7 @@ impl Session {
                 result: ResultBody::Hello {
                     protocol_version: VERSION,
                     max_frame_bytes: LIMIT,
-                    capabilities: ["tasks"],
+                    capabilities: ["tasks", "checkpoints"],
                 },
             }];
         }
@@ -147,12 +164,39 @@ impl Session {
         }
         let starting = matches!(call, Call::Start { .. });
         let input = match call {
-            Call::Start { priority, tasks } => Input::Start { priority, tasks },
+            Call::Start {
+                priority,
+                tasks,
+                durable,
+            } => Input::Start {
+                priority,
+                tasks,
+                durable,
+            },
+            Call::Flush {
+                handle_id,
+                invocation,
+                changes,
+            } => Input::Flush {
+                run: handle_id,
+                invocation,
+                changes,
+            },
+            Call::Saved {
+                handle_id,
+                revision,
+                committed,
+            } => Input::Saved {
+                run: handle_id,
+                revision,
+                committed,
+            },
             Call::Cancel { handle_id } => Input::Cancel(handle_id),
             Call::Respond {
                 handle_id,
                 invocation,
                 error,
+                output,
             } => {
                 if error.as_ref().is_some_and(|s| s.len() > 4096) {
                     return vec![invalid(
@@ -165,6 +209,7 @@ impl Session {
                     run: handle_id,
                     invocation,
                     error,
+                    output,
                 }
             }
             Call::Close {} => {
