@@ -1,6 +1,6 @@
 [package]
 name = "cadre-workspace"
-description = "Native Copy-on-Write seed caches and isolated Git workspaces for CADRE"
+description = "Isolated git worktree checkouts, cross-process locking, and CoW seed caching for CADRE"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,28 +10,6 @@ repository.workspace = true
 readme.workspace = true
 
 [dependencies]
-cadre-sandbox.workspace = true
-hex = "0.4"
-serde.workspace = true
-serde_json = "1"
-sha2 = "0.10"
-thiserror.workspace = true
-tokio = { workspace = true, features = ["fs", "rt", "sync", "time"] }
-tracing.workspace = true
-uuid = { version = "1", features = ["v4"] }
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
-    "Win32_Foundation",
-    "Win32_Storage_FileSystem",
-    "Win32_System_IO",
-] }
-
-[dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 
 [lints]
 workspace = true

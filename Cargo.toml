@@ -1,17 +1,16 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/cadre-helper",
     "crates/cadre-sandbox",
     "crates/cadre-workspace",
     "crates/cadre-agent",
     "crates/cadre-graph",
-    "crates/cadre-node",
-    "crates/cadre-python",
+    "crates/cadre-agent-profiles",
+    "crates/cadre-runtime",
 ]
 
 [workspace.package]
-version = "1.0.0"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -33,31 +32,16 @@ missing_panics_doc = "allow"
 must_use_candidate = "allow"
 
 [workspace.dependencies]
-cadre-agent = { version = "1.0.0", path = "crates/cadre-agent" }
-cadre-graph = { version = "1.0.0", path = "crates/cadre-graph" }
-cadre-sandbox = { version = "1.0.0", path = "crates/cadre-sandbox" }
-cadre-workspace = { version = "1.0.0", path = "crates/cadre-workspace" }
-napi = { version = "3", default-features = false, features = ["napi4"] }
-napi-build = "2"
-napi-derive = "3"
+schemars = "1"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["rt", "sync", "time", "macros"] }
+tokio-util = { version = "0.7", default-features = false }
 tracing = "0.1"
+uuid = { version = "1", features = ["v4"] }
 
 [profile.release]
 lto = "thin"
 codegen-units = 1
-
-[profile.release.package.cadre-helper]
-opt-level = "z"
-codegen-units = 1
 strip = true
-
-[profile.helper-release]
-inherits = "release"
-opt-level = "z"
-lto = true
-codegen-units = 1
-strip = true
-panic = "abort"

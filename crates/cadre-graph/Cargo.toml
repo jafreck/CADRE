@@ -1,6 +1,6 @@
 [package]
 name = "cadre-graph"
-description = "Layer 3 sans-I/O weighted DAG scheduler, LanePool, and RunEngine for CADRE"
+description = "Sans-I/O workflow graph engine with fused weighted lane scheduling and checkpoints"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,16 +14,7 @@ default = []
 tokio = ["dep:tokio"]
 
 [dependencies]
-indexmap = { version = "2", features = ["serde"] }
-num-bigint = "0.4"
-serde.workspace = true
-serde_json = "1"
-thiserror.workspace = true
 tokio = { workspace = true, optional = true }
-tracing.workspace = true
-
-[dev-dependencies]
-proptest = "1"
 
 [lints]
 workspace = true
