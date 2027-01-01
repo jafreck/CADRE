@@ -28,6 +28,10 @@ use crate::lock::{AsyncFileLock, LockOptions};
 
 const COMMIT_SEED_NAMESPACE: &str = "commits";
 
+/// Bounded lock acquisition timeout used by teardown/cleanup paths so cleanup
+/// still runs reliably after a workspace cancellation token fires without hanging.
+const CLEANUP_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Strategy used to populate a Git worktree working tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -268,6 +272,17 @@ impl WorkspaceInner {
         }
     }
 
+    fn cleanup_lock_options() -> LockOptions {
+        LockOptions {
+            timeout: Some(CLEANUP_LOCK_TIMEOUT),
+            cancel: None,
+        }
+    }
+
+    fn cleanup_git(&self) -> GitClient {
+        self.git.without_cancellation()
+    }
+
     fn repo_lock(&self, git_dir: &Path) -> AsyncFileLock {
         let key = canonical_path(git_dir).to_string_lossy().into_owned();
         AsyncFileLock::for_key(&self.locks_dir, "git-dir", &key)
@@ -384,12 +399,23 @@ impl WorkspaceInner {
         let commit_sha = self.git.rev_parse_commit(git_dir, commit_ref).await?;
 
         if self.strategy != CheckoutStrategy::GitWorktree {
+            let mut cow_created_branch = false;
             let attempt = self
-                .try_cow_seed_checkout(git_dir, &commit_sha, checkout_path, kind)
+                .try_cow_seed_checkout(
+                    git_dir,
+                    &commit_sha,
+                    checkout_path,
+                    kind,
+                    &mut cow_created_branch,
+                )
                 .await;
             match attempt {
                 Ok(used_cow) => return Ok((commit_sha, used_cow)),
                 Err(err) => {
+                    let _ = self.remove_worktree_by_path(git_dir, checkout_path).await;
+                    if cow_created_branch && let WorktreeAddKind::NewBranch(branch) = kind {
+                        let _ = self.delete_branch_cleanup(git_dir, branch).await;
+                    }
                     if self.strategy == CheckoutStrategy::CowSeed
                         || matches!(
                             err,
@@ -398,7 +424,6 @@ impl WorkspaceInner {
                                 | WorkspaceError::InvalidRef(_)
                         )
                     {
-                        let _ = self.remove_worktree_by_path(git_dir, checkout_path).await;
                         return Err(err);
                     }
                     tracing::debug!(
@@ -406,7 +431,6 @@ impl WorkspaceInner {
                         checkout_path = %checkout_path.display(),
                         "CoW seed checkout failed; falling back to standard git worktree add"
                     );
-                    let _ = self.remove_worktree_by_path(git_dir, checkout_path).await;
                 }
             }
         }
@@ -426,6 +450,7 @@ impl WorkspaceInner {
         commit_sha: &str,
         checkout_path: &Path,
         kind: WorktreeAddKind<'_>,
+        created_branch: &mut bool,
     ) -> Result<bool, WorkspaceError> {
         let seed_path = self.ensure_commit_seed(git_dir, commit_sha).await?;
 
@@ -436,6 +461,9 @@ impl WorkspaceInner {
                 .await?;
             self.add_worktree_locked(git_dir, checkout_path, commit_sha, kind, true)
                 .await?;
+            if matches!(kind, WorktreeAddKind::NewBranch(_)) {
+                *created_branch = true;
+            }
         }
 
         let clone_opts = CloneOptions {
@@ -504,20 +532,32 @@ impl WorkspaceInner {
     ) -> Result<(), WorkspaceError> {
         let _repo_guard = self
             .repo_lock(git_dir)
-            .acquire_with_options(&self.lock_options())
+            .acquire_with_options(&Self::cleanup_lock_options())
             .await?;
 
-        if self
-            .git
+        let git = self.cleanup_git();
+        if git
             .worktree_remove(git_dir, checkout_path, true)
             .await
             .is_err()
         {
             let target = checkout_path.to_path_buf();
             let _ = tokio::task::spawn_blocking(move || remove_tree_sync(&target)).await;
-            let _ = self.git.worktree_prune(git_dir).await;
+            let _ = git.worktree_prune(git_dir).await;
         }
         Ok(())
+    }
+
+    async fn delete_branch_cleanup(
+        &self,
+        git_dir: &Path,
+        branch_name: &str,
+    ) -> Result<(), WorkspaceError> {
+        let _repo_guard = self
+            .repo_lock(git_dir)
+            .acquire_with_options(&Self::cleanup_lock_options())
+            .await?;
+        self.cleanup_git().delete_branch(git_dir, branch_name).await
     }
 
     async fn hydrate_seed_if_requested(
@@ -771,7 +811,9 @@ impl GitWorkspace {
                 if inner.is_active(&name) {
                     continue;
                 }
-                if !include_branches && name.starts_with("branch-") {
+                if !include_branches
+                    && (name.starts_with("branch-") || name.starts_with("cache-branch-"))
+                {
                     continue;
                 }
                 let entry_path = entry.path();
@@ -858,11 +900,13 @@ impl GitWorkspace {
         let checkout_path = lease_root.join(format!("wt-{lease_id}"));
 
         self.inner.register_active(&lease_id);
+        let mut created_worktree = false;
         let setup_res = async {
             let (commit_sha, used_cow) = self
                 .inner
                 .checkout_worktree(&git_dir, &commit, &checkout_path, WorktreeAddKind::Detach)
                 .await?;
+            created_worktree = true;
 
             let expected_git_pointer = read_git_pointer(&checkout_path).await?;
             let (cache_dir, env) = self
@@ -873,7 +917,7 @@ impl GitWorkspace {
             Ok::<WorkspaceLease, WorkspaceError>(WorkspaceLease {
                 inner: Arc::clone(&self.inner),
                 lease_id: lease_id.clone(),
-                active_entry_name: Some(lease_id.clone()),
+                active_entry_names: vec![lease_id.clone()],
                 mode: CheckoutMode::Detached {
                     commit,
                     lease_id: Some(lease_id.clone()),
@@ -887,13 +931,19 @@ impl GitWorkspace {
                 env,
                 expected_git_pointer,
                 private_git_dir: None,
-                source_git_dir: Some(git_dir),
+                source_git_dir: Some(git_dir.clone()),
                 released: false,
             })
         }
         .await;
 
         if setup_res.is_err() {
+            if created_worktree {
+                let _ = self
+                    .inner
+                    .remove_worktree_by_path(&git_dir, &checkout_path)
+                    .await;
+            }
             self.inner.unregister_active(&lease_id);
             let cleanup = lease_root.clone();
             let _ = tokio::task::spawn_blocking(move || remove_tree_sync(&cleanup)).await;
@@ -916,24 +966,35 @@ impl GitWorkspace {
 
         let git_dir = self.inner.git_dir().await?.clone();
         let sanitized_dir_name = format!("branch-{}", sanitize_branch_dir_name(&name));
-        let (target_path, active_entry_name) = if let Some(custom) = worktree_path {
-            (normalize_lexical(&custom), None)
+        let cache_entry_name = format!("cache-{sanitized_dir_name}");
+        let mut active_entry_names = Vec::with_capacity(2);
+        let target_path = if let Some(custom) = worktree_path {
+            normalize_lexical(&custom)
         } else {
             let wt_root = ensure_private_dir(&self.inner.worktrees_root).await?;
-            (
-                wt_root.join(&sanitized_dir_name),
-                Some(sanitized_dir_name.clone()),
-            )
+            active_entry_names.push(sanitized_dir_name.clone());
+            wt_root.join(&sanitized_dir_name)
         };
+        active_entry_names.push(cache_entry_name.clone());
 
         if let Some(parent) = target_path.parent() {
             ensure_private_dir(parent).await?;
         }
 
-        if let Some(ref entry) = active_entry_name {
+        for entry in &active_entry_names {
             self.inner.register_active(entry);
         }
 
+        let cache_target = self.inner.worktrees_root.join(&cache_entry_name);
+        let cache_existed_before = tokio::task::spawn_blocking({
+            let p = cache_target.clone();
+            move || fs::symlink_metadata(&p).is_ok()
+        })
+        .await
+        .unwrap_or(false);
+
+        let mut created_worktree = false;
+        let mut created_branch = false;
         let setup_res = async {
             let branch_exists = self.inner.git.branch_exists(&git_dir, &name).await?;
             let dir_exists = tokio::task::spawn_blocking({
@@ -960,17 +1021,17 @@ impl GitWorkspace {
                 } else {
                     (WorktreeAddKind::NewBranch(&name), base_ref_owned)
                 };
-                self.inner
+                let outcome = self
+                    .inner
                     .checkout_worktree(&git_dir, &checkout_ref, &target_path, kind)
-                    .await?
+                    .await?;
+                created_worktree = true;
+                created_branch = !branch_exists;
+                outcome
             };
 
             let canon_wt = canonical_path(&target_path);
             let expected_git_pointer = read_git_pointer(&canon_wt).await?;
-            let cache_target = self
-                .inner
-                .worktrees_root
-                .join(format!("cache-{sanitized_dir_name}"));
             let (cache_dir, env) = self
                 .inner
                 .hydrate_seed_if_requested(seed.as_ref(), &cache_target)
@@ -979,9 +1040,9 @@ impl GitWorkspace {
             Ok::<WorkspaceLease, WorkspaceError>(WorkspaceLease {
                 inner: Arc::clone(&self.inner),
                 lease_id: sanitized_dir_name,
-                active_entry_name: active_entry_name.clone(),
+                active_entry_names: active_entry_names.clone(),
                 mode: CheckoutMode::Branch {
-                    name,
+                    name: name.clone(),
                     base_ref,
                     resume,
                     worktree_path: Some(canon_wt.clone()),
@@ -995,16 +1056,29 @@ impl GitWorkspace {
                 env,
                 expected_git_pointer,
                 private_git_dir: None,
-                source_git_dir: Some(git_dir),
+                source_git_dir: Some(git_dir.clone()),
                 released: false,
             })
         }
         .await;
 
-        if setup_res.is_err()
-            && let Some(ref entry) = active_entry_name
-        {
-            self.inner.unregister_active(entry);
+        if setup_res.is_err() {
+            if created_worktree {
+                let _ = self
+                    .inner
+                    .remove_worktree_by_path(&git_dir, &target_path)
+                    .await;
+            }
+            if created_branch {
+                let _ = self.inner.delete_branch_cleanup(&git_dir, &name).await;
+            }
+            if !cache_existed_before {
+                let cache_cleanup = cache_target.clone();
+                let _ = tokio::task::spawn_blocking(move || remove_tree_sync(&cache_cleanup)).await;
+            }
+            for entry in &active_entry_names {
+                self.inner.unregister_active(entry);
+            }
         }
         setup_res
     }
@@ -1057,7 +1131,7 @@ impl GitWorkspace {
             Ok::<WorkspaceLease, WorkspaceError>(WorkspaceLease {
                 inner: Arc::clone(&self.inner),
                 lease_id: dir_name.clone(),
-                active_entry_name: Some(dir_name.clone()),
+                active_entry_names: vec![dir_name.clone()],
                 mode: CheckoutMode::IsolatedCommit { commit, seed },
                 path: canonical_path(&checkout_path),
                 lease_root: sandbox_root.clone(),
@@ -1091,7 +1165,7 @@ impl GitWorkspace {
 pub struct WorkspaceLease {
     inner: Arc<WorkspaceInner>,
     lease_id: String,
-    active_entry_name: Option<String>,
+    active_entry_names: Vec<String>,
     mode: CheckoutMode,
     path: PathBuf,
     lease_root: PathBuf,
@@ -1199,7 +1273,19 @@ impl WorkspaceLease {
                             .to_owned(),
                     ));
                 }
-                let shallow = fs::read_to_string(priv_git.join("shallow")).map_err(|err| {
+                let shallow_path = priv_git.join("shallow");
+                let shallow_meta = fs::symlink_metadata(&shallow_path).map_err(|err| {
+                    WorkspaceError::TamperDetected(format!(
+                        "isolated repository shallow boundary missing or unreadable: {err}"
+                    ))
+                })?;
+                if shallow_meta.file_type().is_symlink() || !shallow_meta.is_file() {
+                    return Err(WorkspaceError::TamperDetected(
+                        "isolated repository shallow boundary was replaced with a non-file entry"
+                            .to_owned(),
+                    ));
+                }
+                let shallow = fs::read_to_string(&shallow_path).map_err(|err| {
                     WorkspaceError::TamperDetected(format!(
                         "isolated repository shallow boundary missing or unreadable: {err}"
                     ))
@@ -1217,10 +1303,11 @@ impl WorkspaceLease {
     }
 
     /// Stage all changes in this workspace (unstage optional `exclude_paths`), validate
-    /// `.git` integrity, and commit them if the working tree is dirty.
+    /// `.git` integrity, and commit them if the working tree has staged changes.
     ///
-    /// Returns `Ok(None)` when the working tree has no staged changes to commit, or
-    /// `Ok(Some(commit_sha))` after creating a new commit.
+    /// Returns `Ok(None)` when the index has no staged changes to commit (including
+    /// when all dirty files were excluded via `exclude_paths`), or `Ok(Some(commit_sha))`
+    /// after creating a new commit.
     #[tracing::instrument(
         name = "workspace.lease.commit_changes",
         skip(self, author, exclude_paths),
@@ -1239,8 +1326,7 @@ impl WorkspaceLease {
             let _ = self.inner.git.reset_head_path(&self.path, rel).await;
         }
 
-        let status = self.inner.git.status_porcelain(&self.path).await?;
-        if status.trim().is_empty() {
+        if !self.inner.git.has_staged_changes(&self.path).await? {
             return Ok(None);
         }
 
@@ -1253,14 +1339,18 @@ impl WorkspaceLease {
         Ok(Some(sha))
     }
 
+    fn unregister_active_entries(&self) {
+        for entry in &self.active_entry_names {
+            self.inner.unregister_active(entry);
+        }
+    }
+
     /// Retain this worktree on disk (e.g., a resumable branch session) and disarm RAII cleanup.
     ///
     /// Returns the working tree path.
     pub fn persist(mut self) -> PathBuf {
         self.released = true;
-        if let Some(ref entry) = self.active_entry_name {
-            self.inner.unregister_active(entry);
-        }
+        self.unregister_active_entries();
         self.path.clone()
     }
 
@@ -1277,15 +1367,15 @@ impl WorkspaceLease {
             return Ok(());
         }
         self.released = true;
-        if let Some(ref entry) = self.active_entry_name {
-            self.inner.unregister_active(entry);
-        }
+        self.unregister_active_entries();
 
-        if let Some(ref git_dir) = self.source_git_dir {
+        let worktree_remove_res = if let Some(ref git_dir) = self.source_git_dir {
             self.inner
                 .remove_worktree_by_path(git_dir, &self.path)
-                .await?;
-        }
+                .await
+        } else {
+            Ok(())
+        };
 
         let cleanup_root = self.lease_root.clone();
         let extra_cache = self
@@ -1293,16 +1383,31 @@ impl WorkspaceLease {
             .as_ref()
             .filter(|dir| !dir.starts_with(&cleanup_root))
             .cloned();
-        tokio::task::spawn_blocking(move || {
-            if let Some(cache) = extra_cache {
-                let _ = remove_tree_sync(&cache);
+        let fs_cleanup_res = tokio::task::spawn_blocking(move || {
+            let cache_res = extra_cache.map(|cache| remove_tree_sync(&cache));
+            let root_res = remove_tree_sync(&cleanup_root);
+            match (root_res, cache_res) {
+                (Err(err), _) | (Ok(()), Some(Err(err))) => Err(err),
+                (Ok(()), _) => Ok(()),
             }
-            remove_tree_sync(&cleanup_root)
         })
         .await
-        .map_err(|err| WorkspaceError::IoError(format!("release cleanup task failed: {err}")))?
-        .map_err(|err| WorkspaceError::io("failed to remove lease directory", &err))?;
+        .map_err(|err| WorkspaceError::IoError(format!("release cleanup task failed: {err}")))
+        .and_then(|res| {
+            res.map_err(|err| WorkspaceError::io("failed to remove lease directory", &err))
+        });
 
+        if let Err(ref err) = worktree_remove_res {
+            tracing::warn!(
+                lease_id = %self.lease_id,
+                path = %self.path.display(),
+                error = %err,
+                "git worktree removal failed during release; filesystem cleanup still executed"
+            );
+        }
+
+        fs_cleanup_res?;
+        worktree_remove_res?;
         Ok(())
     }
 }
@@ -1313,9 +1418,7 @@ impl Drop for WorkspaceLease {
             return;
         }
         self.released = true;
-        if let Some(ref entry) = self.active_entry_name {
-            self.inner.unregister_active(entry);
-        }
+        self.unregister_active_entries();
 
         tracing::warn!(
             lease_id = %self.lease_id,
@@ -1337,10 +1440,10 @@ impl Drop for WorkspaceLease {
             handle.spawn(async move {
                 if let Ok(_guard) = inner
                     .repo_lock(&git_dir)
-                    .acquire_with_options(&LockOptions::default())
+                    .acquire_with_options(&WorkspaceInner::cleanup_lock_options())
                     .await
                 {
-                    let _ = inner.git.worktree_prune(&git_dir).await;
+                    let _ = inner.cleanup_git().worktree_prune(&git_dir).await;
                 }
             });
         }
@@ -1414,4 +1517,87 @@ async fn read_git_pointer(checkout_path: &Path) -> Result<String, WorkspaceError
     })
     .await
     .map_err(|err| WorkspaceError::IoError(format!("read .git pointer task failed: {err}")))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn release_cleans_lease_root_and_extra_cache_even_when_worktree_remove_fails() {
+        let root = canonical_path(
+            &std::env::temp_dir().join(format!("cadre-ws-release-err-{}", Uuid::new_v4())),
+        );
+        let repo_dir = root.join("repo");
+        let state_dir = root.join("state");
+        fs::create_dir_all(&repo_dir).unwrap();
+
+        let git = GitClient::new();
+        git.run_in_cwd(&repo_dir, &["init", "-b", "main"], &BTreeMap::new())
+            .await
+            .unwrap();
+        fs::write(repo_dir.join("README.md"), b"hello\n").unwrap();
+        git.add_all(&repo_dir).await.unwrap();
+        let head = git
+            .commit(&repo_dir, "init", &CommitAuthor::default())
+            .await
+            .unwrap();
+
+        let workspace = GitWorkspace::new(
+            GitWorkspaceConfig::new(&repo_dir, &state_dir)
+                .with_run_id("release-err-run")
+                .with_checkout_strategy(CheckoutStrategy::GitWorktree),
+        );
+
+        // Prepare a build seed so the branch lease also owns an extra sibling cache directory.
+        let seed_src = root.join("seed-src");
+        fs::create_dir_all(&seed_src).unwrap();
+        fs::write(seed_src.join("cached.bin"), b"123").unwrap();
+        workspace
+            .build_seed_cache()
+            .await
+            .unwrap()
+            .promote_from("cargo", "k", &seed_src, &SeedPromoteOptions::default())
+            .await
+            .unwrap();
+
+        let lease = workspace
+            .checkout(CheckoutMode::Branch {
+                name: "feat/release-err".to_owned(),
+                base_ref: Some(head),
+                resume: false,
+                worktree_path: None,
+                seed: Some(SeedSpec {
+                    namespace: "cargo".to_owned(),
+                    key: "k".to_owned(),
+                    env_var: None,
+                    strip_paths: Vec::new(),
+                }),
+            })
+            .await
+            .unwrap();
+        let lease_root = lease.lease_root().to_path_buf();
+        let extra_cache = lease.cache_dir().unwrap().to_path_buf();
+        assert!(lease_root.is_dir());
+        assert!(extra_cache.is_dir());
+
+        // Replace `state_dir/locks` with a regular file so `repo_lock` inside
+        // `remove_worktree_by_path` returns `WorkspaceError::LockFailed`.
+        let locks_dir = state_dir.join("locks");
+        remove_tree_sync(&locks_dir).unwrap();
+        fs::write(&locks_dir, b"not-a-directory").unwrap();
+
+        let err = lease.release().await.unwrap_err();
+        assert_eq!(err.code(), "WORKSPACE_LOCK_FAILED");
+        assert!(
+            !lease_root.exists(),
+            "lease_root must still be cleaned up when git worktree removal fails"
+        );
+        assert!(
+            !extra_cache.exists(),
+            "extra_cache must still be cleaned up when git worktree removal fails"
+        );
+
+        let _ = remove_tree_sync(&root);
+    }
 }

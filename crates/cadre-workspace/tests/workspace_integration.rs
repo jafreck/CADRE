@@ -9,9 +9,9 @@ use std::process::Command;
 use std::time::Duration;
 
 use cadre_workspace::{
-    CheckoutMode, CheckoutStrategy, CommitAuthor, DisposeOptions, GitClient, GitWorkspace,
-    GitWorkspaceConfig, PruneOrphansOptions, SeedPromoteOptions, SeedSpec, canonical_path,
-    make_tree_removable,
+    CancellationToken, CheckoutMode, CheckoutStrategy, CommitAuthor, DisposeOptions, GitClient,
+    GitWorkspace, GitWorkspaceConfig, PruneOrphansOptions, SeedPromoteOptions, SeedSpec,
+    canonical_path, make_tree_removable,
 };
 
 fn make_temp_dir(prefix: &str) -> PathBuf {
@@ -678,5 +678,455 @@ async fn multiprocess_git_workspace_checkout_is_race_free() {
         "expected only main repo worktree remaining, found {remaining:?}"
     );
 
+    cleanup_dir(&root);
+}
+
+#[tokio::test]
+async fn lease_release_and_drop_succeed_when_cancellation_token_already_cancelled() {
+    let root = make_temp_dir("cadre-ws-cancel-release");
+    let repo_dir = root.join("repo");
+    let state_dir = root.join("state");
+    let head_sha = init_repo(&repo_dir).await;
+
+    let cancel = CancellationToken::new();
+    let workspace = GitWorkspace::new(
+        GitWorkspaceConfig::new(&repo_dir, &state_dir)
+            .with_run_id("cancel-run")
+            .with_cancellation(cancel.clone()),
+    );
+
+    // Promote a build seed so the branch lease also owns an extra sibling cache directory.
+    let seed_src = root.join("seed-src");
+    fs::create_dir_all(&seed_src).unwrap();
+    fs::write(seed_src.join("cache.dat"), b"seed-data").unwrap();
+    let build_cache = workspace.build_seed_cache().await.unwrap();
+    assert!(
+        build_cache
+            .promote_from("cargo", "k1", &seed_src, &SeedPromoteOptions::default())
+            .await
+            .unwrap()
+    );
+
+    let detached = workspace
+        .checkout(CheckoutMode::Detached {
+            commit: head_sha.clone(),
+            lease_id: Some("cancel-det".to_owned()),
+            seed: None,
+        })
+        .await
+        .unwrap();
+    let branch = workspace
+        .checkout(CheckoutMode::Branch {
+            name: "feat/cancel-release".to_owned(),
+            base_ref: Some(head_sha.clone()),
+            resume: false,
+            worktree_path: None,
+            seed: Some(SeedSpec {
+                namespace: "cargo".to_owned(),
+                key: "k1".to_owned(),
+                env_var: None,
+                strip_paths: Vec::new(),
+            }),
+        })
+        .await
+        .unwrap();
+    let isolated = workspace
+        .checkout(CheckoutMode::IsolatedCommit {
+            commit: head_sha.clone(),
+            seed: None,
+        })
+        .await
+        .unwrap();
+    let dropped_lease = workspace
+        .checkout(CheckoutMode::Detached {
+            commit: head_sha,
+            lease_id: Some("cancel-drop".to_owned()),
+            seed: None,
+        })
+        .await
+        .unwrap();
+
+    let det_root = detached.lease_root().to_path_buf();
+    let branch_root = branch.lease_root().to_path_buf();
+    let branch_cache = branch.cache_dir().unwrap().to_path_buf();
+    let iso_root = isolated.lease_root().to_path_buf();
+    let drop_root = dropped_lease.lease_root().to_path_buf();
+
+    // Cancel the shared token BEFORE releasing or dropping any leases.
+    cancel.cancel();
+
+    detached
+        .release()
+        .await
+        .expect("detached lease release must succeed after cancellation");
+    branch
+        .release()
+        .await
+        .expect("branch lease release must succeed after cancellation");
+    isolated
+        .release()
+        .await
+        .expect("isolated lease release must succeed after cancellation");
+    drop(dropped_lease);
+
+    assert!(!det_root.exists());
+    assert!(!branch_root.exists());
+    assert!(!branch_cache.exists());
+    assert!(!iso_root.exists());
+    assert!(!drop_root.exists());
+
+    // Give the Drop background `git worktree prune` task a moment to complete.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let git = GitClient::new();
+    let git_dir = git.resolve_git_dir(&repo_dir).await.unwrap();
+    let remaining = git.worktree_list(&git_dir).await.unwrap();
+    assert_eq!(
+        remaining.len(),
+        1,
+        "all cancelled worktrees must be pruned from git metadata, found {remaining:?}"
+    );
+
+    cleanup_dir(&root);
+}
+
+#[tokio::test]
+async fn prune_orphans_preserves_active_and_persisted_seeded_branch_caches() {
+    let root = make_temp_dir("cadre-ws-branch-cache-prune");
+    let repo_dir = root.join("repo");
+    let state_dir = root.join("state");
+    let head_sha = init_repo(&repo_dir).await;
+
+    let workspace = GitWorkspace::new(
+        GitWorkspaceConfig::new(&repo_dir, &state_dir).with_run_id("branch-cache-run"),
+    );
+
+    let seed_src = root.join("seed-src");
+    fs::create_dir_all(&seed_src).unwrap();
+    fs::write(seed_src.join("artifact.o"), b"compiled-obj").unwrap();
+    let build_cache = workspace.build_seed_cache().await.unwrap();
+    assert!(
+        build_cache
+            .promote_from(
+                "cargo",
+                "branch-k",
+                &seed_src,
+                &SeedPromoteOptions::default()
+            )
+            .await
+            .unwrap()
+    );
+
+    let branch_lease = workspace
+        .checkout(CheckoutMode::Branch {
+            name: "feat/seeded-branch".to_owned(),
+            base_ref: Some(head_sha),
+            resume: false,
+            worktree_path: None,
+            seed: Some(SeedSpec {
+                namespace: "cargo".to_owned(),
+                key: "branch-k".to_owned(),
+                env_var: Some("CARGO_TARGET_DIR".to_owned()),
+                strip_paths: Vec::new(),
+            }),
+        })
+        .await
+        .unwrap();
+    let branch_wt = branch_lease.path().to_path_buf();
+    let branch_cache = branch_lease.cache_dir().unwrap().to_path_buf();
+    assert!(branch_cache.join("artifact.o").is_file());
+
+    // While active, NEITHER default prune NOR include_branches prune may delete the
+    // active branch worktree or its `cache-branch-*` directory.
+    let pruned_active_default = workspace
+        .prune_orphans(&PruneOrphansOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(pruned_active_default, Vec::<PathBuf>::new());
+    assert!(branch_wt.is_dir());
+    assert!(branch_cache.join("artifact.o").is_file());
+
+    let pruned_active_all = workspace
+        .prune_orphans(&PruneOrphansOptions {
+            include_branches: true,
+            max_age: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pruned_active_all, Vec::<PathBuf>::new());
+    assert!(branch_wt.is_dir());
+    assert!(branch_cache.join("artifact.o").is_file());
+
+    // Once persisted, default prune must STILL preserve BOTH branch-* and cache-branch-*.
+    let _persisted_path = branch_lease.persist();
+    let pruned_persisted_default = workspace
+        .prune_orphans(&PruneOrphansOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(pruned_persisted_default, Vec::<PathBuf>::new());
+    assert!(branch_wt.is_dir());
+    assert!(branch_cache.join("artifact.o").is_file());
+
+    // include_branches: true prunes BOTH persisted branch-* and cache-branch-*.
+    let mut pruned_persisted_all = workspace
+        .prune_orphans(&PruneOrphansOptions {
+            include_branches: true,
+            max_age: None,
+        })
+        .await
+        .unwrap();
+    pruned_persisted_all.sort();
+    let mut expected = vec![branch_wt.clone(), branch_cache.clone()];
+    expected.sort();
+    assert_eq!(pruned_persisted_all, expected);
+    assert!(!branch_wt.exists());
+    assert!(!branch_cache.exists());
+
+    cleanup_dir(&root);
+}
+
+#[tokio::test]
+async fn checkout_branch_setup_failure_rolls_back_new_worktree_but_preserves_resumed() {
+    let root = make_temp_dir("cadre-ws-branch-rollback");
+    let repo_dir = root.join("repo");
+    let state_dir = root.join("state");
+    let head_sha = init_repo(&repo_dir).await;
+
+    let workspace = GitWorkspace::new(
+        GitWorkspaceConfig::new(&repo_dir, &state_dir).with_run_id("branch-rb-run"),
+    );
+
+    // Plant an unsafe seed containing `.GIT` directly in the cache store so `seed_to`
+    // rejects it with `WORKSPACE_SEED_UNSAFE` during `hydrate_seed_if_requested`.
+    let build_cache = workspace.build_seed_cache().await.unwrap();
+    let poisoned_seed = build_cache.get_seed_path("cargo", "poisoned").unwrap();
+    fs::create_dir_all(poisoned_seed.join(".GIT")).unwrap();
+    fs::write(poisoned_seed.join(".GIT/HEAD"), b"ref: refs/heads/main\n").unwrap();
+
+    let bad_seed = SeedSpec {
+        namespace: "cargo".to_owned(),
+        key: "poisoned".to_owned(),
+        env_var: None,
+        strip_paths: Vec::new(),
+    };
+
+    // 1. Brand-new branch whose seed hydration fails must roll back the worktree,
+    //    newly created branch ref, and cache dir.
+    let err = workspace
+        .checkout(CheckoutMode::Branch {
+            name: "feat/rollback-new".to_owned(),
+            base_ref: Some(head_sha.clone()),
+            resume: false,
+            worktree_path: None,
+            seed: Some(bad_seed.clone()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "WORKSPACE_SEED_UNSAFE");
+
+    let wt_dir = workspace.worktrees_root().join("branch-feat_rollback-new");
+    let cache_dir = workspace
+        .worktrees_root()
+        .join("cache-branch-feat_rollback-new");
+    assert!(
+        !wt_dir.exists(),
+        "failed new branch checkout must remove worktree dir"
+    );
+    assert!(
+        !cache_dir.exists(),
+        "failed new branch checkout must remove newly created cache dir"
+    );
+
+    let git = GitClient::new();
+    let git_dir = git.resolve_git_dir(&repo_dir).await.unwrap();
+    assert!(
+        !git.branch_exists(&git_dir, "feat/rollback-new")
+            .await
+            .unwrap(),
+        "failed new branch checkout must delete newly created branch ref"
+    );
+    assert_eq!(git.worktree_list(&git_dir).await.unwrap().len(), 1);
+
+    // 2. Resumed branch whose seed hydration fails must NOT destroy the existing worktree
+    //    or existing branch ref.
+    let existing = workspace
+        .checkout(CheckoutMode::Branch {
+            name: "feat/keep-resumed".to_owned(),
+            base_ref: Some(head_sha),
+            resume: false,
+            worktree_path: None,
+            seed: None,
+        })
+        .await
+        .unwrap();
+    let marker = existing.path().join("important-work.txt");
+    fs::write(&marker, b"do not lose me").unwrap();
+    let existing_path = existing.persist();
+
+    let resume_err = workspace
+        .checkout(CheckoutMode::Branch {
+            name: "feat/keep-resumed".to_owned(),
+            base_ref: None,
+            resume: true,
+            worktree_path: Some(existing_path.clone()),
+            seed: Some(bad_seed),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(resume_err.code(), "WORKSPACE_SEED_UNSAFE");
+    assert!(existing_path.is_dir());
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "do not lose me");
+    assert!(
+        git.branch_exists(&git_dir, "feat/keep-resumed")
+            .await
+            .unwrap()
+    );
+
+    workspace.remove_worktree(&existing_path).await.unwrap();
+    cleanup_dir(&root);
+}
+
+#[tokio::test]
+async fn cow_new_branch_rollback_deletes_created_branch_ref_on_failure() {
+    let root = make_temp_dir("cadre-ws-cow-branch-rb");
+    let repo_dir = root.join("repo");
+    let state_dir = root.join("state");
+    let head_sha = init_repo(&repo_dir).await;
+
+    // Warm the commit seed first so `ensure_commit_seed` returns immediately from cache.
+    let warm_ws =
+        GitWorkspace::new(GitWorkspaceConfig::new(&repo_dir, &state_dir).with_run_id("warm-run"));
+    let warm_lease = warm_ws
+        .checkout(CheckoutMode::Detached {
+            commit: head_sha.clone(),
+            lease_id: Some("warm".to_owned()),
+            seed: None,
+        })
+        .await
+        .unwrap();
+    warm_lease.release().await.unwrap();
+
+    // Use a zero CoW timeout so `add_worktree_locked(..., NewBranch, true)` creates
+    // `refs/heads/feat/cow-rb` and then `CowFs::clone_dir` immediately times out.
+    let timeout_ws = GitWorkspace::new(
+        GitWorkspaceConfig::new(&repo_dir, &state_dir)
+            .with_run_id("cow-rb-run")
+            .with_checkout_strategy(CheckoutStrategy::Auto)
+            .with_cow_timeout(Some(Duration::ZERO)),
+    );
+    let err = timeout_ws
+        .checkout(CheckoutMode::Branch {
+            name: "feat/cow-rb".to_owned(),
+            base_ref: Some(head_sha.clone()),
+            resume: false,
+            worktree_path: None,
+            seed: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "WORKSPACE_TIMEOUT");
+
+    let git = GitClient::new();
+    let git_dir = git.resolve_git_dir(&repo_dir).await.unwrap();
+    assert!(
+        !git.branch_exists(&git_dir, "feat/cow-rb").await.unwrap(),
+        "branch ref created during failed CoW checkout must be rolled back"
+    );
+    assert_eq!(git.worktree_list(&git_dir).await.unwrap().len(), 1);
+
+    // Subsequent checkout of the same new branch name succeeds cleanly.
+    let ok_lease = warm_ws
+        .checkout(CheckoutMode::Branch {
+            name: "feat/cow-rb".to_owned(),
+            base_ref: Some(head_sha),
+            resume: false,
+            worktree_path: None,
+            seed: None,
+        })
+        .await
+        .unwrap();
+    ok_lease.release().await.unwrap();
+
+    cleanup_dir(&root);
+}
+
+#[tokio::test]
+async fn commit_changes_returns_none_for_excluded_only_changes() {
+    let root = make_temp_dir("cadre-ws-exclude-only");
+    let repo_dir = root.join("repo");
+    let state_dir = root.join("state");
+    let head_sha = init_repo(&repo_dir).await;
+
+    let workspace = GitWorkspace::new(
+        GitWorkspaceConfig::new(&repo_dir, &state_dir)
+            .with_run_id("exclude-only-run")
+            .with_checkout_strategy(CheckoutStrategy::GitWorktree),
+    );
+    let lease = workspace
+        .checkout(CheckoutMode::Branch {
+            name: "feat/exclude-only".to_owned(),
+            base_ref: Some(head_sha),
+            resume: false,
+            worktree_path: None,
+            seed: None,
+        })
+        .await
+        .unwrap();
+
+    // Only an untracked excluded file is present -> Ok(None).
+    fs::write(lease.path().join("ephemeral.log"), b"ignored\n").unwrap();
+    assert_eq!(
+        lease
+            .commit_changes("should not commit", None, &["ephemeral.log"])
+            .await
+            .unwrap(),
+        None
+    );
+
+    // Also modify a tracked file AND exclude both -> still Ok(None).
+    fs::write(lease.path().join("README.md"), b"modified but excluded\n").unwrap();
+    assert_eq!(
+        lease
+            .commit_changes("still nothing", None, &["ephemeral.log", "README.md"])
+            .await
+            .unwrap(),
+        None
+    );
+
+    lease.release().await.unwrap();
+    cleanup_dir(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn isolated_commit_validate_rejects_symlinked_shallow_file() {
+    let root = make_temp_dir("cadre-ws-shallow-sym");
+    let repo_dir = root.join("repo");
+    let state_dir = root.join("state");
+    let head_sha = init_repo(&repo_dir).await;
+
+    let workspace = GitWorkspace::new(
+        GitWorkspaceConfig::new(&repo_dir, &state_dir).with_run_id("shallow-sym-run"),
+    );
+
+    let lease = workspace
+        .checkout(CheckoutMode::IsolatedCommit {
+            commit: head_sha.clone(),
+            seed: None,
+        })
+        .await
+        .unwrap();
+
+    let decoy = root.join("decoy-shallow");
+    fs::write(&decoy, format!("{head_sha}\n")).unwrap();
+
+    let shallow_path = lease.lease_root().join("repo.git/shallow");
+    fs::remove_file(&shallow_path).unwrap();
+    std::os::unix::fs::symlink(&decoy, &shallow_path).unwrap();
+
+    let err = lease.validate().await.unwrap_err();
+    assert_eq!(err.code(), "WORKSPACE_TAMPER_DETECTED");
+
+    lease.release().await.unwrap();
     cleanup_dir(&root);
 }
