@@ -1,0 +1,22 @@
+[package]
+name = "cadre-graph"
+description = "Layer 3 sans-I/O weighted DAG scheduler, LanePool, and RunEngine for CADRE"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+tokio = ["dep:tokio"]
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, optional = true }
+tracing.workspace = true
+
+[lints]
+workspace = true
