@@ -14,8 +14,11 @@ cadre-sandbox = { path = "../cadre-sandbox" }
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 tokio = { workspace = true, features = ["fs"] }
 tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -29,7 +32,6 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
-uuid.workspace = true
 
 [lints]
 workspace = true
