@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from cadre import agent, graph, sandbox, workspace
 from cadre._native import VERSION, native_info
 from cadre.errors import (
     AgentError,
@@ -25,5 +26,9 @@ __all__ = [
     "GraphTimeoutError",
     "SandboxError",
     "WorkspaceError",
+    "agent",
+    "graph",
     "native_info",
+    "sandbox",
+    "workspace",
 ]
