@@ -96,9 +96,11 @@ function helperFilename() {
 
 const triple = detectTriple();
 const release = process.env.CADRE_NATIVE_RELEASE === '1';
+const cargoBuildTarget = process.env.CARGO_BUILD_TARGET?.trim() || '';
 const targetDir = process.env.CARGO_TARGET_DIR
   ? resolve(repoRoot, process.env.CARGO_TARGET_DIR)
   : join(repoRoot, 'target');
+const artifactRoot = cargoBuildTarget ? join(targetDir, cargoBuildTarget) : targetDir;
 
 const nodeProfileDir = release ? 'release' : 'debug';
 const helperProfileDir = release ? 'helper-release' : 'debug';
@@ -112,8 +114,8 @@ runCargo(
     : ['build', '-p', 'cadre-helper'],
 );
 
-const builtAddon = join(targetDir, nodeProfileDir, cdylibFilename());
-const builtHelper = join(targetDir, helperProfileDir, helperFilename());
+const builtAddon = join(artifactRoot, nodeProfileDir, cdylibFilename());
+const builtHelper = join(artifactRoot, helperProfileDir, helperFilename());
 
 if (!existsSync(builtAddon)) {
   throw new Error(`Expected compiled cadre-node cdylib at ${builtAddon}, but it was not found`);
