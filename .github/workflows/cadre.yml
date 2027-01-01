@@ -19,3 +19,16 @@ jobs:
       - run: npm ci --prefix node --ignore-scripts
       - run: make wire && git diff --exit-code -- node/src/wire.ts python/wire.py
       - run: make check
+  linux-confinement:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: sudo apt-get update -qq && sudo apt-get install -y bubblewrap
+      - run: make native-check

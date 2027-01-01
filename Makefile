@@ -1,7 +1,7 @@
 runtime := $(CURDIR)/target/debug/cadre-runtime
 tools := node/node_modules/.bin
 
-.PHONY: review-a review-b build check wire
+.PHONY: review-a review-b build check native-check wire
 review-a: build
 	node node/review-a.ts "$(runtime)" > target/node.trace
 	python3 python/review_a.py "$(runtime)" > target/python.trace
@@ -18,11 +18,14 @@ build:
 check: review-a review-b
 	cargo fmt --check
 	cargo clippy --locked --all-targets -- -D warnings
-	cargo test --locked
+	cargo test --locked --lib --bins --test scheduler --test recovery --test pipe
 	npm --prefix node run build
 	npm --prefix node test
 	$(tools)/pyright --pythonversion 3.12 python tests/crash_matrix.py
 	python3 -X dev -W error -m unittest discover -s python
+
+native-check: build
+	cargo test --locked --test confinement
 
 wire: build
 	"$(runtime)" schema > target/protocol.json

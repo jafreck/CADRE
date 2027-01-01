@@ -1,6 +1,7 @@
 //! Deterministic, single-slot scheduler. Native values stay on the host;
 //! durable runs additionally commit portable copies before exposing results.
 mod checkpoint;
+pub mod execution;
 use checkpoint::Resume;
 pub use checkpoint::{Attempt, Durable, Recovery, Snapshot, State, Values};
 use schemars::JsonSchema;
