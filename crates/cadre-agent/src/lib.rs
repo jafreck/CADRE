@@ -4,12 +4,19 @@ pub mod acp;
 pub mod cost;
 pub mod error;
 pub mod log_sink;
+pub mod profiles;
 pub mod rate_limit;
 pub mod transient;
 pub mod types;
 pub mod usage;
 
 pub use acp::{AcpClient, AcpLaunchConfig, SystemPromptDelivery, evaluate_tool_permission};
+pub use profiles::{
+    AntigravityAcpAdapter, AntigravityAuthResolver, AntigravityAuthSeed, AntigravityProfileOptions,
+    AuthTokenResolver, CopilotAcpAdapter, CopilotProfileOptions, DeepSeekAcpAdapter,
+    DeepSeekProfileOptions, GenericAcpAdapter, GenericAcpOptions, antigravity, copilot,
+    decode_go_keyring_secret, deepseek, generic_acp,
+};
 
 pub use cost::{
     CostEstimate, CostEstimator, CostEstimatorConfig, DEFAULT_MODEL_PRICING_ENTRIES, ModelPricing,
