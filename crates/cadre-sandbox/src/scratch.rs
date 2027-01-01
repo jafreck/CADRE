@@ -270,16 +270,17 @@ fn write_private_file(path: &Path, bytes: &[u8], executable: bool) -> Result<()>
         )
     })?;
 
-    // Explicitly enforce mode regardless of process umask.
-    fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|e| {
-        SandboxError::io(
-            format!(
-                "failed to set permissions on scratch file {}",
-                path.display()
-            ),
-            &e,
-        )
-    })?;
+    // Explicitly enforce mode on the open O_NOFOLLOW descriptor (fchmod) regardless of umask.
+    file.set_permissions(fs::Permissions::from_mode(mode))
+        .map_err(|e| {
+            SandboxError::io(
+                format!(
+                    "failed to set permissions on scratch file {}",
+                    path.display()
+                ),
+                &e,
+            )
+        })?;
 
     Ok(())
 }

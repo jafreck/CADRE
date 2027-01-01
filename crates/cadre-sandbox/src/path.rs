@@ -94,11 +94,14 @@ pub fn canonicalize_existing(path: &Path) -> Result<PathBuf> {
     Ok(strip_verbatim_prefix(canon))
 }
 
-/// Canonicalizes a path if it exists, or canonicalizes the deepest existing ancestor
-/// and lexically joins the remaining non-existent tail.
+const MAX_SYMLINK_DEPTH: usize = 40;
+
+/// Canonicalizes a path if it exists, or resolves components left-to-right following
+/// symlinks (including dangling symlinks) before handling `..` and non-existent tails.
 ///
 /// Relative inputs are resolved against the current working directory first so the
-/// returned path is always absolute.
+/// returned path is always absolute. Unlike lexical pre-normalization, `symlink/..`
+/// is resolved relative to the symlink's target rather than lexically collapsed.
 pub fn canonicalize_or_normalize(path: &Path) -> Result<PathBuf> {
     validate_non_empty_no_nul(path, "path")?;
 
@@ -110,32 +113,76 @@ pub fn canonicalize_or_normalize(path: &Path) -> Result<PathBuf> {
             .join(path)
     };
 
-    let normalized = normalize_lexical(&abs);
-    if let Ok(canon) = fs::canonicalize(&normalized) {
+    // Fast path: when the full path exists, let the OS resolve every symlink and `..`.
+    if let Ok(canon) = fs::canonicalize(&abs) {
         return Ok(strip_verbatim_prefix(canon));
     }
 
-    // Walk up until we find the deepest existing ancestor, recording tail segments.
-    let mut tail = Vec::new();
-    let mut cursor = normalized.as_path();
+    resolve_components_following_symlinks(&abs, 0)
+}
 
-    loop {
-        if let Ok(canon) = fs::canonicalize(cursor) {
-            let mut result = strip_verbatim_prefix(canon);
-            for seg in tail.into_iter().rev() {
-                result.push(seg);
-            }
-            return Ok(normalize_lexical(&result));
-        }
+fn resolve_components_following_symlinks(abs: &Path, depth: usize) -> Result<PathBuf> {
+    if depth > MAX_SYMLINK_DEPTH {
+        return Err(SandboxError::invalid_path(format!(
+            "too many levels of symbolic links while resolving {}",
+            abs.display()
+        )));
+    }
 
-        match (cursor.file_name(), cursor.parent()) {
-            (Some(name), Some(parent)) => {
-                tail.push(name.to_os_string());
-                cursor = parent;
+    let mut current = PathBuf::new();
+    let mut normal_depth = 0usize;
+
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(prefix) => current.push(prefix.as_os_str()),
+            Component::RootDir => current.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normal_depth > 0 {
+                    current.pop();
+                    normal_depth -= 1;
+                    if let Ok(canon) = fs::canonicalize(&current) {
+                        current = strip_verbatim_prefix(canon);
+                        normal_depth = count_normal_components(&current);
+                    }
+                }
             }
-            _ => return Ok(normalized),
+            Component::Normal(seg) => {
+                current.push(seg);
+                normal_depth += 1;
+
+                if let Ok(canon) = fs::canonicalize(&current) {
+                    current = strip_verbatim_prefix(canon);
+                    normal_depth = count_normal_components(&current);
+                } else if let Ok(meta) = fs::symlink_metadata(&current)
+                    && meta.file_type().is_symlink()
+                {
+                    let target = fs::read_link(&current).map_err(|e| {
+                        SandboxError::io(
+                            format!("failed to read symlink {}", current.display()),
+                            &e,
+                        )
+                    })?;
+                    let next_path = if target.is_absolute() {
+                        target
+                    } else {
+                        let parent = current.parent().unwrap_or_else(|| Path::new("/"));
+                        parent.join(target)
+                    };
+                    current = resolve_components_following_symlinks(&next_path, depth + 1)?;
+                    normal_depth = count_normal_components(&current);
+                }
+            }
         }
     }
+
+    Ok(current)
+}
+
+fn count_normal_components(path: &Path) -> usize {
+    path.components()
+        .filter(|c| matches!(c, Component::Normal(_)))
+        .count()
 }
 
 /// Component-aware containment check: returns `true` iff `path` is equal to `root`
@@ -386,6 +433,53 @@ mod tests {
 
         let _ = remove_tree_force(&root);
         let _ = remove_tree_force(&outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reject_symlink_escape_blocks_symlink_parent_traversal() {
+        use std::os::unix::fs::symlink;
+
+        let container = temp_dir("sym-parent");
+        let root = container.join("root");
+        let outside = container.join("outside");
+        let outside_sub = outside.join("nested");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside_sub).unwrap();
+
+        let existing_outside_file = outside.join("existing.txt");
+        fs::write(&existing_outside_file, "secret").unwrap();
+
+        let link = root.join("escape");
+        symlink(&outside_sub, &link).unwrap();
+
+        // Existing target reached via `symlink/../existing.txt` must be rejected.
+        let err = reject_symlink_escape(&root, &link.join("..").join("existing.txt")).unwrap_err();
+        assert_eq!(err.code, crate::error::SandboxErrorCode::PolicyViolation);
+
+        // Non-existent target reached via `symlink/../new.txt` must ALSO be rejected.
+        let err = reject_symlink_escape(&root, &link.join("..").join("new.txt")).unwrap_err();
+        assert_eq!(err.code, crate::error::SandboxErrorCode::PolicyViolation);
+
+        // Dangling symlink traversed via `dangling/../new.txt` must ALSO be rejected.
+        let dangling = root.join("dangling");
+        symlink(outside.join("does-not-exist"), &dangling).unwrap();
+        let err = reject_symlink_escape(&root, &dangling.join("..").join("new.txt")).unwrap_err();
+        assert_eq!(err.code, crate::error::SandboxErrorCode::PolicyViolation);
+
+        // Symlink loop must return an error rather than recursing infinitely.
+        let loop_link = root.join("loop");
+        symlink(&loop_link, &loop_link).unwrap();
+        let err = canonicalize_or_normalize(&loop_link.join("child")).unwrap_err();
+        assert_eq!(err.code, crate::error::SandboxErrorCode::InvalidPath);
+
+        // Normal non-symlink directory `..` staying inside `root` remains allowed.
+        let real_sub = root.join("sub");
+        fs::create_dir_all(&real_sub).unwrap();
+        let ok = reject_symlink_escape(&root, &real_sub.join("..").join("inside.txt")).unwrap();
+        assert_eq!(ok, canonicalize_existing(&root).unwrap().join("inside.txt"));
+
+        let _ = remove_tree_force(&container);
     }
 
     #[cfg(unix)]
