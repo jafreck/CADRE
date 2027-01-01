@@ -6,6 +6,7 @@
 
 mod cli;
 mod probe;
+mod relay;
 
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -30,6 +31,7 @@ where
             ExitCode::SUCCESS
         }
         Ok(Command::Probe(action)) => probe::run(&action, stderr),
+        Ok(Command::Relay(action)) => relay::run(&action, stderr),
         Err(err) => {
             let _ = writeln!(stderr, "error: {err}");
             ExitCode::from(2)

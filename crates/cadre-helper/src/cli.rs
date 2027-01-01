@@ -4,6 +4,7 @@ use std::error::Error;
 use std::fmt;
 
 use crate::probe::{DEFAULT_PROBE_TIMEOUT_MS, ProbeAction};
+use crate::relay::{RelayAction, is_valid_listener_name};
 
 /// Parsed CLI command for `cadre-helper`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,6 +15,8 @@ pub enum Command {
     Help,
     /// Execute a confinement verification probe.
     Probe(ProbeAction),
+    /// Execute a Unix loopback relay / listener handoff.
+    Relay(RelayAction),
 }
 
 /// Errors returned while parsing `cadre-helper` CLI arguments.
@@ -146,6 +149,159 @@ where
     }
 }
 
+fn parse_ports_csv(raw: &str) -> Result<Vec<u16>, ParseError> {
+    if raw.is_empty() {
+        return Err(ParseError::InvalidArgument {
+            name: "--ports",
+            value: raw.to_owned(),
+        });
+    }
+    let mut ports = Vec::new();
+    for item in raw.split(',') {
+        let port: u16 = item.parse().map_err(|_| ParseError::InvalidArgument {
+            name: "--ports",
+            value: raw.to_owned(),
+        })?;
+        if port == 0 {
+            return Err(ParseError::InvalidArgument {
+                name: "--ports",
+                value: raw.to_owned(),
+            });
+        }
+        if !ports.contains(&port) {
+            ports.push(port);
+        }
+    }
+    Ok(ports)
+}
+
+fn parse_names_csv(raw: &str) -> Result<Vec<String>, ParseError> {
+    if raw.is_empty() {
+        return Err(ParseError::InvalidArgument {
+            name: "--names",
+            value: raw.to_owned(),
+        });
+    }
+    let mut names = Vec::new();
+    for item in raw.split(',') {
+        if !is_valid_listener_name(item) || names.iter().any(|existing| existing == item) {
+            return Err(ParseError::InvalidArgument {
+                name: "--names",
+                value: raw.to_owned(),
+            });
+        }
+        names.push(item.to_owned());
+    }
+    Ok(names)
+}
+
+fn parse_relay<I, S>(iter: &mut I) -> Result<RelayAction, ParseError>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<str>,
+{
+    let sub = iter.next().ok_or(ParseError::MissingArgument(
+        "relay mode (`forward` or `listen`)",
+    ))?;
+    match sub.as_ref() {
+        "forward" => {
+            let mut socket_dir: Option<String> = None;
+            let mut ports: Option<Vec<u16>> = None;
+            let mut saw_sep = false;
+            while let Some(arg) = iter.next() {
+                match arg.as_ref() {
+                    "--" => {
+                        saw_sep = true;
+                        break;
+                    }
+                    "--socket-dir" => {
+                        let val = iter
+                            .next()
+                            .ok_or(ParseError::MissingArgument("--socket-dir <dir>"))?
+                            .as_ref()
+                            .to_owned();
+                        if val.is_empty() {
+                            return Err(ParseError::InvalidArgument {
+                                name: "--socket-dir",
+                                value: val,
+                            });
+                        }
+                        socket_dir = Some(val);
+                    }
+                    "--ports" => {
+                        let val = iter
+                            .next()
+                            .ok_or(ParseError::MissingArgument("--ports <p1,p2>"))?;
+                        ports = Some(parse_ports_csv(val.as_ref())?);
+                    }
+                    other => return Err(ParseError::UnexpectedArgument(other.to_owned())),
+                }
+            }
+            if !saw_sep {
+                return Err(ParseError::MissingArgument("`-- <cmd> [args...]`"));
+            }
+            let command = iter
+                .next()
+                .ok_or(ParseError::MissingArgument("<cmd>"))?
+                .as_ref()
+                .to_owned();
+            if command.is_empty() {
+                return Err(ParseError::InvalidArgument {
+                    name: "<cmd>",
+                    value: command,
+                });
+            }
+            let args: Vec<String> = iter.map(|s| s.as_ref().to_owned()).collect();
+            Ok(RelayAction::Forward {
+                socket_dir: socket_dir.ok_or(ParseError::MissingArgument("--socket-dir"))?,
+                ports: ports.ok_or(ParseError::MissingArgument("--ports"))?,
+                command,
+                args,
+            })
+        }
+        "listen" => {
+            let mut names: Option<Vec<String>> = None;
+            let mut saw_sep = false;
+            while let Some(arg) = iter.next() {
+                match arg.as_ref() {
+                    "--" => {
+                        saw_sep = true;
+                        break;
+                    }
+                    "--names" => {
+                        let val = iter
+                            .next()
+                            .ok_or(ParseError::MissingArgument("--names <n1,n2>"))?;
+                        names = Some(parse_names_csv(val.as_ref())?);
+                    }
+                    other => return Err(ParseError::UnexpectedArgument(other.to_owned())),
+                }
+            }
+            if !saw_sep {
+                return Err(ParseError::MissingArgument("`-- <cmd> [args...]`"));
+            }
+            let command = iter
+                .next()
+                .ok_or(ParseError::MissingArgument("<cmd>"))?
+                .as_ref()
+                .to_owned();
+            if command.is_empty() {
+                return Err(ParseError::InvalidArgument {
+                    name: "<cmd>",
+                    value: command,
+                });
+            }
+            let args: Vec<String> = iter.map(|s| s.as_ref().to_owned()).collect();
+            Ok(RelayAction::Listen {
+                names: names.ok_or(ParseError::MissingArgument("--names"))?,
+                command,
+                args,
+            })
+        }
+        other => Err(ParseError::UnknownCommand(format!("relay {other}"))),
+    }
+}
+
 /// Parse CLI arguments (excluding `argv[0]`).
 pub fn parse_args<I, S>(args: I) -> Result<Command, ParseError>
 where
@@ -167,6 +323,7 @@ where
             Ok(Command::Help)
         }
         "probe" => Ok(Command::Probe(parse_probe(&mut iter)?)),
+        "relay" => Ok(Command::Relay(parse_relay(&mut iter)?)),
         other => Err(ParseError::UnknownCommand(other.to_owned())),
     }
 }
@@ -178,7 +335,9 @@ pub fn usage(version: &str) -> String {
          Usage:\n  \
            cadre-helper --version | --help\n  \
            cadre-helper probe write <path>\n  \
-           cadre-helper probe connect <host> <port> [--timeout-ms <ms>]"
+           cadre-helper probe connect <host> <port> [--timeout-ms <ms>]\n  \
+           cadre-helper relay forward --socket-dir <dir> --ports <p1,p2> -- <cmd> [args...]\n  \
+           cadre-helper relay listen --names <n1,n2> -- <cmd> [args...]"
     )
 }
 
@@ -261,5 +420,73 @@ mod tests {
         ));
         let err: Box<dyn Error> = Box::new(ParseError::MissingCommand);
         assert!(err.to_string().contains("missing subcommand"));
+    }
+
+    #[test]
+    fn parses_relay_forward_and_listen() {
+        assert_eq!(
+            parse_args([
+                "relay",
+                "forward",
+                "--socket-dir",
+                "/tmp/cf-1",
+                "--ports",
+                "4000,8080,4000",
+                "--",
+                "/usr/bin/env",
+                "arg1"
+            ]),
+            Ok(Command::Relay(RelayAction::Forward {
+                socket_dir: "/tmp/cf-1".to_owned(),
+                ports: vec![4000, 8080],
+                command: "/usr/bin/env".to_owned(),
+                args: vec!["arg1".to_owned()],
+            }))
+        );
+        assert_eq!(
+            parse_args([
+                "relay",
+                "listen",
+                "--names",
+                "mcp,health",
+                "--",
+                "/bin/sh",
+                "-c",
+                "echo ok"
+            ]),
+            Ok(Command::Relay(RelayAction::Listen {
+                names: vec!["mcp".to_owned(), "health".to_owned()],
+                command: "/bin/sh".to_owned(),
+                args: vec!["-c".to_owned(), "echo ok".to_owned()],
+            }))
+        );
+
+        assert!(matches!(
+            parse_args([
+                "relay",
+                "forward",
+                "--socket-dir",
+                "/tmp/a",
+                "--ports",
+                "0",
+                "--",
+                "sh"
+            ]),
+            Err(ParseError::InvalidArgument {
+                name: "--ports",
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_args(["relay", "listen", "--names", "dup,dup", "--", "sh"]),
+            Err(ParseError::InvalidArgument {
+                name: "--names",
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_args(["relay", "listen", "--names", "mcp"]),
+            Err(ParseError::MissingArgument(_))
+        ));
     }
 }
