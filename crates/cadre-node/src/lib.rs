@@ -2,10 +2,20 @@
 
 pub mod cancel;
 pub mod error;
+pub mod sandbox;
 
 use napi_derive::napi;
 
 pub use cancel::NativeCancelToken;
+pub use sandbox::{
+    NativeConfinedChild, NativeConfinementCheckResult, NativeDockerDriverOptions,
+    NativeDockerResourceLimits, NativeDockerUlimit, NativeExecRequest, NativeExecResult,
+    NativeFsPolicy, NativeFsRule, NativeLoopbackListener, NativeNetworkPolicy, NativeProcessGroup,
+    NativeSandbox, NativeSandboxCapabilities, NativeSandboxOptions, NativeSandboxOverrides,
+    NativeScratchFile, NativeSpawnRequest, NativeTimeoutPolicy, NativeToolchainPreset,
+    resolve_sandbox_helper_path, toolchain_preset_combine, toolchain_preset_macos_sdk,
+    toolchain_preset_node, toolchain_preset_rust_cargo_offline, validate_docker_driver_options,
+};
 
 /// Crate version string.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
