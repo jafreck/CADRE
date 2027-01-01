@@ -238,7 +238,7 @@ fn try_lock_exclusive(file: &File) -> io::Result<bool> {
 
     // SAFETY: `OVERLAPPED` is a plain C struct where zero-initialization represents offset 0.
     let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-    let handle = file.as_raw_handle() as HANDLE;
+    let handle: HANDLE = file.as_raw_handle();
     // SAFETY: `handle` is valid for the duration of this call and `overlapped` is initialized.
     let ok = unsafe {
         LockFileEx(
@@ -274,7 +274,7 @@ fn unlock_file(file: &File) -> io::Result<()> {
 
     // SAFETY: `OVERLAPPED` is a plain C struct where zero-initialization represents offset 0.
     let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-    let handle = file.as_raw_handle() as HANDLE;
+    let handle: HANDLE = file.as_raw_handle();
     // SAFETY: `handle` is valid for the duration of this call and `overlapped` is initialized.
     let ok = unsafe { UnlockFileEx(handle, 0, 1, 0, &raw mut overlapped) };
     if ok != 0 {

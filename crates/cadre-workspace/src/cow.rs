@@ -537,7 +537,8 @@ fn clone_dir_platform(src: &Path, dst: &Path) -> Result<CloneMethod> {
                 || code == libc::EINVAL =>
         {
             let _ = remove_tree_force(dst);
-            copy_dir_recursive(src, dst)?;
+            let mut used_reflink = false;
+            copy_dir_recursive(src, dst, &mut used_reflink)?;
             Ok(CloneMethod::CopyFallback)
         }
         _ => Err(WorkspaceError::io(
@@ -554,7 +555,7 @@ fn clone_dir_platform(src: &Path, dst: &Path) -> Result<CloneMethod> {
 #[cfg(target_os = "linux")]
 fn clone_dir_platform(src: &Path, dst: &Path) -> Result<CloneMethod> {
     let mut used_reflink = false;
-    copy_dir_linux_reflink(src, dst, &mut used_reflink)?;
+    copy_dir_recursive(src, dst, &mut used_reflink)?;
     Ok(if used_reflink {
         CloneMethod::LinuxReflink
     } else {
@@ -562,121 +563,14 @@ fn clone_dir_platform(src: &Path, dst: &Path) -> Result<CloneMethod> {
     })
 }
 
-#[cfg(target_os = "linux")]
-fn copy_dir_linux_reflink(src: &Path, dst: &Path, used_reflink: &mut bool) -> Result<()> {
-    use std::os::unix::fs::{FileTypeExt, PermissionsExt, symlink};
-    use std::os::unix::io::AsRawFd;
-
-    // `_IOW(0x94, 9, int)` — Linux Btrfs/XFS/overlayfs `FICLONE` ioctl number.
-    const FICLONE: libc::c_ulong = 0x4004_9409;
-
-    let src_meta = fs::symlink_metadata(src)
-        .map_err(|err| WorkspaceError::io(format!("failed to stat {}", src.display()), &err))?;
-    fs::create_dir(dst).map_err(|err| {
-        WorkspaceError::io(format!("failed to create dir {}", dst.display()), &err)
-    })?;
-
-    for entry in fs::read_dir(src)
-        .map_err(|err| WorkspaceError::io(format!("failed to read dir {}", src.display()), &err))?
-    {
-        let entry =
-            entry.map_err(|err| WorkspaceError::io("failed to read directory entry", &err))?;
-        let entry_src = entry.path();
-        let entry_dst = dst.join(entry.file_name());
-        let meta = fs::symlink_metadata(&entry_src).map_err(|err| {
-            WorkspaceError::io(format!("failed to stat {}", entry_src.display()), &err)
-        })?;
-        let ft = meta.file_type();
-
-        if ft.is_symlink() {
-            let target = fs::read_link(&entry_src).map_err(|err| {
-                WorkspaceError::io(format!("failed to readlink {}", entry_src.display()), &err)
-            })?;
-            symlink(&target, &entry_dst).map_err(|err| {
-                WorkspaceError::io(
-                    format!("failed to create symlink {}", entry_dst.display()),
-                    &err,
-                )
-            })?;
-        } else if ft.is_dir() {
-            copy_dir_linux_reflink(&entry_src, &entry_dst, used_reflink)?;
-        } else if ft.is_file() {
-            let mut src_file = File::open(&entry_src).map_err(|err| {
-                WorkspaceError::io(format!("failed to open {}", entry_src.display()), &err)
-            })?;
-            let mut dst_file = File::create(&entry_dst).map_err(|err| {
-                WorkspaceError::io(format!("failed to create {}", entry_dst.display()), &err)
-            })?;
-
-            // SAFETY: Both descriptors are valid open regular files.
-            let rc =
-                unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE as _, src_file.as_raw_fd()) };
-            if rc == 0 {
-                *used_reflink = true;
-            } else {
-                let err = io::Error::last_os_error();
-                match err.raw_os_error() {
-                    Some(code)
-                        if code == libc::EXDEV
-                            || code == libc::EOPNOTSUPP
-                            || code == libc::ENOTSUP
-                            || code == libc::EINVAL
-                            || code == libc::EBADF
-                            || code == libc::EPERM
-                            || code == libc::EACCES
-                            || code == libc::ENOSYS =>
-                    {
-                        io::copy(&mut src_file, &mut dst_file).map_err(|copy_err| {
-                            WorkspaceError::io(
-                                format!(
-                                    "failed to copy {} to {}",
-                                    entry_src.display(),
-                                    entry_dst.display()
-                                ),
-                                &copy_err,
-                            )
-                        })?;
-                    }
-                    _ => {
-                        return Err(WorkspaceError::io(
-                            format!(
-                                "FICLONE failed from {} to {}",
-                                entry_src.display(),
-                                entry_dst.display()
-                            ),
-                            &err,
-                        ));
-                    }
-                }
-            }
-
-            let sanitized_mode = meta.permissions().mode() & !0o6000;
-            fs::set_permissions(&entry_dst, fs::Permissions::from_mode(sanitized_mode)).map_err(
-                |err| {
-                    WorkspaceError::io(
-                        format!("failed to set permissions on {}", entry_dst.display()),
-                        &err,
-                    )
-                },
-            )?;
-        } else if ft.is_fifo() || ft.is_socket() || ft.is_char_device() || ft.is_block_device() {
-            // Never copy special files.
-        }
-    }
-
-    let dir_mode = (src_meta.permissions().mode() & !0o6000) | 0o700;
-    let _ = fs::set_permissions(dst, fs::Permissions::from_mode(dir_mode));
-    Ok(())
-}
-
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn clone_dir_platform(src: &Path, dst: &Path) -> Result<CloneMethod> {
-    copy_dir_recursive(src, dst)?;
+    let mut used_reflink = false;
+    copy_dir_recursive(src, dst, &mut used_reflink)?;
     Ok(CloneMethod::CopyFallback)
 }
 
-#[cfg(not(target_os = "linux"))]
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+fn copy_dir_recursive(src: &Path, dst: &Path, used_reflink: &mut bool) -> Result<()> {
     let src_meta = fs::symlink_metadata(src)
         .map_err(|err| WorkspaceError::io(format!("failed to stat {}", src.display()), &err))?;
     fs::create_dir(dst).map_err(|err| {
@@ -698,19 +592,9 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
         if ft.is_symlink() {
             copy_symlink(&entry_src, &entry_dst)?;
         } else if ft.is_dir() {
-            copy_dir_recursive(&entry_src, &entry_dst)?;
+            copy_dir_recursive(&entry_src, &entry_dst, used_reflink)?;
         } else if ft.is_file() {
-            fs::copy(&entry_src, &entry_dst).map_err(|err| {
-                WorkspaceError::io(
-                    format!(
-                        "failed to copy {} to {}",
-                        entry_src.display(),
-                        entry_dst.display()
-                    ),
-                    &err,
-                )
-            })?;
-            apply_sanitized_file_mode(&entry_dst, &meta)?;
+            copy_regular_file(&entry_src, &entry_dst, &meta, used_reflink)?;
         }
         // Special files (FIFOs, sockets, devices) are skipped intentionally.
     }
@@ -719,7 +603,76 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(target_os = "linux")]
+fn copy_regular_file(
+    src: &Path,
+    dst: &Path,
+    meta: &fs::Metadata,
+    used_reflink: &mut bool,
+) -> Result<()> {
+    use std::os::unix::io::AsRawFd;
+
+    // `_IOW(0x94, 9, int)` — Linux Btrfs/XFS/overlayfs `FICLONE` ioctl number.
+    const FICLONE: libc::Ioctl = 0x4004_9409;
+
+    let mut src_file = File::open(src)
+        .map_err(|err| WorkspaceError::io(format!("failed to open {}", src.display()), &err))?;
+    let mut dst_file = File::create(dst)
+        .map_err(|err| WorkspaceError::io(format!("failed to create {}", dst.display()), &err))?;
+
+    // SAFETY: Both descriptors are valid open regular files.
+    let rc = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) };
+    if rc == 0 {
+        *used_reflink = true;
+    } else {
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(code)
+                if code == libc::EXDEV
+                    || code == libc::EOPNOTSUPP
+                    || code == libc::ENOTSUP
+                    || code == libc::EINVAL
+                    || code == libc::EBADF
+                    || code == libc::EPERM
+                    || code == libc::EACCES
+                    || code == libc::ENOSYS =>
+            {
+                io::copy(&mut src_file, &mut dst_file).map_err(|copy_err| {
+                    WorkspaceError::io(
+                        format!("failed to copy {} to {}", src.display(), dst.display()),
+                        &copy_err,
+                    )
+                })?;
+            }
+            _ => {
+                return Err(WorkspaceError::io(
+                    format!("FICLONE failed from {} to {}", src.display(), dst.display()),
+                    &err,
+                ));
+            }
+        }
+    }
+
+    apply_sanitized_file_mode(dst, meta)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn copy_regular_file(
+    src: &Path,
+    dst: &Path,
+    meta: &fs::Metadata,
+    _used_reflink: &mut bool,
+) -> Result<()> {
+    fs::copy(src, dst).map_err(|err| {
+        WorkspaceError::io(
+            format!("failed to copy {} to {}", src.display(), dst.display()),
+            &err,
+        )
+    })?;
+    apply_sanitized_file_mode(dst, meta)
+}
+
+#[cfg(unix)]
 fn copy_symlink(src: &Path, dst: &Path) -> Result<()> {
     let target = fs::read_link(src)
         .map_err(|err| WorkspaceError::io(format!("failed to readlink {}", src.display()), &err))?;
@@ -750,7 +703,7 @@ fn copy_symlink(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(unix)]
 fn apply_sanitized_file_mode(dst: &Path, meta: &fs::Metadata) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -768,7 +721,7 @@ fn apply_sanitized_file_mode(_dst: &Path, _meta: &fs::Metadata) -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(unix)]
 fn apply_sanitized_dir_mode(dst: &Path, meta: &fs::Metadata) {
     use std::os::unix::fs::PermissionsExt;
 
