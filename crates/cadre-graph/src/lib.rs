@@ -3,11 +3,18 @@
 //! By default this crate has zero async runtime dependencies. Enable the optional
 //! `tokio` feature for the ergonomic async driver.
 
+pub mod checkpoint;
 pub mod dag;
 pub mod error;
 pub mod lane_pool;
 pub mod retry;
+pub mod types;
 
+pub use checkpoint::{
+    CHECKPOINT_SCHEMA_VERSION, CheckpointDecision, GraphCheckpoint, InvalidateCheckpointOptions,
+    assert_valid_segment, invalidate_checkpoint, is_valid_segment,
+    validate_checkpoint_compatibility, validate_finite_json,
+};
 pub use dag::{
     DagNode, DagNodeMetrics, DagPlan, DagPlanOptions, ExactDagAnalysis, ExactDecimal,
     analyze_weighted_dag, plan_dag,
@@ -21,6 +28,11 @@ pub use lane_pool::{
 pub use retry::{
     BackoffStrategy, DEFAULT_BASE_DELAY_MS, DEFAULT_MAX_DELAY_MS, RetryDecision, RetryPolicy,
     RetryState,
+};
+pub use types::{
+    BranchNodeDef, ExpandNodeDef, FailurePolicy, GraphDefinition, GraphRunStatus, LoopBodyDef,
+    LoopNodeDef, LoopSummary, LoopTermination, NodeDef, NodeKind, NodeStatus, RunCondition,
+    TaskNodeDef,
 };
 
 /// Crate version string.
