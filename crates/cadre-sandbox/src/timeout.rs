@@ -65,7 +65,12 @@ impl ThreeAxisTimeout {
         let mut earliest: Option<(Instant, TimeoutAxis)> = None;
 
         let mut consider = |offset_ms: u64, axis: TimeoutAxis| {
-            let deadline = self.started_at + Duration::from_millis(offset_ms);
+            let Some(deadline) = self
+                .started_at
+                .checked_add(Duration::from_millis(offset_ms))
+            else {
+                return;
+            };
             match earliest {
                 Some((cur, _)) if deadline >= cur => {}
                 _ => earliest = Some((deadline, axis)),
@@ -97,6 +102,9 @@ impl ThreeAxisTimeout {
 
         loop {
             let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
             let Some((deadline, axis)) = self.next_deadline() else {
                 return std::future::pending().await;
             };
@@ -110,7 +118,7 @@ impl ThreeAxisTimeout {
                 () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
                     // Loop to re-verify against any concurrent activity/progress reset.
                 }
-                () = notified => {
+                () = &mut notified => {
                     // Deadline may have been pushed forward; recompute.
                 }
             }
@@ -184,6 +192,33 @@ mod tests {
         });
 
         let fired = tracker.wait_expired().await;
+        assert_eq!(fired, TimeoutAxis::Inactivity);
+    }
+
+    #[tokio::test]
+    async fn large_timeout_values_do_not_panic_on_instant_overflow() {
+        let tracker = ThreeAxisTimeout::new(TimeoutPolicy {
+            total_ms: Some(u64::MAX),
+            inactivity_ms: Some(u64::MAX),
+            progress_ms: Some(u64::MAX),
+            ..TimeoutPolicy::default()
+        });
+        // Must never panic regardless of platform `Instant` representation (i64 secs vs u64 ticks).
+        let _ = tracker.next_deadline();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), tracker.wait_expired())
+                .await
+                .is_err()
+        );
+
+        // A huge axis combined with a finite axis must not panic and must fire the finite axis.
+        let mixed = ThreeAxisTimeout::new(TimeoutPolicy {
+            total_ms: Some(u64::MAX),
+            inactivity_ms: Some(40),
+            progress_ms: Some(u64::MAX),
+            ..TimeoutPolicy::default()
+        });
+        let fired = mixed.wait_expired().await;
         assert_eq!(fired, TimeoutAxis::Inactivity);
     }
 }
