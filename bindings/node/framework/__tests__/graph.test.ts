@@ -787,4 +787,210 @@ describe('@cadre-dev/framework/graph — versioned checkpoints, structural valid
     expect(branchOut.outputs.iter.converged).toBe(true);
     expect(branchOut.outputs.iter.iterations).toBe(1);
   });
+
+  it('preserves both iter-1 and iter-2 outputs when resuming a multi-iteration dynamic loop', async () => {
+    let saved: GraphCheckpoint | null = null;
+    const adapter: GraphCheckpointAdapter = { load: () => saved, save: (s) => { saved = s; } };
+
+    let iter1Runs = 0;
+    let iter2Runs = 0;
+    let failIter2 = true;
+
+    const makeGraph = () =>
+      defineGraph('dyn-loop-resume', [
+        loop({
+          id: 'rounds',
+          maxIterations: 2,
+          body: (i) => [
+            task({
+              id: 'work',
+              run: () => {
+                if (i === 0) {
+                  iter1Runs += 1;
+                  return { round: 1, tag: 'first' };
+                }
+                iter2Runs += 1;
+                if (failIter2) {
+                  throw new Error('iter-2-boom');
+                }
+                return { round: 2, tag: 'second' };
+              },
+            }),
+          ],
+        }),
+      ]);
+
+    const scheduler = new Scheduler({ concurrency: 1 });
+    await expect(scheduler.run(makeGraph(), {}, { checkpoint: adapter })).rejects.toThrow('iter-2-boom');
+    expect(iter1Runs).toBe(1);
+    expect(iter2Runs).toBe(1);
+
+    failIter2 = false;
+    const resumed = await scheduler.run(makeGraph(), {}, { checkpoint: adapter });
+    expect(resumed.status).toBe('completed');
+    expect(iter1Runs).toBe(1);
+    expect(iter2Runs).toBe(2);
+
+    const loopRes = resumed.rootOutputs['rounds'] as LoopResult;
+    expect(loopRes.iterations).toBe(2);
+    expect(loopRes.outputs).toEqual([
+      { work: { round: 1, tag: 'first' } },
+      { work: { round: 2, tag: 'second' } },
+    ]);
+  });
+
+  it('populates result.checkpoint.outputs without an adapter so invalidateCheckpoint + resume preserves upstream JSON outputs', async () => {
+    let upCalls = 0;
+    let downCalls = 0;
+
+    const makeGraph = () =>
+      defineGraph('no-adapter-cp', [
+        task({
+          id: 'up',
+          run: () => {
+            upCalls += 1;
+            return { value: 42, label: 'upstream' };
+          },
+        }),
+        task({
+          id: 'native-only',
+          run: () => new Map([['k', 'v']]),
+        }),
+        task({
+          id: 'down',
+          dependsOn: ['up'],
+          run: (ctx) => {
+            downCalls += 1;
+            const up = ctx.output<{ value: number; label: string }>('up');
+            return `${up?.label}:${up?.value}:run-${downCalls}`;
+          },
+        }),
+      ]);
+
+    const scheduler = new Scheduler({ concurrency: 2 });
+    const first = await scheduler.run(makeGraph(), {});
+    expect(first.status).toBe('completed');
+    expect(first.rootOutputs['native-only']).toBeInstanceOf(Map);
+    expect(first.checkpoint.outputs['no-adapter-cp/up']).toEqual({ value: 42, label: 'upstream' });
+    expect(first.checkpoint.outputs['no-adapter-cp/native-only']).toBeUndefined();
+    expect(upCalls).toBe(1);
+    expect(downCalls).toBe(1);
+
+    const invalidated = invalidateCheckpoint(first.checkpoint, (seg) => seg === 'down');
+    const resumed = await scheduler.resume(makeGraph(), invalidated, {});
+    expect(resumed.status).toBe('completed');
+    expect(upCalls).toBe(1);
+    expect(downCalls).toBe(2);
+    expect(resumed.rootOutputs['down']).toBe('upstream:42:run-2');
+  });
+
+  it('does not hang when retry.onRetry throws or rejects', async () => {
+    let calls = 0;
+    const scheduler = new Scheduler({ concurrency: 1 });
+    const res = await scheduler.run(
+      defineGraph('throwing-on-retry', [
+        task({
+          id: 'flaky',
+          retry: {
+            maxAttempts: 3,
+            backoff: 'fixed',
+            baseDelayMs: 1,
+            onRetry: ({ attempt }) => {
+              if (attempt === 1) throw new Error('sync-on-retry-boom');
+              return Promise.reject(new Error('async-on-retry-boom'));
+            },
+          },
+          run: () => {
+            calls += 1;
+            if (calls < 3) throw new Error(`fail-${calls}`);
+            return 'eventually-succeeded';
+          },
+        }),
+      ]),
+      {},
+    );
+
+    expect(res.status).toBe('completed');
+    expect(calls).toBe(3);
+    expect(res.rootOutputs['flaky']).toBe('eventually-succeeded');
+    expect(scheduler.getLaneStats('default').activeSlots).toBe(0);
+  });
+
+  it('supports per-attempt timeoutMs with catch and retry, and lazily registers high-bound static loops', async () => {
+    const scheduler = new Scheduler({ concurrency: 2 });
+
+    // 1. timeoutMs + catch receives uncancelled ctx.signal
+    let catchSignalAborted: boolean | undefined;
+    const catchRes = await scheduler.run(
+      defineGraph('ts-timeout-catch', [
+        task({
+          id: 'slow',
+          timeoutMs: 20,
+          run: () => new Promise(() => undefined),
+          catch: (ctx, err) => {
+            catchSignalAborted = ctx.signal.aborted;
+            expect(err).toBeInstanceOf(GraphTimeoutError);
+            return [
+              task({
+                id: 'recover',
+                run: (c) => {
+                  expect(c.signal.aborted).toBe(false);
+                  return 'caught-timeout';
+                },
+              }),
+            ];
+          },
+        }),
+      ]),
+      {},
+    );
+    expect(catchRes.status).toBe('completed');
+    expect(catchSignalAborted).toBe(false);
+    expect(catchRes.rootOutputs['slow']).toEqual({ recover: 'caught-timeout' });
+
+    // 2. timeoutMs + retry honors maxAttempts and shouldRetry
+    let timeoutAttempts = 0;
+    const retryRes = await scheduler.run(
+      defineGraph('ts-timeout-retry', [
+        task({
+          id: 'retry-timeout',
+          timeoutMs: 20,
+          retry: {
+            maxAttempts: 2,
+            backoff: 'fixed',
+            baseDelayMs: 1,
+            shouldRetry: (err) => err instanceof GraphTimeoutError,
+          },
+          run: (ctx) => {
+            expect(ctx.signal.aborted).toBe(false);
+            timeoutAttempts += 1;
+            if (timeoutAttempts === 1) {
+              return new Promise<string>(() => undefined);
+            }
+            return `ok-attempt-${ctx.attempt}`;
+          },
+        }),
+      ]),
+      {},
+    );
+    expect(retryRes.status).toBe('completed');
+    expect(timeoutAttempts).toBe(2);
+    expect(retryRes.rootOutputs['retry-timeout']).toBe('ok-attempt-2');
+
+    // 3. Static loop with huge maxIterations registers lazily without OOM
+    const hugeLoopRes = await scheduler.run(
+      defineGraph('ts-lazy-loop', [
+        loop({
+          id: 'huge',
+          maxIterations: 1_000_000,
+          until: (_ctx, iter) => iter >= 2,
+          body: [task({ id: 's', run: () => 'v' })],
+        }),
+      ]),
+      {},
+    );
+    expect(hugeLoopRes.status).toBe('completed');
+    expect((hugeLoopRes.rootOutputs['huge'] as LoopResult).iterations).toBe(2);
+    expect(scheduler.getLaneStats('default').activeSlots).toBe(0);
+  });
 });

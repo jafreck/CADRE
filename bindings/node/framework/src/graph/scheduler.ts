@@ -218,6 +218,7 @@ export class LanePool {
   _submitBatch(
     requests: NativeSlotRequest[],
     onGranted: (index: number, lease: NativeSlotLease) => void,
+    onQueued?: (index: number, waiterId: number) => void,
   ): number[] {
     const batch = this.#native.submitBatch(requests);
     const grantedByWaiter = new Map<number, NativeSlotLease>();
@@ -232,6 +233,7 @@ export class LanePool {
         grantedByWaiter.delete(waiterId);
         onGranted(i, immediate);
       } else {
+        onQueued?.(i, waiterId);
         this.#waiters.set(waiterId, {
           resolve: (lease) => onGranted(i, lease),
           reject: () => undefined,
@@ -375,6 +377,8 @@ export class Scheduler {
     }
 
     const nodeRegistry = new Map<string, GraphNode<TContext>>();
+    const staticLoopBodies = new Map<string, readonly GraphNode<TContext>[]>();
+    const registeredLoopIters = new Set<string>();
     const registerNodes = (prefixSegments: readonly string[], nodes: readonly GraphNode<TContext>[]) => {
       const prefix = prefixSegments.join('/');
       for (const n of nodes) {
@@ -385,11 +389,27 @@ export class Scheduler {
             registerNodes([...prefixSegments, n.id, caseKey], children);
           }
         } else if (n.kind === 'loop' && Array.isArray(n.body)) {
-          for (let i = 1; i <= n.maxIterations; i++) {
-            registerNodes([...prefixSegments, n.id, `iter-${i}`], n.body);
-          }
+          staticLoopBodies.set(path, n.body);
         }
       }
+    };
+    const ensureNodeRegistered = (executionPath: string): GraphNode<TContext> | undefined => {
+      const existing = nodeRegistry.get(executionPath);
+      if (existing) return existing;
+      const segments = executionPath.split('/');
+      for (let i = 1; i < segments.length - 1; i++) {
+        const seg = segments[i]!;
+        if (!/^iter-\d+$/.test(seg)) continue;
+        const loopPath = segments.slice(0, i).join('/');
+        const iterPath = segments.slice(0, i + 1).join('/');
+        if (registeredLoopIters.has(iterPath)) continue;
+        const body = staticLoopBodies.get(loopPath);
+        if (body) {
+          registeredLoopIters.add(iterPath);
+          registerNodes(segments.slice(0, i + 1), body);
+        }
+      }
+      return nodeRegistry.get(executionPath);
     };
     registerNodes([graph.id], graph.nodes);
 
@@ -404,12 +424,26 @@ export class Scheduler {
     const nodeControllers = new Map<string, AbortController>();
     const nodeStartTimes = new Map<string, string>();
     const reqToWaiter = new Map<number, number>();
+    const activeLeases = new Set<number>();
     const timers = new Map<number, ReturnType<typeof setTimeout>>();
     const pendingTaskErrors = new Map<string, unknown>();
     const childPathsByParent = new Map<string, string[]>();
     const branchCaseByPath = new Map<string, string | undefined>();
     const loopIterOutputs = new Map<string, Record<string, unknown>[]>();
-    const loopIterCount = new Map<string, number>();
+    if (checkpoint) {
+      for (const [lp, decision] of Object.entries(checkpoint.decisions)) {
+        if (decision.kind === 'loop' && Array.isArray(decision.iterationOutputs)) {
+          loopIterOutputs.set(
+            lp,
+            decision.iterationOutputs.map((entry) =>
+              entry && typeof entry === 'object' && !Array.isArray(entry)
+                ? { ...(entry as Record<string, unknown>) }
+                : {},
+            ),
+          );
+        }
+      }
+    }
     const inCatchSet = new Set<string>();
     const metadata = new Map<string, unknown>(
       checkpoint?.metadata ? Object.entries(checkpoint.metadata) : [],
@@ -418,12 +452,35 @@ export class Scheduler {
     let checkpointWriteTail: Promise<void> = Promise.resolve();
     let checkpointWriteError: unknown;
     let eventTail: Promise<void> = Promise.resolve();
+    let runSettled = false;
     const runOutcome: { status: GraphRunStatus; error?: GraphError } = { status: 'completed' };
 
     let resolveDone!: () => void;
     const donePromise = new Promise<void>((res) => {
       resolveDone = res;
     });
+
+    const releaseAllResources = (abortReason?: string): void => {
+      for (const handle of timers.values()) clearTimeout(handle);
+      timers.clear();
+      if (abortReason !== undefined) {
+        for (const [p, ac] of nodeControllers) {
+          if (!ac.signal.aborted) {
+            ac.abort(new GraphError(abortReason, { code: 'GRAPH_CANCELLED', graphId: graph.id, executionPath: p }));
+          }
+        }
+      }
+      const queuedWaiters = [...reqToWaiter.values()];
+      reqToWaiter.clear();
+      for (const wid of queuedWaiters) {
+        this.#pool._cancelWaiter(wid);
+      }
+      const leasesToRelease = [...activeLeases];
+      activeLeases.clear();
+      for (const lid of leasesToRelease) {
+        this.#pool._releaseSlot(lid);
+      }
+    };
 
     const queueSaveCheckpoint = (snapshot: GraphCheckpoint): void => {
       if (!options.checkpoint) return;
@@ -609,18 +666,23 @@ export class Scheduler {
     let stepping = false;
 
     const stepEngine = (event: Record<string, unknown>): void => {
+      if (runSettled) return;
       stepQueue.push(event);
       if (stepping) return;
       stepping = true;
       try {
-        while (stepQueue.length > 0) {
+        while (stepQueue.length > 0 && !runSettled) {
           const next = stepQueue.shift()!;
           let actions: Array<Record<string, unknown>>;
           try {
             actions = engine.step(next);
           } catch (err) {
+            runSettled = true;
+            stepQueue.length = 0;
+            const gErr = toGraphError(err, { graphId: graph.id });
             runOutcome.status = 'failed';
-            runOutcome.error = toGraphError(err, { graphId: graph.id });
+            runOutcome.error = gErr;
+            releaseAllResources(gErr.message);
             resolveDone();
             return;
           }
@@ -666,7 +728,7 @@ export class Scheduler {
             const scopePath = action['scopePath'] as string[];
             const attempt = action['attempt'] as number;
             const timeoutMs = action['timeoutMs'] as number | undefined;
-            const node = nodeRegistry.get(executionPath) as TaskNode<TContext> | undefined;
+            const node = ensureNodeRegistered(executionPath) as TaskNode<TContext> | undefined;
             if (!node) {
               stepEngine({
                 type: 'taskFailed',
@@ -685,7 +747,7 @@ export class Scheduler {
             const executionPath = action['executionPath'] as string;
             const nodeId = action['nodeId'] as string;
             const scopePath = action['scopePath'] as string[];
-            const node = nodeRegistry.get(executionPath);
+            const node = ensureNodeRegistered(executionPath);
             const pred = node && typeof node.runWhen === 'function' ? node.runWhen : undefined;
             const ctx = makeContext(executionPath, nodeId, scopePath, 1, getController(executionPath).signal);
             void Promise.resolve()
@@ -706,7 +768,7 @@ export class Scheduler {
             const executionPath = action['executionPath'] as string;
             const nodeId = action['nodeId'] as string;
             const scopePath = action['scopePath'] as string[];
-            const node = nodeRegistry.get(executionPath) as BranchNode<TContext>;
+            const node = ensureNodeRegistered(executionPath) as BranchNode<TContext>;
             const ctx = makeContext(executionPath, nodeId, scopePath, 1, getController(executionPath).signal);
             void Promise.resolve()
               .then(() => node.select(ctx))
@@ -737,7 +799,7 @@ export class Scheduler {
             const executionPath = action['executionPath'] as string;
             const nodeId = action['nodeId'] as string;
             const scopePath = action['scopePath'] as string[];
-            const node = nodeRegistry.get(executionPath) as ExpandNode<TContext>;
+            const node = ensureNodeRegistered(executionPath) as ExpandNode<TContext>;
             const ctx = makeContext(executionPath, nodeId, scopePath, 1, getController(executionPath).signal);
             void Promise.resolve()
               .then(() => node.discover!(ctx))
@@ -760,7 +822,7 @@ export class Scheduler {
             const nodeId = action['nodeId'] as string;
             const scopePath = action['scopePath'] as string[];
             const manifest = action['manifest'];
-            const node = nodeRegistry.get(executionPath) as ExpandNode<TContext>;
+            const node = ensureNodeRegistered(executionPath) as ExpandNode<TContext>;
             const ctx = makeContext(executionPath, nodeId, scopePath, 1, getController(executionPath).signal);
             void Promise.resolve()
               .then(() =>
@@ -796,7 +858,7 @@ export class Scheduler {
             const scopePath = action['scopePath'] as string[];
             const kind = action['kind'] as 'while' | 'until';
             const iteration = action['iteration'] as number;
-            const node = nodeRegistry.get(executionPath) as LoopNode<TContext>;
+            const node = ensureNodeRegistered(executionPath) as LoopNode<TContext>;
             const ctx = makeContext(executionPath, nodeId, scopePath, 1, getController(executionPath).signal);
             const fn = kind === 'while' ? node.while! : node.until!;
             void Promise.resolve()
@@ -818,7 +880,7 @@ export class Scheduler {
             const nodeId = action['nodeId'] as string;
             const scopePath = action['scopePath'] as string[];
             const iteration = action['iteration'] as number;
-            const node = nodeRegistry.get(executionPath) as LoopNode<TContext>;
+            const node = ensureNodeRegistered(executionPath) as LoopNode<TContext>;
             const ctx = makeContext(executionPath, nodeId, scopePath, 1, getController(executionPath).signal);
             const bodyFn = node.body as (i: number, c: TaskContext<TContext>) => unknown;
             void Promise.resolve()
@@ -826,13 +888,14 @@ export class Scheduler {
               .then(
                 (built) => {
                   const children = built as readonly GraphNode<TContext>[];
-                  const iterPrefix = [...executionPath.split('/'), `iter-${iteration + 1}`];
+                  const iterNum = iteration + 1;
+                  const iterPath = `${executionPath}/iter-${iterNum}`;
+                  const iterPrefix = [...executionPath.split('/'), `iter-${iterNum}`];
                   registerNodes(iterPrefix, children);
                   childPathsByParent.set(
-                    executionPath,
-                    children.map((c) => `${iterPrefix.join('/')}/${c.id}`),
+                    iterPath,
+                    children.map((c) => `${iterPath}/${c.id}`),
                   );
-                  loopIterCount.set(executionPath, iteration + 1);
                   stepEngine({
                     type: 'loopBodyBuilt',
                     executionPath,
@@ -849,7 +912,7 @@ export class Scheduler {
             const nodeId = action['nodeId'] as string;
             const scopePath = action['scopePath'] as string[];
             const detail = action['error'] as FailureDetailWire;
-            const node = nodeRegistry.get(executionPath)!;
+            const node = ensureNodeRegistered(executionPath)!;
             const gErr = buildJsError(detail);
             inCatchSet.add(executionPath);
             const ctx = makeContext(executionPath, nodeId, scopePath, 1, getController(executionPath).signal);
@@ -890,7 +953,7 @@ export class Scheduler {
             const delayMs = action['delayMs'] as number;
             const attempt = action['attempt'] as number;
             const infra = action['infra'] as boolean;
-            const node = nodeRegistry.get(executionPath) as TaskNode<TContext> | undefined;
+            const node = ensureNodeRegistered(executionPath) as TaskNode<TContext> | undefined;
             const lastErr = pendingTaskErrors.get(executionPath);
             const fire = () => {
               timers.delete(timerId);
@@ -902,8 +965,9 @@ export class Scheduler {
             };
             void Promise.resolve()
               .then(() => node?.retry?.onRetry?.({ attempt, infra, delayMs, error: lastErr }))
+              .catch(() => undefined)
               .then(() => {
-                if (engine.isFinished || getController(executionPath).signal.aborted) return;
+                if (runSettled || engine.isFinished || getController(executionPath).signal.aborted) return;
                 const handle = setTimeout(fire, delayMs);
                 timers.set(timerId, handle);
               });
@@ -936,27 +1000,38 @@ export class Scheduler {
           }
           case 'saveCheckpoint': {
             const snap = action['snapshot'] as unknown as GraphCheckpoint;
-            // Snapshot any completed loop iteration outputs into native JS list
+            // Snapshot any newly completed loop iteration outputs into native JS list
             for (const [lp, decision] of Object.entries(snap.decisions)) {
               if (decision.kind === 'loop') {
                 const count = decision.completedIterations;
                 const existing = loopIterOutputs.get(lp) ?? [];
-                if (count > existing.length) {
-                  const node = nodeRegistry.get(lp) as LoopNode<TContext> | undefined;
+                while (existing.length < count) {
+                  const iterNum = existing.length + 1;
+                  const iterPath = `${lp}/iter-${iterNum}`;
+                  const node = ensureNodeRegistered(lp) as LoopNode<TContext> | undefined;
                   const iterChildPaths =
-                    childPathsByParent.get(lp)
+                    childPathsByParent.get(iterPath)
                     ?? (node && Array.isArray(node.body)
-                      ? node.body.map((c) => `${lp}/iter-${count}/${c.id}`)
-                      : []);
-                  const rec: Record<string, unknown> = {};
-                  for (const cp of iterChildPaths) {
-                    if (outputs.has(cp)) {
-                      rec[cp.slice(cp.lastIndexOf('/') + 1)] = outputs.get(cp);
+                      ? node.body.map((c) => `${iterPath}/${c.id}`)
+                      : undefined);
+                  if (iterChildPaths !== undefined) {
+                    const rec: Record<string, unknown> = {};
+                    for (const cp of iterChildPaths) {
+                      if (outputs.has(cp)) {
+                        rec[cp.slice(cp.lastIndexOf('/') + 1)] = outputs.get(cp);
+                      }
                     }
+                    existing.push(rec);
+                  } else {
+                    const snapIter = decision.iterationOutputs?.[iterNum - 1];
+                    existing.push(
+                      snapIter && typeof snapIter === 'object' && !Array.isArray(snapIter)
+                        ? { ...(snapIter as Record<string, unknown>) }
+                        : {},
+                    );
                   }
-                  existing.push(rec);
-                  loopIterOutputs.set(lp, existing);
                 }
+                loopIterOutputs.set(lp, existing);
               }
             }
             queueSaveCheckpoint(snap);
@@ -975,7 +1050,7 @@ export class Scheduler {
                 // Pre-populate childPathsByParent when resuming from checkpointed branch decision
                 const snap = engine.snapshot() as unknown as GraphCheckpoint;
                 const dec = snap.decisions[executionPath];
-                const bNode = nodeRegistry.get(executionPath) as BranchNode<TContext> | undefined;
+                const bNode = ensureNodeRegistered(executionPath) as BranchNode<TContext> | undefined;
                 if (dec?.kind === 'branch' && dec.case && bNode && Object.hasOwn(bNode.cases, dec.case)) {
                   branchCaseByPath.set(executionPath, dec.case);
                   childPathsByParent.set(
@@ -1017,6 +1092,7 @@ export class Scheduler {
             break;
           }
           case 'finished': {
+            runSettled = true;
             runOutcome.status = action['status'] as GraphRunStatus;
             const errDetail = action['error'] as FailureDetailWire | undefined;
             if (errDetail) {
@@ -1030,24 +1106,33 @@ export class Scheduler {
 
       // Atomic batch submission BEFORE releasing finishing slots!
       if (slotRequests.length > 0) {
-        const waiterIds = this.#pool._submitBatch(slotRequests, (idx, lease) => {
-          const reqId = slotReqIds[idx]!;
-          reqToWaiter.delete(reqId);
-          stepEngine({
-            type: 'slotGranted',
-            requestId: reqId,
-            leaseId: lease.leaseId,
-          });
-        });
-        for (let i = 0; i < waiterIds.length; i++) {
-          const reqId = slotReqIds[i]!;
-          if (!engine.isFinished) {
-            reqToWaiter.set(reqId, waiterIds[i]!);
-          }
-        }
+        this.#pool._submitBatch(
+          slotRequests,
+          (idx, lease) => {
+            const reqId = slotReqIds[idx]!;
+            reqToWaiter.delete(reqId);
+            if (runSettled) {
+              this.#pool._releaseSlot(lease.leaseId);
+              return;
+            }
+            activeLeases.add(lease.leaseId);
+            stepEngine({
+              type: 'slotGranted',
+              requestId: reqId,
+              leaseId: lease.leaseId,
+            });
+          },
+          (idx, waiterId) => {
+            const reqId = slotReqIds[idx]!;
+            if (!runSettled && !engine.isFinished) {
+              reqToWaiter.set(reqId, waiterId);
+            }
+          },
+        );
       }
 
       for (const leaseId of releases) {
+        activeLeases.delete(leaseId);
         this.#pool._releaseSlot(leaseId);
       }
     };
@@ -1108,9 +1193,10 @@ export class Scheduler {
           value = await taskPromise;
         }
 
-        // Preserve exact native JS value (even Map/Set/class instances!)
+        // Preserve exact native JS value (even Map/Set/class instances!) while always
+        // recording finite JSON outputs into `result.checkpoint` even without an adapter.
         outputs.set(executionPath, value);
-        const jsonOut = options.checkpoint ? tryCloneFiniteJson(value) : undefined;
+        const jsonOut = tryCloneFiniteJson(value);
         stepEngine({
           type: 'taskCompleted',
           executionPath,
@@ -1137,9 +1223,9 @@ export class Scheduler {
         jsErrors.set(executionPath, gErr);
 
         const retry = node.retry;
-        const isTransient = !timedOut && Boolean(retry?.isTransient?.(actualErr));
-        const shouldRetry = !timedOut && (retry?.shouldRetry ? retry.shouldRetry(actualErr, attempt) : true);
-        const rawHint = !timedOut ? retry?.retryAfterMs?.(actualErr) : undefined;
+        const isTransient = Boolean(retry?.isTransient?.(actualErr));
+        const shouldRetry = retry?.shouldRetry ? retry.shouldRetry(actualErr, attempt) : true;
+        const rawHint = retry?.retryAfterMs?.(actualErr);
         const retryAfterMs =
           rawHint !== undefined && Number.isFinite(rawHint) && rawHint >= 0
             ? Math.floor(rawHint)
@@ -1203,8 +1289,7 @@ export class Scheduler {
 
     if (graphTimeoutHandle) clearTimeout(graphTimeoutHandle);
     removeExternalAbort?.();
-    for (const handle of timers.values()) clearTimeout(handle);
-    timers.clear();
+    releaseAllResources();
 
     await checkpointWriteTail;
     await eventTail;
