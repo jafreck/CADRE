@@ -975,19 +975,23 @@ mod tests {
             ..SandboxOverrides::default()
         });
 
+        let echo_req = |dir: &Path, msg: &str| {
+            if cfg!(windows) {
+                SpawnRequest::new("cmd.exe", dir).args(["/d", "/c", &format!("echo {msg}")])
+            } else {
+                SpawnRequest::new("/bin/sh", dir).args(["-c", &format!("echo {msg}")])
+            }
+        };
+
         // Writing to `extra_denied` fails in `derived` but succeeds in `base`.
         let err = derived
-            .exec(ExecRequest::from_spawn(
-                SpawnRequest::new("/bin/sh", &extra_denied).args(["-c", "echo hi"]),
-            ))
+            .exec(ExecRequest::from_spawn(echo_req(&extra_denied, "hi")))
             .await
             .unwrap_err();
         assert_eq!(err.code(), "SANDBOX_POLICY_DENIED");
 
         let ok = base
-            .exec(ExecRequest::from_spawn(
-                SpawnRequest::new("/bin/sh", &extra_denied).args(["-c", "echo ok"]),
-            ))
+            .exec(ExecRequest::from_spawn(echo_req(&extra_denied, "ok")))
             .await
             .unwrap();
         assert_eq!(ok.exit_code, 0);
@@ -995,9 +999,7 @@ mod tests {
 
         // Writing to `protected` fails in both.
         let err_base = base
-            .exec(ExecRequest::from_spawn(
-                SpawnRequest::new("/bin/sh", &protected).args(["-c", "echo nope"]),
-            ))
+            .exec(ExecRequest::from_spawn(echo_req(&protected, "nope")))
             .await
             .unwrap_err();
         assert_eq!(err_base.code(), "SANDBOX_POLICY_DENIED");

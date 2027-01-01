@@ -287,6 +287,25 @@ fn paths_to_strings(paths: &[PathBuf]) -> Vec<String> {
         .collect()
 }
 
+fn collect_existing_ro_overlays(fs: &crate::policy::ResolvedFsPolicy) -> Vec<PathBuf> {
+    let mut nested_set = BTreeSet::new();
+    let mut existing_ro = Vec::new();
+    for p in fs
+        .read_only_paths
+        .iter()
+        .chain(fs.strict_deny_write_roots.iter().filter(|denied| {
+            fs.writable_dirs
+                .iter()
+                .any(|w| *denied != w && is_path_inside(w, denied))
+        }))
+    {
+        if nested_set.insert(p.clone()) && std::fs::symlink_metadata(p).is_ok() {
+            existing_ro.push(p.clone());
+        }
+    }
+    existing_ro
+}
+
 impl SandboxDriver for BwrapDriver {
     fn mechanism(&self) -> SandboxMechanism {
         SandboxMechanism::Bwrap
@@ -330,21 +349,7 @@ impl SandboxDriver for BwrapDriver {
                 ));
             }
 
-            let mut nested_set = BTreeSet::new();
-            let mut existing_ro: Vec<PathBuf> = Vec::new();
-            for p in prepared.fs.read_only_paths.iter().chain(
-                prepared.fs.strict_deny_write_roots.iter().filter(|denied| {
-                    prepared
-                        .fs
-                        .writable_dirs
-                        .iter()
-                        .any(|w| *denied != w && is_path_inside(w, denied))
-                }),
-            ) {
-                if nested_set.insert(p.clone()) && std::fs::symlink_metadata(p).is_ok() {
-                    existing_ro.push(p.clone());
-                }
-            }
+            let mut existing_ro = collect_existing_ro_overlays(&prepared.fs);
 
             #[cfg(unix)]
             let mut forwarders_guard: Option<HostPortForwarderSet> = None;
@@ -355,9 +360,10 @@ impl SandboxDriver for BwrapDriver {
                         "cadre-helper binary is required for bwrap forward_host_ports".to_owned(),
                     )
                 })?;
-                let helper_real = std::fs::canonicalize(helper).unwrap_or_else(|_| helper.clone());
                 #[cfg(unix)]
                 {
+                    let helper_real =
+                        std::fs::canonicalize(helper).unwrap_or_else(|_| helper.clone());
                     let forwarders =
                         HostPortForwarderSet::open(&prepared.forward_host_ports, None)?;
                     existing_ro.push(forwarders.socket_dir.clone());
@@ -373,6 +379,7 @@ impl SandboxDriver for BwrapDriver {
                 }
                 #[cfg(not(unix))]
                 {
+                    let _ = helper;
                     return Err(SandboxError::DriverUnavailable(
                         "Host port forwarding over Unix sockets requires Unix".to_owned(),
                     ));
@@ -407,7 +414,7 @@ impl SandboxDriver for BwrapDriver {
             bwrap_args.push(bwrap_cmd);
             bwrap_args.extend(bwrap_target_args);
 
-            let mut child = ConfinedChild::spawn(ProcessSpawnRequest {
+            let child = ConfinedChild::spawn(ProcessSpawnRequest {
                 command: "/usr/bin/bwrap".to_owned(),
                 args: bwrap_args,
                 cwd: prepared.cwd,
@@ -420,9 +427,13 @@ impl SandboxDriver for BwrapDriver {
             })?;
 
             #[cfg(unix)]
-            if let Some(guard) = forwarders_guard {
-                child.attach_guard(guard);
-            }
+            let child = {
+                let mut child = child;
+                if let Some(guard) = forwarders_guard {
+                    child.attach_guard(guard);
+                }
+                child
+            };
 
             Ok(child)
         })

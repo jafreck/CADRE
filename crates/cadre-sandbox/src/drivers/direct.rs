@@ -111,15 +111,31 @@ mod tests {
         assert_eq!(driver.mechanism(), SandboxMechanism::Direct);
 
         let cwd = std::env::temp_dir();
-        let child = driver
-            .spawn(PreparedSpawn {
-                request: SpawnRequest::new("/bin/sh", &cwd).env_var("CADRE_DIRECT_TEST", "yes"),
-                cwd: cwd.clone(),
-                target_command: "/bin/sh".to_owned(),
-                target_args: vec![
+        let (target_command, target_args) = if cfg!(windows) {
+            (
+                "cmd.exe".to_owned(),
+                vec![
+                    "/d".to_owned(),
+                    "/c".to_owned(),
+                    "echo %CADRE_DIRECT_TEST%".to_owned(),
+                ],
+            )
+        } else {
+            (
+                "/bin/sh".to_owned(),
+                vec![
                     "-c".to_owned(),
                     "printf '%s' \"$CADRE_DIRECT_TEST\"".to_owned(),
                 ],
+            )
+        };
+        let child = driver
+            .spawn(PreparedSpawn {
+                request: SpawnRequest::new(&target_command, &cwd)
+                    .env_var("CADRE_DIRECT_TEST", "yes"),
+                cwd: cwd.clone(),
+                target_command: target_command.clone(),
+                target_args,
                 fs: empty_resolved_fs(),
                 env: BTreeMap::new(),
                 extra_path: Vec::new(),
@@ -141,13 +157,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.exit_code, 0);
-        assert_eq!(res.stdout, "yes");
+        assert_eq!(res.stdout.trim(), "yes");
 
         let err = driver
             .spawn(PreparedSpawn {
-                request: SpawnRequest::new("/bin/sh", &cwd),
+                request: SpawnRequest::new(&target_command, &cwd),
                 cwd,
-                target_command: "/bin/sh".to_owned(),
+                target_command,
                 target_args: vec!["-c".to_owned(), "echo hi".to_owned()],
                 fs: empty_resolved_fs(),
                 env: BTreeMap::new(),

@@ -415,7 +415,7 @@ mod win_pipe {
 
     impl InheritedConfigPipe {
         pub fn create() -> Result<Self, SandboxError> {
-            let mut sa = SECURITY_ATTRIBUTES {
+            let sa = SECURITY_ATTRIBUTES {
                 nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
                 lpSecurityDescriptor: null_mut(),
                 bInheritHandle: 1,
@@ -438,7 +438,7 @@ mod win_pipe {
                         "SetHandleInformation failed: {err}"
                     )));
                 }
-                let write_file = File::from_raw_handle(write_handle as _);
+                let write_file = File::from_raw_handle(write_handle);
                 Ok(Self {
                     read_handle,
                     write_file: Some(write_file),

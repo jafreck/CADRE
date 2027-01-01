@@ -154,6 +154,7 @@ mod win {
     use crate::protocol::{AppContainerConfig, read_frame};
     use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::{OsStr, OsString};
+    use std::fmt::Write as _;
     use std::fs::{self, File};
     use std::io;
     use std::mem::{size_of, zeroed};
@@ -208,13 +209,12 @@ mod win {
         CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateMutexW,
         CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
         GetCurrentProcess, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
-        LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-        PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, ReleaseMutex,
-        ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
-        UpdateProcThreadAttribute, WaitForSingleObject,
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+        PROCESS_INFORMATION, ReleaseMutex, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+        TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
     };
 
-    const ERROR_ALREADY_EXISTS_HRESULT: i32 = 0x8007_00B7_u32 as i32;
+    const ERROR_ALREADY_EXISTS_HRESULT: i32 = 0x8007_00B7_u32.cast_signed();
     const SDDL_REVISION_1: u32 = 1;
     const SECURITY_DESCRIPTOR_REVISION_1: u32 = 1;
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
@@ -292,9 +292,7 @@ mod win {
                     }
                 }
                 if self.attr_list_init {
-                    DeleteProcThreadAttributeList(
-                        self.attr_list.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST
-                    );
+                    DeleteProcThreadAttributeList(self.attr_list.as_mut_ptr().cast());
                 }
                 if !self.internet_sid.is_null() {
                     LocalFree(self.internet_sid);
@@ -619,7 +617,7 @@ mod win {
                 if !prot {
                     let p_status = unsafe {
                         SetNamedSecurityInfoW(
-                            path_w.as_ptr().cast_mut(),
+                            path_w.as_ptr(),
                             SE_FILE_OBJECT,
                             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
                             null_mut(),
@@ -697,7 +695,7 @@ mod win {
                 };
                 let st = unsafe {
                     SetNamedSecurityInfoW(
-                        path_w.as_ptr().cast_mut(),
+                        path_w.as_ptr(),
                         SE_FILE_OBJECT,
                         set_flags,
                         null_mut(),
@@ -768,7 +766,7 @@ mod win {
                         };
                     unsafe {
                         SetNamedSecurityInfoW(
-                            path_w.as_ptr().cast_mut(),
+                            path_w.as_ptr(),
                             SE_FILE_OBJECT,
                             flags,
                             null_mut(),
@@ -808,7 +806,7 @@ mod win {
             } else {
                 unsafe {
                     SetNamedSecurityInfoW(
-                        path_w.as_ptr().cast_mut(),
+                        path_w.as_ptr(),
                         SE_FILE_OBJECT,
                         DACL_SECURITY_INFORMATION,
                         null_mut(),
@@ -1135,7 +1133,7 @@ mod win {
             let mut attr_size: usize = 0;
             InitializeProcThreadAttributeList(null_mut(), attr_count, 0, &mut attr_size);
             guard.attr_list = vec![0u8; attr_size];
-            let attr_list_ptr = guard.attr_list.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
+            let attr_list_ptr = guard.attr_list.as_mut_ptr().cast();
             if InitializeProcThreadAttributeList(attr_list_ptr, attr_count, 0, &mut attr_size) == 0
             {
                 return Err(format!(
@@ -1181,8 +1179,7 @@ mod win {
             let resolved_exe = resolve_executable(&cfg.executable, &cfg.env);
             let exe_lower = Path::new(&resolved_exe)
                 .file_name()
-                .map(|n| n.to_string_lossy().to_ascii_lowercase())
-                .unwrap_or_default();
+                .map_or_default(|n| n.to_string_lossy().to_ascii_lowercase());
             let (launch_exe, cmd_line_str) = if exe_lower == "cmd.exe"
                 && cfg.args.len() == 4
                 && cfg.args[0].eq_ignore_ascii_case("/d")

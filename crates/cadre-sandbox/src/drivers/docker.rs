@@ -476,6 +476,7 @@ mod tests {
         assert_eq!(err.code(), "SANDBOX_POLICY_DENIED");
     }
 
+    #[cfg(unix)]
     #[test]
     fn golden_docker_run_args_match_v025_byte_for_byte() {
         let fixture_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -575,5 +576,71 @@ mod tests {
                 "Docker argv leaked secret value in case `{id}`"
             );
         }
+    }
+
+    #[test]
+    fn docker_run_args_apply_limits_network_and_never_leak_secret_values() {
+        let driver = DockerSandboxDriver::new(
+            DockerSandboxDriverOptions::new("node:26-slim")
+                .resources(DockerResourceLimits {
+                    cpu_shares: Some(512),
+                    memory_mb: Some(1024),
+                    pids_limit: Some(128),
+                    ulimits: vec![DockerUlimit {
+                        kind: "nofile".to_owned(),
+                        soft: 1024,
+                        hard: 2048,
+                    }],
+                })
+                .extra_run_args(["--cap-drop=ALL"]),
+        )
+        .unwrap();
+
+        let cwd = std::env::temp_dir();
+        let env = BTreeMap::from([
+            ("API_TOKEN".to_owned(), "super-secret-value".to_owned()),
+            ("PATH".to_owned(), "/usr/bin".to_owned()),
+        ]);
+        let prepared = PreparedSpawn {
+            request: SpawnRequest::new("node", &cwd).network(NetworkPolicy::none()),
+            cwd: cwd.clone(),
+            target_command: "node".to_owned(),
+            target_args: vec!["-e".to_owned(), "console.log(1)".to_owned()],
+            fs: ResolvedFsPolicy {
+                read_roots: Vec::new(),
+                explicit_read_roots: Vec::new(),
+                writable_dirs: vec![cwd.clone()],
+                requested_writable: vec![cwd],
+                read_only_paths: Vec::new(),
+                strict_deny_write_roots: Vec::new(),
+                default_deny_parent_roots: Vec::new(),
+            },
+            env,
+            extra_path: Vec::new(),
+            invocation_dir: None,
+            scratch_dir: None,
+            home_dir: None,
+            allowed_loopback_ports: Vec::new(),
+            allow_local_loopback: false,
+            forward_host_ports: Vec::new(),
+            unix_socket_dir: None,
+            listeners: Vec::new(),
+            helper_path: None,
+            process_group: None,
+        };
+
+        let args = driver.build_run_args(&prepared, Some("cadre-test-ctr"), &[]);
+        assert!(args.windows(2).any(|w| w == ["--name", "cadre-test-ctr"]));
+        assert!(args.windows(2).any(|w| w == ["--network", "none"]));
+        assert!(args.windows(2).any(|w| w == ["--memory", "1024m"]));
+        assert!(args.windows(2).any(|w| w == ["--pids-limit", "128"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--ulimit", "nofile=1024:2048"])
+        );
+        assert!(args.contains(&"--cap-drop=ALL".to_owned()));
+        assert!(args.windows(2).any(|w| w == ["-e", "API_TOKEN"]));
+        assert!(!args.windows(2).any(|w| w == ["-e", "PATH"]));
+        assert!(!args.iter().any(|a| a.contains("super-secret-value")));
     }
 }

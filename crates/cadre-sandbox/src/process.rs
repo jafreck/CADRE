@@ -736,11 +736,11 @@ impl ConfinedChild {
         let job = {
             let job =
                 Arc::new(win_job::WindowsJobObject::create().map_err(SandboxError::ProcessFailed)?);
-            if let Some(raw_handle) = child.raw_handle() {
-                if let Err(err) = job.assign_process(raw_handle as _) {
-                    let _ = child.start_kill();
-                    return Err(SandboxError::ProcessFailed(err));
-                }
+            if let Some(raw_handle) = child.raw_handle()
+                && let Err(err) = job.assign_process(raw_handle)
+            {
+                let _ = child.start_kill();
+                return Err(SandboxError::ProcessFailed(err));
             }
             Some(job)
         };
@@ -1370,15 +1370,30 @@ mod tests {
     #[tokio::test]
     async fn spawn_streams_stdin_stdout_stderr_and_respects_max_buffer() {
         let dir = make_temp_dir("cadre-proc-io");
+        let (command, args) = if cfg!(windows) {
+            (
+                "powershell.exe".to_owned(),
+                vec![
+                    "-NoProfile".to_owned(),
+                    "-Command".to_owned(),
+                    "$l=[Console]::In.ReadLine(); [Console]::Out.Write('out:'+$l); [Console]::Error.Write('err:0123456789')".to_owned(),
+                ],
+            )
+        } else {
+            (
+                "/bin/sh".to_owned(),
+                vec![
+                    "-c".to_owned(),
+                    "read line; printf 'out:%s' \"$line\"; printf 'err:0123456789' >&2".to_owned(),
+                ],
+            )
+        };
         let child = ConfinedChild::spawn(ProcessSpawnRequest {
-            command: "/bin/sh".to_owned(),
-            args: vec![
-                "-c".to_owned(),
-                "read line; printf 'out:%s' \"$line\"; printf 'err:0123456789' >&2".to_owned(),
-            ],
+            command,
+            args,
             cwd: dir.clone(),
             env: base_env(),
-            timeout: Some(TimeoutPolicy::from_millis(Some(5_000), None, None)),
+            timeout: Some(TimeoutPolicy::from_millis(Some(15_000), None, None)),
             kill_grace: None,
             #[cfg(unix)]
             inherited_fds: Vec::new(),
@@ -1416,9 +1431,24 @@ mod tests {
     #[tokio::test]
     async fn progress_timeout_extends_on_note_progress_and_cancel_kills_process() {
         let dir = make_temp_dir("cadre-proc-cancel");
+        let (command, args) = if cfg!(windows) {
+            (
+                "cmd.exe".to_owned(),
+                vec![
+                    "/d".to_owned(),
+                    "/c".to_owned(),
+                    "ping -n 30 127.0.0.1 >NUL".to_owned(),
+                ],
+            )
+        } else {
+            (
+                "/bin/sh".to_owned(),
+                vec!["-c".to_owned(), "sleep 30".to_owned()],
+            )
+        };
         let child = ConfinedChild::spawn(ProcessSpawnRequest {
-            command: "/bin/sh".to_owned(),
-            args: vec!["-c".to_owned(), "sleep 30".to_owned()],
+            command,
+            args,
             cwd: dir.clone(),
             env: base_env(),
             timeout: Some(TimeoutPolicy::from_millis(Some(10_000), None, None)),

@@ -774,7 +774,7 @@ mod tests {
 
         let missing_child = worktree.join("future").join("nested");
         let variants = resolve_canonical_maybe_missing(&missing_child);
-        let canon_wt = fs::canonicalize(&worktree).unwrap();
+        let canon_wt = strip_verbatim_prefix(fs::canonicalize(&worktree).unwrap());
         assert!(variants.contains(&canon_wt.join("future").join("nested")));
 
         let git_ro = collect_git_marker_read_only_paths(std::slice::from_ref(&worktree));
@@ -819,7 +819,10 @@ mod tests {
         let resolved = validate_unix_socket_dir(Some(&sock_sub), std::slice::from_ref(&dir))
             .unwrap()
             .unwrap();
-        assert_eq!(resolved, fs::canonicalize(&sock_sub).unwrap());
+        assert_eq!(
+            resolved,
+            strip_verbatim_prefix(fs::canonicalize(&sock_sub).unwrap())
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
