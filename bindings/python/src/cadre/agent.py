@@ -745,20 +745,42 @@ class RateLimitGate:
 
 @dataclass(frozen=True)
 class CostEstimate:
+    total_tokens: int
+    input_tokens: int
+    output_tokens: int
     input_cost: float
     output_cost: float
     total_cost: float
     model: str
-    pricing_found: bool
+    cached_input_tokens: int | None = None
+    cache_write_input_tokens: int | None = None
+    cache_savings: float | None = None
 
     @classmethod
     def from_wire(cls, wire: Mapping[str, Any]) -> CostEstimate:
         return cls(
+            total_tokens=int(wire["totalTokens"]),
+            input_tokens=int(wire["inputTokens"]),
+            output_tokens=int(wire["outputTokens"]),
             input_cost=float(wire["inputCost"]),
             output_cost=float(wire["outputCost"]),
             total_cost=float(wire["totalCost"]),
             model=str(wire["model"]),
-            pricing_found=bool(wire["pricingFound"]),
+            cached_input_tokens=(
+                int(wire["cachedInputTokens"])
+                if wire.get("cachedInputTokens") is not None
+                else None
+            ),
+            cache_write_input_tokens=(
+                int(wire["cacheWriteInputTokens"])
+                if wire.get("cacheWriteInputTokens") is not None
+                else None
+            ),
+            cache_savings=(
+                float(wire["cacheSavings"])
+                if wire.get("cacheSavings") is not None
+                else None
+            ),
         )
 
 
@@ -770,7 +792,7 @@ class CostEstimator:
         *,
         models: Mapping[str, Mapping[str, float]] | None = None,
         cost_overrides: Mapping[str, Mapping[str, float]] | None = None,
-        pricing_unit: Literal["per-1k", "per-1m"] | None = None,
+        pricing_unit: Literal["per1k", "per1m", "per-1k", "per-1m"] | None = None,
         cache_discount: float | None = None,
         cache_write_multiplier: float | None = None,
     ) -> None:
@@ -780,7 +802,8 @@ class CostEstimator:
         if cost_overrides is not None:
             cfg["costOverrides"] = {k: dict(v) for k, v in cost_overrides.items()}
         if pricing_unit is not None:
-            cfg["pricingUnit"] = pricing_unit
+            unit_map = {"per-1k": "per1k", "per-1m": "per1m", "per1k": "per1k", "per1m": "per1m"}
+            cfg["pricingUnit"] = unit_map.get(pricing_unit, pricing_unit)
         if cache_discount is not None:
             cfg["cacheDiscount"] = cache_discount
         if cache_write_multiplier is not None:
