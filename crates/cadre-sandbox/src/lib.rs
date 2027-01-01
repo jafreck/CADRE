@@ -20,6 +20,7 @@ pub use path::{
 pub use policy::{ResolvedFsPolicy, resolve_env, resolve_env_with_host};
 pub use process::{
     ChildExitStatus, ChildStderr, ChildStdin, ChildStdout, ConfinedChild, TeardownHook,
+    TeardownReason,
 };
 pub use sandbox::Sandbox;
 pub use scratch::InvocationScratch;

@@ -158,7 +158,9 @@ mod win_impl {
     use crate::driver::{DriverInvocation, find_in_path};
     use crate::error::{Result, SandboxError};
     use crate::process::win_job::{Win32Process, WinJobObject};
-    use crate::process::{ChildStderr, ChildStdin, ChildStdout, ConfinedChild, TeardownHook};
+    use crate::process::{
+        ChildStderr, ChildStdin, ChildStdout, ConfinedChild, TeardownHook, TeardownReason,
+    };
     use crate::scratch::InvocationScratch;
     use crate::types::NetworkMode;
 
@@ -174,7 +176,7 @@ mod win_impl {
     }
 
     impl TeardownHook for AppContainerTeardown {
-        fn teardown(&self) {
+        fn teardown(&self, _reason: TeardownReason) {
             let sid_ptr = self.sid_bytes.as_ptr() as PSID;
             for path in &self.modified_paths {
                 if let Err(err) = apply_sid_ace(path, sid_ptr, REVOKE_ACCESS, 0) {
@@ -340,7 +342,7 @@ mod win_impl {
                 sid_bytes,
                 modified_paths,
             };
-            cleanup.teardown();
+            cleanup.teardown(TeardownReason::Forced);
             return Err(err);
         }
 
@@ -354,7 +356,7 @@ mod win_impl {
         let (process, job, stdin, stdout, stderr) = match spawn_result {
             Ok(parts) => parts,
             Err(err) => {
-                teardown.teardown();
+                teardown.teardown(TeardownReason::Forced);
                 return Err(err);
             }
         };

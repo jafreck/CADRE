@@ -16,10 +16,20 @@ use crate::scratch::InvocationScratch;
 use crate::timeout::ThreeAxisTimeout;
 use crate::types::{ExecOutput, TimeoutAxis, TimeoutPolicy};
 
+/// Indicates why teardown is being invoked so hooks can skip redundant cleanup
+/// (such as `docker rm -f` after a clean `--rm` container exit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeardownReason {
+    /// The child process exited on its own without cancellation, timeout, or drain timeout.
+    CleanExit,
+    /// The child was cancelled, timed out, forcibly killed, or dropped while running.
+    Forced,
+}
+
 /// Teardown callback executed when a `ConfinedChild` exits, is cancelled, times out,
 /// or is dropped (e.g., `docker rm -f` or Windows `AppContainer` profile/ACE cleanup).
 pub trait TeardownHook: Send + Sync + fmt::Debug {
-    fn teardown(&self);
+    fn teardown(&self, reason: TeardownReason);
 }
 
 /// Async `stdin` handle for a `ConfinedChild`.
@@ -267,8 +277,19 @@ impl ConfinedChild {
         #[cfg(windows)]
         let job = {
             let job = win_job::WinJobObject::create()?;
-            if let Some(raw_handle) = child.raw_handle() {
-                job.assign_raw_handle(raw_handle)?;
+            if let Some(raw_handle) = child.raw_handle()
+                && let Err(err) = job.assign_raw_handle(raw_handle)
+            {
+                if win_job::is_handle_signaled(raw_handle) {
+                    tracing::debug!(
+                        pid,
+                        error = %err,
+                        "child exited before AssignProcessToJobObject; skipping job assignment"
+                    );
+                } else {
+                    let _ = child.start_kill();
+                    return Err(err);
+                }
             }
             Some(job)
         };
@@ -377,13 +398,14 @@ impl ConfinedChild {
     pub async fn kill(&mut self) -> Result<()> {
         let grace = Duration::from_millis(self.timeout_policy.kill_grace_ms);
         self.terminate_tree(grace).await;
-        self.run_teardown();
+        self.run_teardown_async(TeardownReason::Forced).await;
         Ok(())
     }
 
     /// Waits for the child to exit while honoring cancellation and three-axis timeouts.
     ///
-    /// Runs teardown hooks and removes the scratch directory once the process finishes.
+    /// Terminates any lingering process-group descendants, runs teardown hooks off the
+    /// async executor, and removes the scratch directory once the process finishes.
     pub async fn wait(mut self) -> Result<ChildExitStatus> {
         let grace = Duration::from_millis(self.timeout_policy.kill_grace_ms);
         let cancel = self.cancel.clone();
@@ -396,13 +418,13 @@ impl ConfinedChild {
             }
             () = cancel.cancelled() => {
                 self.terminate_tree(grace).await;
-                self.run_teardown();
+                self.run_teardown_async(TeardownReason::Forced).await;
                 self.scratch.take();
                 return Err(SandboxError::cancelled("confined child was cancelled"));
             }
             axis = timeout.wait_expired() => {
                 self.terminate_tree(grace).await;
-                self.run_teardown();
+                self.run_teardown_async(TeardownReason::Forced).await;
                 self.scratch.take();
                 return Err(SandboxError::timeout(format!(
                     "confined child exceeded {axis:?} timeout"
@@ -410,7 +432,8 @@ impl ConfinedChild {
             }
         };
 
-        self.run_teardown();
+        self.cleanup_lingering_descendants_after_exit();
+        self.run_teardown_async(TeardownReason::CleanExit).await;
         self.scratch.take();
         Ok(status)
     }
@@ -479,31 +502,21 @@ impl ConfinedChild {
             handle.abort();
         }
 
-        // Bounded post-exit pipe drain: if a detached grandchild inherited stdout/stderr,
-        // wait at most `post_exit_drain_ms`, then hard-kill the tree and abort drain tasks.
-        let mut drain_timed_out = false;
-        if let Some(handle) = stdout_task
-            && tokio::time::timeout(drain_limit, handle).await.is_err()
-        {
-            drain_timed_out = true;
-        }
-        if let Some(handle) = stderr_task {
-            let remaining = if drain_timed_out {
-                Duration::ZERO
-            } else {
-                drain_limit
-            };
-            if tokio::time::timeout(remaining, handle).await.is_err() {
-                drain_timed_out = true;
-            }
-        }
+        // Bounded concurrent post-exit pipe drain: await both stdout and stderr under a
+        // single deadline so one hung stream never discards already-ready output on the
+        // other, and explicitly abort any unfinished drain task on timeout.
+        let drain_timed_out = drain_pipe_tasks(stdout_task, stderr_task, drain_limit).await;
 
-        if drain_timed_out {
-            // Kill any detached grandchildren still holding pipes open.
-            self.force_kill_tree_now();
-        }
+        // Always terminate any lingering process-group / Job Object descendants (including
+        // background grandchildren that closed stdio before the direct child exited).
+        self.cleanup_lingering_descendants_after_exit();
 
-        self.run_teardown();
+        let reason = if cancelled || timed_out.is_some() || drain_timed_out {
+            TeardownReason::Forced
+        } else {
+            TeardownReason::CleanExit
+        };
+        self.run_teardown_async(reason).await;
         self.scratch.take();
 
         let (stdout_bytes, stdout_truncated) = extract_drain_buffer(&stdout_buf);
@@ -539,7 +552,7 @@ impl ConfinedChild {
 
     async fn terminate_tree(&mut self, grace: Duration) {
         if self.terminated {
-            self.force_kill_tree_now();
+            self.cleanup_lingering_descendants_after_exit();
             return;
         }
 
@@ -555,9 +568,11 @@ impl ConfinedChild {
                 }
                 let _ = child.start_kill();
                 let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-            } else if let Some(pid) = self.pid {
-                // Direct child exited cleanly; ensure no stray process-group descendants linger.
-                kill_unix_group(pid, libc::SIGKILL);
+            }
+            if let Some(pid) = self.pid {
+                // Direct child has been reaped; signal ONLY the process group (`-pgid`)
+                // so we never target a reused PID.
+                kill_unix_group_only(pid, libc::SIGKILL);
             }
             self.terminated = true;
         }
@@ -599,9 +614,41 @@ impl ConfinedChild {
         }
     }
 
-    fn run_teardown(&mut self) {
+    /// Cleans up any remaining process-group or Job Object descendants AFTER the direct
+    /// child has already been reaped, without falling back to signalling a potentially
+    /// reused direct PID.
+    fn cleanup_lingering_descendants_after_exit(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.pid {
+            kill_unix_group_only(pid, libc::SIGKILL);
+        }
+
+        #[cfg(windows)]
+        match &mut self.backend {
+            ChildBackend::Tokio { job, .. } => {
+                if let Some(j) = job {
+                    j.terminate();
+                }
+            }
+            ChildBackend::Win32 { job, .. } => {
+                job.terminate();
+            }
+        }
+    }
+
+    async fn run_teardown_async(&mut self, reason: TeardownReason) {
         if let Some(hook) = self.teardown.take() {
-            hook.teardown();
+            let _ = tokio::task::spawn_blocking(move || hook.teardown(reason)).await;
+        }
+    }
+
+    fn run_teardown_on_drop(&mut self) {
+        if let Some(hook) = self.teardown.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                drop(handle.spawn_blocking(move || hook.teardown(TeardownReason::Forced)));
+            } else {
+                hook.teardown(TeardownReason::Forced);
+            }
         }
     }
 }
@@ -612,10 +659,50 @@ impl Drop for ConfinedChild {
             self.force_kill_tree_now();
             self.terminated = true;
         }
-        self.run_teardown();
+        self.run_teardown_on_drop();
         if let Some(scratch) = self.scratch.take() {
             drop(scratch);
         }
+    }
+}
+
+async fn drain_pipe_tasks(
+    mut stdout_task: Option<tokio::task::JoinHandle<()>>,
+    mut stderr_task: Option<tokio::task::JoinHandle<()>>,
+    drain_limit: Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + drain_limit;
+
+    let stdout_fut = async {
+        if let Some(handle) = stdout_task.as_mut() {
+            let _ = handle.await;
+        }
+    };
+    let stderr_fut = async {
+        if let Some(handle) = stderr_task.as_mut() {
+            let _ = handle.await;
+        }
+    };
+
+    if tokio::time::timeout_at(deadline, async {
+        tokio::join!(stdout_fut, stderr_fut);
+    })
+    .await
+    .is_err()
+    {
+        if let Some(handle) = stdout_task.take()
+            && !handle.is_finished()
+        {
+            handle.abort();
+        }
+        if let Some(handle) = stderr_task.take()
+            && !handle.is_finished()
+        {
+            handle.abort();
+        }
+        true
+    } else {
+        false
     }
 }
 
@@ -718,10 +805,23 @@ fn kill_unix_group(pid: u32, sig: i32) {
     // SAFETY: `kill(-group_id, sig)` signals every process in the child's process group.
     let rc = unsafe { libc::kill(-group_id, sig) };
     if rc != 0 {
-        // Fallback to signalling the direct PID if process group already dissolved.
+        // Fallback to signalling the direct PID while it is still live and unreaped.
         // SAFETY: `group_id` is positive.
         let _ = unsafe { libc::kill(group_id, sig) };
     }
+}
+
+#[cfg(unix)]
+fn kill_unix_group_only(pid: u32, sig: i32) {
+    let Ok(group_id) = libc::pid_t::try_from(pid) else {
+        return;
+    };
+    if group_id <= 0 {
+        return;
+    }
+    // SAFETY: `kill(-group_id, sig)` targets only the child's process group (`-pgid`)
+    // and never falls back to signalling a potentially reused direct PID.
+    let _ = unsafe { libc::kill(-group_id, sig) };
 }
 
 #[cfg(test)]
@@ -795,15 +895,235 @@ mod tests {
 
         let _ = remove_tree_force(&base);
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stderr_output_is_preserved_when_stdout_drain_times_out() {
+        let base = std::env::temp_dir().join(format!("cadre-drain-both-{}", Uuid::new_v4()));
+        let scratch = InvocationScratch::create(&base, &[]).unwrap();
+
+        // Grandchild keeps stdout open while stderr closes immediately after writing.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg("echo stderr-msg >&2; echo stdout-msg; (sleep 30 2>/dev/null) &");
+
+        let policy = TimeoutPolicy {
+            post_exit_drain_ms: 150,
+            ..TimeoutPolicy::default()
+        };
+
+        let child = ConfinedChild::spawn_tokio_command(
+            &mut cmd,
+            false,
+            scratch,
+            None,
+            CancellationToken::new(),
+            policy,
+        )
+        .unwrap();
+
+        let output = child.wait_with_output(None, 4096).await.unwrap();
+        assert_eq!(output.exit_code, Some(0));
+        assert!(output.stdout.contains("stdout-msg"));
+        assert!(
+            output.stderr.contains("stderr-msg"),
+            "stderr was discarded when stdout hung: stderr={:?}",
+            output.stderr
+        );
+
+        let _ = remove_tree_force(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_normal_exit_kills_detached_grandchild_that_closed_stdio() {
+        let base = std::env::temp_dir().join(format!("cadre-orphan-{}", Uuid::new_v4()));
+        let scratch = InvocationScratch::create(&base, &[]).unwrap();
+        let pid_file = base.join("grandchild.pid");
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg(format!(
+            "(sleep 60 </dev/null >/dev/null 2>&1) & echo $! > '{}'",
+            pid_file.display()
+        ));
+
+        let child = ConfinedChild::spawn_tokio_command(
+            &mut cmd,
+            false,
+            scratch,
+            None,
+            CancellationToken::new(),
+            TimeoutPolicy::default(),
+        )
+        .unwrap();
+
+        let output = child.wait_with_output(None, 4096).await.unwrap();
+        assert_eq!(output.exit_code, Some(0));
+
+        let gc_pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("grandchild pid written")
+            .trim()
+            .parse()
+            .expect("valid pid");
+
+        let mut alive = true;
+        for _ in 0..25 {
+            // SAFETY: `kill(pid, 0)` probes liveness without delivering a signal.
+            if unsafe { libc::kill(gc_pid, 0) } != 0 {
+                alive = false;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !alive,
+            "detached grandchild PID {gc_pid} survived normal child exit!"
+        );
+
+        let _ = remove_tree_force(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn teardown_hook_receives_clean_vs_forced_reason_off_executor() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct RecordingHook {
+            clean_calls: Arc<AtomicUsize>,
+            forced_calls: Arc<AtomicUsize>,
+        }
+
+        impl TeardownHook for RecordingHook {
+            fn teardown(&self, reason: TeardownReason) {
+                match reason {
+                    TeardownReason::CleanExit => {
+                        self.clean_calls.fetch_add(1, Ordering::SeqCst);
+                    }
+                    TeardownReason::Forced => {
+                        self.forced_calls.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }
+        }
+
+        let clean_calls = Arc::new(AtomicUsize::new(0));
+        let forced_calls = Arc::new(AtomicUsize::new(0));
+        let base = std::env::temp_dir().join(format!("cadre-teardown-{}", Uuid::new_v4()));
+
+        // Clean exit.
+        let scratch1 = InvocationScratch::create(&base, &[]).unwrap();
+        let mut cmd1 = Command::new("/bin/sh");
+        cmd1.arg("-c").arg("exit 0");
+        let child1 = ConfinedChild::spawn_tokio_command(
+            &mut cmd1,
+            false,
+            scratch1,
+            Some(Box::new(RecordingHook {
+                clean_calls: Arc::clone(&clean_calls),
+                forced_calls: Arc::clone(&forced_calls),
+            })),
+            CancellationToken::new(),
+            TimeoutPolicy::default(),
+        )
+        .unwrap();
+        let out1 = child1.wait_with_output(None, 4096).await.unwrap();
+        assert_eq!(out1.exit_code, Some(0));
+        assert_eq!(clean_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(forced_calls.load(Ordering::SeqCst), 0);
+
+        // Cancelled exit.
+        let scratch2 = InvocationScratch::create(&base, &[]).unwrap();
+        let mut cmd2 = Command::new("/bin/sh");
+        cmd2.arg("-c").arg("sleep 30");
+        let cancel = CancellationToken::new();
+        let child2 = ConfinedChild::spawn_tokio_command(
+            &mut cmd2,
+            false,
+            scratch2,
+            Some(Box::new(RecordingHook {
+                clean_calls: Arc::clone(&clean_calls),
+                forced_calls: Arc::clone(&forced_calls),
+            })),
+            cancel.clone(),
+            TimeoutPolicy {
+                kill_grace_ms: 50,
+                ..TimeoutPolicy::default()
+            },
+        )
+        .unwrap();
+        cancel.cancel();
+        let out2 = child2.wait_with_output(None, 4096).await.unwrap();
+        assert!(out2.cancelled);
+        assert_eq!(clean_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(forced_calls.load(Ordering::SeqCst), 1);
+
+        let _ = remove_tree_force(&base);
+    }
+
+    #[tokio::test]
+    async fn win_async_writer_applies_backpressure_and_flushes_large_payload() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct SlowWriter {
+            buf: Arc<Mutex<Vec<u8>>>,
+            flushed: Arc<AtomicBool>,
+        }
+
+        impl Write for SlowWriter {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                // Slow enough to fill the 16-slot mpsc queue and exercise Poll::Pending.
+                std::thread::sleep(Duration::from_millis(2));
+                self.buf.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushed.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let flushed = Arc::new(AtomicBool::new(false));
+        let mut writer = win_pipe::WinAsyncWriter::from_writer(SlowWriter {
+            buf: Arc::clone(&buf),
+            flushed: Arc::clone(&flushed),
+        });
+
+        let mut expected = Vec::new();
+        // Write 40 separate chunks (> 16 channel capacity) to trigger backpressure.
+        for i in 0u8..40 {
+            let chunk = vec![i; 64];
+            expected.extend_from_slice(&chunk);
+            writer
+                .write_all(&chunk)
+                .await
+                .expect("write_all must not fail with WouldBlock under backpressure");
+        }
+
+        writer
+            .flush()
+            .await
+            .expect("flush must wait for queued writes");
+        assert!(flushed.load(Ordering::SeqCst));
+        assert_eq!(*buf.lock().unwrap(), expected);
+
+        writer.shutdown().await.expect("shutdown must succeed");
+    }
 }
 
 #[cfg(windows)]
 pub(crate) mod win_job {
     use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
-    use std::ptr::null_mut;
+    use std::ptr::{null, null_mut};
+    use std::sync::Arc;
 
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, STILL_ACTIVE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, HANDLE, STILL_ACTIVE, WAIT_FAILED, WAIT_OBJECT_0,
+    };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
@@ -815,6 +1135,12 @@ pub(crate) mod win_job {
 
     use crate::error::{Result, SandboxError};
     use crate::process::ChildExitStatus;
+
+    /// Returns `true` when `process_handle` is already signaled (process has exited).
+    pub(crate) fn is_handle_signaled(process_handle: *mut c_void) -> bool {
+        // SAFETY: `process_handle` is a valid live handle; timeout `0` performs a non-blocking poll.
+        unsafe { WaitForSingleObject(process_handle, 0) == WAIT_OBJECT_0 }
+    }
 
     /// RAII wrapper around a Win32 Job Object configured with `KILL_ON_JOB_CLOSE`.
     #[derive(Debug)]
@@ -829,7 +1155,7 @@ pub(crate) mod win_job {
     impl WinJobObject {
         pub(crate) fn create() -> Result<Self> {
             // SAFETY: Passing null security attributes and null name creates an anonymous Job Object.
-            let handle = unsafe { CreateJobObjectW(null_mut(), null_mut()) };
+            let handle = unsafe { CreateJobObjectW(null(), null()) };
             if handle.is_null() {
                 return Err(SandboxError::io(
                     "CreateJobObjectW failed",
@@ -895,17 +1221,38 @@ pub(crate) mod win_job {
         }
     }
 
+    /// Reference-counted Win32 handle wrapper ensuring `CloseHandle` only runs after
+    /// both `Win32Process` and any in-flight `spawn_blocking` waiters finish.
+    #[derive(Debug)]
+    struct OwnedWinHandle(HANDLE);
+
+    // SAFETY: Win32 process handles can be waited on and closed from any thread.
+    unsafe impl Send for OwnedWinHandle {}
+    unsafe impl Sync for OwnedWinHandle {}
+
+    impl Drop for OwnedWinHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: Closing owned handle once the last `Arc` reference drops.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+                self.0 = null_mut();
+            }
+        }
+    }
+
     /// Wrapper around a raw Win32 process handle (used by the in-process AppContainer driver).
     #[derive(Debug)]
     pub(crate) struct Win32Process {
-        handle: usize,
+        handle: Arc<OwnedWinHandle>,
         pid: u32,
     }
 
     impl Win32Process {
         pub(crate) fn new(handle: HANDLE, pid: u32) -> Self {
             Self {
-                handle: handle as usize,
+                handle: Arc::new(OwnedWinHandle(handle)),
                 pid,
             }
         }
@@ -915,21 +1262,21 @@ pub(crate) mod win_job {
         }
 
         pub(crate) async fn wait(&self) -> Result<ChildExitStatus> {
-            let raw = self.handle;
+            let handle = Arc::clone(&self.handle);
             let code = tokio::task::spawn_blocking(move || -> std::io::Result<i32> {
-                let h = raw as HANDLE;
-                // SAFETY: `h` remains open until `Win32Process` is dropped after `wait` completes.
+                let h = handle.0;
+                // SAFETY: `Arc<OwnedWinHandle>` keeps `h` open until this blocking call completes.
                 let wait_rc = unsafe { WaitForSingleObject(h, INFINITE) };
-                if wait_rc == u32::MAX {
+                if wait_rc == WAIT_FAILED {
                     return Err(std::io::Error::last_os_error());
                 }
                 let mut exit_code: u32 = 0;
-                // SAFETY: `h` is a valid process handle.
+                // SAFETY: `h` is kept alive by `handle`.
                 let ok = unsafe { GetExitCodeProcess(h, &raw mut exit_code) };
                 if ok == 0 {
                     return Err(std::io::Error::last_os_error());
                 }
-                if exit_code == STILL_ACTIVE {
+                if exit_code == STILL_ACTIVE.cast_unsigned() {
                     return Ok(1);
                 }
                 Ok(i32::from_ne_bytes(exit_code.to_ne_bytes()))
@@ -944,29 +1291,20 @@ pub(crate) mod win_job {
             })
         }
     }
-
-    impl Drop for Win32Process {
-        fn drop(&mut self) {
-            if self.handle != 0 {
-                // SAFETY: Closing owned process handle.
-                unsafe {
-                    CloseHandle(self.handle as HANDLE);
-                }
-                self.handle = 0;
-            }
-        }
-    }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub(crate) mod win_pipe {
+    #[cfg(windows)]
     use std::fs::File;
+    use std::future::Future;
     use std::io::{self, Read, Write};
     use std::pin::Pin;
     use std::task::{Context, Poll};
 
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-    use tokio::sync::mpsc;
+    use tokio::sync::{mpsc, oneshot};
+    use tokio_util::sync::PollSender;
 
     /// Bridges a synchronous anonymous Win32 pipe read handle to `tokio::io::AsyncRead`.
     #[derive(Debug)]
@@ -977,12 +1315,18 @@ pub(crate) mod win_pipe {
     }
 
     impl WinAsyncReader {
-        pub(crate) fn new(mut file: File) -> Self {
+        #[cfg(windows)]
+        pub(crate) fn new(file: File) -> Self {
+            Self::from_reader(file)
+        }
+
+        #[cfg_attr(not(windows), allow(dead_code))]
+        pub(crate) fn from_reader<R: Read + Send + 'static>(mut reader: R) -> Self {
             let (tx, rx) = mpsc::channel(16);
             std::thread::spawn(move || {
                 let mut buf = [0u8; 8192];
                 loop {
-                    match file.read(&mut buf) {
+                    match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
                             if tx.blocking_send(Ok(buf[..n].to_vec())).is_err() {
@@ -1041,56 +1385,147 @@ pub(crate) mod win_pipe {
         }
     }
 
-    /// Bridges a synchronous anonymous Win32 pipe write handle to `tokio::io::AsyncWrite`.
+    #[derive(Debug)]
+    enum WriteCmd {
+        Data(Vec<u8>),
+        Flush(oneshot::Sender<io::Result<()>>),
+    }
+
+    /// Bridges a synchronous anonymous Win32 pipe write handle to `tokio::io::AsyncWrite`
+    /// with proper `Poll::Pending` backpressure and flush synchronization.
     #[derive(Debug)]
     pub(crate) struct WinAsyncWriter {
-        tx: Option<mpsc::Sender<Vec<u8>>>,
+        tx: PollSender<WriteCmd>,
+        flush_rx: Option<oneshot::Receiver<io::Result<()>>>,
+        closed: bool,
     }
 
     impl WinAsyncWriter {
-        pub(crate) fn new(mut file: File) -> Self {
-            let (tx, mut rx) = mpsc::channel::<Vec<u8>>(16);
+        #[cfg(windows)]
+        pub(crate) fn new(file: File) -> Self {
+            Self::from_writer(file)
+        }
+
+        pub(crate) fn from_writer<W: Write + Send + 'static>(mut writer: W) -> Self {
+            let (tx, mut rx) = mpsc::channel::<WriteCmd>(16);
             std::thread::spawn(move || {
-                while let Some(chunk) = rx.blocking_recv() {
-                    if file.write_all(&chunk).is_err() {
-                        break;
+                while let Some(cmd) = rx.blocking_recv() {
+                    match cmd {
+                        WriteCmd::Data(chunk) => {
+                            if writer.write_all(&chunk).is_err() {
+                                break;
+                            }
+                        }
+                        WriteCmd::Flush(reply) => {
+                            let res = writer.flush();
+                            let failed = res.is_err();
+                            let _ = reply.send(res);
+                            if failed {
+                                break;
+                            }
+                        }
                     }
                 }
             });
-            Self { tx: Some(tx) }
+            Self {
+                tx: PollSender::new(tx),
+                flush_rx: None,
+                closed: false,
+            }
         }
     }
 
     impl AsyncWrite for WinAsyncWriter {
         fn poll_write(
             self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
+            cx: &mut Context<'_>,
             buf: &[u8],
         ) -> Poll<io::Result<usize>> {
-            let Some(tx) = &self.get_mut().tx else {
+            let this = self.get_mut();
+            if this.closed {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
                     "stdin closed",
                 )));
-            };
-            match tx.try_send(buf.to_vec()) {
-                Ok(()) => Poll::Ready(Ok(buf.len())),
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    Poll::Ready(Err(io::Error::new(io::ErrorKind::WouldBlock, "stdin full")))
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => Poll::Ready(Err(io::Error::new(
+            }
+            if buf.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
+            match this.tx.poll_reserve(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Err(_)) => Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
                     "stdin closed",
                 ))),
+                Poll::Ready(Ok(())) => match this.tx.send_item(WriteCmd::Data(buf.to_vec())) {
+                    Ok(()) => Poll::Ready(Ok(buf.len())),
+                    Err(_) => Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "stdin closed",
+                    ))),
+                },
             }
         }
 
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            if this.flush_rx.is_none() {
+                if this.closed {
+                    return Poll::Ready(Ok(()));
+                }
+                match this.tx.poll_reserve(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(_)) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "stdin closed",
+                        )));
+                    }
+                    Poll::Ready(Ok(())) => {
+                        let (ftx, frx) = oneshot::channel();
+                        if this.tx.send_item(WriteCmd::Flush(ftx)).is_err() {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "stdin closed",
+                            )));
+                        }
+                        this.flush_rx = Some(frx);
+                    }
+                }
+            }
+
+            let Some(rx) = this.flush_rx.as_mut() else {
+                return Poll::Ready(Ok(()));
+            };
+            match Pin::new(rx).poll(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Ok(res)) => {
+                    this.flush_rx = None;
+                    Poll::Ready(res)
+                }
+                Poll::Ready(Err(_)) => {
+                    this.flush_rx = None;
+                    Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "stdin closed",
+                    )))
+                }
+            }
         }
 
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            self.get_mut().tx.take();
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if !self.closed {
+                match self.as_mut().poll_flush(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(res) => {
+                        let this = self.get_mut();
+                        this.closed = true;
+                        this.tx.abort_send();
+                        this.tx.close();
+                        return Poll::Ready(res);
+                    }
+                }
+            }
             Poll::Ready(Ok(()))
         }
     }

@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
@@ -11,9 +12,11 @@ use uuid::Uuid;
 use crate::driver::DriverInvocation;
 use crate::error::{Result, SandboxError};
 use crate::path::path_is_within;
-use crate::process::{ConfinedChild, TeardownHook};
+use crate::process::{ConfinedChild, TeardownHook, TeardownReason};
 use crate::scratch::InvocationScratch;
 use crate::types::{DockerConfig, NetworkMode};
+
+const DOCKER_RM_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DockerMountMode {
@@ -184,19 +187,58 @@ struct DockerTeardownHook {
 }
 
 impl TeardownHook for DockerTeardownHook {
-    fn teardown(&self) {
-        let status = std::process::Command::new(&self.docker_bin)
+    fn teardown(&self, reason: TeardownReason) {
+        if reason == TeardownReason::CleanExit {
+            // `docker run --rm` already removes containers on clean exit; skip spawning `docker rm`.
+            return;
+        }
+
+        let mut child = match std::process::Command::new(&self.docker_bin)
             .args(["rm", "-f", &self.container_name])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
-        if let Err(err) = status {
-            warn!(
-                container = %self.container_name,
-                error = %err,
-                "failed to invoke `docker rm -f` during container teardown"
-            );
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(err) => {
+                warn!(
+                    container = %self.container_name,
+                    error = %err,
+                    "failed to spawn `docker rm -f` during container teardown"
+                );
+                return;
+            }
+        };
+
+        let deadline = Instant::now() + DOCKER_RM_TIMEOUT;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        warn!(
+                            container = %self.container_name,
+                            timeout_secs = DOCKER_RM_TIMEOUT.as_secs(),
+                            "`docker rm -f` timed out during container teardown; killing CLI"
+                        );
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(err) => {
+                    warn!(
+                        container = %self.container_name,
+                        error = %err,
+                        "failed while waiting on `docker rm -f` during container teardown"
+                    );
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+            }
         }
     }
 }
@@ -435,5 +477,41 @@ mod tests {
         assert!(strs.windows(2).any(|w| w == ["--network", "bridge"]));
         assert!(strs.windows(2).any(|w| w == ["--pull", "always"]));
         assert!(!strs.contains(&"-i".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn docker_teardown_skips_clean_exit_and_invokes_on_forced() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("cadre-docker-td-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("called.txt");
+        let fake_docker = dir.join("fake-docker.sh");
+        std::fs::write(
+            &fake_docker,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_docker, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let hook = DockerTeardownHook {
+            docker_bin: fake_docker,
+            container_name: "cadre-sb-test".to_string(),
+        };
+
+        hook.teardown(TeardownReason::CleanExit);
+        assert!(!marker.exists(), "CleanExit must not spawn `docker rm -f`");
+
+        hook.teardown(TeardownReason::Forced);
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap().trim(),
+            "rm -f cadre-sb-test"
+        );
+
+        let _ = crate::path::remove_tree_force(&dir);
     }
 }
