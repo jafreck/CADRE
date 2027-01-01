@@ -9,6 +9,8 @@ pub mod engine;
 pub mod error;
 pub mod lane_pool;
 pub mod retry;
+#[cfg(feature = "tokio")]
+pub mod tokio_driver;
 pub mod types;
 
 pub use checkpoint::{
