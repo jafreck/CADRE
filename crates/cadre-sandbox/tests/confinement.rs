@@ -7,12 +7,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use cadre_sandbox::{
-    ExecRequest, FsPolicy, LoopbackListener, NetworkPolicy, OutputCaptureOptions, Sandbox,
-    SandboxMechanism, SandboxOptions, SandboxOverrides, SpawnRequest, TimeoutAxis, TimeoutPolicy,
-    ToolchainPreset, resolve_helper_path,
+    ExecRequest, FsPolicy, NetworkPolicy, Sandbox, SandboxMechanism, SandboxOptions, SpawnRequest,
+    resolve_helper_path,
+};
+#[cfg(unix)]
+use cadre_sandbox::{
+    LoopbackListener, OutputCaptureOptions, SandboxOverrides, TimeoutAxis, TimeoutPolicy,
+    ToolchainPreset,
 };
 use tokio::net::TcpListener;
 

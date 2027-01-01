@@ -10,6 +10,8 @@ use uuid::Uuid;
 
 use crate::drivers::{BoxFuture, PreparedSpawn, SandboxDriver};
 use crate::error::SandboxError;
+#[cfg(windows)]
+use crate::process::ProcessSpawnRequest;
 use crate::process::{ConfinedChild, unwrap_windows_cmd_wrapper};
 use crate::types::{SandboxCapabilities, SandboxMechanism, ShellMode};
 
@@ -527,7 +529,6 @@ impl SandboxDriver for AppContainerDriver {
             }
             #[cfg(windows)]
             {
-                use crate::process::ProcessSpawnRequest;
                 let helper = prepared.helper_path.as_ref().ok_or_else(|| {
                     SandboxError::HelperMissing(
                         "cadre-helper.exe is required for Windows AppContainer confinement"

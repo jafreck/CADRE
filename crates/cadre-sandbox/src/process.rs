@@ -668,7 +668,7 @@ impl ConfinedChild {
 
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             if invocation.windows_verbatim_arguments {
                 for arg in &invocation.args {
                     cmd.raw_arg(arg);
@@ -676,7 +676,6 @@ impl ConfinedChild {
             } else {
                 cmd.args(&invocation.args);
             }
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
         #[cfg(not(windows))]

@@ -77,6 +77,8 @@ pub fn validate_loopback_listeners(requests: &[LoopbackListener]) -> Result<(), 
 pub struct LoopbackListenerHandle {
     pub name: String,
     pub port: u16,
+    /// Keeps the bound listening socket alive until dropped or handed off on Unix.
+    #[cfg_attr(not(unix), allow(dead_code))]
     socket: Socket,
 }
 
