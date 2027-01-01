@@ -123,9 +123,10 @@ jobs:
           fi
           "$VENV_PY" -m pip install --upgrade pip maturin pytest pytest-asyncio
           "$VENV_PY" bindings/python/scripts/stage_helper.py
+          REPO_ROOT="$(pwd -W 2>/dev/null || pwd)"
           (
             cd bindings/python
-            VIRTUAL_ENV="$(cd ../.. && pwd)/.venv" "../../$VENV_MATURIN" develop
+            VIRTUAL_ENV="${REPO_ROOT}/.venv" "../../$VENV_MATURIN" develop
           )
 
       - name: Run Python confinement, workspace, graph, and agent parity tests

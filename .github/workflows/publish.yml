@@ -155,6 +155,25 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
 
+      - name: Verify release tag matches Cargo workspace version
+        env:
+          TAG_NAME: ${{ github.event.release.tag_name }}
+        run: |
+          CARGO_VER=$(python3 -c '
+          import tomllib
+          with open("Cargo.toml", "rb") as f:
+              ws_ver = tomllib.load(f)["workspace"]["package"]["version"]
+          with open("crates/cadre-python/Cargo.toml", "rb") as f:
+              pkg = tomllib.load(f)["package"]
+          ver = ws_ver if pkg.get("version") == {"workspace": True} else pkg["version"]
+          print(ver)
+          ')
+          if [ "${TAG_NAME}" != "v${CARGO_VER}" ]; then
+            echo "::error::Tag '${TAG_NAME}' does not match Cargo workspace version '${CARGO_VER}'"
+            exit 1
+          fi
+          echo "Verified release tag ${TAG_NAME} matches cadre-python version ${CARGO_VER}"
+
       - uses: actions/download-artifact@v8
         with:
           pattern: native-pkg-*
@@ -286,32 +305,27 @@ jobs:
             target: x86_64
             helper_target: x86_64-unknown-linux-musl
             manylinux: auto
-            zig: false
-          - os: ubuntu-latest
+          # Native Linux ARM64 runner so manylinux aarch64 wheels and static-musl cadre-helper build natively.
+          - os: ubuntu-24.04-arm
             target: aarch64
             helper_target: aarch64-unknown-linux-musl
             manylinux: auto
-            zig: true
           - os: macos-latest
             target: aarch64-apple-darwin
             helper_target: aarch64-apple-darwin
             manylinux: ""
-            zig: false
           - os: macos-latest
             target: x86_64-apple-darwin
             helper_target: x86_64-apple-darwin
             manylinux: ""
-            zig: false
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             helper_target: x86_64-pc-windows-msvc
             manylinux: ""
-            zig: false
           - os: windows-11-arm
             target: aarch64-pc-windows-msvc
             helper_target: aarch64-pc-windows-msvc
             manylinux: ""
-            zig: false
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -327,38 +341,32 @@ jobs:
         with:
           targets: ${{ matrix.helper_target }}
 
-      - name: Install Linux cross-compilation toolchains
-        if: matrix.os == 'ubuntu-latest'
+      - name: Install Linux musl toolchain
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y musl-tools gcc-aarch64-linux-gnu
-
-      - name: Install cargo-zigbuild for Linux ARM64 helper cross-compile
-        if: matrix.zig == true
-        uses: taiki-e/install-action@v2
-        with:
-          tool: zig,cargo-zigbuild
+          sudo apt-get install -y musl-tools
 
       - name: Build and stage compact cadre-helper into bindings/python/src/cadre/_bin
         shell: bash
         run: |
-          if [ "${{ matrix.zig }}" = "true" ]; then
-            python bindings/python/scripts/stage_helper.py \
-              --profile helper-release \
-              --target "${{ matrix.helper_target }}" \
-              --zigbuild
-          else
-            python bindings/python/scripts/stage_helper.py \
-              --profile helper-release \
-              --target "${{ matrix.helper_target }}"
+          python bindings/python/scripts/stage_helper.py \
+            --profile helper-release \
+            --target "${{ matrix.helper_target }}"
+          HELPER="bindings/python/src/cadre/_bin/cadre-helper"
+          if [ -f "${HELPER}.exe" ]; then
+            HELPER="${HELPER}.exe"
           fi
+          SIZE=$(wc -c < "$HELPER" | tr -d '[:space:]')
+          echo "Staged cadre-helper (${{ matrix.helper_target }}) size: ${SIZE} bytes (limit: 358400)"
+          test "$SIZE" -lt 358400
 
       - name: Build abi3-py310 Python wheel via maturin-action
         uses: PyO3/maturin-action@v1
         with:
           working-directory: bindings/python
           target: ${{ matrix.target }}
-          args: --release --out dist ${{ matrix.zig && '--zig' || '' }}
+          args: --release --out dist
           manylinux: ${{ matrix.manylinux }}
           sccache: false
 
@@ -404,6 +412,25 @@ jobs:
       id-token: write # Required for PyPI OIDC Trusted Publishing
     steps:
       - uses: actions/checkout@v7.0.1
+
+      - name: Verify release tag matches Cargo workspace version
+        env:
+          TAG_NAME: ${{ github.event.release.tag_name }}
+        run: |
+          CARGO_VER=$(python3 -c '
+          import tomllib
+          with open("Cargo.toml", "rb") as f:
+              ws_ver = tomllib.load(f)["workspace"]["package"]["version"]
+          with open("crates/cadre-python/Cargo.toml", "rb") as f:
+              pkg = tomllib.load(f)["package"]
+          ver = ws_ver if pkg.get("version") == {"workspace": True} else pkg["version"]
+          print(ver)
+          ')
+          if [ "${TAG_NAME}" != "v${CARGO_VER}" ]; then
+            echo "::error::Tag '${TAG_NAME}' does not match Cargo workspace version '${CARGO_VER}'"
+            exit 1
+          fi
+          echo "Verified release tag ${TAG_NAME} matches cadre-python version ${CARGO_VER}"
 
       - uses: actions/download-artifact@v8
         with:
