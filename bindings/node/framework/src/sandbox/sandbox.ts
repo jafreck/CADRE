@@ -14,6 +14,7 @@ import {
   ConfinedChild,
   formatCancelReasonForNative,
   normalizeExecResult,
+  type CancelReasonState,
   type ConfinementCheckResult,
   type ExecRequest,
   type ExecResult,
@@ -144,7 +145,7 @@ function toNativeSpawnRequest(req: SpawnRequest): NativeSpawnRequest {
 }
 
 function tryDefaultHelperPath(explicit?: string): string | undefined {
-  if (explicit !== undefined) {
+  if (explicit !== undefined && explicit.trim().length > 0) {
     return explicit;
   }
   try {
@@ -157,22 +158,36 @@ function tryDefaultHelperPath(explicit?: string): string | undefined {
 
 function bridgeAbortSignal(signal?: AbortSignal): {
   token: NativeCancelToken | null;
+  cancelState: CancelReasonState;
   cleanup: () => void;
 } {
+  const cancelState: CancelReasonState = {
+    recorded: false,
+    hasValue: false,
+    value: undefined,
+  };
   if (!signal) {
-    return { token: null, cleanup: () => {} };
+    return { token: null, cancelState, cleanup: () => {} };
   }
   const token = new native.NativeCancelToken();
   const onAbort = () => {
+    if (!cancelState.recorded) {
+      cancelState.recorded = true;
+      if (signal.reason !== undefined) {
+        cancelState.hasValue = true;
+        cancelState.value = signal.reason;
+      }
+    }
     token.cancel(formatCancelReasonForNative(signal.reason) ?? null);
   };
   if (signal.aborted) {
     onAbort();
-    return { token, cleanup: () => {} };
+    return { token, cancelState, cleanup: () => {} };
   }
   signal.addEventListener('abort', onAbort, { once: true });
   return {
     token,
+    cancelState,
     cleanup: () => {
       signal.removeEventListener('abort', onAbort);
     },
@@ -377,16 +392,30 @@ export class Sandbox {
       });
     }
 
-    const { token, cleanup } = bridgeAbortSignal(request.signal);
+    const { token, cancelState, cleanup } = bridgeAbortSignal(request.signal);
     try {
       const nativeChild = await this.#native.spawn(toNativeSpawnRequest(request), token);
       return new ConfinedChild(nativeChild, {
         signal: request.signal,
+        cancelState,
         cleanupSignal: cleanup,
       });
     } catch (err) {
       cleanup();
-      throw toSandboxError(err);
+      const sbErr = toSandboxError(err);
+      if (
+        request.signal?.aborted
+        && sbErr.code === 'SANDBOX_CANCELLED'
+        && sbErr.cancelReason === undefined
+        && request.signal.reason !== undefined
+      ) {
+        throw new SandboxError(sbErr.code, sbErr.message, {
+          cause: sbErr.cause ?? err,
+          cancelReason: request.signal.reason,
+          ...(sbErr.meta ? { meta: sbErr.meta } : {}),
+        });
+      }
+      throw sbErr;
     }
   }
 
@@ -443,9 +472,49 @@ export class Sandbox {
   }
 
   async #execStreaming(request: ExecRequest): Promise<ExecResult> {
-    const child = await this.spawn(request);
+    let child: ConfinedChild;
+    try {
+      child = await this.spawn(request);
+    } catch (err) {
+      if (
+        request.signal?.aborted
+        && err instanceof SandboxError
+        && err.code === 'SANDBOX_CANCELLED'
+      ) {
+        return {
+          exitCode: 130,
+          stdout: '',
+          stderr: '',
+          durationMs: 0,
+          timedOut: false,
+          cancelled: true,
+          ...(request.signal.reason !== undefined
+            ? { cancelReason: request.signal.reason }
+            : {}),
+        };
+      }
+      throw err;
+    }
+
     const stdoutBuf = new TailByteBuffer(request.maxBuffer);
     const stderrBuf = new TailByteBuffer(request.maxBuffer);
+    let hasCallbackError = false;
+    let callbackError: unknown;
+
+    const invokeCallbacks = (text: string, kind: OutputStream): void => {
+      if (hasCallbackError) return;
+      try {
+        if (request.isProgress?.(text, kind)) {
+          child.noteProgress();
+        }
+        request.onOutput?.(text, kind);
+      } catch (err) {
+        hasCallbackError = true;
+        callbackError = err;
+        child.cancel('streaming callback error');
+        void child.closeStdin().catch(() => {});
+      }
+    };
 
     const drain = async (
       stream: AsyncIterable<Buffer>,
@@ -454,21 +523,19 @@ export class Sandbox {
     ): Promise<void> => {
       const decoder = new StringDecoder('utf8');
       for await (const chunk of stream) {
+        if (hasCallbackError) break;
         tail.push(chunk);
         const text = decoder.write(chunk);
         if (text.length > 0) {
-          if (request.isProgress?.(text, kind)) {
-            child.noteProgress();
-          }
-          request.onOutput?.(text, kind);
+          invokeCallbacks(text, kind);
+          if (hasCallbackError) break;
         }
       }
-      const trailing = decoder.end();
-      if (trailing.length > 0) {
-        if (request.isProgress?.(trailing, kind)) {
-          child.noteProgress();
+      if (!hasCallbackError) {
+        const trailing = decoder.end();
+        if (trailing.length > 0) {
+          invokeCallbacks(trailing, kind);
         }
-        request.onOutput?.(trailing, kind);
       }
     };
 
@@ -484,17 +551,42 @@ export class Sandbox {
       }
     })();
 
-    const [waitResult] = await Promise.all([
-      child.wait(),
-      drain(child.stdout, 'stdout', stdoutBuf),
-      drain(child.stderr, 'stderr', stderrBuf),
-      stdinPromise,
-    ]);
+    try {
+      const waitPromise = child.wait();
+      const stdoutPromise = drain(child.stdout, 'stdout', stdoutBuf).catch((err) => {
+        child.cancel('stdout stream error');
+        throw err;
+      });
+      const stderrPromise = drain(child.stderr, 'stderr', stderrBuf).catch((err) => {
+        child.cancel('stderr stream error');
+        throw err;
+      });
 
-    return {
-      ...waitResult,
-      stdout: stdoutBuf.toString(),
-      stderr: stderrBuf.toString(),
-    };
+      const results = await Promise.allSettled([
+        waitPromise,
+        stdoutPromise,
+        stderrPromise,
+        stdinPromise,
+      ]);
+
+      if (hasCallbackError) {
+        throw callbackError;
+      }
+
+      for (const settled of results) {
+        if (settled.status === 'rejected') {
+          throw settled.reason;
+        }
+      }
+
+      const waitResult = (results[0] as PromiseFulfilledResult<ExecResult>).value;
+      return {
+        ...waitResult,
+        stdout: stdoutBuf.toString(),
+        stderr: stderrBuf.toString(),
+      };
+    } finally {
+      await child[Symbol.asyncDispose]();
+    }
   }
 }

@@ -115,6 +115,12 @@ export interface ExecRequest extends SpawnRequest {
   readonly isProgress?: (chunk: string, stream: OutputStream) => boolean;
 }
 
+export interface CancelReasonState {
+  recorded: boolean;
+  hasValue: boolean;
+  value: unknown;
+}
+
 export function formatCancelReasonForNative(reason: unknown): string | undefined {
   if (reason === undefined) return undefined;
   if (reason instanceof Error) return reason.message || reason.name;
@@ -158,10 +164,7 @@ export class ConfinedChild implements AsyncDisposable {
   readonly #native: NativeConfinedChild;
   readonly #cleanupSignal?: () => void;
   readonly #signal?: AbortSignal;
-  #explicitCancelReason: { hasValue: boolean; value: unknown } = {
-    hasValue: false,
-    value: undefined,
-  };
+  readonly #cancelState: CancelReasonState;
   #settled = false;
   #waitPromise: Promise<ExecResult> | null = null;
 
@@ -174,11 +177,17 @@ export class ConfinedChild implements AsyncDisposable {
     nativeChild: NativeConfinedChild,
     options?: {
       readonly signal?: AbortSignal;
+      readonly cancelState?: CancelReasonState;
       readonly cleanupSignal?: () => void;
     },
   ) {
     this.#native = nativeChild;
     this.#signal = options?.signal;
+    this.#cancelState = options?.cancelState ?? {
+      recorded: false,
+      hasValue: false,
+      value: undefined,
+    };
     this.#cleanupSignal = options?.cleanupSignal;
 
     this.stdout = {
@@ -248,11 +257,16 @@ export class ConfinedChild implements AsyncDisposable {
 
   /**
    * Cooperatively cancel the running child process.
-   * Any arbitrary JS `reason` value is preserved on `ExecResult.cancelReason`.
+   * Any arbitrary JS `reason` value is preserved on `ExecResult.cancelReason`
+   * using first-writer-wins semantics across `child.cancel()` and `AbortSignal`.
    */
   cancel(reason?: unknown): void {
-    if (!this.#explicitCancelReason.hasValue && reason !== undefined) {
-      this.#explicitCancelReason = { hasValue: true, value: reason };
+    if (!this.#cancelState.recorded) {
+      this.#cancelState.recorded = true;
+      if (reason !== undefined) {
+        this.#cancelState.hasValue = true;
+        this.#cancelState.value = reason;
+      }
     }
     this.#native.cancel(formatCancelReasonForNative(reason) ?? null);
   }
@@ -269,9 +283,14 @@ export class ConfinedChild implements AsyncDisposable {
     try {
       const raw = await this.#native.wait();
       this.#settled = true;
-      const override = this.#signal?.aborted
-        ? { hasValue: this.#signal.reason !== undefined, value: this.#signal.reason }
-        : this.#explicitCancelReason;
+      if (!this.#cancelState.recorded && this.#signal?.aborted) {
+        this.#cancelState.recorded = true;
+        if (this.#signal.reason !== undefined) {
+          this.#cancelState.hasValue = true;
+          this.#cancelState.value = this.#signal.reason;
+        }
+      }
+      const override = this.#cancelState.recorded ? this.#cancelState : undefined;
       return normalizeExecResult(raw, override);
     } catch (err) {
       this.#settled = true;
