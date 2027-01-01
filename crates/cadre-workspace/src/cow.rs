@@ -120,6 +120,31 @@ pub fn canonical_path(path: &Path) -> PathBuf {
     fs::canonicalize(path).map_or_else(|_| normalize_lexical(path), strip_verbatim_prefix)
 }
 
+/// Resolve `path` by canonicalizing its deepest existing ancestor (stripping
+/// Windows verbatim prefixes) and appending any non-existent trailing segments.
+pub(crate) fn canonicalize_deepest_ancestor(path: &Path) -> PathBuf {
+    let normalized = normalize_lexical(path);
+    let mut cursor: &Path = &normalized;
+    let mut missing_tail: Vec<OsString> = Vec::new();
+
+    loop {
+        if let Ok(canon) = fs::canonicalize(cursor).map(strip_verbatim_prefix) {
+            let mut full = canon;
+            for segment in missing_tail.into_iter().rev() {
+                full.push(segment);
+            }
+            return full;
+        }
+        match (cursor.parent(), cursor.file_name()) {
+            (Some(parent), Some(name)) if parent != cursor => {
+                missing_tail.push(name.to_os_string());
+                cursor = parent;
+            }
+            _ => return normalized,
+        }
+    }
+}
+
 /// Returns `true` iff `dir` exists, is a real directory (not a symlink), and its
 /// canonical real path matches its lexical normalized path (no symlink ancestors).
 pub fn assert_canonical_real_dir(dir: &Path) -> bool {
@@ -950,7 +975,9 @@ fn copy_symlink_sync(src: &Path, dst: &Path) -> Result<(), WorkspaceError> {
 
     #[cfg(windows)]
     {
-        let target_is_dir = fs::metadata(src).is_ok_and(|m| m.is_dir());
+        use std::os::windows::fs::FileTypeExt;
+        let target_is_dir = fs::symlink_metadata(src).is_ok_and(|m| m.file_type().is_symlink_dir())
+            || fs::metadata(src).is_ok_and(|m| m.is_dir());
         let res = if target_is_dir {
             std::os::windows::fs::symlink_dir(&target, dst)
         } else {
@@ -1241,14 +1268,35 @@ pub async fn hash_lockfiles(
                         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
                     ) =>
                 {
-                    if let Some(parent) = full.parent()
-                        && let Ok(canon_parent) =
-                            fs::canonicalize(parent).map(strip_verbatim_prefix)
-                        && !path_is_within_or_eq(&canon_parent, &canon_root)
-                    {
-                        return Err(WorkspaceError::SeedUnsafe(format!(
-                            "lockfile {rel:?} traverses symlink outside worktree root"
-                        )));
+                    let mut cursor = full.parent();
+                    while let Some(ancestor) = cursor {
+                        match fs::canonicalize(ancestor).map(strip_verbatim_prefix) {
+                            Ok(canon_ancestor) => {
+                                if !path_is_within_or_eq(&canon_ancestor, &canon_root) {
+                                    return Err(WorkspaceError::SeedUnsafe(format!(
+                                        "lockfile {rel:?} traverses symlink outside worktree root"
+                                    )));
+                                }
+                                break;
+                            }
+                            Err(anc_err)
+                                if matches!(
+                                    anc_err.kind(),
+                                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                                ) =>
+                            {
+                                cursor = ancestor.parent();
+                            }
+                            Err(anc_err) => {
+                                return Err(WorkspaceError::io(
+                                    format!(
+                                        "failed to inspect lockfile ancestor {}",
+                                        ancestor.display()
+                                    ),
+                                    &anc_err,
+                                ));
+                            }
+                        }
                     }
                 }
                 Err(err) => {
@@ -2757,6 +2805,19 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err_parent_missing.code(), "WORKSPACE_SEED_UNSAFE");
+
+        // Nested missing subdirectory under an escaping symlink must also be rejected.
+        let err_nested_missing =
+            hash_lockfiles(&worktree, &["linked-sub/missing-subdir/Cargo.lock"])
+                .await
+                .unwrap_err();
+        assert_eq!(err_nested_missing.code(), "WORKSPACE_SEED_UNSAFE");
+
+        // Normal missing nested subdirectory inside worktree root is simply omitted.
+        let missing_inside = hash_lockfiles(&worktree, &["no-such-dir/nested/Cargo.lock"])
+            .await
+            .unwrap();
+        assert!(missing_inside.is_empty());
 
         // In-tree symlink stays within worktree root and hashes cleanly.
         fs::write(worktree.join("real.lock"), b"lock-data").unwrap();

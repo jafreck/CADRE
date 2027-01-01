@@ -5,7 +5,6 @@
 //! workspace retains Rust `1.88` MSRV compatibility with zero extra crates.
 
 use std::collections::HashMap;
-use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -14,7 +13,7 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
-use crate::cow::{normalize_lexical, strip_verbatim_prefix};
+use crate::cow::canonicalize_deepest_ancestor;
 use crate::error::{CancellationToken, WorkspaceError};
 
 /// Maximum backoff interval while polling a contended lock under a timeout or cancel token.
@@ -59,26 +58,7 @@ fn get_in_process_mutex(lock_path: &Path) -> Arc<AsyncMutex<()>> {
 }
 
 fn normalize_lock_key(path: &Path) -> PathBuf {
-    let normalized = normalize_lexical(path);
-    let mut cursor: &Path = &normalized;
-    let mut missing_tail: Vec<OsString> = Vec::new();
-
-    let canonical = loop {
-        if let Ok(canon) = fs::canonicalize(cursor).map(strip_verbatim_prefix) {
-            let mut full = canon;
-            for segment in missing_tail.into_iter().rev() {
-                full.push(segment);
-            }
-            break full;
-        }
-        match (cursor.parent(), cursor.file_name()) {
-            (Some(parent), Some(name)) if parent != cursor => {
-                missing_tail.push(name.to_os_string());
-                cursor = parent;
-            }
-            _ => break normalized,
-        }
-    };
+    let canonical = canonicalize_deepest_ancestor(path);
 
     #[cfg(any(target_os = "macos", windows))]
     {
