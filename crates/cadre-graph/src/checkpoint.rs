@@ -71,7 +71,11 @@ pub fn validate_finite_json(value: &Value, context: &str) -> GraphResult<()> {
 
 /// Engine-owned control-flow decision recorded in [`GraphCheckpoint::decisions`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum CheckpointDecision {
     /// Selected branch case key (`None` when the branch returned `undefined` / skipped).
     Branch {

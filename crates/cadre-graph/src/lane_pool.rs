@@ -213,7 +213,11 @@ pub struct SlotLease {
 
 /// Immediate outcome of [`LanePool::request_slot`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "camelCase")]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum SlotRequestOutcome {
     /// Slots were available immediately and granted.
     Granted {

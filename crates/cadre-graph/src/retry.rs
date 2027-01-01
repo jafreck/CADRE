@@ -105,7 +105,11 @@ impl RetryPolicy {
 
 /// Decision returned by [`RetryState::on_failure`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "decision", rename_all = "camelCase")]
+#[serde(
+    tag = "decision",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum RetryDecision {
     /// Schedule a retry after `delay_ms` milliseconds.
     RetryAfter {
