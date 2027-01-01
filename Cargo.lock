@@ -51,6 +51,12 @@ dependencies = [
 [[package]]
 name = "cadre-workspace"
 version = "0.1.0"
+dependencies = [
+ "cadre-sandbox",
+ "schemars",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "cfg-if"

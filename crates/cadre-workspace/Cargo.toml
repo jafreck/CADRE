@@ -10,6 +10,10 @@ repository.workspace = true
 readme.workspace = true
 
 [dependencies]
+cadre-sandbox = { path = "../cadre-sandbox" }
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true
