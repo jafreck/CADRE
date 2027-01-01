@@ -2,8 +2,10 @@
 
 pub mod cow;
 pub mod error;
+pub mod git;
 pub mod lock;
 pub mod types;
+pub mod workspace;
 
 pub use cow::{
     CloneMethod, HydrateResult, SanitizeReport, SeedCache, clone_dir_cow, compute_seed_key,
@@ -15,3 +17,4 @@ pub use types::{
     CheckoutMode, CheckoutModeKind, CheckoutRequest, CommitOptions, CommitResult, PruneOptions,
     PruneResult, ReleaseOptions, SeedConfig, WorkspaceConfig, WorkspaceLeaseInfo,
 };
+pub use workspace::{GitWorkspace, WorkspaceLease};
