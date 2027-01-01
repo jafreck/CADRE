@@ -1,0 +1,12 @@
+{
+  "extends": "./bindings/node/tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true
+  },
+  "include": [
+    "bindings/node/framework/__tests__/**/*.ts",
+    "bindings/node/workspace/__tests__/**/*.ts",
+    "tests/live/**/*.ts"
+  ],
+  "exclude": ["node_modules", "**/dist"]
+}

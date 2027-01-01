@@ -1,7 +1,7 @@
 {
   "name": "@cadre-dev/cadre-workspace",
   "private": true,
-  "description": "CADRE agent orchestration framework and runtime isolation providers",
+  "description": "CADRE v1.0 Rust-backed agent orchestration framework, OS/Docker sandbox, and CoW Git workspace",
   "license": "MIT",
   "author": "Jacob Freck",
   "repository": {
@@ -10,21 +10,22 @@
   },
   "type": "module",
   "workspaces": [
-    "packages/*"
+    "bindings/node/*"
   ],
   "engines": {
     "node": ">=26.0.0"
   },
   "scripts": {
-    "clean": "node -e \"const fs=require('node:fs');for(const d of fs.readdirSync('packages')){for(const sub of ['dist','tsconfig.tsbuildinfo'])fs.rmSync('packages/'+d+'/'+sub,{recursive:true,force:true}) }\"",
-    "build": "npm run build --workspaces --if-present",
-    "typecheck": "npm run build --workspaces --if-present && npm run typecheck --workspaces --if-present",
+    "clean": "node -e \"const fs=require('node:fs');for(const p of ['bindings/node/native/dist','bindings/node/native/native','bindings/node/native/tsconfig.tsbuildinfo','bindings/node/framework/dist','bindings/node/framework/tsconfig.tsbuildinfo','bindings/node/workspace/dist','bindings/node/workspace/tsconfig.tsbuildinfo'])fs.rmSync(p,{recursive:true,force:true})\"",
+    "build:native": "node bindings/node/native/scripts/build-local.mjs",
+    "build:ts": "npm run build --workspace=@cadre-dev/native && npm run build --workspace=@cadre-dev/framework && npm run build --workspace=@cadre-dev/workspace",
+    "build": "npm run build:native && npm run build:ts",
+    "typecheck": "npm run typecheck --workspace=@cadre-dev/native && npm run typecheck --workspace=@cadre-dev/framework && npm run typecheck --workspace=@cadre-dev/workspace && tsc -p tsconfig.test.json --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:run": "vitest run",
-    "test:coverage": "vitest run --coverage",
-    "test:docker": "CADRE_E2E_DOCKER=1 vitest run packages/sandbox-docker/__tests__/docker-e2e.test.ts",
-    "test:rust": "cargo test --manifest-path packages/framework/native/windows-sandbox/Cargo.toml",
+    "test:rust": "CADRE_REQUIRE_CONFINEMENT=1 cargo test --workspace --all-features",
+    "test:docker": "CADRE_E2E_DOCKER=1 vitest run bindings/node/framework/__tests__/sandbox.test.ts",
     "test:live": "CADRE_LIVE_AGENTS=1 vitest run --config vitest.live.config.ts"
   },
   "devDependencies": {

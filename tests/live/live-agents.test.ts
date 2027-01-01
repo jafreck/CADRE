@@ -22,7 +22,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
-  getTrackedProcessCount,
+  ProcessGroup,
   Sandbox,
 } from '@cadre-dev/framework/sandbox';
 import {
@@ -39,7 +39,7 @@ import {
 const execFileAsync = promisify(execFile);
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const ECHO_MCP_SERVER = resolve(THIS_DIR, 'echo-mcp-server.mjs');
-const RECORDINGS_DIR = resolve(THIS_DIR, '../../packages/framework/__tests__/fixtures/recordings');
+const RECORDINGS_DIR = resolve(THIS_DIR, '../../fixtures/recordings');
 
 const ENABLED = process.env['CADRE_LIVE_AGENTS'] === '1';
 const RECORD = process.env['CADRE_LIVE_RECORD'] === '1';
@@ -70,7 +70,6 @@ const ADAPTER_SPECS: readonly LiveAdapterSpec[] = [
     create: () => copilot({
       cliCommand: process.env['CADRE_LIVE_COPILOT_BIN'] || 'copilot',
       model: process.env['CADRE_LIVE_COPILOT_MODEL'] || 'gpt-5-mini',
-      allowAllTools: true,
       timeoutMs: 60_000,
     }),
   },
@@ -138,21 +137,23 @@ async function maybeRecord(adapterId: string, scenario: string, response: AgentR
 describe.skipIf(!ENABLED)('Local live-agent smoke & contract suite', () => {
   let rootDir = '';
   let sandbox!: Sandbox;
+  const processGroup = new ProcessGroup();
 
   beforeAll(async () => {
     rootDir = await mkdtemp(join(tmpdir(), 'cadre-live-'));
     const scratchBaseDir = join(rootDir, 'scratch');
     const modePref = process.env['CADRE_LIVE_SANDBOX_MODE'];
     if (modePref === 'disabled') {
-      sandbox = new Sandbox({ mode: 'disabled', scratchBaseDir });
+      sandbox = new Sandbox({ mode: 'disabled', scratchBaseDir, processGroup });
       return;
     }
     const candidate = new Sandbox({
       scratchBaseDir,
       extraReadRoots: [THIS_DIR],
+      processGroup,
     });
     const health = await candidate.checkHealth();
-    sandbox = health.ok ? candidate : new Sandbox({ mode: 'disabled', scratchBaseDir });
+    sandbox = health.ok ? candidate : new Sandbox({ mode: 'disabled', scratchBaseDir, processGroup });
   });
 
   afterAll(async () => {
@@ -263,7 +264,7 @@ describe.skipIf(!ENABLED)('Local live-agent smoke & contract suite', () => {
           return;
         }
         const ac = new AbortController();
-        const baseline = getTrackedProcessCount();
+        const baseline = processGroup.trackedCount;
         const fallbackTimer = setTimeout(() => ac.abort(), 1_500);
         try {
           const res = await runner.run({
@@ -278,7 +279,7 @@ describe.skipIf(!ENABLED)('Local live-agent smoke & contract suite', () => {
           });
           expect(res.ok).toBe(false);
           expect(res.status).toBe('cancelled');
-          expect(getTrackedProcessCount()).toBe(baseline);
+          expect(processGroup.trackedCount).toBe(baseline);
         } finally {
           clearTimeout(fallbackTimer);
         }
