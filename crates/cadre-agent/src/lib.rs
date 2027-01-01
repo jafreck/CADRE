@@ -1,12 +1,22 @@
 //! Layer 2 ACP-first agent runtime, launch profiles, and Claude `stream-json` fallback.
 
+pub mod cost;
 pub mod error;
+pub mod log_sink;
 pub mod rate_limit;
 pub mod transient;
 pub mod types;
 pub mod usage;
 
+pub use cost::{
+    CostEstimate, CostEstimator, CostEstimatorConfig, DEFAULT_MODEL_PRICING_ENTRIES, ModelPricing,
+    PricingUnit, UnknownModelCallback, default_model_pricing,
+};
 pub use error::AgentError;
+pub use log_sink::{
+    AgentLogHandle, AgentLogMetadata, AgentLogRecord, AgentLogSink, FileAgentLogHandle,
+    FileAgentLogSink, format_agent_event,
+};
 pub use rate_limit::{
     RateLimitClock, RateLimitGate, RateLimitGateOptions, RateLimitGateState, RateLimitPolicy,
     RateLimitSleeper, SystemClock, TokioSleeper,
