@@ -5,6 +5,7 @@ pub mod error;
 pub mod json;
 pub mod runtime;
 pub mod sandbox;
+pub mod workspace;
 
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -34,5 +35,6 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(native_info, m)?)?;
     m.add_class::<PyCancelToken>()?;
     sandbox::register(m)?;
+    workspace::register(m)?;
     Ok(())
 }
