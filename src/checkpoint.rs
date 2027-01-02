@@ -294,6 +294,7 @@ impl Snapshot {
             2 * (u32::from(r.feedback.infrastructure) + u32::from(r.feedback.corrections))
         };
         let mut retry_revisions = 0;
+        let mut settled_retry = false;
         for (id, retry) in &self.retries {
             let policy = tasks
                 .iter()
@@ -305,9 +306,13 @@ impl Snapshot {
             }
             retry_revisions += spent(retry);
             if self.outputs.contains_key(id) || failed(id) {
-                retry_revisions += 2;
+                // Final launches remain distinct, but sibling receipts can
+                // share a single progress (or terminal drain) revision.
+                retry_revisions += 1;
+                settled_retry = true;
             }
         }
+        retry_revisions += u32::from(settled_retry);
         if retry_revisions > self.revision {
             return Err("inconsistent checkpoint retry revisions");
         }

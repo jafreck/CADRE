@@ -200,6 +200,18 @@ enum Change {
     },
 }
 
+impl Change {
+    fn is_completion(&self) -> bool {
+        matches!(
+            self,
+            Self::Return {
+                result: Returned::Success { .. },
+                ..
+            }
+        )
+    }
+}
+
 #[derive(Serialize)]
 enum Returned {
     Success {
@@ -305,23 +317,35 @@ impl Run {
     }
 
     fn apply_pending(&mut self) -> Barrier {
-        let (change, bytes) = self.pending.pop_front().unwrap();
-        self.pending_bytes -= bytes;
-        match change {
-            Change::Flush(invocation, changes) => {
-                self.journal.as_mut().unwrap().metadata.extend(changes);
-                Barrier::Flush(invocation)
-            }
-            Change::Return {
-                invocation,
-                task,
-                result,
-            } => {
-                self.accept(invocation, task, result);
-                if self.workflow.failure.is_some() {
-                    return Barrier::Stop;
+        // Share a revision only between adjacent completions. A flush needs
+        // its own acknowledgement and a spent retry its own settlement.
+        loop {
+            let (change, bytes) = self.pending.pop_front().unwrap();
+            self.pending_bytes -= bytes;
+            match change {
+                Change::Flush(invocation, changes) => {
+                    self.journal.as_mut().unwrap().metadata.extend(changes);
+                    return Barrier::Flush(invocation);
                 }
-                Barrier::Progress
+                Change::Return {
+                    invocation,
+                    task,
+                    result,
+                } => {
+                    let completion = matches!(result, Returned::Success { .. });
+                    self.accept(invocation, task, result);
+                    if self.workflow.failure.is_some() {
+                        return Barrier::Stop;
+                    }
+                    if !completion
+                        || !self
+                            .pending
+                            .front()
+                            .is_some_and(|(next, _)| next.is_completion())
+                    {
+                        return Barrier::Progress;
+                    }
+                }
             }
         }
     }

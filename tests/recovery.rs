@@ -1037,6 +1037,20 @@ fn parallel(budget: usize) -> Scheduler {
 }
 
 #[test]
+fn queued_completions_share_one_revision_after_a_flush() {
+    let mut s = parallel(4096);
+    save(&mut s, flush(1));
+    assert!(step(&mut s, receipt(2, json!(2))).is_empty());
+    assert!(step(&mut s, receipt(3, json!(3))).is_empty());
+    assert!(matches!(&step(&mut s, saved(4))[..], [
+        (1, Action::Flushed { invocation: 1, revision: 4, committed: true }),
+        (1, Action::SaveCheckpoint { expected_revision: 4, snapshot }),
+    ] if snapshot.outputs["use"] == 2 && snapshot.outputs["publish/other"] == 3
+        && snapshot.metadata.len() == 3 && snapshot.attempts.len() == 1));
+    assert!(step(&mut s, saved(5)).is_empty());
+}
+
+#[test]
 fn pending_overflow_preserves_outstanding_intent_and_acknowledges_each_flush_once() {
     for overflow_flush in [false, true] {
         let mut s = parallel(4096);
@@ -1114,6 +1128,65 @@ fn draining_accepts_ordinary_reports_but_never_starts_a_repair_round() {
     assert!(snapshot.rounds.is_empty());
     assert_eq!(snapshot.outputs["publish/other"], 2);
     assert!(matches!(&snapshot.attempts[..], [a] if a.task == "publish"));
+}
+
+#[test]
+fn retried_siblings_can_share_a_terminal_receipt_revision_and_reload() {
+    let begin = |snapshot| {
+        let mut input = start(config(snapshot));
+        if let Input::Start { tasks, .. } = &mut input {
+            tasks.remove(1);
+            for task in tasks {
+                task.retry = Some(RetryPolicy {
+                    infrastructure: 1,
+                    corrections: 0,
+                    delay_ms: 0,
+                });
+            }
+        }
+        input
+    };
+    let mut s = Scheduler::default();
+    s.set_lanes([("default".into(), 2)].into()).unwrap();
+    save(&mut s, begin(None));
+    step(&mut s, saved(1));
+    step(&mut s, saved(2));
+    for invocation in [1, 2] {
+        step(
+            &mut s,
+            Input::AgentFailed {
+                run: 1,
+                invocation,
+                code: "RATE_LIMITED".into(),
+                retry_after_ms: None,
+            },
+        );
+    }
+    for revision in 3..=6 {
+        step(&mut s, saved(revision));
+    }
+    step(&mut s, Input::Cancel(1));
+    step(&mut s, respond(3, json!(3)));
+    let mut snapshot = save(&mut s, respond(4, json!(4)));
+    assert_eq!(snapshot.revision, 7);
+    assert!(matches!(
+        &step(&mut Scheduler::default(), begin(Some(snapshot.clone())))[..],
+        [
+            (1, Action::Restore { .. }),
+            (
+                1,
+                Action::Finish {
+                    outcome: Outcome::Completed { .. }
+                }
+            ),
+        ]
+    ));
+    snapshot.revision -= 1;
+    assert!(
+        Scheduler::default()
+            .advance(0, begin(Some(snapshot)))
+            .is_err()
+    );
 }
 
 #[test]
