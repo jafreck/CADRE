@@ -113,7 +113,7 @@ impl Conversation {
         let Some(tx) = &self.events else {
             return;
         };
-        if self.sent >= 32
+        if self.sent >= MAX_UPDATES
             || serde_json::to_vec(&update).unwrap().len() > 8192
             || tx.try_send(update).is_err()
         {
@@ -310,7 +310,7 @@ impl Sandbox {
     ) -> io::Result<Execution> {
         let effective = self.resolve(&launch)?;
         let deadline = Instant::now() + Duration::from_millis(effective.timeout_ms.into());
-        let mut child = self.spawn(&launch, &effective, true)?;
+        let (mut child, init) = self.spawn(&launch, &effective, true).await?;
         let stderr = tokio::spawn(capture(child.stderr.take().unwrap()));
         let mut peer = Conversation {
             input: child.stdin.take().unwrap(),
@@ -348,7 +348,7 @@ impl Sandbox {
             })
             .await;
         }
-        let exit_code = reap(&mut child).await?;
+        let exit_code = reap(&mut child, init).await?;
         let (stderr, stderr_truncated) = timeout(DRAIN, stderr).await???;
         Ok(Execution {
             report: Report {

@@ -83,6 +83,26 @@ async fn usage_protocol_errors_and_permissions_never_relaunch() {
 }
 
 #[tokio::test]
+async fn cancelling_during_namespace_setup_does_not_leave_open_pipes() {
+    let dir = tempfile::tempdir().unwrap();
+    let sandbox = fixture(&dir);
+    for _ in 0..8 {
+        let (stop, signal) = oneshot::channel();
+        let launch = Launch::new("/usr/bin/sleep", ["30"]);
+        let job = sandbox.exec(launch, Some(signal));
+        tokio::pin!(job);
+        // Poll the launch once, then cancel before waiting for any child output.
+        tokio::select! {
+            biased;
+            _ = &mut job => panic!("unexpected early exit"),
+            () = std::future::ready(()) => stop.send(()).unwrap(),
+        }
+        let result = timeout(Duration::from_secs(5), job).await.unwrap().unwrap();
+        assert_eq!(result.report.status, Status::Cancelled);
+    }
+}
+
+#[tokio::test]
 async fn cancellation_reaps_detached_descendants_even_under_pressure() {
     for mode in ["cooperate", "ignore", "flood"] {
         let dir = tempfile::tempdir().unwrap();

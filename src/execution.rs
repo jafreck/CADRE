@@ -3,13 +3,15 @@ mod acp;
 pub use acp::{Agent, AgentOutcome, Update, Usage};
 use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
 use rustix::io::{Errno, FdFlags, fcntl_setfd};
+use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Seek, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -19,7 +21,8 @@ use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
 use tokio::time::{Instant, sleep_until, timeout};
 
-const CAPTURE: usize = 65536;
+pub const CAPTURE: usize = 65536;
+pub const MAX_UPDATES: usize = 32;
 const DRAIN: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Default, Deserialize, JsonSchema)]
@@ -197,12 +200,12 @@ impl Sandbox {
         })
     }
 
-    fn spawn(
+    async fn spawn(
         &self,
         launch: &Launch,
         effective: &Effective,
         interactive: bool,
-    ) -> io::Result<Child> {
+    ) -> io::Result<(Child, OwnedFd)> {
         let work = below(&self.root, &effective.directory)?;
         if !work.metadata()?.is_dir() {
             return Err(denied("expected working directory"));
@@ -300,6 +303,15 @@ impl Sandbox {
                 .arg(file.as_raw_fd().to_string())
                 .arg(dest);
         }
+        // Killing the outer monitor during startup can race PID 1 installing
+        // its parent-death signal. Pin the namespace init before allowing exec.
+        let (info, report) = UnixStream::pair()?;
+        info.set_read_timeout(Some(DRAIN))?;
+        let (gate, release) = io::pipe()?;
+        cmd.arg("--info-fd")
+            .arg(report.as_raw_fd().to_string())
+            .arg("--block-fd")
+            .arg(gate.as_raw_fd().to_string());
         cmd.args(["--remount-ro", "/", "--chdir", "/work", "--"])
             .arg(&launch.program)
             .args(&launch.args);
@@ -307,6 +319,8 @@ impl Sandbox {
         // the pinned files alive through exec, without changing parent flags.
         unsafe {
             cmd.pre_exec(move || {
+                fcntl_setfd(&report, FdFlags::empty())?;
+                fcntl_setfd(&gate, FdFlags::empty())?;
                 if let Some(file) = &environment {
                     fcntl_setfd(file, FdFlags::empty())?;
                 }
@@ -316,7 +330,25 @@ impl Sandbox {
                 Ok(())
             });
         }
-        cmd.spawn()
+        let mut child = cmd.spawn()?;
+        drop(cmd);
+        let init = tokio::task::spawn_blocking(move || -> io::Result<OwnedFd> {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "kebab-case")]
+            struct Info {
+                child_pid: i32,
+            }
+            let info: Info = serde_json::from_reader(io::Read::take(info, 4096))?;
+            let pid =
+                Pid::from_raw(info.child_pid).ok_or_else(|| denied("invalid namespace PID"))?;
+            Ok(pidfd_open(pid, PidfdFlags::empty())?)
+        })
+        .await?;
+        if init.is_err() {
+            child.kill().await?;
+        }
+        drop(release);
+        Ok((child, init?))
     }
 
     pub async fn verify(&self) -> io::Result<Report> {
@@ -343,11 +375,16 @@ impl Sandbox {
     pub async fn exec(
         &self,
         launch: Launch,
-        cancel: Option<oneshot::Receiver<()>>,
+        mut cancel: Option<oneshot::Receiver<()>>,
     ) -> io::Result<Execution> {
         let effective = self.resolve(&launch)?;
+        if cancel.as_mut().is_some_and(|signal| {
+            !matches!(signal.try_recv(), Err(oneshot::error::TryRecvError::Empty))
+        }) {
+            return Ok(Execution::unlaunched(effective, Status::Cancelled, None));
+        }
         let deadline = Instant::now() + Duration::from_millis(effective.timeout_ms.into());
-        let mut child = self.spawn(&launch, &effective, false)?;
+        let (mut child, init) = self.spawn(&launch, &effective, false).await?;
         let stdout = tokio::spawn(capture(child.stdout.take().unwrap()));
         let stderr = tokio::spawn(capture(child.stderr.take().unwrap()));
         let status = tokio::select! {
@@ -356,7 +393,7 @@ impl Sandbox {
             () = sleep_until(deadline) => Status::TimedOut,
             exit = child.wait() => if exit?.success() {Status::Completed} else {Status::Failed},
         };
-        let exit_code = reap(&mut child).await?;
+        let exit_code = reap(&mut child, init).await?;
         let ((stdout, stdout_truncated), (stderr, stderr_truncated)) = timeout(DRAIN, async {
             Ok::<_, io::Error>((stdout.await??, stderr.await??))
         })
@@ -396,9 +433,30 @@ async fn cancelled(cancel: Option<oneshot::Receiver<()>>) {
     }
 }
 
-async fn reap(child: &mut Child) -> io::Result<Option<i32>> {
+async fn reap(child: &mut Child, init: OwnedFd) -> io::Result<Option<i32>> {
     if child.try_wait()?.is_none() {
-        child.start_kill()?;
+        match pidfd_send_signal(init, Signal::KILL) {
+            Ok(()) | Err(Errno::SRCH) => {}
+            Err(error) => return Err(error.into()),
+        }
     }
     Ok(timeout(DRAIN, child.wait()).await??.code())
+}
+
+impl Execution {
+    pub fn unlaunched(effective: Effective, status: Status, agent: Option<AgentOutcome>) -> Self {
+        Self {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            report: Report {
+                effective,
+                status,
+                agent,
+                exit_code: None,
+                proof: None,
+                stdout_truncated: false,
+                stderr_truncated: false,
+            },
+        }
+    }
 }
