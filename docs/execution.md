@@ -1,16 +1,62 @@
-# Commands and agents on Linux
+# Commands and agents
 
 ## Prerequisites
 
-Confined execution requires Linux with user, mount, PID and network namespaces,
+There is no unrestricted fallback. Run `session.verify()` (or the leased
+equivalent) on each host before relying on its policy.
+
+**Linux** requires user, mount, PID and network namespaces,
 `openat2`, pidfds, `/usr/bin/bwrap` (tested with 0.9.0), `/usr/bin/python3` and a
-merged `/usr`. There is no unrestricted fallback.
+merged `/usr`.
 
 On Ubuntu 24.04 with restricted unprivileged user namespaces, CI loads
 `/usr/share/apparmor/extra-profiles/bwrap-userns-restrict` from
 `apparmor-profiles` with `sudo apparmor_parser -r`. This allows bubblewrap
 to set up the private loopback interface without disabling the host restriction
 or granting capabilities to the sandboxed program.
+
+**macOS** uses `/usr/bin/sandbox-exec` with a default-deny Seatbelt
+profile, `/usr/bin/perl` for verification, `/bin/sh` for the process-group
+monitor and `/usr/bin/git` for worktrees. Install Xcode command-line tools.
+The monitor terminates the group if the runtime exits. This is not a PID
+namespace: do not rely on it to reap a process that leaves the group.
+Seatbelt is deprecated; check availability on the target OS.
+
+**Windows** requires a local NTFS workspace, AppContainer profiles, Job
+Objects, Windows PowerShell for verification, and Git for Windows installed
+in `%ProgramFiles%\Git` for worktrees. Allow only the session user, SYSTEM
+and Administrators access to the log directories and their children. The
+runtime creates a separate AppContainer and kill-on-close job per launch.
+Offline jobs have no network capabilities. Online jobs receive Windows
+Internet and private-network capabilities, not a loopback exemption.
+AppContainer can also read OS resources accessible to application packages.
+
+### Portable launches
+
+Use `/tool` for one self-contained, explicitly granted executable, or
+`/tools/<name>/bin/<file>` with a selected toolchain. Use native binaries
+(`.exe` on Windows). For OS commands use an absolute executable directly
+in `/usr/bin` on Linux, `/bin` or `/usr/bin` on macOS, or the system
+directory on Windows (also `WindowsPowerShell\v1.0\powershell.exe`).
+There is no implicit shell, translation of script text or rewriting of argv.
+The word-count snippets below use Unix `wc`; the [verified edit](../examples/python/verified_edit.py)
+example chooses programs per platform.
+
+Use the current directory or `CADRE_WORK` for work, `CADRE_CANDIDATE`
+for the original scratch input, and `CADRE_INPUTS`, `CADRE_TOOLS` and
+`CADRE_EVIDENCE` as directory prefixes. Join names with the host path API.
+The runtime reserves these environment keys and `CADRE_SERVICE_<name>`.
+ACP receives the actual working directory. On macOS and Windows selected
+inputs, toolchains and evidence are copied into private staging. Use plain
+files and directories without symlinks, hard links or reparse points.
+Scratch space uses the host temporary volume, not a Linux tmpfs quota.
+
+Windows also stages the working tree, excluding Git metadata, so it never
+grants the container access to the original directory or changes its ACL.
+Writable launches copy edits back after job teardown, not during execution.
+Copy-back is not a transaction. Keep concurrent writers on separate leases;
+changes to the original tree can cause settlement to fail. Scratch and
+read-only launches never copy back.
 
 ## Access policy
 
@@ -41,8 +87,8 @@ async with Session(policy={"root": root}) as session:
     print(result.report["status"], result.stdout.decode())
 ```
 
-Relative `directory` selects a
-subdirectory; the child sees only that directory at `/work`, OS runtime mounts,
+Relative `directory` selects a subdirectory. On Linux the child sees
+only that directory at `/work`, OS runtime mounts,
 private `/home` and `/tmp`, and optionally one application-supplied executable
 at `/tool`. The driver pins mounts by descriptor, rejects symlinks and protects
 the checkout's `.git` metadata. Use a clean workspace, not a directory containing
@@ -55,7 +101,7 @@ for scratch builds and self-extracting tools.
 
 Grant named `inputs` and `toolchains` as maps of names to canonical paths
 in the session policy. Each launch selects names explicitly using lists
-with those same keys. Inputs appear under `/inputs/<name>` and toolchain
+with those same keys. On Linux inputs appear under `/inputs/<name>` and toolchain
 directories under `/tools/<name>` with their `bin` directories on `PATH`.
 Both are read-only. Do not grant entire home directories or state trees.
 
@@ -91,7 +137,7 @@ grant a separate owner-only `commandDirectory` and set `log` to a fresh ID
 on the launch. Only `<id>.command/{stdout,stderr}` is complete, never
 `<id>.partial`. A required recording failure fails the operation even
 for advisory checks. Grant a repair read-only access with `evidence: [id]`;
-it sees `/evidence/<id>/{stdout,stderr}`, not the parent or agent transcripts.
+it sees `<CADRE_EVIDENCE>/<id>/{stdout,stderr}`, not the parent or agent transcripts.
 The deadline defaults to 30 seconds (maximum one hour), followed by at
 most 250 ms of ACP cancellation grace and bounded teardown.
 
@@ -99,13 +145,17 @@ most 250 ms of ACP cancellation grace and bounded teardown.
 
 Declare a service by name under `policy.services` with its `program` and
 `args`. Select it on an offline command with `services: ["oracle"]`. Each
-service must listen on `/services/<name>/socket` and write `READY` followed
+service must listen on the filesystem Unix socket named by the
+`CADRE_SERVICE_<name>` environment variable (`/services/<name>/socket`
+on Linux) and write `READY` followed
 by a newline to stdout. See [the example oracle](../tests/fixtures/oracle.py). The
 command and selected services consume process capacity together, including
 startup and teardown. A missing readiness signal, service exit or cancellation
 must not be mistaken for a successful comparison.
 
-This Linux integration uses private filesystem Unix sockets. It does not
+Windows services need Winsock `AF_UNIX` support. The runtime checks the
+endpoint type before dispatch; Linux also checks the listener in `/proc`.
+This integration does not
 expose arbitrary host ports or implement a host TCP forwarding service.
 Use `scratch: true` to test build products without editing the candidate.
 
@@ -168,10 +218,10 @@ recording and application exceptions do not authorize a retry.
 ### Transcripts
 
 Recording is independent. Grant a dedicated, owner-only `transcriptDirectory`
-outside the workspace and runtime mounts in the session policy, then supply
+outside the workspace and runtime paths in the session policy, then supply
 `transcript: "unique_attempt_id"` per invocation (1-128 ASCII letters,
 digits, `_` or `-`). Keep this directory private and on a local filesystem.
-Each new mode-0600 file starts as `<id>.partial`. Only after teardown,
+Each new private file (mode 0600 on Unix) starts as `<id>.partial`. Only after teardown,
 drain, sync and close does Rust publish `<id>.transcript` without replacement.
 The application controls access, retention and deletion. These files may
 contain credentials and private application data. They are not proof of an external effect.

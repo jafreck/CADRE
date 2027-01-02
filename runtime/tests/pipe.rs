@@ -52,7 +52,7 @@ fn host_only_sessions_do_not_authorize_native_operations() {
     assert_eq!(frames[4]["kind"], "ok");
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 #[test]
 fn unavailable_confinement_is_rejected_before_accepting_a_host_only_hello() {
     use cadre_runtime::execution::{Policy, Sandbox};

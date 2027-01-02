@@ -58,7 +58,7 @@ qualification. The Linux job stages `unqualified-packages` for one day.
 The provider job reinstalls those packages without rebuilding the runtime.
 Only after all three jobs pass does the release job publish those same
 files as `cadre-linux-x64-gnu`. Branch and PR runs never publish to a registry.
-See [native feasibility](native-feasibility.md) for the other targets.
+See [native qualification](native-feasibility.md) for the other targets.
 
 ## Release gates
 
@@ -69,9 +69,8 @@ protocol. A build manifest is not qualification. `--callbacks-only` checks
 installation without confinement and cannot promote an artifact.
 
 Only a protected `v<version>` tag can promote. The native workflow requires
-the full installed suite for tags, not its callback smoke test. This
-**blocks publication** until macOS and Windows confinement, Git and native
-integration work. Confirm minimum systems, signing and notarization before
+the installed desktop suite on branches, PRs and tags. A failing native
+job blocks publication. Confirm minimum systems, signing and notarization before
 signing and testing the final binaries. Never sign or rebuild after testing.
 
 Before enabling publishing, configure protected tags, required reviewers
@@ -106,6 +105,13 @@ version or move a release Git tag.
   waiters; running callbacks keep the grant until they settle or the session ends.
   [Process admission](../runtime/src/admission.rs) owns capacity, cooldowns and deadlines;
   [runtime jobs](../runtime/src/session/jobs.rs) own the I/O, not a second capacity counter.
+- Commands, ACP agents and services use the same [execution pipeline](../runtime/src/execution/pipeline.rs).
+  It selects grants, constructs the child environment and checks cancellation
+  before releasing a prepared launch. Only one backend is compiled:
+  [Linux](../runtime/src/execution/linux.rs), [macOS](../runtime/src/execution/macos.rs)
+  or [Windows](../runtime/src/execution/windows.rs). The backend owns OS
+  confinement and tree teardown. [Settlement](../runtime/src/execution/settlement.rs)
+  drains pipes before a recording can be published or a slot reused.
 - The [session engine](../runtime/src/session/engine.rs) owns one scheduler
   and sequences its effects. The [Rust SDK](../rust/src/lib.rs) sends typed
   commands directly to it. A [Tokio driver](../rust/src/driver.rs) dispatches

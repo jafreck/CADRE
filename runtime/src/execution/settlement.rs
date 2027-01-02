@@ -1,5 +1,5 @@
 //! Bounded capture, pipe teardown and execution reports for all process roles.
-use super::platform::Process;
+use super::pipeline::Process;
 use super::{
     AgentOutcome, CAPTURE, CommandLog, DRAIN, Effective, Execution, Report, Status, transcript,
 };

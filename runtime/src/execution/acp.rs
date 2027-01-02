@@ -1,11 +1,11 @@
 //! One ACP v1 conversation. No process creation, retries, provider credentials or pricing.
 mod qualification;
 use super::agent::*;
-use super::platform::{Role, Startup, WORK};
 use super::services::Group;
 use super::settlement::drain;
 use super::transcript::{self, Recorder, Sink};
 use super::{DEFAULT_RESULT_BYTES, Execution, Launch, Sandbox, Status, denied};
+use super::{Role, Startup};
 use crate::schema;
 use serde_json::{Value, json};
 use std::io;
@@ -297,7 +297,7 @@ impl Conversation {
         }
     }
 
-    async fn run(&mut self) -> Result<()> {
+    async fn run(&mut self, cwd: &std::path::Path) -> Result<()> {
         let init = self
             .request(
                 1,
@@ -324,7 +324,7 @@ impl Conversation {
             return Err("UNSUPPORTED_RESULT");
         }
         let new = self
-            .request(2, "session/new", json!({"cwd":WORK,"mcpServers":[]}))
+            .request(2, "session/new", json!({"cwd":cwd,"mcpServers":[]}))
             .await?;
         let session = new["sessionId"]
             .as_str()
@@ -418,7 +418,7 @@ impl Sandbox {
             });
         }
         let mut process = match self
-            .spawn(&launch, &effective, Role::Agent, &mut group)
+            .spawn(launch, &effective, Role::Agent, &mut group)
             .await
         {
             Ok(Startup::Running(process)) => process,
@@ -460,7 +460,7 @@ impl Sandbox {
                 peer.result.recording_error = true;
                 Status::Failed
             }
-            result=peer.run()=>match result {
+            result=peer.run(&process.cwd)=>match result {
                 Ok(()) if peer.result.stop_reason.as_deref()==Some("cancelled")=>Status::Cancelled,
                 Ok(())=>Status::Completed,
                 Err(code)=>{peer.result.error_code=Some(code); Status::Failed}

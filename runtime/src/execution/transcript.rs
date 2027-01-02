@@ -206,24 +206,17 @@ fn write_log(
     Ok(target)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
-    use rustix::fs::{Mode, OFlags, openat};
     use std::fs;
     use std::os::unix::fs::{MetadataExt, symlink};
     use tokio::time::timeout;
 
     fn logs() -> (tempfile::TempDir, File) {
         let dir = tempfile::tempdir_in(".").unwrap();
-        let pin = openat(
-            rustix::fs::CWD,
-            dir.path(),
-            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .unwrap();
-        (dir, pin.into())
+        let pin = File::open(dir.path()).unwrap();
+        (dir, pin)
     }
 
     #[tokio::test]

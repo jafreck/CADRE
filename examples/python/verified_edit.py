@@ -1,4 +1,5 @@
 import asyncio
+import os
 import sys
 from pathlib import Path
 
@@ -6,6 +7,18 @@ from cadre import Context, Session, Task, VerificationLoop
 
 
 async def main(repo: str, directory: str) -> None:
+    if os.name == "nt":
+        system = Path(os.environ["SystemRoot"]) / "System32"
+        check_program = str(system / "findstr.exe")
+        check_args = ["/X", "/L", "/C:# Changelog", "CHANGELOG.md"]
+        edit_program = str(system / "WindowsPowerShell/v1.0/powershell.exe")
+        edit_args = ["-NoProfile", "-NonInteractive", "-Command",
+                     "$ErrorActionPreference='Stop'; $f=[IO.File]::Open('CHANGELOG.md','CreateNew','Write'); "
+                     "$s=[IO.StreamWriter]::new($f); $s.WriteLine('# Changelog'); $s.Dispose()"]
+    else:
+        check_program, check_args = "/usr/bin/grep", ["-Fxq", "# Changelog", "CHANGELOG.md"]
+        edit_program = "/bin/sh" if sys.platform == "darwin" else "/usr/bin/sh"
+        edit_args = ["-ec", "set -C; printf '%s\\n' '# Changelog' > CHANGELOG.md"]
     async with Session(repository=str(Path(repo).resolve(strict=True)), policy={
         "root": str(Path(directory).resolve(strict=True)), "writable": True,
     }) as session:
@@ -13,7 +26,7 @@ async def main(repo: str, directory: str) -> None:
         try:
             async def check(ctx: Context) -> str:
                 report = await ctx.use(lease).check([
-                    {"program": "/usr/bin/grep", "args": ["-Fxq", "# Changelog", "CHANGELOG.md"]},
+                    {"program": check_program, "args": check_args},
                 ])
                 revision = report.get("revision")
                 if not revision:
@@ -22,10 +35,7 @@ async def main(repo: str, directory: str) -> None:
 
             async def repair(ctx: Context) -> None:
                 work = ctx.use(lease)
-                edit = await work.exec({
-                    "program": "/usr/bin/python3",
-                    "args": ["-I", "-c", "with open('CHANGELOG.md', 'x') as f: f.write('# Changelog\\n')"],
-                })
+                edit = await work.exec({"program": edit_program, "args": edit_args})
                 if edit.report["status"] != "completed" or edit.report.get("exitCode") != 0:
                     raise RuntimeError(f"Could not create changelog: {edit.stderr.decode(errors='replace')}")
                 await work.commit("Add changelog", expected_head=lease.head)

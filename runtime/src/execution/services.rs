@@ -1,10 +1,12 @@
 //! One invocation and any private, offline verification services share a deadline.
-use super::platform::{Process, Role, Startup};
+use super::pipeline::Process;
 use super::settlement::drain;
 use super::socket::Socket;
 use super::{Effective, Launch, Sandbox, Status};
+use super::{Role, Startup};
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::sync::oneshot;
@@ -15,7 +17,7 @@ const START_FAILED: &str = "SERVICE_START_FAILED";
 const EXITED: &str = "SERVICE_EXITED";
 
 pub(super) struct Group {
-    pub(super) sockets: Vec<Socket>,
+    pub(super) sockets: Vec<Arc<Socket>>,
     deadline: Instant,
     cancel: Option<oneshot::Receiver<()>>,
     stops: Vec<oneshot::Sender<()>>,
@@ -94,9 +96,9 @@ impl Group {
         launch.network = Some(false);
         launch.writable = Some(false);
         let effective = sandbox.resolve(&launch)?;
-        let socket = Socket::new(name, sandbox)?;
+        let socket = Arc::new(Socket::new(name, sandbox)?);
         let process = match sandbox
-            .spawn(&launch, &effective, Role::Service(&socket), self)
+            .spawn(launch, &effective, Role::Service(socket.clone()), self)
             .await?
         {
             Startup::Interrupted(status) => return Ok(Some(status)),
@@ -106,7 +108,7 @@ impl Group {
         let (stop, signal) = oneshot::channel();
         let (ready, marker) = oneshot::channel();
         self.stops.push(stop);
-        self.supervisors.spawn(supervise(process, ready, signal));
+        self.supervisors.spawn(supervise(*process, ready, signal));
         self.sockets.push(socket);
         tokio::select! {
             biased;
@@ -135,7 +137,7 @@ impl Group {
             }
         }
         for socket in self.sockets {
-            if socket.close().is_err() {
+            if !Arc::try_unwrap(socket).is_ok_and(|socket| socket.close().is_ok()) {
                 self.error.get_or_insert(EXITED);
             }
         }
@@ -143,7 +145,7 @@ impl Group {
     }
 }
 
-// Only an explicit stop followed by successful namespace and pipe teardown is clean.
+// Only an explicit stop followed by successful tree and pipe teardown is clean.
 async fn supervise(
     mut process: Process,
     ready: oneshot::Sender<bool>,

@@ -32,6 +32,7 @@ packages:
 	python3 tools/package.py
 
 release-check: packages
+	cargo build --locked --release --example native-peer
 	python3 tests/distribution.py
 
 migration: build $(local-sdk)

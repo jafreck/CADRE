@@ -1,10 +1,13 @@
 //! Independently leased Git worktrees. An access guard pins a lease through
 //! process settlement; branch locks also cover other processes.
 mod git;
-#[cfg(target_os = "linux")]
-#[path = "workspace/linux.rs"]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "workspace/unix.rs"]
 mod platform;
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+#[path = "workspace/windows.rs"]
+mod platform;
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 #[path = "workspace/unsupported.rs"]
 mod platform;
 
@@ -105,7 +108,8 @@ impl Drop for CheckoutLock {
 
 struct Tree {
     path: PathBuf,
-    dir: CheckoutLock,
+    dir: File,
+    _lock: CheckoutLock,
     admin: PathBuf,
     metadata: File,
 }
@@ -194,6 +198,36 @@ fn text(path: &Path) -> io::Result<&str> {
         .ok_or_else(|| io::Error::other("invalid path"))
 }
 
+fn git_path(path: &Path) -> io::Result<String> {
+    let path = text(path)?;
+    #[cfg(windows)]
+    return Ok(path.trim_start_matches(r"\\?\").replace('\\', "/"));
+    #[cfg(not(windows))]
+    Ok(path.to_owned())
+}
+
+fn directory(path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    return crate::windows::open(path);
+    #[cfg(not(windows))]
+    File::open(path)
+}
+
+fn checkout_lock(_repo: &Path, _path: &Path, dir: &File) -> io::Result<CheckoutLock> {
+    #[cfg(windows)]
+    let lock = {
+        verify_dir(_path, dir)?;
+        let name = _path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        platform::branch_lock(
+            &directory(&_repo.join(".git"))?,
+            &format!("cadre-checkout-{}", name.to_string_lossy()),
+        )?
+    };
+    #[cfg(not(windows))]
+    let lock = dir.try_clone()?;
+    CheckoutLock::acquire(lock, "checkout in use")
+}
+
 fn metadata_text(path: &Path) -> io::Result<String> {
     let meta = path.symlink_metadata()?;
     if !meta.is_file() || meta.len() > 8192 {
@@ -205,7 +239,7 @@ fn metadata_text(path: &Path) -> io::Result<String> {
 impl Tree {
     fn open(repo: &Path, path: PathBuf, dir: File) -> io::Result<Self> {
         verify_dir(&path, &dir)?;
-        let dir = CheckoutLock::acquire(dir, "checkout in use")?;
+        let lock = checkout_lock(repo, &path, &dir)?;
         let link = metadata_text(&path.join(".git"))?;
         let admin = PathBuf::from(
             link.strip_prefix("gitdir: ")
@@ -215,10 +249,11 @@ impl Tree {
         if admin.parent() != Some(&repo.join(".git/worktrees")) {
             return Err(io::Error::other("foreign worktree"));
         }
-        let metadata = File::open(&admin)?;
+        let metadata = directory(&admin)?;
         let tree = Self {
             path,
             dir,
+            _lock: lock,
             admin,
             metadata,
         };
@@ -228,11 +263,11 @@ impl Tree {
 
     // Validate both directions before invoking Git, especially worktree remove.
     fn verify_links(&self) -> io::Result<()> {
-        verify_dir(&self.path, &self.dir.0)?;
+        verify_dir(&self.path, &self.dir)?;
         verify_dir(&self.admin, &self.metadata)?;
         let link = self.path.join(".git");
-        if metadata_text(&link)? != format!("gitdir: {}\n", text(&self.admin)?)
-            || metadata_text(&self.admin.join("gitdir"))? != format!("{}\n", text(&link)?)
+        if metadata_text(&link)? != format!("gitdir: {}\n", git_path(&self.admin)?)
+            || metadata_text(&self.admin.join("gitdir"))? != format!("{}\n", git_path(&link)?)
             || metadata_text(&self.admin.join("commondir"))? != "../..\n"
         {
             return Err(io::Error::other("invalid worktree links"));
@@ -254,6 +289,11 @@ impl Workspace {
                 "Git workspaces require platform confinement",
             ));
         }
+        #[cfg(windows)]
+        let (repo, policy) = (
+            crate::windows::canonical(&repo)?,
+            platform::normalize(policy)?,
+        );
         if !policy.writable
             || !policy.root.is_absolute()
             || !repo.is_absolute()
@@ -271,7 +311,7 @@ impl Workspace {
             .chain(policy.inputs.values())
             .chain(policy.toolchains.values())
         {
-            if path.canonicalize()? != *path
+            if (!cfg!(windows) && path.canonicalize()? != *path)
                 || [&repo, &policy.root]
                     .iter()
                     .any(|root| path.starts_with(root) || root.starts_with(path))
@@ -279,8 +319,8 @@ impl Workspace {
                 return Err(io::Error::other("logs and inputs require separate grants"));
             }
         }
-        let root = File::open(&policy.root)?;
-        let common = File::open(repo.join(".git"))?;
+        let root = directory(&policy.root)?;
+        let common = directory(&repo.join(".git"))?;
         let manager = Self {
             repo,
             policy,
@@ -347,7 +387,10 @@ impl Workspace {
     // Only worktree registration/removal and the publication check share this
     // short lock. Independent leases never hold it while running user code.
     async fn metadata_lock(&self) -> io::Result<CheckoutLock> {
-        let lock = File::open(self.repo.join(".git"))?;
+        #[cfg(windows)]
+        let lock = platform::branch_lock(&self.common, "cadre-metadata")?;
+        #[cfg(not(windows))]
+        let lock = directory(&self.repo.join(".git"))?;
         timeout(Duration::from_secs(30), async {
             loop {
                 match lock.try_lock() {
@@ -426,13 +469,13 @@ impl Workspace {
             (self.policy.root.join(component(&origin.branch)), Some(lock))
         };
         let (tree, head) = if let Some(head) = expected_head {
-            let dir = File::open(&path)?;
+            let dir = directory(&path)?;
             (Tree::open(&self.repo, path, dir)?, head)
         } else {
             let _guard = stop.wait(self.metadata_lock()).await??;
             stop.check()?;
             platform::create_private(&path)?;
-            let dir = File::open(&path)?;
+            let dir = directory(&path)?;
             *state = State::Creating {
                 path: path.clone(),
                 dir: dir.try_clone()?,
@@ -625,9 +668,9 @@ impl Workspace {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
 mod tests {
-    use super::platform::run as git;
+    use super::git::run as git;
     use super::*;
     use crate::execution::Launch;
     use tempfile::TempDir;
@@ -765,7 +808,7 @@ mod tests {
         let inherited = {
             let access = first.access(&a.lease_id)?;
             (
-                access.0.tree.dir.0.try_clone()?,
+                access.0.tree.dir.try_clone()?,
                 access.0.branch_lock.as_ref().unwrap().0.try_clone()?,
             )
         };
@@ -900,7 +943,7 @@ mod tests {
         let path = ws.policy.root.join("edit");
         // The checkout lock is held only after both branch and metadata admission.
         cancel_when(&ws, prune, None, || {
-            CheckoutLock::acquire(File::open(&path).unwrap(), "busy").is_err()
+            checkout_lock(&ws.repo, &path, &directory(&path).unwrap()).is_err()
         })
         .await?;
         ws.apply(checkout("edit", &base, Some(&base)), None).await?;

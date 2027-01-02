@@ -98,8 +98,11 @@ def exercise(app: Path, providers: dict[str, Path | None], *, providers_only: bo
 
     # Never copy SDK sources, the local package link or a development binary.
     scenarios = Path("tests/integration")
+    ignored = ["__pycache__", "node_modules", ".venv"]
+    if system != "linux":
+        ignored.append("native_pipe.py")  # Linux-only F_SETPIPE_SZ and rlimit fault injection.
     for folder in (scenarios, Path("tests/fixtures"), Path("examples")):
-        shutil.copytree(ROOT / folder, app / folder, ignore=shutil.ignore_patterns("__pycache__", "node_modules", ".venv"))
+        shutil.copytree(ROOT / folder, app / folder, ignore=shutil.ignore_patterns(*ignored))
     for helper in ("transcript.py", "workspace.py", "baseline.py"):
         shutil.copy(ROOT / "tests" / helper, app / "tests")
     qualify = (python, "-m", "tests.integration.native.qualify")
@@ -156,7 +159,7 @@ def exercise(app: Path, providers: dict[str, Path | None], *, providers_only: bo
     if system == "linux":
         reject("glibc 2.39", *js, 'process.report.getReport = () => ({header:{glibcVersionRuntime:"2.38"}});' + open_node)
         reject("glibc 2.39", python, "-c", "import os; os.confstr = lambda _: 'glibc 2.38';" + open_py)
-    error = "INVALID_POLICY" if system == "linux" else "UNSUPPORTED_PLATFORM"
+    error = "INVALID_POLICY"
     reject(error, *js, 'import { Session } from "@cadre-dev/sdk"; import { resolve } from "node:path";'
            'await using s = await Session.open({policy:{root:resolve("missing-root")}});')
     reject(error, python, "-c", "import asyncio, os; from cadre import Session; "
@@ -164,13 +167,17 @@ def exercise(app: Path, providers: dict[str, Path | None], *, providers_only: bo
     if callbacks_only:
         print("Installed callback smoke tests passed; confinement and release qualification not tested.")
         return
-    native_trace = run("node", scenarios / "native/native.ts")
-    assert native_trace == run(python, scenarios / "native/native.py")
-    print(native_trace, end="")
-    for test in ("factory", "migration"):
-        print(run(python, "-m", f"tests.integration.{test}.test_{test}"), end="")
-    print(run(python, "tests/baseline.py"), end="")
-    print(run(*qualify, "fixture", app / "tests/fixtures/acp_peer.py"), end="")
+    peer = ROOT / "target/release/examples" / ("native-peer.exe" if os.name == "nt" else "native-peer")
+    print(run(python, "-m", "tests.integration.native.desktop", peer), end="")
+    if system == "linux":
+        # These fixtures use /proc, flock, shebangs and mount-namespace paths.
+        native_trace = run("node", scenarios / "native/native.ts")
+        assert native_trace == run(python, scenarios / "native/native.py")
+        print(native_trace, end="")
+        for test in ("factory", "migration"):
+            print(run(python, "-m", f"tests.integration.{test}.test_{test}"), end="")
+        print(run(python, "tests/baseline.py"), end="")
+        print(run(*qualify, "fixture", app / "tests/fixtures/acp_peer.py"), end="")
 
 
 if __name__ == "__main__":

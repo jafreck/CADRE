@@ -1,5 +1,6 @@
 """Exercise the public workspace operations on disposable Git repositories only."""
 import asyncio
+import os
 import subprocess
 import tempfile
 from collections.abc import Awaitable
@@ -8,12 +9,14 @@ from pathlib import Path
 from cadre import Context, Policy, RuntimeFailure, Session, Task
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARY = str(ROOT / "target/debug/cadre-runtime")
+BINARY = str(ROOT / "target/debug" / ("cadre-runtime.exe" if os.name == "nt" else "cadre-runtime"))
 
 
 def git(repo: Path, *args: str) -> str:
-    return subprocess.check_output(["/usr/bin/git", "-C", repo, *args], text=True,
-                                   env={"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1"}).strip()
+    git_exe = Path(os.environ["ProgramFiles"]) / "Git/cmd/git.exe" if os.name == "nt" else Path("/usr/bin/git")
+    env = {key: os.environ[key] for key in ("PATH", "SystemRoot", "TEMP", "TMP") if key in os.environ}
+    return subprocess.check_output([git_exe, "-C", repo, "-c", "core.autocrlf=false", *args], text=True,
+                                   env={**env, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}).strip()
 
 
 def setup(root: Path) -> str:
@@ -123,4 +126,4 @@ async def check(root: Path) -> None:
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temp:
-        asyncio.run(check(Path(temp)))
+        asyncio.run(check(Path(temp).resolve()))

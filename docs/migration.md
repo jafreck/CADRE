@@ -104,7 +104,9 @@ python parallel_agents.py inputs ./acp_peer.py role
 
 **Verified edit** ([Node](../examples/node/verified-edit.mjs),
 [Python](../examples/python/verified_edit.py)). This and the agent example
-require the [Linux confinement prerequisites](execution.md#prerequisites).
+require the [platform confinement prerequisites](execution.md#prerequisites).
+The Python shebang peer above is a Unix example; use a standalone `.exe`
+peer on Windows.
 Use a disposable trusted Git repository with a commit, local Git author
 identity and no `CHANGELOG.md`. The first check triggers one repair that
 creates the file without overwriting it. The second checks the committed

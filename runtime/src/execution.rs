@@ -1,22 +1,23 @@
 //! Execution boundary shared by commands and ACP.
 mod agent;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[path = "execution/confined.rs"]
 mod driver;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 #[path = "execution/unsupported.rs"]
 mod driver;
 mod request;
 pub use agent::{Agent, AgentOutcome, AgentOutput, OutputRequest, Transcript, Usage};
 pub use driver::Sandbox;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) use driver::capture;
 pub use request::{Effective, Launch, Policy, Service};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// Whether the build includes a confinement backend. `verify` checks the host.
-pub const CONFINEMENT_SUPPORTED: bool = cfg!(target_os = "linux");
+pub const CONFINEMENT_SUPPORTED: bool =
+    cfg!(any(target_os = "linux", target_os = "macos", windows));
 pub const CAPTURE: usize = 65536;
 pub const DEFAULT_RESULT_BYTES: usize = 8 * 1024 * 1024;
 

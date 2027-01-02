@@ -41,6 +41,36 @@ async fn host_sessions_never_fall_back_to_unconfined_execution() -> Result<()> {
     session.close().await
 }
 
+#[cfg(any(target_os = "macos", windows))]
+#[tokio::test]
+async fn native_policy_is_enforced_by_the_embedded_runtime() -> Result<()> {
+    let root = std::env::current_dir()?.join(format!(".cadre-native-{}", std::process::id()));
+    std::fs::create_dir(&root)?;
+    let session = Session::builder()
+        .policy(cadre::Policy {
+            root: root.clone(),
+            ..Default::default()
+        })
+        .open()
+        .await?;
+    let proof = session.verify().await?.proof.unwrap();
+    assert!(proof.network_denied && proof.protected_write_denied && !proof.workspace_writable);
+    #[cfg(windows)]
+    let mut command = Launch::new(
+        &format!(r"{}\System32\cmd.exe", std::env::var("SystemRoot").unwrap()),
+        ["/D", "/C", "echo native"],
+    );
+    #[cfg(target_os = "macos")]
+    let mut command = Launch::new("/bin/echo", ["native"]);
+    let execution = session.exec(command.clone()).await?;
+    assert_eq!(String::from_utf8_lossy(&execution.stdout).trim(), "native");
+    command.writable = Some(true);
+    expect_code(session.exec(command).await, "EXECUTION_FAILED");
+    session.close().await?;
+    std::fs::remove_dir(root)?;
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;

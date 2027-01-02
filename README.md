@@ -46,21 +46,21 @@ async fn main() -> cadre::Result<()> {
 `Task<T>` is a copyable handle. `output` returns an `Arc<T>`; native
 values need not implement `Clone` or `Serialize`. See the [Rust workflow
 guide](docs/workflows.md#rust-applications) for scheduling, hooks and
-control flow. Confined operations have the same [Linux prerequisites](docs/execution.md#prerequisites)
+control flow. Confined operations have the same [platform prerequisites](docs/execution.md#prerequisites)
 as the other SDKs.
 
 ## Install the candidates
 
 These are **0.1.0 release candidates**, not registry publications.
-The qualified target is **Ubuntu 24.04, Linux x86-64, glibc 2.39**, with
-`libgcc_s.so.1` and Node.js 26 or Python 3.12. Git workspaces need Git; commands
-and agents need the [Linux confinement prerequisites](docs/execution.md#prerequisites).
-Other Linux distributions, musl, arm64, macOS and Windows are not qualified.
-The [macOS and Windows builds](docs/native-feasibility.md) are for host
-callback testing only. They reject confinement and Git workspace grants
-rather than starting unrestricted processes.
+The runtime has confinement and Git drivers for Linux x86-64 (Ubuntu 24.04,
+glibc 2.39, `libgcc_s.so.1`), macOS (Apple Silicon and Intel) and Windows
+x86-64. Use Node.js 26 or Python 3.12. Check the
+[platform prerequisites](docs/execution.md#prerequisites) and the
+[native qualification gates](docs/native-feasibility.md) before deployment.
+The Linux provider qualification does not qualify providers on other hosts.
 
-Download `cadre-linux-x64-gnu` from a passing Cadre Actions run, or
+Download `cadre-linux-x64-gnu`, `cadre-darwin-arm64`, `cadre-darwin-x64`
+or `cadre-win32-x64` from a passing Actions run for your platform, or
 [build the packages locally](docs/development.md#development-checks).
 Set `DIST` to the absolute path of the unpacked artifact or the local
 `target/packages` directory. In a new application directory, choose one
@@ -68,6 +68,13 @@ SDK below. Both examples count the words in two documents and print `5`.
 You can also copy [word-count.mjs](examples/node/word-count.mjs) or
 [word_count.py](examples/python/word_count.py) to your application directory
 and run `node word-count.mjs` or `.venv/bin/python word_count.py` after installation.
+On Windows use `.venv\Scripts\python.exe` and PowerShell:
+
+```powershell
+npm install --offline --ignore-scripts (Get-ChildItem "$env:DIST\cadre-dev-*.tgz").FullName
+uv venv --python 3.12
+uv pip install --offline (Get-Item "$env:DIST\cadre_dev-*.whl").FullName
+```
 
 ### Node.js
 

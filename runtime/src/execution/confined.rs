@@ -1,23 +1,25 @@
-//! Process orchestration shared by command and ACP drivers.
+//! Commands, services and ACP share one execution pipeline and one compiled backend.
 mod acp;
 mod command_log;
-#[path = "linux/grants.rs"]
 mod grants;
-#[path = "linux.rs"]
+mod pipeline;
+#[cfg_attr(target_os = "linux", path = "linux.rs")]
+#[cfg_attr(target_os = "macos", path = "macos.rs")]
+#[cfg_attr(windows, path = "windows.rs")]
 mod platform;
 mod policy;
 mod services;
 mod settlement;
-#[path = "linux/socket.rs"]
 mod socket;
-#[path = "linux/storage.rs"]
+#[cfg(not(target_os = "linux"))]
+mod staging;
 mod storage;
 mod transcript;
 use super::{
     AgentOutcome, CAPTURE, CommandLog, DEFAULT_RESULT_BYTES, Effective, Execution, Launch, Policy,
     Proof, Report, Service, Status, agent,
 };
-use platform::{Role, Startup};
+use pipeline::{Role, Startup};
 use services::Group;
 pub(crate) use settlement::capture;
 use settlement::drain;
@@ -53,12 +55,12 @@ impl Sandbox {
         timeout_ms: u32,
         cancel: Option<oneshot::Receiver<()>>,
     ) -> io::Result<Report> {
-        let mut probe = platform::probe();
+        let mut probe = platform::probe()?;
         probe.network = Some(false);
         probe.timeout_ms = Some(timeout_ms);
         let mut result = self.exec(probe, cancel).await?;
         if result.report.status != Status::Completed {
-            return Err(denied(platform::PROBE_FAILED));
+            return Err(denied("confinement probe failed"));
         }
         let proof: Proof = serde_json::from_slice(&result.stdout)?;
         if !proof.network_denied
@@ -94,11 +96,12 @@ impl Sandbox {
 
     async fn run_command(
         &self,
-        launch: Launch,
+        mut launch: Launch,
         effective: Effective,
         group: &mut Group,
     ) -> io::Result<Execution> {
-        let mut recorder = match launch.log.as_deref() {
+        let log_id = launch.log.take();
+        let mut recorder = match log_id.as_deref() {
             Some(id) => {
                 let directory = self
                     .command_logs
@@ -111,10 +114,7 @@ impl Sandbox {
         if let Err(status) = group.start(self, &effective).await {
             return Ok(Execution::unlaunched(effective, status, None));
         }
-        let mut process = match self
-            .spawn(&launch, &effective, Role::Command, group)
-            .await?
-        {
+        let mut process = match self.spawn(launch, &effective, Role::Command, group).await? {
             Startup::Interrupted(status) => {
                 return Ok(Execution::unlaunched(effective, status, None));
             }
@@ -143,7 +143,7 @@ impl Sandbox {
         let settled = process.settle(stdout, stderr).await;
         let log = if let Some(writer) = recorder {
             Some(CommandLog {
-                id: launch.log.unwrap(),
+                id: log_id.unwrap(),
                 complete: writer.finish(settled.recorded()).await.is_ok(),
             })
         } else {

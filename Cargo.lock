@@ -103,13 +103,16 @@ name = "cadre-runtime"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "getrandom",
  "jsonschema",
  "rustix",
  "schemars",
  "serde",
  "serde_json",
+ "socket2",
  "tempfile",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

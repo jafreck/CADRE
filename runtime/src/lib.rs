@@ -3,6 +3,8 @@ pub mod admission;
 pub mod execution;
 pub mod schema;
 pub mod session;
+#[cfg(windows)]
+mod windows;
 mod workflow;
 pub mod workspace;
 use schemars::JsonSchema;

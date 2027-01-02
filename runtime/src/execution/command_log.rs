@@ -49,7 +49,7 @@ impl Output for Streams {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
     use std::fs;
@@ -117,6 +117,18 @@ mod tests {
             fs::read(dir.path().join("broken.partial/stdout")).unwrap(),
             b"saved"
         );
+    }
+
+    #[test]
+    fn cannot_publish_a_replaced_directory_after_sync() {
+        let (dir, pin) = logs();
+        let (artifact, streams) = Streams::create(&pin, "build").unwrap();
+        artifact.finish(streams.finish().unwrap()).unwrap();
+        let partial = dir.path().join("build.partial");
+        fs::rename(&partial, dir.path().join("original")).unwrap();
+        fs::create_dir(partial).unwrap();
+        assert!(artifact.publish().is_err());
+        assert!(!dir.path().join("build.command").exists());
     }
 
     #[tokio::test]

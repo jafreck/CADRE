@@ -1,4 +1,4 @@
-name: Native feasibility
+name: Native confinement and installed SDKs
 on:
   push:
     branches: ["**"]
@@ -45,7 +45,7 @@ jobs:
           & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
           python tests/platform/probe.py
 
-  host-callbacks:
+  native-runtime:
     strategy: *targets
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
@@ -69,6 +69,12 @@ jobs:
       - run: cargo build --locked
       - run: cargo test --locked -p cadre-runtime --lib --bins --test scheduler --test pipe
       - run: cargo test --locked -p cadre
+      - name: Exercise native worktree leases through Python
+        shell: python {0}
+        run: |
+          import os, subprocess, sys
+          subprocess.run([sys.executable, "tests/workspace.py"], check=True, timeout=120,
+                         env=dict(os.environ, PYTHONPATH="python"))
       - run: python tests/rust_application.py
       - name: Link the source SDK (junction on Windows)
         run: |
@@ -92,15 +98,11 @@ jobs:
       - run: npm ci --prefix node --ignore-scripts
       - run: npm --prefix node run build
       - run: cargo build --locked --release
+      - run: cargo build --locked --release --example native-peer
       - run: python tools/package.py
-      - name: Smoke-test installed callbacks (not platform qualification)
-        if: github.ref_type != 'tag'
-        run: python tests/distribution.py --callbacks-only
-      - name: Require full installed qualification for release tags
-        if: github.ref_type == 'tag'
+      - name: Require installed callbacks, confinement, services, ACP and Git
         run: python tests/distribution.py
       - uses: actions/upload-artifact@v4
-        if: github.ref_type == 'tag'
         with:
           name: cadre-${{ matrix.target }}
           path: target/packages/

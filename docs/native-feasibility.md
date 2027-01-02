@@ -1,15 +1,15 @@
-# Native feasibility (M0)
+# Native confinement and installed SDK qualification
 
-**Not platform qualification.** The [native workflow](../.github/workflows/native-feasibility.yml)
-has two independent gates per target. The probes are test programs, not
-runtime backends. Neither a host callback nor a cross-build demonstrates
-confinement. No native run is claimed here.
+The [native workflow](../.github/workflows/native-feasibility.yml) has two
+independent gates per target: an OS mechanism probe and the actual runtime
+and installed SDK tests. Neither a probe alone nor a cross-build demonstrates
+runtime confinement. No native run is claimed here.
 
 | Target | [GitHub-hosted label](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) | Evidence needed |
 | --- | --- | --- |
-| macOS arm64 | `macos-26` | Seatbelt probe and host callbacks |
+| macOS arm64 | `macos-26` | Seatbelt probe and native runtime suite |
 | macOS x86-64 | `macos-26-intel` | Same, on Intel hardware |
-| Windows x86-64 | `windows-2025` | AppContainer probe and host callbacks |
+| Windows x86-64 | `windows-2025` | AppContainer probe and native runtime suite |
 
 The labels are runner requests, not confirmed capacity or minimum OS
 versions. Record the workflow URL, revision, OS build, architecture and
@@ -54,25 +54,38 @@ The host checks both outputs and the unchanged input. A timeout is a failure.
 These exchanges test offline local IPC, not general network denial,
 service discovery or the legacy loopback/file-transfer regression.
 
-## Host callbacks and remaining gates
+## Runtime and installed SDK gates
 
 The second job builds Rust with the lockfile, runs library, binary,
 scheduler, pipe and downstream Rust application tests, then compares Rust,
 Node 26 and Python 3.12 traces for [SDK parity](../tests/integration/sdk-parity/),
 [scheduling](../tests/integration/scheduling/) and
 [control flow](../tests/integration/control-flow/). Node and Python use the
-same debug executable; Rust links the engine. These use source SDKs without policy or
-repository grants. The runtime override and Python source path apply
-only to those subprocesses.
+same debug executable; Rust links the engine. The job also runs Rust
+worktree and confinement tests and the Python workspace scenarios.
 
-The same job then builds a native release executable and the two subprocess SDKs,
-stages packages with `python tools/package.py`, and runs
-`python tests/distribution.py --callbacks-only`. This is an offline
-**installation smoke test** of the local packages and host callbacks,
-not confinement or release qualification. Nothing is published or promoted.
+To reproduce the installed gates with the [platform prerequisites](execution.md#prerequisites),
+stable Rust, Node 26, Python 3.12 and uv:
 
-Before committing to a backend, resolve any native failures and verify
-privileges on representative machines. Production work still needs
-protected paths and Git, service lifecycle, network isolation, cancellation,
-detached and abrupt-exit cleanup, downloaded binary launch, signing and
-notarization requirements, installed SDK parity and provider qualification.
+```sh
+npm ci --prefix node --ignore-scripts
+npm --prefix node run build
+cargo build --locked --release
+cargo build --locked --release --example native-peer
+python tools/package.py
+python tests/distribution.py
+```
+
+The [portable suite](../tests/integration/native/desktop.py) uses a standalone
+[test peer](../tests/platform/peer.rs) outside the packages. It exercises
+both installed SDKs, write narrowing, verification, service IPC, scratch,
+selected inputs and toolchains, command logs, evidence, ACP transcripts,
+timeout with a descendant, Git commits and the verified-edit examples.
+Linux additionally runs the namespace, shell and Python-specific fixtures,
+Factory, Migration, baseline and provider checks. `--callbacks-only` is
+an installation diagnostic, not the native gate.
+
+Before shipping, review the native runs, standard-user privileges,
+detached-process and abrupt-exit behavior, downloaded binary launch,
+signing, notarization and provider-specific compatibility. Passing the
+fixture suite does not establish live provider support.

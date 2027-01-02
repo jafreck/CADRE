@@ -25,6 +25,39 @@ fn select(names: &[String], allowed: impl Fn(&str) -> bool) -> io::Result<Vec<St
     Ok(names.to_vec())
 }
 
+fn reserved(name: &str) -> bool {
+    #[cfg(windows)]
+    let name = name.to_uppercase();
+    #[cfg(windows)]
+    let name = name.as_str();
+    const COMMON: &[&str] = &[
+        "HOME",
+        "PATH",
+        "TMPDIR",
+        "PWD",
+        "CADRE_WORK",
+        "CADRE_CANDIDATE",
+        "CADRE_INPUTS",
+        "CADRE_TOOLS",
+        "CADRE_EVIDENCE",
+        "CADRE_SERVICES",
+    ];
+    const WINDOWS: &[&str] = &[
+        "USERPROFILE",
+        "TEMP",
+        "TMP",
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "APPDATA",
+        "LOCALAPPDATA",
+    ];
+    COMMON.contains(&name)
+        || name.starts_with("CADRE_SERVICE_")
+        || (cfg!(target_os = "macos") && name.starts_with("DYLD_"))
+        || (cfg!(windows) && WINDOWS.contains(&name))
+}
+
 impl Sandbox {
     pub fn new(policy: Policy) -> io::Result<Arc<Self>> {
         if policy
@@ -84,10 +117,7 @@ impl Sandbox {
             )?;
         }
         if policy.environment.iter().any(|(name, value)| {
-            name.is_empty()
-                || name.contains(['=', '\0'])
-                || value.contains('\0')
-                || matches!(name.as_str(), "HOME" | "PATH" | "TMPDIR" | "PWD")
+            name.is_empty() || name.contains(['=', '\0']) || value.contains('\0') || reserved(name)
         }) {
             return Err(denied("invalid or reserved environment key"));
         }
@@ -120,7 +150,7 @@ impl Sandbox {
                 .is_some_and(|id| self.command_logs.is_none() || !valid_name(id, b""))
             || directory.components().any(|part| match part {
                 Component::CurDir => false,
-                Component::Normal(name) => name == ".git",
+                Component::Normal(name) => name.eq_ignore_ascii_case(".git"),
                 _ => true,
             })
         {
