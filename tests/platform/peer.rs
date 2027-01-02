@@ -54,10 +54,14 @@ fn oracle(server: bool) -> io::Result<()> {
 }
 
 fn main() -> io::Result<()> {
-    assert_eq!(
-        env::current_dir()?.canonicalize()?,
-        path("CADRE_WORK").canonicalize()?
-    );
+    let cwd = env::current_dir().expect("read process working directory");
+    let work = path("CADRE_WORK");
+    // AppContainer grants the staged directory, not metadata access to its
+    // host ancestors. Both paths are already absolute local paths on Windows.
+    #[cfg(windows)]
+    assert_eq!(cwd, work);
+    #[cfg(unix)]
+    assert_eq!(cwd.canonicalize()?, work.canonicalize()?);
     assert!(env::var_os("CADRE_TEST_AMBIENT").is_none());
     let mode = env::args().nth(1).unwrap();
     if mode == "check" {
@@ -100,7 +104,10 @@ fn main() -> io::Result<()> {
             fs::write("value", "changed")?;
         }
         "read" => {
-            assert_eq!(fs::read("value")?, b"initial");
+            assert_eq!(
+                fs::read("value").expect("read staged checkout value"),
+                b"initial"
+            );
             assert!(fs::write("value", "bad").is_err());
         }
         "sleep" => thread::sleep(Duration::from_secs(30)),
