@@ -1302,7 +1302,6 @@ fn checked(invocation: u32, failures: Vec<CheckFailure>) -> Input {
 fn raised_limits_admit_large_graphs_and_throttle_grants_not_submissions() {
     let mut s = Scheduler::with_limits(Limits {
         max_callbacks: 300,
-        max_runs: 1,
         max_tasks: 100_000,
         ..Limits::default()
     })
@@ -1313,9 +1312,9 @@ fn raised_limits_admit_large_graphs_and_throttle_grants_not_submissions() {
     let initial = s.advance(0, start(0, vec![task("busy", &[])])).unwrap();
     assert_eq!(initial.actions.len(), 1);
     let tasks = (0..301).map(|i| task(&i.to_string(), &[])).collect();
-    assert!(s.advance(0, start(0, tasks)).unwrap().actions.is_empty());
+    assert_eq!(s.advance(0, start(0, tasks)).unwrap().actions.len(), 299);
     let released = s.advance(1, done(1, 1)).unwrap();
-    assert_eq!(released.actions.len(), 301);
+    assert_eq!(released.actions.len(), 2);
     assert!(
         matches!(&s.advance(2, done(2, 2)).unwrap().actions[..], [(2, Action::Invoke { task, .. })] if task == "300")
     );

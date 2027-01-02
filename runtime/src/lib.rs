@@ -27,7 +27,6 @@ pub const PROCESS_LIMIT: usize = 16;
 pub struct Limits {
     pub max_tasks: u32,
     pub max_depth: u32,
-    pub max_runs: u32,
     pub max_callbacks: u32,
     pub max_processes: u32,
 }
@@ -37,7 +36,6 @@ impl Default for Limits {
         Self {
             max_tasks: MAX_TASKS as u32,
             max_depth: 128,
-            max_runs: 1024,
             max_callbacks: 256,
             max_processes: PROCESS_LIMIT as u32,
         }
@@ -316,7 +314,6 @@ struct Ready {
 pub struct Scheduler {
     pub admission: admission::Admission,
     limits: Limits,
-    active_runs: u32,
     active_callbacks: u32,
     now: u64,
     last_run: u32,
@@ -332,7 +329,6 @@ impl Scheduler {
         if [
             limits.max_tasks,
             limits.max_depth,
-            limits.max_runs,
             limits.max_callbacks,
             limits.max_processes,
         ]
@@ -663,9 +659,6 @@ impl Scheduler {
         let state = self.runs.get_mut(&run).unwrap();
         let grant = state.grants.remove(&invocation).unwrap();
         self.active_callbacks -= 1;
-        if state.grants.is_empty() {
-            self.active_runs -= 1;
-        }
         let index = grant.task;
         *self.lanes.get_mut(&grant.lane).unwrap() += 1;
         // A failed ledger acknowledgement must still stop a recovering loop,
@@ -791,9 +784,7 @@ impl Scheduler {
             .filter_map(|(_, queue)| {
                 queue.iter().find(|item| {
                     let state = &self.runs[&item.run];
-                    state.can_grant()
-                        && (self.active_runs < self.limits.max_runs || !state.grants.is_empty())
-                        && !state.deadlines.contains_key(&item.task)
+                    state.can_grant() && !state.deadlines.contains_key(&item.task)
                 })
             })
             .min()
@@ -820,9 +811,6 @@ impl Scheduler {
         };
         self.last_invocation = invocation;
         self.active_callbacks += 1;
-        if state.grants.is_empty() {
-            self.active_runs += 1;
-        }
         *self.lanes.get_mut(&lane).unwrap() -= 1;
         state.grants.insert(
             invocation,

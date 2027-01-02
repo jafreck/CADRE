@@ -158,7 +158,6 @@ class Limits(TypedDict):
     maxCallbacks: NotRequired[int]
     maxDepth: NotRequired[int]
     maxProcesses: NotRequired[int]
-    maxRuns: NotRequired[int]
     maxTasks: NotRequired[int]
 
 

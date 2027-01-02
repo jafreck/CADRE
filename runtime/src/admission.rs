@@ -1,6 +1,6 @@
 //! Session-wide process grants. Times are monotonic milliseconds supplied by the caller.
 use crate::PROCESS_LIMIT;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 #[derive(Debug, PartialEq)]
 pub enum Permit {
@@ -36,8 +36,9 @@ struct Waiter {
 
 pub struct Admission {
     capacity: usize,
+    available: usize,
     running: BTreeMap<u32, Grant>,
-    waiting: Vec<Waiter>,
+    waiting: VecDeque<Waiter>,
     cooldowns: BTreeMap<String, u64>,
 }
 
@@ -51,19 +52,16 @@ impl Admission {
     pub(crate) fn new(capacity: usize) -> Self {
         Self {
             capacity,
+            available: capacity,
             running: BTreeMap::new(),
-            waiting: Vec::new(),
+            waiting: VecDeque::new(),
             cooldowns: BTreeMap::new(),
         }
     }
 
-    fn available(&self) -> usize {
-        self.capacity
-            - self
-                .running
-                .values()
-                .map(|grant| grant.slots)
-                .sum::<usize>()
+    fn grant(&mut self, id: u32, grant: Grant) {
+        self.available -= grant.slots;
+        self.running.insert(id, grant);
     }
 
     fn ready_at(&self, key: Option<&str>) -> u64 {
@@ -90,7 +88,7 @@ impl Admission {
         if quota.is_some_and(|key| !(1..=128).contains(&key.len())) {
             return Err(Rejected::QuotaLimit);
         }
-        let wait = slots > self.available()
+        let wait = slots > self.available
             || self.ready_at(quota) > now
             || self.waiting.iter().any(|w| {
                 !w.cancelled && w.deadline > now && self.ready_at(w.grant.key.as_deref()) <= now
@@ -98,7 +96,7 @@ impl Admission {
         let key = quota.map(str::to_owned);
         let grant = Grant { slots, key };
         if wait {
-            self.waiting.push(Waiter {
+            self.waiting.push_back(Waiter {
                 id,
                 grant,
                 deadline: now.saturating_add(timeout_ms.into()),
@@ -106,7 +104,7 @@ impl Admission {
             });
             Ok(Permit::Wait)
         } else {
-            self.running.insert(id, grant);
+            self.grant(id, grant);
             Ok(Permit::Run)
         }
     }
@@ -119,9 +117,11 @@ impl Admission {
 
     /// Called only after teardown; cancellation alone never releases a running grant.
     pub fn finish(&mut self, now: u64, id: u32, retry_after_ms: Option<u32>) {
-        if let Some(grant) = self.running.remove(&id)
-            && let (Some(key), Some(delay)) = (grant.key, retry_after_ms)
-        {
+        let Some(grant) = self.running.remove(&id) else {
+            return;
+        };
+        self.available += grant.slots;
+        if let (Some(key), Some(delay)) = (grant.key, retry_after_ms) {
             self.cooldowns.retain(|_, until| *until > now);
             let until = self.cooldowns.entry(key).or_default();
             *until = (*until).max(now.saturating_add(delay.into()));
@@ -129,7 +129,6 @@ impl Admission {
     }
 
     fn next(&self, now: u64) -> Option<(u64, usize)> {
-        let available = self.available();
         let mut blocked = false;
         self.waiting
             .iter()
@@ -143,7 +142,7 @@ impl Admission {
                     // Keep room for the first eligible group, even if it cannot
                     // fit yet. Later cancellations and deadlines still wake us.
                     blocked = ready <= now;
-                    if waiter.grant.slots <= available {
+                    if waiter.grant.slots <= self.available {
                         at = at.min(ready);
                     }
                 }
@@ -159,14 +158,14 @@ impl Admission {
     /// Recheck capacity, cancellation, the original deadline and any newer hint at wakeup.
     pub fn advance(&mut self, now: u64) -> Option<(u32, Wake)> {
         let (_, index) = self.next(now).filter(|(at, _)| *at <= now)?;
-        let waiter = self.waiting.remove(index);
+        let waiter = self.waiting.remove(index)?;
         let id = waiter.id;
         let action = if waiter.cancelled {
             Wake::Cancelled
         } else if waiter.deadline <= now {
             Wake::TimedOut
         } else {
-            self.running.insert(id, waiter.grant);
+            self.grant(id, waiter.grant);
             Wake::Run {
                 remaining_ms: (waiter.deadline - now) as u32,
             }

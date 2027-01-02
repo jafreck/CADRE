@@ -461,10 +461,6 @@ export interface Limits {
    */
   maxProcesses?: number;
   /**
-   * @default 1024
-   */
-  maxRuns?: number;
-  /**
    * @default 65536
    */
   maxTasks?: number;
