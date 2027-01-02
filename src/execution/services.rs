@@ -1,4 +1,4 @@
-//! One command and its private, offline verification services share a deadline.
+//! One invocation and any private, offline verification services share a deadline.
 use super::*;
 use std::io::BufRead;
 use std::os::unix::fs::FileTypeExt;
@@ -99,15 +99,15 @@ pub(super) struct Group {
     deadline: Instant,
     cancel: Option<oneshot::Receiver<()>>,
     stops: Vec<oneshot::Sender<()>>,
-    supervisors: JoinSet<io::Result<bool>>,
+    supervisors: JoinSet<bool>,
     error: Option<&'static str>,
 }
 
 impl Group {
-    pub(super) fn new(deadline: Instant, cancel: Option<oneshot::Receiver<()>>) -> Self {
+    pub(super) fn new(effective: &Effective, cancel: Option<oneshot::Receiver<()>>) -> Self {
         Self {
             sockets: vec![],
-            deadline,
+            deadline: Instant::now() + Duration::from_millis(effective.timeout_ms.into()),
             cancel,
             stops: vec![],
             supervisors: JoinSet::new(),
@@ -147,9 +147,6 @@ impl Group {
         sandbox: &Sandbox,
         check: &Effective,
     ) -> Result<(), Status> {
-        if let Some(status) = self.pending() {
-            return Err(status);
-        }
         for name in &check.services {
             let interrupted = self
                 .start_one(sandbox, name, &check.directory)
@@ -159,9 +156,6 @@ impl Group {
                 if status != Status::Cancelled {
                     self.error = Some(START_FAILED);
                 }
-                return Err(status);
-            }
-            if let Some(status) = self.pending() {
                 return Err(status);
             }
         }
@@ -181,19 +175,18 @@ impl Group {
         launch.writable = Some(false);
         let effective = sandbox.resolve(&launch)?;
         let socket = Socket::new(name, sandbox)?;
-        let gated = sandbox
-            .spawn(&launch, &effective, Role::Service(&socket))
-            .await?;
-        if let Some(status) = self.pending() {
-            gated.abort().await?;
-            return Ok(Some(status));
-        }
-        let pid = gated.pid;
+        let process = match sandbox
+            .spawn(&launch, &effective, Role::Service(&socket), self)
+            .await?
+        {
+            Startup::Interrupted(status) => return Ok(Some(status)),
+            Startup::Running(process) => process,
+        };
+        let pid = process.pid;
         let (stop, signal) = oneshot::channel();
         let (ready, marker) = oneshot::channel();
         self.stops.push(stop);
-        self.supervisors
-            .spawn(supervise(gated.start(), ready, signal));
+        self.supervisors.spawn(supervise(process, ready, signal));
         self.sockets.push(socket);
         tokio::select! {
             biased;
@@ -217,7 +210,7 @@ impl Group {
     pub(super) async fn finish(mut self) -> Option<&'static str> {
         self.stop();
         while let Some(result) = self.supervisors.join_next().await {
-            if !matches!(result, Ok(Ok(true))) {
+            if !matches!(result, Ok(true)) {
                 self.error.get_or_insert(EXITED);
             }
         }
@@ -232,38 +225,23 @@ impl Group {
 
 // Only an explicit stop followed by successful namespace and pipe teardown is clean.
 async fn supervise(
-    (mut child, init): (Child, OwnedFd),
+    mut process: Process,
     ready: oneshot::Sender<bool>,
     stop: oneshot::Receiver<()>,
-) -> io::Result<bool> {
-    let mut stdout = child.stdout.take().unwrap();
-    let mut stderr = child.stderr.take().unwrap();
-    let pipes = async move {
-        let (out, err) = tokio::join!(
-            async {
-                let mut marker = [0; 6];
-                let valid = stdout.read_exact(&mut marker).await.is_ok() && &marker == b"READY\n";
-                let _ = ready.send(valid);
-                tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await
-            },
-            async { tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await }
-        );
-        out.and(err)
+) -> bool {
+    let mut stdout = process.child.stdout.take().unwrap();
+    let stdout = tokio::spawn(async move {
+        let mut marker = [0; 6];
+        let valid = stdout.read_exact(&mut marker).await.is_ok() && &marker == b"READY\n";
+        let _ = ready.send(valid);
+        drain(stdout, None, 2, 0).await
+    });
+    let stderr = tokio::spawn(drain(process.child.stderr.take().unwrap(), None, 3, 0));
+    let expected = tokio::select! {
+        biased;
+        _ = process.child.wait() => false,
+        _ = stop => matches!(process.child.try_wait(), Ok(None)),
     };
-    let watch = async {
-        let expected = tokio::select! {
-            biased;
-            _ = child.wait() => false,
-            _ = stop => child.try_wait()?.is_none(),
-        };
-        reap(&mut child, init).await?;
-        Ok(expected)
-    };
-    tokio::pin!(watch, pipes);
-    let (status, drained) = tokio::select! {
-        status = &mut watch => (status, timeout(DRAIN, pipes).await?),
-        drained = &mut pipes => (watch.await, drained),
-    };
-    drained?;
-    status
+    let settled = process.settle(stdout, stderr).await;
+    expected && !settled.cleanup_error
 }

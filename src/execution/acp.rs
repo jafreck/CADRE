@@ -429,29 +429,19 @@ async fn reserve(sink: &Option<Sink>) -> Result<Option<transcript::Permit<'_>>> 
     }
 }
 
-async fn drain(mut pipe: impl AsyncRead + Unpin, sink: Option<Sink>, channel: u8) -> Result<()> {
-    let mut buffer = [0; 8192];
-    loop {
-        let n = pipe.read(&mut buffer).await.map_err(|_| "DRAIN_FAILED")?;
-        if n == 0 {
-            return Ok(());
-        }
-        if let Some(p) = reserve(&sink).await? {
-            p.record(channel, &buffer[..n]);
-        }
-    }
-}
-
 impl Sandbox {
     pub async fn agent(
         &self,
         launch: Launch,
         options: Agent,
-        mut cancel: Option<oneshot::Receiver<()>>,
+        cancel: Option<oneshot::Receiver<()>>,
     ) -> io::Result<Execution> {
         let effective = self.resolve(&launch)?;
-        let deadline = Instant::now() + Duration::from_millis(effective.timeout_ms.into());
+        let mut group = Group::new(&effective, cancel);
         let mut result = AgentOutcome::default();
+        if let Some(status) = group.pending() {
+            return Ok(Execution::unlaunched(effective, status, Some(result)));
+        }
         let budget = self.policy.max_result_bytes.unwrap_or(DEFAULT_RESULT_BYTES);
         let answer = match options
             .output
@@ -493,38 +483,34 @@ impl Sandbox {
                 complete: false,
             });
         }
-        if cancel
-            .as_mut()
-            .is_some_and(|c| !matches!(c.try_recv(), Err(oneshot::error::TryRecvError::Empty)))
+        let mut process = match self
+            .spawn(&launch, &effective, Role::Agent, &mut group)
+            .await
         {
-            return Ok(Execution::unlaunched(
-                effective,
-                Status::Cancelled,
-                Some(result),
-            ));
-        }
-        if Instant::now() >= deadline {
-            return Ok(Execution::unlaunched(
-                effective,
-                Status::TimedOut,
-                Some(result),
-            ));
-        }
-        let Ok(gated) = self.spawn(&launch, &effective, Role::Agent).await else {
-            result.error_code = Some("LAUNCH_FAILED");
-            return Ok(Execution::unlaunched(
-                effective,
-                Status::Failed,
-                Some(result),
-            ));
+            Ok(Startup::Running(process)) => process,
+            Ok(Startup::Interrupted(status)) => {
+                return Ok(Execution::unlaunched(effective, status, Some(result)));
+            }
+            Err(_) => {
+                result.error_code = Some("LAUNCH_FAILED");
+                return Ok(Execution::unlaunched(
+                    effective,
+                    Status::Failed,
+                    Some(result),
+                ));
+            }
         };
-        let (mut child, init) = gated.start();
         result.launched = true;
         let recording = recorder.as_ref().map(Recorder::sink);
-        let stderr = tokio::spawn(drain(child.stderr.take().unwrap(), recording.clone(), 3));
+        let stderr = tokio::spawn(drain(
+            process.child.stderr.take().unwrap(),
+            recording.clone(),
+            3,
+            0,
+        ));
         let mut peer = Conversation {
-            input: child.stdin.take().unwrap(),
-            output: BufReader::with_capacity(8192, child.stdout.take().unwrap()),
+            input: process.child.stdin.take().unwrap(),
+            output: BufReader::with_capacity(8192, process.child.stdout.take().unwrap()),
             options,
             writable: effective.writable,
             session: None,
@@ -533,10 +519,9 @@ impl Sandbox {
             answer,
             frame_limit: MAX_FRAME + 6 * budget,
         };
-        let mut status = tokio::select! {
+        let status = tokio::select! {
             biased;
-            ()=cancelled(cancel)=> Status::Cancelled,
-            ()=sleep_until(deadline)=>Status::TimedOut,
+            status = group.interrupted() => status,
             ()=async { recorder.as_mut().unwrap().failed().await }, if recorder.is_some() => {
                 peer.result.recording_error = true;
                 Status::Failed
@@ -556,21 +541,17 @@ impl Sandbox {
                     json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":id}}),
                 )
                 .await?;
-                child.wait().await.map_err(|_| "DISCONNECTED")
+                process.child.wait().await.map_err(|_| "DISCONNECTED")
             })
             .await;
         }
-        let reaped = reap(&mut child, init).await;
         drop(peer.input);
-        let pipes = timeout(DRAIN, async {
-            tokio::join!(drain(peer.output, peer.recording, 2), stderr)
-        })
-        .await;
-        let drained = reaped.is_ok() && matches!(pipes, Ok((Ok(()), Ok(Ok(())))));
+        let stdout = tokio::spawn(drain(peer.output, peer.recording, 2, 0));
+        let settled = process.settle(stdout, stderr).await;
         let mut result = peer.result;
-        result.cleanup_error = !drained;
+        result.cleanup_error = settled.cleanup_error;
         if let Some(writer) = recorder {
-            let complete = writer.finish(drained).await.is_ok() && drained;
+            let complete = writer.finish(settled.recorded()).await.is_ok();
             result.transcript.as_mut().unwrap().complete = complete;
             result.recording_error |= !complete;
         }
@@ -580,24 +561,7 @@ impl Sandbox {
             } else {
                 "TEARDOWN_FAILED"
             });
-            if status == Status::Completed {
-                status = Status::Failed;
-            }
         }
-        Ok(Execution {
-            report: Report {
-                effective,
-                status,
-                exit_code: reaped.ok().flatten(),
-                stdout_truncated: false,
-                stderr_truncated: false,
-                proof: None,
-                agent: Some(result),
-                log: None,
-                service_error: None,
-            },
-            stdout: vec![],
-            stderr: vec![],
-        })
+        Ok(settled.execution(effective, status, Some(result), None))
     }
 }

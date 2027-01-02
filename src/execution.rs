@@ -9,6 +9,7 @@ use rustix::io::{Errno, FdFlags, fcntl_setfd};
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use services::Group;
 pub use services::Service;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, Metadata};
@@ -23,6 +24,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until, timeout};
 
 pub const CAPTURE: usize = 65536;
@@ -170,27 +172,34 @@ pub struct Sandbox {
 
 enum Role<'a> {
     Agent,
-    Command(&'a [services::Socket]),
+    Command,
     Service(&'a services::Socket),
 }
 
-struct Gated {
+enum Startup {
+    Interrupted(Status),
+    Running(Process),
+}
+
+struct Process {
     child: Child,
     init: OwnedFd,
     pid: Pid,
-    release: io::PipeWriter,
 }
 
-impl Gated {
-    fn start(self) -> (Child, OwnedFd) {
-        drop(self.release);
-        (self.child, self.init)
-    }
+#[derive(Default)]
+struct Capture {
+    bytes: Vec<u8>,
+    truncated: bool,
+    saved: bool,
+}
 
-    async fn abort(mut self) -> io::Result<()> {
-        reap(&mut self.child, self.init).await?;
-        Ok(())
-    }
+#[derive(Default)]
+struct Settlement {
+    exit_code: Option<i32>,
+    stdout: Capture,
+    stderr: Capture,
+    cleanup_error: bool,
 }
 
 fn denied(reason: &'static str) -> io::Error {
@@ -481,7 +490,11 @@ impl Sandbox {
         launch: &Launch,
         effective: &Effective,
         role: Role<'_>,
-    ) -> io::Result<Gated> {
+        group: &mut Group,
+    ) -> io::Result<Startup> {
+        if let Some(status) = group.pending() {
+            return Ok(Startup::Interrupted(status));
+        }
         let interactive = matches!(role, Role::Agent);
         if interactive
             && (effective.scratch || launch.log.is_some() || !effective.services.is_empty())
@@ -588,8 +601,8 @@ impl Sandbox {
         }
         match role {
             Role::Agent => {}
-            Role::Command(sockets) => {
-                for socket in sockets {
+            Role::Command => {
+                for socket in &group.sockets {
                     mounts.push(socket.mount(false)?);
                 }
             }
@@ -624,7 +637,8 @@ impl Sandbox {
         // Killing the outer monitor during startup can race PID 1 installing
         // its parent-death signal. Pin the namespace init before allowing exec.
         let (info, report) = UnixStream::pair()?;
-        info.set_read_timeout(Some(DRAIN))?;
+        info.set_nonblocking(true)?;
+        let info = tokio::net::UnixStream::from_std(info)?;
         let (gate, release) = io::pipe()?;
         cmd.arg("--info-fd")
             .arg(report.as_raw_fd().to_string())
@@ -659,32 +673,25 @@ impl Sandbox {
         }
         let mut child = cmd.spawn()?;
         drop(cmd);
-        let init = tokio::task::spawn_blocking(move || -> io::Result<_> {
-            #[derive(Deserialize)]
-            #[serde(rename_all = "kebab-case")]
-            struct Info {
-                child_pid: i32,
-            }
-            let info: Info = serde_json::from_reader(io::Read::take(info, 4096))?;
-            let pid =
-                Pid::from_raw(info.child_pid).ok_or_else(|| denied("invalid namespace PID"))?;
-            Ok((pid, pidfd_open(pid, PidfdFlags::empty())?))
-        })
-        .await
-        .map_err(io::Error::other)
-        .and_then(|result| result);
-        match init {
-            Ok((pid, init)) => Ok(Gated {
-                child,
-                init,
-                pid,
-                release,
-            }),
+        // Even on cancellation, finish acquiring the pidfd. Dropping `release`
+        // while the namespace is alive would let the user program execute.
+        let (pid, init) = match namespace(info).await {
+            Ok(init) => init,
             Err(error) => {
                 child.kill().await?;
-                Err(error)
+                return match group.pending() {
+                    Some(status) => Ok(Startup::Interrupted(status)),
+                    None => Err(error),
+                };
             }
+        };
+        let process = Process { child, init, pid };
+        if let Some(status) = group.pending() {
+            process.reap().await?;
+            return Ok(Startup::Interrupted(status));
         }
+        drop(release);
+        Ok(Startup::Running(process))
     }
 
     pub async fn verify(&self) -> io::Result<Report> {
@@ -714,8 +721,7 @@ impl Sandbox {
         cancel: Option<oneshot::Receiver<()>>,
     ) -> io::Result<Execution> {
         let effective = self.resolve(&launch)?;
-        let deadline = Instant::now() + Duration::from_millis(effective.timeout_ms.into());
-        let mut group = services::Group::new(deadline, cancel);
+        let mut group = Group::new(&effective, cancel);
         if let Some(status) = group.pending() {
             return Ok(Execution::unlaunched(effective, status, None));
         }
@@ -734,7 +740,7 @@ impl Sandbox {
         &self,
         launch: Launch,
         effective: Effective,
-        group: &mut services::Group,
+        group: &mut Group,
     ) -> io::Result<Execution> {
         let mut recorder = match launch.log.as_deref() {
             Some(id) => {
@@ -749,131 +755,177 @@ impl Sandbox {
         if let Err(status) = group.start(self, &effective).await {
             return Ok(Execution::unlaunched(effective, status, None));
         }
-        let gated = self
-            .spawn(&launch, &effective, Role::Command(&group.sockets))
-            .await?;
-        if let Some(status) = group.pending() {
-            gated.abort().await?;
-            return Ok(Execution::unlaunched(effective, status, None));
-        }
-        let (mut child, init) = gated.start();
+        let mut process = match self
+            .spawn(&launch, &effective, Role::Command, group)
+            .await?
+        {
+            Startup::Interrupted(status) => {
+                return Ok(Execution::unlaunched(effective, status, None));
+            }
+            Startup::Running(process) => process,
+        };
         let sink = recorder.as_ref().map(command_log::Recorder::sink);
-        let stdout = tokio::spawn(capture_logged(
-            child.stdout.take().unwrap(),
+        let stdout = tokio::spawn(drain(
+            process.child.stdout.take().unwrap(),
             sink.clone(),
             2,
+            CAPTURE,
         ));
-        let stderr = tokio::spawn(capture_logged(child.stderr.take().unwrap(), sink, 3));
-        let mut status = tokio::select! {
+        let stderr = tokio::spawn(drain(
+            process.child.stderr.take().unwrap(),
+            sink,
+            3,
+            CAPTURE,
+        ));
+        let status = tokio::select! {
             biased;
             status = group.interrupted() => status,
             () = async { recorder.as_mut().unwrap().failed().await }, if recorder.is_some() => Status::Failed,
-            exit = child.wait() => if exit.is_ok_and(|code| code.success()) {Status::Completed} else {Status::Failed},
+            exit = process.child.wait() => if exit.is_ok_and(|code| code.success()) {Status::Completed} else {Status::Failed},
         };
         group.stop();
-        let reaped = reap(&mut child, init).await;
-        let (stdout, stderr) = timeout(DRAIN, async { tokio::join!(stdout, stderr) }).await?;
-        let exit_code = reaped?;
-        let (stdout, stdout_truncated, out_saved) = stdout??;
-        let (stderr, stderr_truncated, err_saved) = stderr??;
+        let settled = process.settle(stdout, stderr).await;
         let log = if let Some(writer) = recorder {
-            let complete = writer.finish(out_saved && err_saved).await.is_ok();
-            if !complete && status == Status::Completed {
-                status = Status::Failed;
-            }
             Some(CommandLog {
                 id: launch.log.unwrap(),
-                complete,
+                complete: writer.finish(settled.recorded()).await.is_ok(),
             })
         } else {
             None
         };
-        Ok(Execution {
-            stdout,
-            stderr,
-            report: Report {
-                effective,
-                status,
-                exit_code,
-                stdout_truncated,
-                stderr_truncated,
-                proof: None,
-                agent: None,
-                log,
-                service_error: None,
-            },
-        })
+        Ok(settled.execution(effective, status, None, log))
     }
 }
 
-pub(crate) async fn capture(stream: impl AsyncRead + Unpin) -> io::Result<(Vec<u8>, bool)> {
-    let (bytes, truncated, _) = capture_logged(stream, None, 2).await?;
-    Ok((bytes, truncated))
+async fn namespace(info: tokio::net::UnixStream) -> io::Result<(Pid, OwnedFd)> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "kebab-case")]
+    struct Info {
+        child_pid: i32,
+    }
+    let mut bytes = Vec::new();
+    timeout(DRAIN, info.take(4096).read_to_end(&mut bytes)).await??;
+    let info: Info = serde_json::from_slice(&bytes)?;
+    let pid = Pid::from_raw(info.child_pid).ok_or_else(|| denied("invalid namespace PID"))?;
+    Ok((pid, pidfd_open(pid, PidfdFlags::empty())?))
 }
 
-async fn capture_logged(
+pub(crate) async fn capture(stream: impl AsyncRead + Unpin) -> io::Result<(Vec<u8>, bool)> {
+    let output = drain(stream, None, 2, CAPTURE).await?;
+    Ok((output.bytes, output.truncated))
+}
+
+async fn drain(
     mut stream: impl AsyncRead + Unpin,
     sink: Option<transcript::Sink>,
     channel: u8,
-) -> io::Result<(Vec<u8>, bool, bool)> {
-    let mut preview = Vec::new();
+    limit: usize,
+) -> io::Result<Capture> {
+    let mut output = Capture {
+        saved: true,
+        ..Default::default()
+    };
     let mut buffer = [0; 8192];
-    let mut truncated = false;
-    let mut saved = true;
     loop {
         let n = stream.read(&mut buffer).await?;
         if n == 0 {
-            return Ok((preview, truncated, saved));
+            return Ok(output);
         }
-        let keep = n.min(CAPTURE - preview.len());
-        preview.extend_from_slice(&buffer[..keep]);
-        truncated |= keep != n;
+        if limit > 0 {
+            let keep = n.min(limit - output.bytes.len());
+            output.bytes.extend_from_slice(&buffer[..keep]);
+            output.truncated |= keep != n;
+        }
         if let Some(writer) = &sink
-            && saved
+            && output.saved
         {
             match writer.reserve().await {
                 Ok(permit) => permit.record(channel, &buffer[..n]),
-                Err(_) => saved = false,
+                Err(_) => output.saved = false,
             }
         }
     }
 }
 
-async fn cancelled(cancel: Option<oneshot::Receiver<()>>) {
-    match cancel {
-        Some(signal) => {
-            let _ = signal.await;
+async fn finish_pipe(mut task: JoinHandle<io::Result<Capture>>) -> io::Result<Capture> {
+    match timeout(DRAIN, &mut task).await {
+        Ok(result) => result?,
+        Err(error) => {
+            // Dropping a JoinHandle alone detaches a reader with a live log sink.
+            task.abort();
+            let _ = task.await;
+            Err(error.into())
         }
-        None => std::future::pending().await,
     }
 }
 
-async fn reap(child: &mut Child, init: OwnedFd) -> io::Result<Option<i32>> {
-    if child.try_wait()?.is_none() {
-        match pidfd_send_signal(init, Signal::KILL) {
+impl Process {
+    async fn reap(mut self) -> io::Result<Option<i32>> {
+        // The outer monitor's exit alone does not prove PID 1 is gone.
+        match pidfd_send_signal(self.init, Signal::KILL) {
             Ok(()) | Err(Errno::SRCH) => {}
             Err(error) => return Err(error.into()),
         }
+        Ok(timeout(DRAIN, self.child.wait()).await??.code())
     }
-    Ok(timeout(DRAIN, child.wait()).await??.code())
+
+    async fn settle(
+        self,
+        stdout: JoinHandle<io::Result<Capture>>,
+        stderr: JoinHandle<io::Result<Capture>>,
+    ) -> Settlement {
+        let exit = self.reap().await;
+        let (stdout, stderr) = tokio::join!(finish_pipe(stdout), finish_pipe(stderr));
+        Settlement {
+            cleanup_error: exit.is_err() || stdout.is_err() || stderr.is_err(),
+            exit_code: exit.ok().flatten(),
+            stdout: stdout.unwrap_or_default(),
+            stderr: stderr.unwrap_or_default(),
+        }
+    }
 }
 
-impl Execution {
-    pub fn unlaunched(effective: Effective, status: Status, agent: Option<AgentOutcome>) -> Self {
-        Self {
-            stdout: Vec::new(),
-            stderr: Vec::new(),
+impl Settlement {
+    fn recorded(&self) -> bool {
+        !self.cleanup_error && self.stdout.saved && self.stderr.saved
+    }
+
+    fn execution(
+        self,
+        effective: Effective,
+        mut status: Status,
+        agent: Option<AgentOutcome>,
+        log: Option<CommandLog>,
+    ) -> Execution {
+        if status == Status::Completed
+            && (self.cleanup_error
+                || log.as_ref().is_some_and(|log| !log.complete)
+                || agent
+                    .as_ref()
+                    .is_some_and(|agent| agent.error_code.is_some()))
+        {
+            status = Status::Failed;
+        }
+        Execution {
+            stdout: self.stdout.bytes,
+            stderr: self.stderr.bytes,
             report: Report {
                 effective,
                 status,
                 agent,
-                exit_code: None,
+                exit_code: self.exit_code,
                 proof: None,
-                stdout_truncated: false,
-                stderr_truncated: false,
-                log: None,
+                stdout_truncated: self.stdout.truncated,
+                stderr_truncated: self.stderr.truncated,
+                log,
                 service_error: None,
             },
         }
+    }
+}
+
+impl Execution {
+    pub fn unlaunched(effective: Effective, status: Status, agent: Option<AgentOutcome>) -> Self {
+        Settlement::default().execution(effective, status, agent, None)
     }
 }

@@ -1,6 +1,6 @@
 #![cfg(target_os = "linux")]
 use cadre_runtime::execution::{
-    Agent, AgentOutput, Launch, OutputRequest, Policy, Sandbox, Service, Status,
+    Agent, AgentOutput, Execution, Launch, OutputRequest, Policy, Sandbox, Service, Status,
 };
 use serde_json::json;
 use std::fs;
@@ -53,6 +53,10 @@ async fn usage_protocol_errors_and_permissions_never_relaunch() {
         let execution = fixture(&dir).agent(launch, agent, None).await.unwrap();
         let result = execution.report.agent.unwrap();
         assert_eq!(result.error_code, error, "{mode}: {:?}", execution.stderr);
+        assert_eq!(
+            execution.report.status == Status::Completed,
+            error.is_none()
+        );
         if mode != "read-only" {
             let lines = fs::read_to_string(dir.path().join("log")).unwrap();
             assert_eq!(lines.matches("launch").count(), 1);
@@ -141,22 +145,43 @@ async fn only_one_complete_validated_final_message_can_succeed() {
 }
 
 #[tokio::test]
-async fn cancelling_during_namespace_setup_does_not_leave_open_pipes() {
+async fn interruption_at_the_namespace_gate_never_runs_user_code() {
     let dir = tempfile::tempdir().unwrap();
     let sandbox = fixture(&dir);
-    for _ in 0..8 {
-        let (stop, signal) = oneshot::channel();
-        let launch = Launch::new("/usr/bin/sleep", ["30"]);
-        let job = sandbox.exec(launch, Some(signal));
-        tokio::pin!(job);
-        // Poll the launch once, then cancel before waiting for any child output.
-        tokio::select! {
-            biased;
-            _ = &mut job => panic!("unexpected early exit"),
-            () = std::future::ready(()) => stop.send(()).unwrap(),
+    for agent in [true, false] {
+        for status in [Status::Cancelled, Status::TimedOut] {
+            let (stop, signal) = oneshot::channel();
+            let mut launch = Launch::new("/usr/bin/touch", ["ran"]);
+            if status == Status::TimedOut {
+                launch.timeout_ms = Some(50);
+            }
+            let job = async {
+                if agent {
+                    sandbox.agent(launch, Agent::default(), Some(signal)).await
+                } else {
+                    sandbox.exec(launch, Some(signal)).await
+                }
+            };
+            tokio::pin!(job);
+            // No recorder or services: the first await is the namespace handshake.
+            tokio::select! {
+                biased;
+                _ = &mut job => panic!("unexpected early exit"),
+                () = std::future::ready(()) => {}
+            }
+            if status == Status::Cancelled {
+                stop.send(()).unwrap();
+            } else {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            }
+            let result = timeout(Duration::from_secs(5), job).await.unwrap().unwrap();
+            assert_eq!(result.report.status, status);
+            assert_eq!(result.report.exit_code, None);
+            if agent {
+                assert!(!result.report.agent.unwrap().launched);
+            }
+            assert!(!dir.path().join("ran").exists());
         }
-        let result = timeout(Duration::from_secs(5), job).await.unwrap().unwrap();
-        assert_eq!(result.report.status, Status::Cancelled);
     }
 }
 
@@ -460,21 +485,112 @@ fn grants_reject_unsafe_paths_and_private_log_aliases() {
     );
 }
 
+fn recording_fixture(dir: &tempfile::TempDir) -> std::sync::Arc<Sandbox> {
+    let root = dir.path().join("work");
+    let logs = dir.path().join("logs");
+    let transcripts = dir.path().join("transcripts");
+    fs::create_dir(&root).unwrap();
+    for path in [&logs, &transcripts] {
+        fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+    }
+    Sandbox::new(Policy {
+        root,
+        writable: true,
+        command_directory: Some(logs),
+        transcript_directory: Some(transcripts),
+        tool: Some(fs::canonicalize("tests/acp_peer.py").unwrap()),
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+async fn lose_partial(
+    job: impl Future<Output = std::io::Result<Execution>>,
+    path: std::path::PathBuf,
+) -> Execution {
+    tokio::pin!(job);
+    // Start the writer, then hold the launch future until its open file is
+    // unlinked. Writes can succeed but sync_close must reject publication.
+    tokio::select! {
+        biased;
+        _ = &mut job => panic!("unexpected early exit"),
+        () = std::future::ready(()) => {}
+    }
+    timeout(Duration::from_secs(5), async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        fs::remove_file(path).unwrap();
+        job.await.unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn failed_log_finalization_keeps_the_command_exit_and_previews() {
+    let dir = tempfile::tempdir_in("target").unwrap();
+    let logs = dir.path().join("logs");
+    let sandbox = recording_fixture(&dir);
+    for code in [0, 7] {
+        let mut launch = Launch::new(
+            "/usr/bin/sh",
+            ["-ec", &format!("echo out; echo err >&2; exit {code}")],
+        );
+        let id = format!("build{code}");
+        launch.log = Some(id.clone());
+        let result = lose_partial(
+            sandbox.exec(launch, None),
+            logs.join(format!("{id}.partial/stdout")),
+        )
+        .await;
+        assert_eq!(result.report.status, Status::Failed);
+        assert_eq!(result.report.exit_code, Some(code));
+        assert_eq!(result.stdout, b"out\n");
+        assert_eq!(result.stderr, b"err\n");
+        let log = result.report.log.unwrap();
+        assert_eq!(log.id, id);
+        assert!(!log.complete && !logs.join(format!("{id}.command")).exists());
+    }
+}
+
+#[tokio::test]
+async fn failed_transcript_keeps_usage_stop_and_protocol_failure() {
+    let dir = tempfile::tempdir_in("target").unwrap();
+    let logs = dir.path().join("transcripts");
+    let sandbox = recording_fixture(&dir);
+    for (mode, reason, tokens, error) in [
+        ("totals", "end_turn", 150, "RECORDING_FAILED"),
+        ("refusal", "refusal", 12, "INCOMPLETE_TURN"),
+    ] {
+        let agent = Agent {
+            transcript: Some(mode.into()),
+            ..Default::default()
+        };
+        let result = lose_partial(
+            sandbox.agent(Launch::new("/tool", [mode]), agent, None),
+            logs.join(format!("{mode}.partial")),
+        )
+        .await;
+        assert_eq!(result.report.status, Status::Failed);
+        let report = result.report.agent.unwrap();
+        assert!(report.launched && report.recording_error && !report.cleanup_error);
+        assert_eq!(report.error_code, Some(error));
+        assert_eq!(report.stop_reason.as_deref(), Some(reason));
+        assert_eq!(report.usage.total_tokens, Some(tokens));
+        assert!(!report.transcript.unwrap().complete);
+        assert!(!logs.join(format!("{mode}.transcript")).exists());
+    }
+    let trace = fs::read_to_string(dir.path().join("work/log")).unwrap();
+    assert_eq!(trace.matches("launch").count(), 2);
+}
+
 #[tokio::test]
 async fn only_selected_finalized_command_streams_reach_a_repair() {
     let dir = tempfile::tempdir_in("target").unwrap();
     let root = dir.path().join("work");
     let logs = dir.path().join("logs");
-    fs::create_dir(&root).unwrap();
-    fs::DirBuilder::new().mode(0o700).create(&logs).unwrap();
-    let sandbox = Sandbox::new(Policy {
-        root: root.clone(),
-        writable: true,
-        command_directory: Some(logs.clone()),
-        tool: Some(fs::canonicalize("tests/acp_peer.py").unwrap()),
-        ..Default::default()
-    })
-    .unwrap();
+    let sandbox = recording_fixture(&dir);
     let mut record = Launch::new(
         "/usr/bin/sh",
         [
