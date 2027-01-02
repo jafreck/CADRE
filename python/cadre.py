@@ -4,6 +4,7 @@ import asyncio
 import base64
 import itertools
 import json
+from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from copy import deepcopy
 from dataclasses import KW_ONLY, dataclass
@@ -435,6 +436,10 @@ class Session:
         self._limits: wire.StreamLimits
         self._ids = itertools.count(1)
         self._pending: dict[int, tuple[asyncio.Future[wire.ResultBody], Run | None]] = {}
+        self._outbox: deque[tuple[int, bytes, bool]] = deque()
+        self._queued_bytes = 0
+        self._reply_bytes = 0
+        self._writer: asyncio.Task[None] | None = None
         self._transfers: dict[int, tuple[int, bytearray]] = {}
         self._runs: dict[int, Run] = {}
         self._child: asyncio.subprocess.Process | None = None
@@ -469,7 +474,7 @@ class Session:
                 raise RuntimeError("Incompatible runtime")
             bounds = hello.get("streamLimits")
             if not bounds or not (0 < bounds["chunkBytes"] <= _LIMIT // 2 and 0 < bounds["captureBytes"] <= _LIMIT
-                                  and _LIMIT <= bounds["logicalBytes"] <= 0xffffffff and bounds["inFlightBytes"] > 0
+                                  and _LIMIT <= bounds["logicalBytes"] <= 0xffffffff and 0 < bounds["inFlightBytes"] <= 0xffffffff
                                   and bounds["snapshotBytes"] > 0 and bounds["resultBytes"] > 0):
                 raise RuntimeError("Incompatible stream limits")
             self._limits = bounds
@@ -509,12 +514,23 @@ class Session:
 
     async def _settle(self, request: wire.Request) -> wire.ResultBody:
         pending = self._send(request)
-        try:
-            return await asyncio.shield(pending)
-        except asyncio.CancelledError:
-            self._stop_request(request["id"])
-            await pending
-            raise
+        cancelled = None
+        while True:
+            try:
+                result = await asyncio.shield(pending)
+                break
+            except asyncio.CancelledError as exc:
+                if cancelled is None:
+                    cancelled = exc
+                    self._stop_request(request["id"])
+        if cancelled:
+            if (request["method"] == "workspace.apply"
+                    and request["params"]["operation"]["action"] in ("checkout", "private")
+                    and (info := result.get("workspace"))):
+                # The cancelled invocation cannot submit cleanup work. Release only an undelivered lease.
+                await Leased(self, None, info["leaseId"]).release()
+            raise cancelled
+        return result
 
     async def exec(self, launch: wire.Launch) -> Execution:
         return await self._process(launch, None, None)
@@ -620,24 +636,57 @@ class Session:
         if not self._child or not self._child.stdin:
             raise RuntimeError("Session not open")
         data = _encode(request)
-        if len(data) > (_LIMIT - 1 if request["method"] == "runtime.hello" else self._limits["logicalBytes"]):
+        logical, window = (_LIMIT - 1, _LIMIT) if request["method"] == "runtime.hello" else (
+            self._limits["logicalBytes"], self._limits["inFlightBytes"])
+        if len(data) > logical:
             raise ValueError("Request exceeds logical budget")
         stdin = self._child.stdin
-        admission = run or request["method"] in ("graph.plan", "sandbox.exec", "agent.run", "sandbox.verify",
-                                                "sandbox.check", "workspace.apply")
-        if admission and (len(self._pending) >= 64 or stdin.transport.get_write_buffer_size() >= self._limits["inFlightBytes"]):
+        admission = (request["method"] in ("graph.start", "graph.plan", "sandbox.exec", "agent.run",
+                                           "sandbox.verify", "sandbox.check")
+                     or (request["method"] == "workspace.apply" and request["params"]["operation"]["action"] != "release"))
+        reply = request["method"] in ("graph.respond", "graph.built", "graph.flush")
+        # Allow one oversized admission on an idle pipe. Reserve a control window and one reply per grant.
+        total = self._queued_bytes + self._reply_bytes + stdin.transport.get_write_buffer_size()
+        pressured = len(self._pending) >= 64 or (total > 0 and total + len(data) > window)
+        full = (self._reply_bytes + len(data) > 64 * logical if reply
+                else self._queued_bytes + len(data) > max(logical, window) + max(_LIMIT, window))
+        if full or len(self._pending) >= 512 or (admission and pressured):
             raise RuntimeError("Runtime request queue full")
         response = asyncio.get_running_loop().create_future()
-        if len(data) < _LIMIT:
-            stdin.write(data + b"\n")
-        else:
-            size = self._limits["chunkBytes"]
-            for offset in range(0, len(data), size):
-                part: wire.Chunk = {"kind": "chunk", "transfer": request["id"], "total": len(data),
-                                    "offset": offset, "base64": base64.b64encode(data[offset:offset+size]).decode()}
-                stdin.write(_encode(part) + b"\n")
         self._pending[request["id"]] = (response, run)
+        if reply:
+            self._reply_bytes += len(data)
+        else:
+            self._queued_bytes += len(data)
+        self._outbox.append((request["id"], data, reply))
+        if len(self._outbox) == 1:
+            self._writer = asyncio.create_task(self._write(stdin))
         return response
+
+    async def _write(self, stdin: asyncio.StreamWriter) -> None:
+        try:
+            while self._outbox:
+                request_id, data, reply = self._outbox[0]
+                size = len(data) if len(data) < _LIMIT else self._limits["chunkBytes"]
+                for offset in range(0, len(data), size):
+                    if len(data) < _LIMIT:
+                        frame = data
+                    else:
+                        part: wire.Chunk = {"kind": "chunk", "transfer": request_id, "total": len(data),
+                                            "offset": offset, "base64": base64.b64encode(data[offset:offset+size]).decode()}
+                        frame = _encode(part)
+                    stdin.write(frame + b"\n")
+                    async with asyncio.timeout(5):
+                        await stdin.drain()
+                self._outbox.popleft()
+                if reply:
+                    self._reply_bytes -= len(data)
+                else:
+                    self._queued_bytes -= len(data)
+        except TimeoutError:
+            self._fail(TimeoutError("Runtime writer stalled"))
+        except Exception as exc:
+            self._fail(exc.with_traceback(None))
 
     def _control(self, request: wire.Request) -> asyncio.Future[wire.ResultBody] | None:
         if self._closing or self._failure:
@@ -764,7 +813,13 @@ class Session:
 
     async def _stop(self) -> None:
         assert self._child
-        self._kill()
+        if not self._failure:
+            self._kill()
+        if self._writer:
+            self._writer.cancel()
+            await asyncio.gather(self._writer, return_exceptions=True)
+        self._outbox.clear()
+        self._queued_bytes = self._reply_bytes = 0
         await self._child.wait()
         await self._reader
         await self._diagnostics

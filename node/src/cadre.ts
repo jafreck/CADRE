@@ -179,6 +179,10 @@ export class Session implements AsyncDisposable {
   readonly workspace = workspace(operation => this.#workspace(operation, null));
   readonly #child: ChildProcessWithoutNullStreams;
   readonly #pending = new Map<number, Pending>();
+  readonly #outbox: { id: number; data: Buffer; offset: number; reply: boolean }[] = [];
+  #queuedBytes = 0;
+  #replyBytes = 0;
+  #stall?: NodeJS.Timeout;
   readonly #runs = new Map<number, Callbacks>();
   readonly #transfers = new Map<number, { total: number; used: number; parts: Buffer[] }>();
   readonly #exited = Promise.withResolvers<void>();
@@ -195,6 +199,7 @@ export class Session implements AsyncDisposable {
     const fail = (error: Error) => this.#fail(error);
     child.on("error", fail);
     child.stdin.on("error", fail);
+    child.stdin.on("drain", () => this.#write());
     child.stdout.on("error", fail);
     child.stderr.on("error", fail);
     child.stderr.on("data", (chunk: Buffer) => {
@@ -222,6 +227,7 @@ export class Session implements AsyncDisposable {
       }
     });
     child.once("close", (code, signal) => {
+      clearTimeout(this.#stall);
       if (!this.#closing || code !== 0 || used || this.#pending.size || this.#runs.size || this.#transfers.size) {
         this.#fail(new Error(`Runtime exited (${signal ?? code}): ${this.#tail}`));
       }
@@ -296,10 +302,16 @@ export class Session implements AsyncDisposable {
     return result.execution;
   }
 
-  async #workspace(operation: Operation, invocation: number | null, leaseId: string | null = null) {
+  async #workspace(operation: Operation, invocation: number | null, leaseId: string | null = null, signal?: AbortSignal) {
+    signal?.throwIfAborted();
     const { workspace } = await this.#send({ ...this.#header(), method: "workspace.apply",
       params: { operation, invocation, leaseId } });
     if (!workspace) throw new Error("Missing workspace result");
+    if (signal?.aborted && (operation.action === "checkout" || operation.action === "private")) {
+      // A cancelled invocation cannot submit cleanup work. Release the undelivered lease on the session.
+      await this.use(workspace).release();
+      signal.throwIfAborted();
+    }
     return Object.freeze(workspace);
   }
 
@@ -422,27 +434,59 @@ export class Session implements AsyncDisposable {
   async #send(request: Request, run?: Callbacks): Promise<ResultBody> {
     if (this.#failure) throw this.#failure;
     if (this.#closing && request.method !== "runtime.close") throw new Error("Session is closing");
-    const frame = Buffer.from(JSON.stringify(request));
-    if (frame.length > (this.#limits?.logicalBytes ?? limit - 1)) throw new Error("Request exceeds logical budget");
-    // Bound queued starts; leave room for responses, cancellation and close.
-    if ((run || ["graph.plan", "sandbox.exec", "agent.run", "sandbox.verify", "sandbox.check", "workspace.apply"].includes(request.method)) &&
-        (this.#pending.size >= 64 || this.#child.stdin.writableLength >= this.#limits.inFlightBytes)) {
+    const data = Buffer.from(JSON.stringify(request));
+    const { logicalBytes = limit - 1, inFlightBytes = limit } = this.#limits ?? {};
+    if (data.length > logicalBytes) throw new Error("Request exceeds logical budget");
+    const admission = ["graph.start", "graph.plan", "sandbox.exec", "agent.run", "sandbox.verify", "sandbox.check"]
+      .includes(request.method) || (request.method === "workspace.apply" && request.params.operation.action !== "release");
+    const reply = ["graph.respond", "graph.built", "graph.flush"].includes(request.method);
+    // Allow one oversized admission on an idle pipe. Reserve a control window and one reply per grant.
+    const total = this.#queuedBytes + this.#replyBytes + this.#child.stdin.writableLength;
+    const pressured = this.#pending.size >= 64 || (total > 0 && total + data.length > inFlightBytes);
+    const full = reply ? this.#replyBytes + data.length > 64 * logicalBytes
+      : this.#queuedBytes + data.length > Math.max(logicalBytes, inFlightBytes) + Math.max(limit, inFlightBytes);
+    if (full || this.#pending.size >= 512 || (admission && pressured)) {
       throw new Error("Runtime request queue full");
     }
     const pending: Pending = Promise.withResolvers<ResultBody>();
     if (run) pending.run = run;
     this.#pending.set(request.id, pending);
-    if (frame.length < limit) {
-      this.#child.stdin.write(Buffer.concat([frame, Buffer.from("\n")]));
-    } else {
-      const size = this.#limits.chunkBytes;
-      for (let offset = 0; offset < frame.length; offset += size) {
-        const part: Chunk = { kind: "chunk", transfer: request.id, total: frame.length, offset,
-          base64: frame.subarray(offset, offset + size).toString("base64") };
-        this.#child.stdin.write(JSON.stringify(part) + "\n");
-      }
-    }
+    if (reply) this.#replyBytes += data.length;
+    else this.#queuedBytes += data.length;
+    this.#outbox.push({ id: request.id, data, offset: 0, reply });
+    if (!this.#child.stdin.writableNeedDrain) this.#write();
     return pending.promise;
+  }
+
+  #write() {
+    clearTimeout(this.#stall);
+    try {
+      while (this.#outbox.length) {
+        const item = this.#outbox[0]!;
+        const { id, data, offset } = item;
+        let frame: string | Buffer;
+        if (data.length < limit) {
+          frame = Buffer.concat([data, Buffer.from("\n")]);
+          item.offset = data.length;
+        } else {
+          const bytes = data.subarray(offset, offset + this.#limits.chunkBytes);
+          const part: Chunk = { kind: "chunk", transfer: id, total: data.length, offset, base64: bytes.toString("base64") };
+          frame = JSON.stringify(part) + "\n";
+          item.offset += bytes.length;
+        }
+        if (item.offset === data.length) {
+          this.#outbox.shift();
+          if (item.reply) this.#replyBytes -= data.length;
+          else this.#queuedBytes -= data.length;
+        }
+        if (!this.#child.stdin.write(frame)) {
+          this.#stall = setTimeout(() => this.#fail(new Error("Runtime writer stalled")), 5000);
+          return;
+        }
+      }
+    } catch (error) {
+      this.#fail(new Error("Runtime write failed", { cause: error }));
+    }
   }
 
   #chunk(chunk: Chunk, decoder: TextDecoder) {
@@ -608,7 +652,7 @@ export class Session implements AsyncDisposable {
       exec: launch => this.#process(launch, null, invocation),
       agent: (launch, agent) => this.#agent(launch, agent, invocation),
       check: (commands, options) => this.#check(commands, invocation, null, options),
-      workspace: workspace(operation => this.#workspace(operation, invocation)),
+      workspace: workspace(operation => this.#workspace(operation, invocation, null, controller.signal)),
       use: ({ leaseId }) => ({
         ...this.#use(leaseId, invocation),
         check: (commands, options) => this.#check(commands, invocation, leaseId, options),
@@ -641,6 +685,9 @@ export class Session implements AsyncDisposable {
   #fail(error: Error) {
     if (this.#failure) return;
     this.#failure = error;
+    clearTimeout(this.#stall);
+    this.#outbox.length = 0;
+    this.#queuedBytes = this.#replyBytes = 0;
     for (const pending of this.#pending.values()) pending.reject(error);
     for (const run of this.#runs.values()) {
       run.detach?.();

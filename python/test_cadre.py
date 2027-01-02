@@ -352,6 +352,41 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError, "Invalid output chunk"):
                 await session.exec({"program": "oversized"})
 
+    async def test_slow_reader_bounds_admissions_and_drains_transfer_before_close(self) -> None:
+        async def unused(_: Context) -> None:
+            self.fail("no invocation")
+
+        async with asyncio.timeout(5), Session(PEER) as session:
+            bulk = asyncio.create_task(session.plan([Task("λ" * 500000, unused)]))
+            await asyncio.sleep(0)
+            with self.assertRaisesRegex(RuntimeError, "request queue full"):
+                await session.plan([Task("x" * 600000, unused)])
+            await session.aclose()
+            self.assertEqual((await bulk)["order"], ["received"])
+
+    async def test_stalled_request_writer_fails_pending_work_without_close(self) -> None:
+        async def unused(_: Context) -> None:
+            self.fail("no invocation")
+
+        with patch.dict(os.environ, CADRE_TEST_STALL="1"):
+            async with asyncio.timeout(10), Session(PEER) as session:
+                with self.assertRaisesRegex(TimeoutError, "writer stalled"):
+                    await session.plan([Task("x" * 1000000, unused)])
+
+    async def test_cancelled_checkout_releases_allocated_lease_before_callback_settles(self) -> None:
+        delivered = False
+
+        async def acquire(ctx: Context) -> None:
+            nonlocal delivered
+            await ctx.workspace.private_checkout("abc")
+            delivered = True
+
+        async with asyncio.timeout(5), Session(PEER) as session:
+            run = await session.start([Task("acquire", acquire)])
+            with self.assertRaises(asyncio.CancelledError):
+                await run.result()
+            self.assertFalse(delivered)
+
     async def test_close_ack_is_not_a_successful_exit(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "Runtime exited"):
             async with Session(PEER):

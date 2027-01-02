@@ -244,6 +244,37 @@ test("the negotiated byte limits allow fragmented output but reject oversized ch
   await assert.rejects(invalid.exec({ program: "oversized" }), /Invalid runtime stream/);
 });
 
+test("a slow reader bounds admissions and drains one contiguous transfer before close", async () => {
+  await using session = await Session.open(peer);
+  const bulk = session.plan([task("λ".repeat(500000), () => null)]);
+  const rejected = assert.rejects(session.plan([task("x".repeat(600000), () => null)]), /request queue full/);
+  const [plan] = await Promise.all([bulk, rejected, session.close()]);
+  assert.deepEqual(plan.order, ["received"]);
+});
+
+test("a stalled request writer fails pending work without requiring close", { timeout: 10000 }, async () => {
+  const previous = process.env.CADRE_TEST_STALL;
+  process.env.CADRE_TEST_STALL = "1";
+  try {
+    await using session = await Session.open(peer);
+    await assert.rejects(session.plan([task("x".repeat(1000000), () => null)]), /writer stalled/);
+  } finally {
+    if (previous === undefined) delete process.env.CADRE_TEST_STALL;
+    else process.env.CADRE_TEST_STALL = previous;
+  }
+});
+
+test("a cancelled checkout releases the allocated lease before settling the callback", async () => {
+  await using session = await Session.open(peer);
+  let delivered = false;
+  const run = await session.start([task("acquire", async ctx => {
+    await ctx.workspace.checkout("fix", { base: "main", baseSha: "abc" });
+    delivered = true;
+  })]);
+  await assert.rejects(run.result, { name: "AbortError" });
+  assert(!delivered);
+});
+
 test("a close acknowledgement is not a successful exit", async () => {
   const session = await Session.open(peer);
   await assert.rejects(session.close(), /Runtime exited/);
