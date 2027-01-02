@@ -451,7 +451,6 @@ test("cancellation while a before hook is pending prevents callback entry", asyn
   const run = await session.start([task("work", () => { called = true; })], { signal: stop.signal });
   await entered.promise;
   stop.abort();
-  await session.plan([task("ready", () => null)]);
   release.resolve();
   await assert.rejects(run.result, { name: "AbortError" });
   assert.equal(called, false);

@@ -598,6 +598,24 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(calls, ["callback:after", "after", "callback:invalid"])
             self.assertEqual(await session.run_slot(work), 42)
 
+    async def test_cancel_prevents_entry_when_approval_arrives_in_same_turn(self) -> None:
+        entered, release = asyncio.Event(), asyncio.Event()
+        called = []
+
+        async def before(_: Attempt) -> None:
+            entered.set()
+            await release.wait()
+
+        async def publish(_: Context) -> None:
+            called.append("published")
+
+        async with asyncio.timeout(5), Session(runtime=BINARY, on_before_attempt=before) as session:
+            run = await session.start([Task("publish", publish)])
+            await entered.wait()
+            asyncio.get_running_loop().call_soon(release.set)
+            await run.cancel()
+            self.assertEqual(called, [])
+
     async def test_cancellation_during_completion_drains_hook_without_running_consumer(self) -> None:
         entered, release = asyncio.Event(), asyncio.Event()
         calls = []

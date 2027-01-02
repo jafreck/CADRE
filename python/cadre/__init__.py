@@ -363,10 +363,12 @@ class Run:
             ctx = Context(self, attempt, event["bindings"], event.get("failures", []))
 
             async def invoke() -> object:
+                if self._cancelling:
+                    raise asyncio.CancelledError()
                 if self._session._before is not None:
                     await self._session._before(attempt)
                     current = asyncio.current_task()
-                    if current and current.cancelling():
+                    if self._cancelling or (current and current.cancelling()):
                         raise asyncio.CancelledError()
                 return await callback(ctx)
 

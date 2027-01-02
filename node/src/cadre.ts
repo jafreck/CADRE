@@ -150,6 +150,7 @@ export class RuntimeError extends Error {
 }
 
 class Callbacks {
+  readonly signal: AbortSignal | undefined;
   readonly tasks: Map<string, Task<unknown>>;
   readonly repairs = new Map<string, Callback<unknown>>();
   readonly values = new Map<number, unknown>();
@@ -160,7 +161,8 @@ class Callbacks {
   readonly causes = new Map<number | string, unknown>();
   detach?: () => void;
 
-  constructor(tasks: readonly Task<unknown>[]) {
+  constructor(tasks: readonly Task<unknown>[], signal: AbortSignal | undefined) {
+    this.signal = signal;
     this.tasks = new Map(tasks.map(t => [t.id, t]));
   }
 
@@ -432,7 +434,7 @@ export class Session implements AsyncDisposable {
     if ("durable" in options) throw new TypeError("Durable runs are no longer supported");
     const { priority = 0, signal } = options;
     signal?.throwIfAborted();
-    const run = new Callbacks(tasks);
+    const run = new Callbacks(tasks, signal);
     const loops = (options.loops ?? []).map(({ body, repair, maxIterations }) => {
       if (typeof repair?.id !== "string" || typeof repair.run !== "function" || "callback" in repair) {
         throw new TypeError("Expected a named repair callback { id, run }, not a task");
@@ -679,9 +681,11 @@ export class Session implements AsyncDisposable {
     let output: Completion | null = null;
     try {
       await Promise.resolve();
+      run.signal?.throwIfAborted();
       controller.signal.throwIfAborted();
       if (this.#before) {
         await this.#before(attempt);
+        run.signal?.throwIfAborted();
         controller.signal.throwIfAborted();
       }
       const value = await callback(ctx);
