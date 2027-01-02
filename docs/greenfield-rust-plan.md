@@ -58,7 +58,7 @@ Start with **one Cargo package, a library target, and a thin binary**. The first
 | Runtime | Protocol, session resources, event loop, timers, asynchronous I/O | A second copy of scheduling or checkpoint rules |
 | Process execution | Effective policy, scratch, confinement, streaming, termination and reaping | Vendor authentication, application-specific environment lists |
 | Workspace | Checkout integrity, exclusion, commit, release, pruning | Workflow progress, retry policy, publication |
-| Agent invocation | Protocol negotiation, permission responses, events, cancellation, usage and errors | Pricing tables, budgets, hidden relaunches |
+| Agent invocation | Protocol negotiation, permission responses, opt-in transcript capture, events, cancellation, usage and errors | Log retention, pricing tables, budgets, hidden relaunches |
 | Node and Python SDKs | Builders, callback registry, value lookup, transport, persistence calls, exception conversion | Scheduling, retry timers, scope traversal, loop reconstruction, checkpoint synthesis |
 
 Split a crate only when a concrete consumer needs independent use, a platform dependency needs isolation, or the split enforces a boundary that modules cannot. Keep session handles, request IDs, and framing out of the workflow core. Do not duplicate domain types just for serialization, or make every internal Rust type a public wire contract.
@@ -190,7 +190,7 @@ Start with `hello`, `close`, `cancel`, `graph.start`, and `graph.respond` on one
 | Runtime | `runtime.hello`, `runtime.cancel`, `runtime.dispose`, `runtime.close` |
 | Sandbox | `sandbox.verify`, `sandbox.exec`, `sandbox.spawn`, `child.stdin`, `child.wait` |
 | Workspace | `workspace.checkout`, `workspace.commit`, `workspace.release`, `workspace.prune` |
-| Agent | `agent.run` takes an authorized launch, prompt, and stream preference. Deliver ordered events followed by one terminal outcome. |
+| Agent | `agent.run` takes an authorized launch, prompt, optional live updates and an independent transcript request. Deliver ordered events followed by one terminal outcome. |
 | Scheduling | `scheduler.create`, `scheduler.acquire`, `scheduler.release`, `scheduler.stats` |
 | Graph | `graph.start`, `graph.respond`, `graph.plan`, `graph.validateCheckpoint`, `graph.invalidateCheckpoint` |
 
@@ -235,7 +235,18 @@ Define release, cancellation, EOF, and pruning behavior for each supported mode.
 
 Start with a function that takes a confined process, a prompt, a cancellation signal, and an optional event consumer. Return one outcome with launch state, stop reason, reported usage and cost when available, and structured errors. Use an established ACP client if it can operate on the confined streams and satisfy the tests below. Otherwise implement just the required protocol subset in Rust.
 
-Each call launches **at most one** agent process. Only the scheduler or direct caller can authorize another attempt. Correlate the graph attempt, request, events, and terminal outcome with the invocation ID. If direct calls and graph tasks share a provider quota, track cooldown deadlines once per session and key, outside the individual protocol exchange. Use the same invocation path with or without an event subscriber. Leave log storage to the application unless a concrete requirement justifies a built-in sink.
+Each call launches **at most one** agent process. Only the scheduler or direct caller can authorize another attempt. Correlate the graph attempt, request, events, and terminal outcome with the invocation ID. If direct calls and graph tasks share a provider quota, track cooldown deadlines once per session and key, outside the individual protocol exchange. Use the same invocation path with or without an event subscriber.
+
+#### Complete agent transcripts
+
+Applications must be able to retain a complete record of an invocation without keeping up with live events. **Recording is off by default; when requested, completeness is required.** Use one private, application-owned file per invocation. Rust writes it; the application owns retention, access, archival and deletion. A live observer is optional and best effort. Dropped updates must be visible to the observer but must never create gaps in the transcript.
+
+- **Authorize before launch.** The application grants a dedicated directory outside the agent's accessible mounts and chooses a unique log ID, distinct for each attempt. Reject an unsupported request, an unsafe path, a collision or an open failure before launching. Create a new owner-only file without following links or overwriting an existing log. Never pass the file descriptor to the agent. The transcript can contain prompts, code and secrets; do not copy its payload into diagnostics, checkpoints or normal SDK replies.
+- **Capture at the Rust process boundary.** Record every ACP message in both directions, from initialization through teardown, and every byte of agent stderr. Include tool calls, permission exchanges, unknown extensions, errors and cancellation. Capture incoming bytes before parsing, filtering or truncation and outgoing bytes as actually written, not merely queued. Preserve malformed or partial traffic and non-UTF-8 stderr. A simple format is append-only, versioned records with a sequence number, channel and bounded, binary-safe payload. Preserve exact byte order within each channel; cross-channel sequence reflects observation order, not a claim about when the agent wrote to separate pipes.
+- **Bound memory, not transcript length.** SDK frame sizes, progress limits and diagnostic tails do not cap the log. Use a byte-bounded writer independent of the scheduler and SDK reader. Applications may tail the file or read it later; no reader is required. If storage cannot keep up within the buffer and stall deadline, or a quota or write fails, stop and reap the affected invocation, report a recording error and mark the log incomplete. Never silently truncate, block unrelated runs or retry the external effect.
+- **Make completion unambiguous.** Keep the file visibly partial until the process tree has settled, both output pipes have drained and the log has been successfully flushed, synced and closed. Publish the complete file atomically without replacement. Return a reference and completion status alongside the actual launch state, stop reason, usage and errors. A cancelled or failed agent can have a complete log; an incomplete required log cannot yield successful execution. After runtime loss, inspect the artifact by its original ID. A partial file is not proof of completion, and a complete transcript is not proof that an external effect committed.
+
+Use this same contract for direct and scheduled invocations in Rust, Node.js and Python. Do not build a log service, database adapter or lossless SDK event-stream protocol for this use case.
 
 #### Acceptance cases for any implementation
 
@@ -247,6 +258,7 @@ Each call launches **at most one** agent process. Only the scheduler or direct c
 | Usage | Independent deltas of 100 and 50 input tokens yield 150. A streamed cumulative count of 100 followed by a final total of 150 also yields 150. A repeated final total changes nothing. Interpret the source's documented semantics, not the relative sizes of samples. Unknown usage is not zero. Pricing and estimates belong to Factory. |
 | Settlement | Reserve before the call, release unlaunched reservations, and settle launched attempts once. Reconcile unknown outcomes after transport loss before retrying. |
 | Observability | Omit sensitive payloads from diagnostics by default. A failed observer must not erase usage or relaunch an agent. |
+| Required transcript | Reconstruct both ACP directions and binary stderr byte-for-byte against the test peer, beyond preview and queue limits, with no observer and with a stalled observer. Exercise cancellation, runtime death, unsafe paths, full storage and failed finalization. Require explicit incomplete status or a recoverable partial file, no false success, no relaunch and continued operation of unrelated runs. |
 
 Use **one test-only ACP peer** for the Rust library, runtime pipe tests, and both SDKs. Launch it as an ordinary executable and compare observable events, outcomes, and side effects, not Rust types or test-harness internals. Do not ship it in runtime packages.
 
@@ -284,7 +296,7 @@ Each milestone ends in a runnable demonstration. Do not start dependent work unt
 | **3. Prove confined execution** | Implement one process backend, then drive one test-only ACP peer directly and inside a scheduled task. Qualify a real provider separately. | Both SDKs agree on event order, cancellation, and usage for deltas and totals. A separate mandatory native-driver job proves allowed and denied writes, offline execution, and descendant cleanup under stalled output. |
 | **4. Prove the Factory workflow** | Add branch checkout and commit, bounded loop recovery, aggregate verification errors, and a test budget ledger. | Complete the reference workflow below in both SDKs, including restart after a real Git commit. No SDK-specific scheduler, path parser, or checkpoint builder is needed. **Stop for review C.** |
 | **4.5. Simplify ownership** | Apply the [post-Review C simplification](#post-review-c-simplification) before expanding scope. | Review the implementation, reproduce both regressions as passing tests and rerun Reviews A, B and C from a clean checkout. Do not start milestone 5 without an approved consumer scenario. |
-| **5. Expand from concrete scenarios** | Exercise dynamic fan-out and private checkouts in an isolated scan. Add branch selection, retry/backoff, multi-slot grants, direct scheduling, or public streaming handles only against approved use cases. | Each exposed feature has an independent consumer scenario and cross-language acceptance case. Omit unused surface. |
+| **5. Expand from concrete scenarios** | Treat [complete agent transcripts](#complete-agent-transcripts) as a distinct application requirement, independent of public streaming handles. Exercise dynamic fan-out and private checkouts in an isolated scan. Add branch selection, retry/backoff, multi-slot grants, direct scheduling, or public streaming handles only against approved use cases. | Each exposed feature has an independent consumer scenario and cross-language acceptance case. Omit unused surface. |
 | **6. Release** | Document the supported subset, finalize the schema and packaging, and exercise candidate artifacts in clean environments. | Every advertised platform passes confinement, packaging, and lifecycle gates. Both installed SDKs run the quickstart and at least one documented agent integration is qualified. |
 
 ### Post-Review C simplification
