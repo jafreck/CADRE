@@ -4,6 +4,7 @@ pub mod admission;
 mod checkpoint;
 pub mod execution;
 pub mod schema;
+pub mod session;
 mod workflow;
 pub mod workspace;
 use checkpoint::Journal;

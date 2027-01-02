@@ -1,9 +1,9 @@
 use super::*;
+use crate::admission::{Admission, Permit, Rejected, Wake};
+use crate::execution::{AgentOutcome, Effective, Execution, Status};
+use crate::workspace::Access;
+use crate::{CheckFailure, CommandSettlement};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use cadre_runtime::admission::{Admission, Permit, Rejected, Wake};
-use cadre_runtime::execution::{AgentOutcome, Effective, Execution, Status};
-use cadre_runtime::workspace::Access;
-use cadre_runtime::{CheckFailure, CommandSettlement};
 use std::sync::Arc;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
@@ -148,22 +148,50 @@ impl Jobs {
         self.scopes.get(&invocation).is_some_and(|s| s.pending > 0)
     }
 
-    pub fn verification(&self, invocation: u32) -> Option<Verification> {
-        match &self.scopes.get(&invocation)?.check {
-            CheckState::Report(report) => Some(report.clone()),
+    pub fn response(
+        &self,
+        run: u32,
+        invocation: u32,
+        agent_failure: bool,
+        error: Option<String>,
+        output: Option<Completion>,
+    ) -> Input {
+        let scope = self.scopes.get(&invocation);
+        let verification = match scope.map(|s| &s.check) {
+            Some(CheckState::Report(report)) => Some(report.clone()),
             _ => None,
-        }
-    }
-
-    pub fn agent_failure(&self, invocation: u32) -> Option<(&'static str, Option<u32>)> {
-        let scope = self.scopes.get(&invocation)?;
-        let failure = scope.agent_failure?;
-        // A grant containing several calls cannot safely retry just one.
-        Some(if scope.agent_calls == 1 {
-            failure
+        };
+        let check_error = verification.as_ref().and_then(|v| v.error_code);
+        let failure = scope.and_then(|s| {
+            // A grant containing several calls cannot safely retry just one.
+            let failure = s.agent_failure?;
+            Some(if s.agent_calls == 1 {
+                failure
+            } else {
+                ("MULTIPLE_AGENT_CALLS", None)
+            })
+        });
+        if let Some((code, retry_after_ms)) =
+            failure.filter(|_| check_error.is_none() && agent_failure && error.is_some())
+        {
+            Input::AgentFailed {
+                run,
+                invocation,
+                code: code.into(),
+                retry_after_ms,
+            }
         } else {
-            ("MULTIPLE_AGENT_CALLS", None)
-        })
+            Input::Respond {
+                run,
+                invocation,
+                error: check_error
+                    .map(String::from)
+                    .or(error)
+                    .or_else(|| failure.map(|(code, _)| code.into())),
+                output,
+                verification,
+            }
+        }
     }
 
     pub fn retire(&mut self, invocation: u32) {
