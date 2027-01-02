@@ -24,7 +24,6 @@ __all__ = [
 
 _LIMIT = 64 * 1024
 _PROTOCOL = 3
-_BUILD_ERROR = "expansion builder failed"
 
 
 async def _shield[T](
@@ -281,8 +280,7 @@ class Run:
         self._finished = asyncio.Event()
         self._cancelling = False
         self._active: dict[int, asyncio.Task[object]] = {}
-        self._causes: dict[int, BaseException] = {}
-        self._build_cause: BaseException | None = None
+        self._causes: dict[int | str, BaseException] = {}
         self._error: BaseException | None = None
         self._result: Outputs | None = None
         self._seq = 0
@@ -389,11 +387,9 @@ class Run:
                 self._result = Outputs(self._tasks, outcome["outputs"], self._values)
             elif outcome["status"] == "failed":
                 self._error = RuntimeError(outcome["message"])
-                invocation = outcome.get("invocation")
-                if invocation is not None:
-                    self._error.__cause__ = self._causes.get(invocation)
-                elif outcome["message"] == _BUILD_ERROR:
-                    self._error.__cause__ = self._build_cause
+                origin = outcome.get("invocation") or outcome.get("builder")
+                if origin is not None:
+                    self._error.__cause__ = self._causes.get(origin)
             elif outcome["status"] == "uncertain":
                 self._error = UncertainAttempt(outcome["attempt"], outcome["revision"], outcome["metadata"])
             elif outcome["status"] == "persistenceError":
@@ -412,20 +408,22 @@ class Run:
         if build is None:
             raise RuntimeError("Unknown expansion")
         value = self._values[source]
-        error = None
         try:
             children = build(deepcopy(value) if self._durable else value)
             tasks = _lower(children)
             for child in children:
                 self._tasks.setdefault(child.id, child)
+            # Encoding and the logical budget check are part of building, before enqueue.
+            self._session._send({
+                "kind": "request", "id": next(self._session._ids), "method": "graph.built",
+                "params": {"handleId": self._handle, "expansion": expansion, "tasks": tasks},
+            }).add_done_callback(self._session._accepted)
         except (Exception, asyncio.CancelledError) as cause:
-            self._build_cause = cause
-            tasks = []
-            error = _BUILD_ERROR
-        self._session._control({
-            "kind": "request", "id": next(self._session._ids), "method": "graph.built",
-            "params": {"handleId": self._handle, "expansion": expansion, "tasks": tasks, "error": error},
-        })
+            self._causes[expansion] = cause
+            self._session._control({
+                "kind": "request", "id": next(self._session._ids), "method": "graph.built",
+                "params": {"handleId": self._handle, "expansion": expansion, "tasks": [], "error": "build failed"},
+            })
 
     async def _save(self, expected: int, snapshot: wire.Snapshot) -> None:
         committed = None
@@ -758,19 +756,18 @@ class Session:
         except Exception as exc:
             self._fail(exc.with_traceback(None))
 
+    def _accepted(self, response: asyncio.Future[wire.ResultBody]) -> None:
+        try:
+            response.result()
+        except Exception as exc:
+            self._fail(exc)
+
     def _control(self, request: wire.Request) -> asyncio.Future[wire.ResultBody] | None:
         if self._closing or self._failure:
             return
-
-        def accepted(response: asyncio.Future[wire.ResultBody]) -> None:
-            try:
-                response.result()
-            except Exception as exc:
-                self._fail(exc)
-
         try:
             pending = self._send(request)
-            pending.add_done_callback(accepted)
+            pending.add_done_callback(self._accepted)
             return pending
         except Exception as exc:
             self._fail(exc)

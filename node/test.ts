@@ -59,6 +59,26 @@ test("a throwing expansion builder fails only its run and preserves the local ca
   assert.equal(await session.runSlot(() => "ok"), "ok");
 });
 
+test("unencodable and over-budget expansions fail locally without closing the session", async () => {
+  await using session = await Session.open({
+    runtime, policy: { root, maxResultBytes: 4096 }, snapshotBytes: 4096, lanes: { default: 2 },
+  });
+  const release = Promise.withResolvers<string>();
+  const survivor = session.runSlot(() => release.promise);
+  const source = task("source", () => null);
+  for (const value of [1n, "x".repeat(400_000)]) {
+    const group = expand("group", source, () => [
+      { ...task("child", () => null), outputSchema: { const: value } },
+    ]);
+    const run = await session.start([source, group]);
+    await assert.rejects(run.result, error => error instanceof Error &&
+      (typeof value === "bigint" ? error.cause instanceof TypeError
+        : error.cause instanceof Error && /logical budget/.test(error.cause.message)));
+  }
+  release.resolve("unaffected");
+  assert.equal(await survivor, "unaffected");
+});
+
 test("pausing an expansion lets siblings settle but withholds new grants until resume", async () => {
   await using session = await Session.open({ runtime, lanes: { default: 2 } });
   const entered = Promise.withResolvers<void>();

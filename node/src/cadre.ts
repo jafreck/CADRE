@@ -10,7 +10,6 @@ export { PersistenceError, Recovery, UncertainAttempt, type CheckpointStore, typ
 
 const limit = 64 * 1024;
 const protocolVersion = 3;
-const buildError = "expansion builder failed";
 
 type Callback<T> = (ctx: Context) => T | Promise<T>;
 
@@ -150,8 +149,7 @@ class Callbacks {
   readonly done = Promise.withResolvers<Outputs>();
   seq = 0;
   readonly active = new Map<number, Invocation>();
-  readonly causes = new Map<number, unknown>();
-  buildCause?: unknown;
+  readonly causes = new Map<number | string, unknown>();
   store: CheckpointStore | undefined;
   saving = false;
   saveError?: unknown;
@@ -611,8 +609,8 @@ export class Session implements AsyncDisposable {
         } else if (outcome.status === "persistenceError") {
           run.done.reject(new PersistenceError(outcome.message, { cause: run.saveError }));
         } else if (outcome.status === "failed") {
-          const cause = outcome.invocation != null ? run.causes.get(outcome.invocation)
-            : outcome.message === buildError ? run.buildCause : undefined;
+          const source = outcome.invocation ?? outcome.builder;
+          const cause = source != null ? run.causes.get(source) : undefined;
           run.done.reject(new Error(outcome.message, { cause }));
         } else if (outcome.status === "cancelled") run.done.reject(new DOMException("Cancelled", "AbortError"));
         else throw new Error("Unknown outcome");
@@ -627,22 +625,23 @@ export class Session implements AsyncDisposable {
     const build = run.tasks.get(expansion)?.build;
     if (!build) throw new Error("Unknown expansion");
     const value = run.value(source);
-    let tasks: TaskDefinition[];
-    let error: string | null = null;
+    const request: Request = { ...this.#header(), method: "graph.built",
+      params: { handleId, expansion, tasks: [], error: null } };
+    let data: Buffer;
     try {
       const children = build(run.store ? structuredClone(value) : value);
-      tasks = lower(children);
+      request.params.tasks = lower(children);
+      data = this.#encode(request);
       for (const child of children) {
         if (!run.tasks.has(child.id)) run.tasks.set(child.id, child);
       }
     } catch (cause) {
-      run.buildCause = cause;
-      tasks = [];
-      error = buildError;
+      run.causes.set(expansion, cause);
+      request.params.tasks = [];
+      request.params.error = "expansion builder failed";
+      data = this.#encode(request);
     }
-    if (!this.#closing && !this.#failure) {
-      await this.#send({ ...this.#header(), method: "graph.built", params: { handleId, expansion, tasks, error } });
-    }
+    if (!this.#closing && !this.#failure) await this.#enqueue(request, data);
   }
 
   async #save(handleId: number, run: Callbacks, event: Extract<Action, { type: "saveCheckpoint" }>) {

@@ -109,6 +109,23 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("private detail", str(failed.exception))
             self.assertEqual(await session.run_slot(discover), "ok")
 
+    async def test_unencodable_and_oversize_builds_fail_only_their_runs(self) -> None:
+        async def discover(_: Context) -> str:
+            return "ok"
+
+        source = Task("source", discover)
+        async with asyncio.timeout(5), Session(runtime=BINARY, snapshot_bytes=4096,
+                                               policy={"root": str(ROOT / "tests"), "maxResultBytes": 4096}) as session:
+            for child, error in [
+                (Task("\ud800", discover), UnicodeEncodeError),
+                (Task("leaf", discover, output_schema={"const": "x" * session._limits["logicalBytes"]}), ValueError),
+            ]:
+                run = await session.start([source, expand("group", source, lambda _: [child])])
+                with self.assertRaises(RuntimeError) as failed:
+                    await run.result()
+                self.assertIsInstance(failed.exception.__cause__, error)
+                self.assertEqual(await session.run_slot(discover), "ok")
+
     async def test_pausing_expansion_lets_siblings_settle_but_withholds_new_grants_until_resume(self) -> None:
         entered, release, resumed = asyncio.Event(), asyncio.Event(), asyncio.Event()
         order: list[str] = []
