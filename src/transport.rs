@@ -27,18 +27,26 @@ pub struct RequestBuffer {
 }
 
 impl RequestBuffer {
-    pub fn accept(&mut self, line: &[u8], limit: usize) -> io::Result<Option<Vec<u8>>> {
+    pub fn incomplete(&self) -> bool {
+        self.identity.is_some()
+    }
+
+    pub fn accept(
+        &mut self,
+        line: Vec<u8>,
+        limit: usize,
+    ) -> io::Result<Option<(Option<u32>, Vec<u8>)>> {
         let Ok(Chunk::Chunk {
             transfer,
             offset,
             total,
             base64,
-        }) = serde_json::from_slice(line)
+        }) = serde_json::from_slice(&line)
         else {
             if self.identity.is_some() {
                 return Err(io::Error::other("interrupted request transfer"));
             }
-            return Ok(Some(line.to_vec()));
+            return Ok(Some((None, line)));
         };
         let bytes = STANDARD.decode(base64).map_err(io::Error::other)?;
         if total > limit
@@ -53,7 +61,7 @@ impl RequestBuffer {
         self.bytes.extend_from_slice(&bytes);
         Ok((self.bytes.len() == total).then(|| {
             self.identity = None;
-            std::mem::take(&mut self.bytes)
+            (Some(transfer), std::mem::take(&mut self.bytes))
         }))
     }
 }
@@ -144,14 +152,14 @@ impl Outbox {
                 _ => None,
             };
             if handle.is_some()
-                && let Some(s) = self.streams.iter_mut().find(|s| {
-                    s.handle == handle && s.messages.iter().any(|m| m.data.len() >= LIMIT)
-                })
+                && let Some(s) = self.streams.iter_mut().find(|s| s.handle == handle)
             {
                 s.messages.push_back(message);
             } else {
                 self.streams.push_back(Stream {
-                    handle,
+                    // Ordinary single-frame events retain FIFO order. Once a
+                    // bulk transfer starts, queue successors until it drains.
+                    handle: handle.filter(|_| message.data.len() >= LIMIT),
                     messages: [message].into(),
                 });
             }

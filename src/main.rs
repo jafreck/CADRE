@@ -525,6 +525,9 @@ async fn run() -> io::Result<()> {
             line = lines.recv(), if can_read => line.transpose()?,
         };
         let Some(line) = line else {
+            if input.incomplete() {
+                failure = Some(io::Error::other("incomplete request transfer"));
+            }
             break Vec::new();
         };
         let replies = if !line.ends_with(b"\n") {
@@ -535,7 +538,7 @@ async fn run() -> io::Result<()> {
                 "expected a newline within 65536 bytes",
             )]
         } else {
-            let line = match input.accept(&line, out.limit) {
+            let (transfer, line) = match input.accept(line, out.limit) {
                 Ok(Some(request)) => request,
                 Ok(None) => continue,
                 Err(error) => {
@@ -544,6 +547,10 @@ async fn run() -> io::Result<()> {
                 }
             };
             match serde_json::from_slice(&line) {
+                Ok(Request::Request { id, .. }) if transfer.is_some_and(|t| t != id) => {
+                    failure = Some(io::Error::other("request transfer ID mismatch"));
+                    break vec![];
+                }
                 Ok(Request::Request { id, call }) => {
                     session.request(clock.elapsed().as_millis() as u64, id, call, &mut out)
                 }

@@ -7,6 +7,7 @@ import struct
 import subprocess
 import tempfile
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 
@@ -38,7 +39,7 @@ def channels(path: Path) -> dict[int, bytearray]:
 
 
 def check(root: Path, logs: Path, mode: str) -> dict:
-    with subprocess.Popen(["target/debug/cadre-runtime", "serve"], stdin=subprocess.PIPE,
+    with ExitStack() as files, subprocess.Popen(["target/debug/cadre-runtime", "serve"], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, text=True) as child:
         assert child.stdin and child.stdout
         fcntl.fcntl(child.stdout, fcntl.F_SETPIPE_SZ, 4096)
@@ -58,6 +59,8 @@ def check(root: Path, logs: Path, mode: str) -> dict:
             else:
                 raise AssertionError("peer was not holding the lock")
             partial = logs / f"{mode}.partial"
+            stalled = files.enter_context(partial.open("rb"))
+            assert stalled.read(6) == b"CADRE\x01"
             if mode in ("pressure", "stall"):
                 # Fill the OS pipe and exceed the old 256-frame queue without reading.
                 for i in range(3, 603):
@@ -101,6 +104,7 @@ def check(root: Path, logs: Path, mode: str) -> dict:
                 assert partial.exists() and not (logs / f"{mode}.transcript").exists()
             else:
                 traffic = channels(logs / f"{mode}.transcript")
+                assert stalled.tell() == 6 and stalled.read() == (logs / f"{mode}.transcript").read_bytes()[6:]
                 assert b"session/cancel" in traffic[1] and b"ready" in traffic[2]
                 assert traffic[3] == b"x" * 200000
             deadline = time.monotonic() + 3
@@ -149,6 +153,11 @@ def recording(root: Path, logs: Path, disk_full: bool) -> None:
         assert (root / "log").read_text().count("launch\n") == 1
         request(child, 4, "sandbox.exec", launch={"program": "/usr/bin/true"})
         assert json.loads(child.stdout.readline())["result"]["execution"]["status"] == "completed"
+        request(child, 5, "agent.run", launch={"program": "/tool", "args": ["malformed"]},
+                agent={"prompt": "test", "transcript": "broken"})
+        failed = json.loads(child.stdout.readline())["result"]["execution"]["agent"]
+        assert failed["errorCode"] == "MALFORMED" and failed["transcript"]["complete"]
+        assert channels(logs / "broken.transcript")[2].endswith(b"not json\n")
         child.stdin.close()
         assert child.wait(timeout=5) == 0
 

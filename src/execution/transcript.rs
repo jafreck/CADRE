@@ -135,17 +135,30 @@ impl Artifact {
 }
 
 impl Recorder {
-    pub(super) fn open(directory: &File, id: &str) -> io::Result<Self> {
-        let (target, file) = Artifact::create(directory, id)?;
-        let (sink, pending) = Sink::channel();
-        let deadline = sink.deadline.clone();
-        let (reply, done) = oneshot::channel();
-        // Never join a thread stuck in filesystem I/O, even during Tokio shutdown.
+    pub(super) async fn open(directory: &File, id: &str) -> io::Result<Self> {
+        let directory = directory.try_clone()?;
+        let id = id.to_owned();
+        let (opened, ready) = oneshot::channel();
+        // Even opening the file can stall. Tokio waits for its blocking pool
+        // during shutdown, so use the same independent writer for setup.
         std::thread::Builder::new().spawn(move || {
-            let result = write_log(file, pending, deadline, target);
-            let _ = reply.send(result);
+            let (target, file) = match Artifact::create(&directory, &id) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    let _ = opened.send(Err(error));
+                    return;
+                }
+            };
+            let (sink, pending) = Sink::channel();
+            let deadline = sink.deadline.clone();
+            let (reply, done) = oneshot::channel();
+            if opened.send(Ok(Self { sink, done })).is_ok() {
+                let _ = reply.send(write_log(file, pending, deadline, target));
+            }
         })?;
-        Ok(Self { sink, done })
+        tokio::time::timeout(STALL, ready)
+            .await?
+            .map_err(io::Error::other)?
     }
 
     pub(super) fn sink(&self) -> Sink {
@@ -259,11 +272,11 @@ mod tests {
     #[tokio::test]
     async fn private_binary_log_outlives_queue_capacity() {
         let (dir, pin) = logs();
-        let recorder = Recorder::open(&pin, "run_1").unwrap();
+        let recorder = Recorder::open(&pin, "run_1").await.unwrap();
         let sink = recorder.sink();
         let partial = dir.path().join("run_1.partial");
         assert_eq!(partial.metadata().unwrap().mode() & 0o777, 0o600);
-        assert!(Recorder::open(&pin, "run_1").is_err());
+        assert!(Recorder::open(&pin, "run_1").await.is_err());
         let mut expected = b"CADRE\x01".to_vec();
         for i in 0..(2 * SLOTS) {
             let channel = (1 + i % 3) as u8;
@@ -280,7 +293,7 @@ mod tests {
             fs::read(dir.path().join("run_1.transcript")).unwrap(),
             expected
         );
-        assert!(Recorder::open(&pin, "run_1").is_err());
+        assert!(Recorder::open(&pin, "run_1").await.is_err());
         assert!(!partial.exists());
     }
 
@@ -288,13 +301,13 @@ mod tests {
     async fn rejects_unsafe_ids_links_and_late_collisions() {
         let (dir, pin) = logs();
         for id in ["", "..", "../x", "x/y", "x\0y", &"x".repeat(129)] {
-            assert!(Recorder::open(&pin, id).is_err());
+            assert!(Recorder::open(&pin, id).await.is_err());
         }
         symlink("missing", dir.path().join("a.partial")).unwrap();
         symlink("missing", dir.path().join("b.transcript")).unwrap();
-        assert!(Recorder::open(&pin, "a").is_err());
-        assert!(Recorder::open(&pin, "b").is_err());
-        let recorder = Recorder::open(&pin, "late").unwrap();
+        assert!(Recorder::open(&pin, "a").await.is_err());
+        assert!(Recorder::open(&pin, "b").await.is_err());
+        let recorder = Recorder::open(&pin, "late").await.unwrap();
         let complete = dir.path().join("late.transcript");
         fs::write(&complete, b"original").unwrap();
         assert!(recorder.finish(true).await.is_err());

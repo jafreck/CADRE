@@ -1,3 +1,4 @@
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -93,4 +94,42 @@ fn exact_frame_limit_includes_newline_and_rejects_invalid_envelopes() {
     assert_eq!(frames[1]["kind"], "ok");
     let frames = exchange(&[b" ", exact.as_bytes()]);
     assert_eq!(frames[0]["error"]["code"], "FRAME_LIMIT");
+}
+
+#[test]
+fn interrupted_or_misidentified_bulk_input_cannot_dispatch() {
+    let hello = request(1, "runtime.hello", json!({"protocolVersion":1}));
+    let mut start = request(
+        2,
+        "graph.start",
+        json!({"priority":0,"tasks":[{"id":"a","dependencies":[]}]}),
+    );
+    start.extend(std::iter::repeat_n(' ', 65536 - start.len()));
+    for (parts, reason) in [
+        (1, "incomplete request transfer"),
+        (2, "request transfer ID mismatch"),
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_cadre-runtime"))
+            .arg("serve")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.as_mut().unwrap();
+        stdin.write_all(hello.as_bytes()).unwrap();
+        for (index, bytes) in start.as_bytes().chunks(32768).take(parts).enumerate() {
+            writeln!(
+                stdin,
+                "{}",
+                json!({"kind":"chunk","offset":index * 32768,
+                "total":start.len(),"transfer":3,"base64":STANDARD.encode(bytes)})
+            )
+            .unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(reason));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("invoke"));
+    }
 }

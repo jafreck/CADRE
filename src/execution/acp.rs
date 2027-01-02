@@ -470,15 +470,15 @@ impl Sandbox {
             }
         };
         let mut recorder = None;
-        if let Some(id) = options.transcript.clone() {
-            let directory = self.logs.as_ref().map(File::try_clone).transpose()?;
-            let open = tokio::task::spawn_blocking(move || {
-                Recorder::open(
-                    &directory.ok_or_else(|| denied("no transcript grant"))?,
-                    &id,
-                )
-            });
-            let Ok(Ok(Ok(writer))) = timeout(DRAIN, open).await else {
+        if let Some(id) = &options.transcript {
+            let open = async {
+                let dir = self
+                    .logs
+                    .as_ref()
+                    .ok_or_else(|| denied("no transcript grant"))?;
+                Recorder::open(dir, id).await
+            };
+            let Ok(writer) = open.await else {
                 result.error_code = Some("TRANSCRIPT_REJECTED");
                 result.recording_error = true;
                 return Ok(Execution::unlaunched(
@@ -488,8 +488,8 @@ impl Sandbox {
                 ));
             };
             recorder = Some(writer);
-            result.transcript = options.transcript.clone().map(|id| Transcript {
-                id,
+            result.transcript = Some(Transcript {
+                id: id.clone(),
                 complete: false,
             });
         }
