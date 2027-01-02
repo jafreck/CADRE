@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import type { Action, Agent, Chunk, Completion, Launch, Policy, Problem, Reply, Report, Request, ResultBody } from "./wire.ts";
 import type { CheckFailure, Info, Operation, PolicyCheck, RetryPolicy, StreamLimits, Task as TaskDefinition, Verification } from "./wire.ts";
 export type { Agent, Info, Launch, Policy, RetryPolicy, Verification, Snapshot } from "./wire.ts";
-import { checkpointView, load, PersistenceError, portable, UncertainAttempt,
+import { checkpointView, load, PersistenceError, portable, portableCopy, UncertainAttempt,
   type Checkpoint, type CheckpointStore, type Durability } from "./checkpoint.ts";
 export { PersistenceError, Recovery, UncertainAttempt, type CheckpointStore, type Durability } from "./checkpoint.ts";
 
@@ -704,8 +704,7 @@ export class Session implements AsyncDisposable {
     try {
       const value = await Promise.resolve().then(() => callback(ctx));
       if (completion === "portable") {
-        portable(value);
-        output = { value: structuredClone(value), changes: checkpoint?.changes ?? {} };
+        output = { value: portableCopy(value), changes: checkpoint?.changes ?? {} };
       } else if (completion === "metadata" && checkpoint) {
         output = { value: null, changes: checkpoint.changes };
       }

@@ -81,36 +81,39 @@ class PersistenceError(RuntimeError):
     pass
 
 
-def portable(value: object, *, max_depth: int = _DEPTH) -> None:
+def portable(value: object, *, max_depth: int = _DEPTH) -> object:
+    """Return a JSON tree, copying repeated containers independently as on the wire."""
     stack: set[int] = set()
 
-    def visit(item: object) -> None:
+    def visit(item: object) -> object:
         if item is None or type(item) is bool:
-            return
+            return item
         if type(item) is str:
             item.encode()
-            return
+            return item
         if type(item) in (int, float) and isinstance(item, (float, int)):
             if abs(item) <= 2**53 - 1 and (item != 0 or math.copysign(1, item) > 0):
-                return
+                return item
             raise ValueError("Non-portable JSON number")
         if id(item) in stack or len(stack) >= max_depth:
             raise ValueError("Expected acyclic portable JSON")
         stack.add(id(item))
+        result: object
         if type(item) is dict:
+            result = {}
             for key, child in item.items():
                 if type(key) is not str:
                     raise TypeError("Expected a JSON string key")
-                visit(key)
-                visit(child)
+                key.encode()
+                result[key] = visit(child)
         elif type(item) is list:
-            for child in item:
-                visit(child)
+            result = [visit(child) for child in item]
         else:
             raise TypeError("Expected portable JSON")
         stack.remove(id(item))
+        return result
 
-    visit(value)
+    return visit(value)
 
 
 class Checkpoint:
@@ -129,8 +132,7 @@ class Checkpoint:
         if type(key) is not str:
             raise TypeError("Expected a metadata string key")
         key.encode()
-        portable(value)
-        self._metadata[key] = self._changes[key] = deepcopy(value)
+        self._metadata[key] = self._changes[key] = portable(value)
 
     async def flush(self) -> None:
         # Completion must not reapply flushed keys over a sibling's later writes.
@@ -144,5 +146,4 @@ class Checkpoint:
             raise cancelled
 
     def completion(self, value: object) -> wire.Completion:
-        portable(value)
-        return {"value": deepcopy(value), "changes": self._changes}
+        return {"value": portable(value), "changes": self._changes}

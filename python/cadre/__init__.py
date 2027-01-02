@@ -474,8 +474,7 @@ class Run:
                 if checkpoint:
                     output = checkpoint.completion(value)
                 else:
-                    portable(value)
-                    output = wire.Completion(value=deepcopy(value), changes={})
+                    output = wire.Completion(value=portable(value), changes={})
             elif completion == "metadata" and checkpoint:
                 output = checkpoint.completion(None)
             if output and len(_encode(output)) > self._session._limits["logicalBytes"] - _LIMIT:

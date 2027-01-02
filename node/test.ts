@@ -489,6 +489,32 @@ test("a competing write cannot dispatch or report success", async () => {
   assert.equal(launched, false);
 });
 
+test("portable values and metadata duplicate shared subobjects both live and after restore", async () => {
+  await using session = await Session.open({ runtime });
+  const durable = { ...identity, store: memoryStore() };
+  const shared = { count: 1 };
+  const pair = { left: shared, right: shared };
+  const produce = task("produce", ({ checkpoint }) => {
+    assert(checkpoint);
+    checkpoint.setMetadata("pair", pair);
+    const metadata = checkpoint.getMetadata("pair") as typeof pair;
+    assert.notEqual(metadata.left, metadata.right);
+    return pair;
+  });
+  const consume = task("consume", ctx => {
+    const { left, right } = ctx.output(produce);
+    left.count++;
+    return right.count;
+  }, [produce]);
+  for (let pass = 0; pass < 2; pass++) {
+    const result = await (await session.start([produce, consume], { durable })).result;
+    const { left, right } = result.output(produce);
+    assert.notEqual(left, right);
+    assert.equal(result.output(consume), 1);
+  }
+  assert.equal(await session.runSlot(() => pair), pair);
+});
+
 test("reloading preserves full-depth portable outputs and schemas in static and expanded tasks", async () => {
   const durable = { ...identity, store: memoryStore() };
   let value: unknown = 1.8248425710452698e-127;

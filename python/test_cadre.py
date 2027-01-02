@@ -747,3 +747,22 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             store.current["metadata"]["tooDeep"] = (1, 2)
             with self.assertRaises(TypeError):
                 await session.start([source, group], durable=durable)
+
+    async def test_shared_containers_are_independent_in_live_and_restored_portable_values(self) -> None:
+        async def produce(ctx: Context) -> list[list[int]]:
+            shared = [1]
+            if ctx.checkpoint:
+                ctx.checkpoint.set_metadata("pair", [shared, shared])
+                pair = ctx.checkpoint.get_metadata("pair")
+                assert isinstance(pair, list)
+                self.assertIsNot(pair[0], pair[1])
+            return [shared, shared]
+
+        task = Task("pair", produce, output_schema={"type": "array"})
+        durable = Durability("demo", "1", "job", Store())
+        async with Session(runtime=BINARY) as session:
+            for options in (None, durable, durable):
+                run = await session.start([task], durable=options)
+                first, second = (await run.result()).output(task)
+                first.append(2)
+                self.assertEqual(second, [1])

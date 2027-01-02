@@ -90,6 +90,12 @@ export function portable(value: unknown, maxDepth = portableDepth): void {
   visit(value);
 }
 
+export function portableCopy(value: unknown): unknown {
+  portable(value);
+  // JSON duplicates shared subobjects; structuredClone would preserve aliases until restore.
+  return JSON.parse(JSON.stringify(value));
+}
+
 function validateSnapshot(snapshot: Snapshot | null) {
   // Check the entire host object before reading fields, including property descriptors.
   // The deepest container is snapshot.expansions[].tasks[].outputSchema.
@@ -131,8 +137,7 @@ export function checkpointView(data: Context, flush: (changes: Record<string, un
     },
     setMetadata(key, value) {
       if (typeof key !== "string" || !key.isWellFormed()) throw new TypeError("Invalid metadata key");
-      portable(value);
-      changes[key] = structuredClone(value);
+      changes[key] = portableCopy(value);
       metadata.set(key, changes[key]);
     },
     async flush() {
