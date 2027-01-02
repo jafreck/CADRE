@@ -5,9 +5,9 @@ import weakref
 from pathlib import Path
 from unittest.mock import patch
 
-from cadre import (Attempt, BranchResult, Checkout, CompletedAttempt, Context,
+from cadre import (Attempt, BranchResult, Checkout, CompletedAttempt, Context, LoopResult, LoopState,
                    Outputs, RuntimeFailure, Session, Task, VerificationLoop, WorkspaceCancelled,
-                   branch, expand, task)
+                   branch, expand, loop, task)
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = str(ROOT / "target/debug/cadre-runtime")
@@ -43,6 +43,145 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(selections, [True, False, None])
         self.assertEqual([a.task for a in attempts], ["local"])
         self.assertGreater(attempts[0].scope, 0)
+
+    async def test_nested_controls_and_expansions_reuse_local_ids_at_width_one(self) -> None:
+        value = object()
+        calls: list[tuple[str, int]] = []
+        scopes: set[int] = set()
+
+        async def seed(_: Context) -> object:
+            return value
+
+        source = task("source", seed)
+
+        def body(state: LoopState) -> list[Task[BranchResult]]:
+            self.assertIs(state.output(source), value)
+            self.assertEqual(state.previous is None, state.iteration == 1)
+
+            async def local(ctx: Context) -> object:
+                scopes.add(ctx.attempt.scope)
+                self.assertIs(ctx.attempt.context, value)
+                self.assertEqual(ctx.attempt.iteration, state.iteration)
+                return ctx.output(source)
+
+            manifest = task("local", local, [source])
+            nested = expand("nested", manifest, lambda _: [task("leaf", seed)])
+            return [branch("choose", lambda out: out.output(source) is value,
+                           {"then": [manifest, nested]}, [source])]
+
+        def before(state: LoopState) -> bool:
+            calls.append(("while", state.iteration))
+            return True
+
+        def after(state: LoopState) -> bool:
+            calls.append(("until", state.iteration))
+            self.assertEqual(state.previous, {"choose": BranchResult("then", {"local": value,
+                                                                              "nested": {"leaf": value}})})
+            return state.iteration == 2
+
+        rounds = loop("rounds", body, dependencies=[source], max_iterations=2,
+                      while_=before, until=after, require_convergence=True)
+        selected = branch("choose", lambda _: "go", {"go": [rounds]}, [source])
+
+        async def consume(ctx: Context) -> object:
+            return ctx.output(selected).outputs["rounds"]
+
+        result = task("local", consume, [selected])
+        async with asyncio.timeout(5), Session(runtime=BINARY) as session:
+            run = await session.start([source, selected, result], context=value)
+            outcome = (await run.result()).output(result)
+            self.assertIsInstance(outcome, LoopResult)
+            assert isinstance(outcome, LoopResult)
+            self.assertEqual(outcome.reason, "until")
+            self.assertEqual(len(outcome.iterations), 2)
+        self.assertEqual(len(scopes), 2)
+        self.assertEqual(calls, [("while", 1), ("until", 1), ("while", 2), ("until", 2)])
+
+    async def test_loop_zero_iterations_exhaustion_and_required_convergence(self) -> None:
+        stopped = loop("stopped", [], max_iterations=2, while_=lambda _: False)
+        exhausted = loop("exhausted", [], max_iterations=2)
+        required = loop("required", [], max_iterations=1, require_convergence=True)
+        async with asyncio.timeout(5), Session(runtime=BINARY) as session:
+            run = await session.start([stopped, exhausted])
+            outputs = await run.result()
+            self.assertEqual(outputs.output(stopped), LoopResult([], "while"))
+            self.assertEqual(outputs.output(exhausted), LoopResult([{}, {}], "exhausted"))
+            failed = await session.start([required])
+            with self.assertRaises(RuntimeError):
+                await failed.result()
+
+    async def test_loop_recovers_only_with_another_round_and_preserves_causes(self) -> None:
+        cause = ValueError("body failed")
+        repair_error = ValueError("repair failed")
+        repairs: list[BaseException] = []
+
+        async def seed(_: Context) -> int:
+            return 3
+
+        source = task("recover", seed)
+
+        async def work(ctx: Context) -> int:
+            if ctx.attempt.iteration == 1:
+                raise cause
+            return ctx.attempt.iteration
+
+        async def recover(ctx: Context, error: BaseException) -> None:
+            self.assertEqual(ctx.attempt.task, "recover1")
+            self.assertEqual(ctx.output(source), 3)
+            repairs.append(error)
+            if len(repairs) == 2:
+                raise repair_error
+
+        body = [task("work", work)]
+        group = loop("try", body, dependencies=[source], max_iterations=2, recover=recover, until=lambda _: True)
+        last = loop("last", body, max_iterations=1, recover=recover)
+        async with asyncio.timeout(5), Session(runtime=BINARY) as session:
+            run = await session.start([source, group])
+            self.assertEqual((await run.result()).output(group), LoopResult([{"work": 2}], "until"))
+            for control, expected in [(last, cause), (group, repair_error)]:
+                run = await session.start([source, control])
+                with self.assertRaises(RuntimeError) as failure:
+                    await run.result()
+                self.assertIs(failure.exception.__cause__, expected)
+        self.assertEqual(repairs, [cause, cause])
+
+    async def test_loop_never_recovers_from_approval_failure(self) -> None:
+        denied = ValueError("denied")
+        calls: list[str] = []
+
+        async def before(attempt: Attempt) -> None:
+            calls.append(attempt.task)
+            raise denied
+
+        async def work(_: Context) -> None:
+            self.fail("unapproved callback")
+
+        group = loop("try", [task("work", work)], max_iterations=2, recover=lambda ctx, _: work(ctx))
+        async with Session(runtime=BINARY, on_before_attempt=before) as session:
+            run = await session.start([group])
+            with self.assertRaises(RuntimeError) as failed:
+                await run.result()
+            self.assertIs(failed.exception.__cause__, denied)
+        self.assertEqual(calls, ["work"])
+
+    async def test_control_builder_errors_fail_only_the_affected_run(self) -> None:
+        cause = ValueError("private detail")
+
+        def fail(_: Outputs) -> str:
+            raise cause
+
+        async with Session(runtime=BINARY) as session:
+            for control in [branch("bad", fail, {}), loop("bad", [], max_iterations=1, until=lambda s: bool(fail(s)))]:
+                run = await session.start([control])
+                with self.assertRaises(RuntimeError) as failed:
+                    await run.result()
+                self.assertIs(failed.exception.__cause__, cause)
+                self.assertNotIn("private detail", str(failed.exception))
+            unknown = await session.start([branch("bad", lambda _: "missing", {})])
+            with self.assertRaises(RuntimeError) as failed:
+                await unknown.result()
+            self.assertIsInstance(failed.exception.__cause__, ValueError)
+            await (await session.start([branch("ok", lambda _: None, {})])).result()
 
     async def test_native_identity_none_and_absent_output(self) -> None:
         native = object()

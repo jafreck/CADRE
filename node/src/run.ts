@@ -2,7 +2,7 @@ import type { Action, Completion, Decision, Request } from "./wire.ts";
 import type { Context, Execution, SessionOptions } from "./cadre.ts";
 import { limit, type Transport } from "./transport.ts";
 import { portableCopy } from "./portable.ts";
-import { lower, type Callback, type Outputs, type Task } from "./tasks.ts";
+import { lower, task, type Callback, type LoopResult, type Outputs, type Task } from "./tasks.ts";
 
 type Decide = Extract<Action, { type: "decide" }>;
 type Build = Extract<Action, { type: "build" }>;
@@ -11,6 +11,7 @@ type Scope = Map<string, ScopedTask>;
 interface ScopedTask {
   definition: Task<unknown>;
   selected?: string | null;
+  iterations?: LoopResult["iterations"];
 }
 
 function synchronous<T>(value: T): T {
@@ -19,6 +20,11 @@ function synchronous<T>(value: T): T {
     value.catch(() => {});
     throw new TypeError("Expected a synchronous graph builder or predicate");
   }
+  return value;
+}
+
+function predicate(value: boolean) {
+  if (typeof synchronous(value) !== "boolean") throw new TypeError("Loop predicates must return a boolean");
   return value;
 }
 
@@ -135,7 +141,10 @@ export class Callbacks {
       case "resolved": {
         const control = this.#scope(event.scope).get(event.task);
         if (!control?.definition.control) throw new Error("Unknown control task");
-        this.values.set(event.reference, { selected: control.selected, outputs: this.#entries(event.entries) });
+        const { reason } = event;
+        this.values.set(event.reference, reason === "selected" || reason === "skip"
+          ? { selected: control.selected, outputs: this.#entries(event.entries) }
+          : { iterations: control.iterations, reason });
         break;
       }
       case "invoke":
@@ -195,7 +204,7 @@ export class Callbacks {
   }
 
   #decide(node: ScopedTask, event: Decide, outputs: Outputs): { decision: Decision; children: readonly Task<unknown>[] } {
-    const { control } = node.definition;
+    const { control, dependencies } = node.definition;
     if (!control) throw new Error("Expected a control task");
     if (control.kind === "branch") {
       const choice = synchronous(control.select(outputs));
@@ -207,7 +216,29 @@ export class Callbacks {
       }
       return { decision: "run", children: control.cases[selected]! };
     }
-    throw new Error("Unknown control task");
+
+    const { body, options } = control;
+    const { iteration, failure } = event;
+    const iterations = node.iterations ??= [];
+    if (failure != null) {
+      const { recover } = options;
+      if (!recover || event.atLimit) throw new Error("Unexpected recovery request");
+      const cause = this.causes.has(failure) ? this.causes.get(failure) : new Error("Loop body failed");
+      let id = "recover";
+      for (let i = 1; Object.hasOwn(event.bindings, id); i++) id = `recover${i}`;
+      return { decision: "recover", children: [task(id, ctx => recover(ctx, cause), dependencies)] };
+    }
+    if (event.previous) {
+      const previous = this.#entries(event.previous);
+      iterations.push(previous);
+      if (options.until && predicate(options.until({ ...outputs, iteration: iteration - 1, previous }))) {
+        return { decision: "until", children: [] };
+      }
+    }
+    if (event.atLimit) return { decision: "exhausted", children: [] };
+    const state = { ...outputs, iteration, previous: iterations.at(-1) };
+    if (options.while && !predicate(options.while(state))) return { decision: "while", children: [] };
+    return { decision: "run", children: typeof body === "function" ? body(state) : body };
   }
 
   async #build(handleId: number, event: Build | Decide) {

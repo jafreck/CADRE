@@ -8,19 +8,19 @@ from pathlib import Path
 from . import wire
 from .portable import portable
 from .run import (AgentError, AgentResult, Attempt, BranchResult, Checkout, CompletedAttempt, Context,
-                  Execution, ExecutionCancelled, Leased, LeasedContext, Outputs,
+                  Execution, ExecutionCancelled, Leased, LeasedContext, LoopResult, LoopState, Outputs,
                   Run, SettledAttempt, Task, VerificationError, VerificationLoop, Workspace,
-                  WorkspaceCancelled, _lower, branch, expand, task)
+                  WorkspaceCancelled, _lower, branch, expand, loop, task)
 from .runtime import resolve_runtime
 from .transport import RuntimeFailure, Transport, _LIMIT, _shield
 from .wire import Agent, Launch, Policy, Verification
 
 __all__ = [
     "Agent", "AgentError", "AgentResult", "Attempt", "BranchResult", "Checkout", "CompletedAttempt", "Context",
-    "Execution", "ExecutionCancelled", "Launch", "Leased", "LeasedContext", "Outputs",
+    "Execution", "ExecutionCancelled", "Launch", "Leased", "LeasedContext", "LoopResult", "LoopState", "Outputs",
     "Policy", "Run", "RuntimeFailure", "Session", "SettledAttempt", "Task",
     "Verification", "VerificationError", "VerificationLoop", "Workspace", "WorkspaceCancelled",
-    "branch", "expand", "task",
+    "branch", "expand", "loop", "task",
 ]
 
 _PROTOCOL = 4

@@ -14,6 +14,25 @@ export interface BranchResult {
   outputs: Record<string, unknown>;
 }
 
+export interface LoopState extends Outputs {
+  readonly iteration: number;
+  readonly previous: Record<string, unknown> | undefined;
+}
+
+export interface LoopResult {
+  iterations: Record<string, unknown>[];
+  reason: "while" | "until" | "exhausted";
+}
+
+export interface LoopOptions {
+  maxIterations: number;
+  dependencies?: Tasks;
+  while?: (state: LoopState) => boolean;
+  until?: (state: LoopState) => boolean;
+  requireConvergence?: boolean;
+  recover?: (ctx: Context, cause: unknown) => unknown;
+}
+
 export interface VerificationLoop {
   body: Task<unknown>;
   repair: { id: string; run: Callback<unknown> };
@@ -21,7 +40,10 @@ export interface VerificationLoop {
 }
 
 type Selector = (outputs: Outputs) => string | boolean | null;
-type ControlTask = { kind: "branch"; select: Selector; cases: Record<string, Tasks> };
+type Body = Tasks | ((state: LoopState) => Tasks);
+type ControlTask =
+  | { kind: "branch"; select: Selector; cases: Record<string, Tasks> }
+  | { kind: "loop"; body: Body; options: LoopOptions };
 
 export interface Task<T> {
   readonly id: string;
@@ -78,8 +100,15 @@ export function branch(
   return Object.freeze({ ...composite, id, dependencies, control });
 }
 
+export function loop(id: string, body: Body, options: LoopOptions): Task<LoopResult> {
+  const control: ControlTask = { kind: "loop", body, options };
+  return Object.freeze({ ...composite, id, dependencies: options.dependencies ?? [], control });
+}
+
 function lowerControl(control: ControlTask): Control {
-  return { kind: control.kind };
+  if (control.kind === "branch") return { kind: "branch" };
+  const { maxIterations, requireConvergence = false, recover } = control.options;
+  return { kind: "loop", maxIterations, requireConvergence, recover: recover !== undefined };
 }
 
 export function lower(tasks: Tasks): TaskDefinition[] {

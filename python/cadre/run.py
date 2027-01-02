@@ -5,7 +5,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import KW_ONLY, dataclass
 from inspect import iscoroutine
-from typing import TYPE_CHECKING, TypedDict, Unpack, cast
+from typing import TYPE_CHECKING, Literal, TypedDict, Unpack, cast
 
 from . import wire
 from .portable import portable
@@ -65,7 +65,7 @@ class Task[T]:
     weight: int = 1
     retry: wire.RetryPolicy | None = None
     _build: Callable[[object], Sequence[Task[object]]] | None = None
-    _control: _Branch | None = None
+    _control: _Branch | _Loop | None = None
 
 
 class _Options(TypedDict, total=False):
@@ -95,6 +95,32 @@ def branch(id: str, select: Callable[[Outputs], str | bool | None], cases: Mappi
            dependencies: Sequence[Task[object]] = ()) -> Task[BranchResult]:
     """Choose one local DAG by name, True/False for then/else, or None to skip."""
     return Task(id, None, tuple(dependencies), _control=_Branch(select, cases))
+
+
+@dataclass(frozen=True)
+class LoopResult:
+    iterations: Sequence[dict[str, object]]
+    reason: Literal["while", "until", "exhausted"]
+
+
+@dataclass(frozen=True)
+class _Loop:
+    body: Sequence[Task[object]] | Callable[[LoopState], Sequence[Task[object]]]
+    max_iterations: int
+    while_: Callable[[LoopState], bool] | None
+    until: Callable[[LoopState], bool] | None
+    require_convergence: bool
+    recover: Callable[[Context, BaseException], Awaitable[object]] | None
+
+
+def loop(id: str, body: Sequence[Task[object]] | Callable[[LoopState], Sequence[Task[object]]], *,
+         max_iterations: int, dependencies: Sequence[Task[object]] = (),
+         while_: Callable[[LoopState], bool] | None = None, until: Callable[[LoopState], bool] | None = None,
+         require_convergence: bool = False,
+         recover: Callable[[Context, BaseException], Awaitable[object]] | None = None) -> Task[LoopResult]:
+    """Test while_ before each body and until after each successful body, including the last."""
+    control = _Loop(body, max_iterations, while_, until, require_convergence, recover)
+    return Task(id, None, tuple(dependencies), _control=control)
 
 
 @dataclass(frozen=True)
@@ -128,6 +154,10 @@ def _lower(tasks: Sequence[Task[object]]) -> list[wire.Task]:
         control = task._control
         if isinstance(control, _Branch):
             definition["control"] = {"kind": "branch"}
+        elif isinstance(control, _Loop):
+            definition["control"] = {"kind": "loop", "maxIterations": control.max_iterations,
+                                     "requireConvergence": control.require_convergence,
+                                     "recover": control.recover is not None}
         definitions.append(definition)
     return definitions
 
@@ -141,10 +171,26 @@ class Outputs:
         return cast(T, self._outputs[task])
 
 
+class LoopState(Outputs):
+    """Parent dependencies, one-based iteration, and outputs from the latest successful body."""
+
+    def __init__(self, tasks: dict[str, Task[object]], refs: dict[str, int], values: dict[int, object],
+                 iteration: int, previous: dict[str, object] | None) -> None:
+        super().__init__(tasks, refs, values)
+        self.iteration = iteration
+        self.previous = previous
+
+
 def _sync[T](value: T) -> T:
     if iscoroutine(value):
         value.close()
         raise TypeError("Expected a synchronous graph builder or selector")
+    return value
+
+
+def _predicate(value: bool) -> bool:
+    if not isinstance(_sync(value), bool):
+        raise TypeError("Loop predicates must return bool")
     return value
 
 
@@ -306,6 +352,7 @@ class Run:
         self._hook_errors: list[BaseException] = []
         self._tasks = {0: {task.id: task for task in tasks}}
         self._selected: dict[tuple[int, str], str | None] = {}
+        self._iterations: dict[tuple[int, str], list[dict[str, object]]] = {}
         self._repairs = {loop.repair_id: loop.repair_fn for loop in loops}
         self._values: dict[int, object] = {}
         self._finished = asyncio.Event()
@@ -375,6 +422,8 @@ class Run:
             reason = event["reason"]
             if reason in ("selected", "skip"):
                 self._values[event["reference"]] = BranchResult(self._selected.pop(key), self._entries(event["entries"]))
+            else:
+                self._values[event["reference"]] = LoopResult(self._iterations.pop(key), reason)
         elif event["type"] == "invoke":
             invocation = event["invocation"]
             if invocation in self._active:
@@ -454,6 +503,7 @@ class Run:
             self._values.clear()
             self._tasks.clear()
             self._causes.clear()
+            self._iterations.clear()
             self._selected.clear()
             if outcome["status"] == "cancelled" and self._hooks:
                 self._session._draining.add(self)
@@ -492,7 +542,34 @@ class Run:
             if not isinstance(choice, str) or choice not in control.cases:
                 raise ValueError("Unknown branch case")
             return "run", control.cases[choice]
-        raise RuntimeError("Unknown control")
+        if not isinstance(control, _Loop):
+            raise RuntimeError("Unknown control")
+        history = self._iterations.setdefault(key, [])
+        failure = event.get("failure")
+        if failure is not None:
+            recover = control.recover
+            if recover is None or event["atLimit"]:
+                raise RuntimeError("Unexpected recovery")
+            cause = self._causes.get(failure, RuntimeError("Loop body failed"))
+            name, suffix = "recover", 0
+            while name in bindings:
+                suffix += 1
+                name = f"recover{suffix}"
+            return "recover", (Task(name, lambda ctx: recover(ctx, cause), parent.dependencies),)
+
+        iteration = event["iteration"]
+        previous = event.get("previous")
+        if previous is not None:
+            history.append(self._entries(previous))
+            completed = LoopState(tasks, bindings, self._values, iteration - 1, history[-1])
+            if control.until is not None and _predicate(control.until(completed)):
+                return "until", ()
+        if event["atLimit"]:
+            return "exhausted", ()
+        state = LoopState(tasks, bindings, self._values, iteration, history[-1] if history else None)
+        if control.while_ is not None and not _predicate(control.while_(state)):
+            return "while", ()
+        return "run", control.body(state) if callable(control.body) else control.body
 
     def _build(self, event: wire.Action1 | wire.Action3) -> None:
         scope = event.get("scope") or 0

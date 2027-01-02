@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { branch, expand, RuntimeError, Session, task, type Context, type Task } from "./src/cadre.ts";
+import { branch, expand, loop, RuntimeError, Session, task, type Context, type Task } from "./src/cadre.ts";
 
 const runtime = fileURLToPath(new URL("../target/debug/cadre-runtime", import.meta.url));
 const peer = fileURLToPath(new URL("../tests/fixtures/peer.py", import.meta.url));
@@ -49,6 +49,98 @@ test("branch selects exactly once, hides child references and distinguishes skip
   assert.throws(() => outputs.output(child));
 });
 
+test("nested control graphs keep state, IDs, parent references and native values local to each scope", async () => {
+  const scopes = new Set<number>();
+  const context = Symbol("application");
+  await using session = await Session.open({ runtime, lanes: { default: 1 } });
+  const token = Symbol("token");
+  const source = task("source", () => token);
+  const root = task("same", () => "root");
+  const seed = task("same", ctx => {
+    assert.equal(ctx.attempt.context, context);
+    assert.notEqual(ctx.attempt.scope, 0);
+    assert.throws(() => ctx.output(root));
+    scopes.add(ctx.attempt.scope);
+    return ctx.output(source);
+  }, [source]);
+  const nested = expand("expand", seed, value => [task("nested", ctx => {
+    assert.equal(ctx.attempt.parentExpansion, "expand");
+    assert(scopes.has(ctx.attempt.scope));
+    assert.equal(ctx.output(seed), value);
+    return value;
+  }, [seed])]);
+  const inner = branch("choose", () => "named", { named: [seed, nested] }, [source]);
+  const repeated = loop("repeat", [inner], { maxIterations: 2, dependencies: [source] });
+  const outer = branch("choose", () => "named", { named: [repeated] }, [source]);
+  const run = await session.start([source, root, outer], { context });
+  const outputs = await run.result;
+  const expected = { choose: { selected: "named", outputs: { same: token, expand: { nested: token } } } };
+  assert.deepEqual(outputs.output(outer).outputs.repeat, { iterations: [expected, expected], reason: "exhausted" });
+  assert.equal(outputs.output(root), "root");
+  assert.equal(scopes.size, 2);
+});
+
+test("loop checks until before exhaustion and while; preconditions can skip even the first body", async () => {
+  await using session = await Session.open({ runtime });
+  const calls: string[] = [];
+  const limit = task("limit", () => 2);
+  const work = loop("work", state => {
+    calls.push(`body:${state.iteration}`);
+    return [task("step", ctx => ctx.attempt.iteration)];
+  }, {
+    maxIterations: 2, dependencies: [limit], requireConvergence: true,
+    while(state) {
+      calls.push(`while:${state.iteration}:${state.previous?.step}`);
+      return true;
+    },
+    until(state) {
+      calls.push(`until:${state.iteration}:${state.previous?.step}`);
+      return state.previous?.step === state.output(limit);
+    },
+  });
+  const skip = loop("skip", () => assert.fail("skipped body"), { maxIterations: 1, while: () => false });
+  await session.plan([limit, work, skip]);
+  assert.deepEqual(calls, []);
+  const outputs = await (await session.start([limit, work, skip])).result;
+  assert.deepEqual(outputs.output(skip), { iterations: [], reason: "while" });
+  assert.deepEqual(outputs.output(work), { iterations: [{ step: 1 }, { step: 2 }], reason: "until" });
+  assert.deepEqual(calls, ["while:1:undefined", "body:1", "until:1:1", "while:2:1", "body:2", "until:2:2"]);
+  const strict = loop("strict", [], { maxIterations: 1, requireConvergence: true });
+  await assert.rejects((await session.start([strict])).result, /exhausted/);
+  await assert.rejects(session.start([loop("invalid", [], { maxIterations: 0 })]), RuntimeError);
+});
+
+test("recovery runs as a separate attempt and retains only successful iterations", async () => {
+  await using session = await Session.open({ runtime });
+  const cause = new Error("body failed");
+  const dependency = task("recover", () => Symbol("base"));
+  const previous: unknown[] = [];
+  const work = loop("work", state => {
+    previous.push(state.previous?.step);
+    return [task("step", () => {
+      if (state.iteration === 2) throw cause;
+      return state.iteration;
+    })];
+  }, {
+    maxIterations: 3, dependencies: [dependency],
+    async recover(ctx, error) {
+      assert.equal(error, cause);
+      assert.equal(ctx.attempt.task, "recover1");
+      assert.equal(typeof ctx.output(dependency), "symbol");
+    },
+  });
+  const outputs = await (await session.start([dependency, work])).result;
+  assert.deepEqual(outputs.output(work), { iterations: [{ step: 1 }, { step: 3 }], reason: "exhausted" });
+  assert.deepEqual(previous, [undefined, 1, 1]);
+  const broken = task("step", () => { throw cause; });
+  const repairFailure = new Error("repair failed");
+  for (const maxIterations of [1, 2]) {
+    const failed = loop("work", [broken], { maxIterations, async recover() { throw repairFailure; } });
+    await assert.rejects((await session.start([failed])).result,
+      e => e instanceof Error && e.cause === (maxIterations === 1 ? cause : repairFailure));
+  }
+});
+
 test("invalid control decisions fail locally without exposing private exceptions or breaking the session", async () => {
   await using session = await Session.open({ runtime });
   const cause = new Error("private");
@@ -57,6 +149,8 @@ test("invalid control decisions fail locally without exposing private exceptions
     e => e instanceof Error && e.cause === cause && !e.message.includes("private"));
   for (const bad of [
     branch("unknown", () => "__proto__", {}),
+    // @ts-expect-error Async predicates are invalid for JavaScript callers too.
+    loop("async", [], { maxIterations: 1, while: async () => { throw cause; } }),
     branch("malformed", () => true, { then: [{ ...task("x", () => 1), callback: null }] }),
     branch("duplicate", () => true, { then: [task("x", () => 1), task("x", () => 2)] }),
   ]) await assert.rejects((await session.start([bad])).result);
@@ -517,6 +611,10 @@ test("hook failures are local and invalid outputs never trigger completion", asy
     await assert.rejects(run.result, e => e instanceof Error &&
       (name === "invalid" ? e.message === "INVALID_RESULT" : e.cause === cause));
   }
+  const blocked = loop("blocked", [task("before", () => calls.push("unexpected"))], {
+    maxIterations: 2, async recover() { calls.push("recovered rejected approval"); },
+  });
+  await assert.rejects((await session.start([blocked])).result, e => e instanceof Error && e.cause === cause);
   assert.deepEqual(calls, ["callback:after", "after", "callback:invalid"]);
   assert.equal(await session.runSlot(() => "ok"), "ok");
 });
