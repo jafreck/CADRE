@@ -13,6 +13,8 @@ from . import wire
 if TYPE_CHECKING:
     from . import Task
 
+_DEPTH = 48
+
 
 class CheckpointStore(Protocol):
     async def load(self, run_key: str) -> wire.Snapshot | None: ...
@@ -48,10 +50,18 @@ class Durability:
 
     async def load(self) -> wire.Durable:
         snapshot = await self.store.load(self.run_key)
-        # Allow the enclosing snapshot and outputs/metadata maps.
-        portable(snapshot, max_depth=50)
+        if snapshot is not None:
+            # Validate the entire host object before reading its fields. A schema in
+            # expansions[i].tasks[j].outputSchema has five enclosing containers.
+            portable(snapshot, max_depth=_DEPTH + 5)
+            for values in (snapshot["outputs"], snapshot["metadata"]):
+                for value in values.values():
+                    portable(value)
+            for definition in (snapshot["fingerprint"], *snapshot.get("expansions", [])):
+                for task in definition["tasks"]:
+                    portable(task.get("outputSchema"))
         recovery = self.recovery._decision if self.recovery else None
-        portable(recovery, max_depth=49)
+        portable(recovery, max_depth=_DEPTH + 1)
         return {
             "workflowId": self.workflow_id, "version": self.version, "runKey": self.run_key,
             "writer": str(uuid4()), "replaySafe": [task.id for task in self.replay_safe],
@@ -71,7 +81,7 @@ class PersistenceError(RuntimeError):
     pass
 
 
-def portable(value: object, *, max_depth: int = 48) -> None:
+def portable(value: object, *, max_depth: int = _DEPTH) -> None:
     stack: set[int] = set()
 
     def visit(item: object) -> None:

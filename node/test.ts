@@ -489,16 +489,34 @@ test("a competing write cannot dispatch or report success", async () => {
   assert.equal(launched, false);
 });
 
-test("reloading preserves a deep portable result down to the last bit", async () => {
+test("reloading preserves full-depth portable outputs and schemas in static and expanded tasks", async () => {
   const durable = { ...identity, store: memoryStore() };
   let value: unknown = 1.8248425710452698e-127;
   for (let depth = 0; depth < 48; depth++) value = [value];
+  let outputSchema: Record<string, unknown> = { type: "array" };
+  for (let depth = 1; depth < 48; depth++) outputSchema = { type: "array", items: outputSchema };
   let calls = 0;
-  const nested = task("nested", () => { calls++; return value; });
+  const nested = task("nested", () => { calls++; return value; }, [], { outputSchema });
+  const group = expand("group", nested, () => [task("child", () => { calls++; return value; }, [], { outputSchema })]);
   for (let pass = 0; pass < 2; pass++) {
     await using session = await Session.open({ runtime });
-    const run = await session.start([nested], { durable });
-    assert.deepEqual((await run.result).output(nested), value);
+    const run = await session.start([nested, group], { durable });
+    assert.deepEqual((await run.result).output(group), { child: value });
   }
-  assert.equal(calls, 1);
+  assert.equal(calls, 2);
+});
+
+test("loading rejects excessive payload depth and never invokes snapshot accessors", async () => {
+  await using session = await Session.open({ runtime });
+  const durable = { ...identity, store: memoryStore() };
+  const work = task("work", () => null);
+  await (await session.start([work], { durable })).result;
+  const snapshot = await durable.store.load(identity.runKey);
+  assert(snapshot);
+  let value: unknown = null;
+  for (let depth = 0; depth < 49; depth++) value = [value];
+  snapshot.metadata.deep = value;
+  await assert.rejects(session.start([work], { durable }), TypeError);
+  Object.defineProperty(snapshot, "metadata", { get() { assert.fail("invoked getter"); } });
+  await assert.rejects(session.start([work], { durable }), TypeError);
 });

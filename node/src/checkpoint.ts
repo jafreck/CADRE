@@ -55,8 +55,10 @@ export class UncertainAttempt extends Error {
 
 export class PersistenceError extends Error {}
 
+const portableDepth = 48;
+
 // Validate before JSON.stringify can erase keys, call toJSON or replace values.
-export function portable(value: unknown, maxDepth = 48): void {
+export function portable(value: unknown, maxDepth = portableDepth): void {
   const stack = new Set<object>();
   function visit(item: unknown): void {
     if (item === null || typeof item === "boolean") return;
@@ -88,13 +90,25 @@ export function portable(value: unknown, maxDepth = 48): void {
   visit(value);
 }
 
+function validateSnapshot(snapshot: Snapshot | null) {
+  // Check the entire host object before reading fields, including property descriptors.
+  // The deepest container is snapshot.expansions[].tasks[].outputSchema.
+  portable(snapshot, portableDepth + 5);
+  if (!snapshot) return;
+  for (const values of [snapshot.outputs, snapshot.metadata]) {
+    for (const value of Object.values(values)) portable(value);
+  }
+  for (const { tasks } of [snapshot.fingerprint, ...snapshot.expansions ?? []]) {
+    for (const task of tasks) if (task.outputSchema != null) portable(task.outputSchema);
+  }
+}
+
 export async function load(options: Durability): Promise<Durable> {
   const { workflowId, version, runKey, store, replaySafe = [] } = options;
   const recovery = options.recovery?.toJSON() ?? null;
   const snapshot = await store.load(runKey);
-  // A stored value is nested under snapshot.outputs or snapshot.metadata.
-  portable(snapshot, 50);
-  portable(recovery, 49);
+  validateSnapshot(snapshot);
+  portable(recovery, portableDepth + 1);
   return { workflowId, version, runKey, writer: randomUUID(), replaySafe: replaySafe.map(t => t.id), snapshot, recovery };
 }
 

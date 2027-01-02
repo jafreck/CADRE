@@ -719,3 +719,31 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
                 run = await session.start([task], durable=durable)
                 self.assertEqual((await run.result()).output(task), value)
         self.assertEqual(calls, 1)
+
+    async def test_full_depth_schemas_reload_in_fingerprint_and_expansion(self) -> None:
+        schema: dict[str, object] = {"type": "string"}
+        for _ in range(47):
+            schema = {"items": schema}
+        calls = 0
+
+        async def work(_: Context) -> str:
+            nonlocal calls
+            calls += 1
+            return "ok"
+
+        store = Store()
+        durable = Durability("demo", "1", "job", store)
+        source = Task("source", work, output_schema=schema)
+        group = expand("group", source, lambda _: [Task("leaf", work, output_schema=schema)])
+        async with Session(runtime=BINARY) as session:
+            for _ in range(2):
+                run = await session.start([source, group], durable=durable)
+                self.assertEqual((await run.result()).output(group), {"leaf": "ok"})
+            self.assertEqual(calls, 2)
+            assert store.current
+            store.current["metadata"]["tooDeep"] = [schema]
+            with self.assertRaises(ValueError):
+                await session.start([source, group], durable=durable)
+            store.current["metadata"]["tooDeep"] = (1, 2)
+            with self.assertRaises(TypeError):
+                await session.start([source, group], durable=durable)
