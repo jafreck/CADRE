@@ -186,6 +186,31 @@ fn agent_failed(invocation: u32, code: &str, retry_after_ms: Option<u32>) -> Inp
 }
 
 #[test]
+fn expanded_task_keeps_its_parent_across_retry_grants() {
+    let mut s = Scheduler::default();
+    let mut group = task("group/λ", &["source"]);
+    group.expand = true;
+    s.advance(0, start(0, vec![task("source", &[]), group]))
+        .unwrap();
+    s.advance(0, done(1, 1)).unwrap();
+    let built = Input::Built {
+        run: 1,
+        expansion: "group/λ".into(),
+        tasks: vec![planner()],
+        error: None,
+    };
+    let first = s.advance(0, built).unwrap();
+    s.advance(1, agent_failed(2, "INVALID_RESULT", None))
+        .unwrap();
+    let retry = s.advance(11, Input::Tick).unwrap();
+    for (step, id) in [(first, 2), (retry, 3)] {
+        assert!(matches!(&step.actions[..],
+            [(1, Action::Invoke { invocation, parent_expansion: Some(parent), .. })]
+            if *invocation == id && parent == "group/λ"));
+    }
+}
+
+#[test]
 fn agent_retries_release_the_lane_and_compete_again_under_fresh_grants() {
     let mut s = Scheduler::default();
     let first = s
@@ -848,6 +873,7 @@ fn equal_priority_prefers_longer_tails_then_enqueue_order_not_run_age() {
                     iteration: 1,
                     failures: vec![],
                     retry: None,
+                    parent_expansion: None,
                     task: callback.into(),
                 }
             ))

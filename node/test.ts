@@ -24,24 +24,40 @@ test("native objects stay local; null is distinct from an absent dependency", as
 });
 
 test("nested and empty expansions preserve native values by opaque key in either completion order", async () => {
-  await using session = await Session.open({ runtime });
+  const before = new Map<string, string | undefined>();
+  const completed = new Map<string, string | undefined>();
+  await using session = await Session.open({ runtime,
+    onBeforeAttempt(event) { before.set(event.task, event.parentExpansion); },
+    onAttemptCompleted(event) { completed.set(event.task, event.parentExpansion); },
+  });
   const native = new Map([["__proto__", Symbol()], ["a/λ", Symbol()]]);
   const source = task("source", () => native);
   for (const first of native.keys()) {
+    before.clear();
+    completed.clear();
     const order: string[] = [];
     const outer = expand("outer", source, manifest => {
       const seed = task("seed", ctx => {
+        assert.equal(ctx.attempt.parentExpansion, "outer");
         assert.equal(ctx.output(source), manifest);
         return Object.fromEntries(manifest);
       }, [source]);
       const inner = expand("inner", seed, entries => Object.entries(entries).map(([id, value]) =>
-        task(id, () => { order.push(id); return value; }, [], { weight: id === first ? 2 : 1 })));
+        task(id, ctx => {
+          assert.equal(ctx.attempt.parentExpansion, "inner");
+          order.push(id);
+          return value;
+        }, [], { weight: id === first ? 2 : 1 })));
       const empty = expand("empty", seed, (): Task<symbol>[] => []);
       return [inner, empty, seed];
     });
     const use = task("use", ctx => ctx.output(outer), [outer]);
     const run = await session.start([source, outer, use]);
     const result = (await run.result).output(use);
+    const parents = new Map([["source", undefined], ["seed", "outer"], ["__proto__", "inner"],
+      ["a/λ", "inner"], ["use", undefined]]);
+    assert.deepEqual(before, parents);
+    assert.deepEqual(completed, parents);
     assert.equal(order[0], first);
     assert.deepEqual(result, { seed: Object.fromEntries(native), inner: Object.fromEntries(native), empty: {} });
   }

@@ -90,6 +90,7 @@ export interface Attempt {
   readonly handleId: number;
   readonly invocation: number;
   readonly task: string;
+  readonly parentExpansion?: string;
   readonly callback: string;
   readonly iteration: number;
   readonly retry: Extract<Action, { type: "invoke" }>["retry"];
@@ -661,6 +662,7 @@ export class Session implements AsyncDisposable {
     if (run.active.has(invocation)) throw new Error("Duplicate invocation");
     run.active.set(invocation, controller);
     const attempt = Object.freeze({ handleId, invocation, task: event.task, callback: event.callback,
+      ...(event.parentExpansion != null && { parentExpansion: event.parentExpansion }),
       iteration: event.iteration ?? 1, retry: event.retry });
     const ctx: Context = { ...run.view(event.bindings), signal: controller.signal, attempt,
       iteration: event.iteration ?? 1, failures: event.failures ?? [], retry: event.retry,

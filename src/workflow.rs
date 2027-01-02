@@ -221,6 +221,7 @@ enum Kind {
 
 struct Node {
     kind: Kind,
+    parent_expansion: Option<usize>,
     deps: Vec<usize>,
     next: Vec<usize>,
     depth: u8,
@@ -348,6 +349,7 @@ impl Workflow {
                 return Err("an expansion requires exactly one manifest task");
             }
             nodes.push(Node {
+                parent_expansion: parent,
                 kind: if task.expand {
                     Kind::Builder
                 } else {
@@ -553,6 +555,12 @@ impl Workflow {
             .filter(|&i| matches!(self.nodes[i].kind, Kind::Builder))
             .ok_or("unknown or duplicate expansion")?;
         self.append(tasks, Some(parent), lanes)
+    }
+
+    pub fn parent_expansion(&self, index: usize) -> Option<&str> {
+        self.nodes[index]
+            .parent_expansion
+            .map(|parent| self.definition.tasks[parent].id.as_str())
     }
 
     pub fn tail(&self, index: usize) -> u32 {

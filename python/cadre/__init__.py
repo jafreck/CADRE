@@ -240,6 +240,8 @@ class Attempt:
     callback: str
     iteration: int
     retry: wire.Retry | None
+    _: KW_ONLY
+    parent_expansion: str | None = None
 
 
 @dataclass(frozen=True)
@@ -356,7 +358,8 @@ class Run:
             if callback is None:
                 raise RuntimeError("Unknown callback")
             attempt = Attempt(self._handle, invocation, event["task"], name,
-                              event.get("iteration", 1), event.get("retry"))
+                              event.get("iteration", 1), event.get("retry"),
+                              parent_expansion=event.get("parentExpansion"))
             ctx = Context(self, attempt, event["bindings"], event.get("failures", []))
 
             async def invoke() -> object:
@@ -451,7 +454,8 @@ class Run:
             if self._session._completed is not None:
                 result = deepcopy(output["value"]) if output else self._values.get(invocation)
                 self._completions[invocation] = CompletedAttempt(
-                    self._handle, invocation, attempt.task, attempt.callback, attempt.iteration, attempt.retry, result)
+                    self._handle, invocation, attempt.task, attempt.callback, attempt.iteration, attempt.retry, result,
+                    parent_expansion=attempt.parent_expansion)
         except (Exception, asyncio.CancelledError) as exc:
             self._causes[invocation] = exc
             output = None

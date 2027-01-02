@@ -317,6 +317,7 @@ export type Action =
       failures?: CheckFailure[];
       invocation: number;
       iteration?: number;
+      parentExpansion?: string | null;
       retry?: Retry | null;
       task: string;
       type: "invoke";

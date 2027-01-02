@@ -140,7 +140,11 @@ work that requires the slot you're holding.
 
 Each grant, including a retry or repair, has a fresh `invocation`. The event
 and `ctx.attempt` identify the run (`handleId` / `handle_id`), logical `task`,
-actual `callback`, `iteration` and optional `retry` feedback. These IDs are
+actual `callback`, `iteration` and optional `retry` feedback. For a generated
+task, `parentExpansion` (Python: `parent_expansion`) is the ID passed to
+the immediate `expand`, not its manifest task or an outer expansion.
+Retries keep the same parent. Top-level tasks have no parent (`undefined`
+in Node, `None` in Python). These IDs are
 session-local, not stable idempotency keys. The completion event adds
 `output`, a host value, not necessarily JSON. Treat native objects as
 read-only. A repair has no output (`undefined` / `None`). A nonconverged

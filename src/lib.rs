@@ -106,6 +106,8 @@ pub enum Action {
     },
     Invoke {
         task: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        parent_expansion: Option<String>,
         callback: String,
         invocation: u32,
         completion: CompletionMode,
@@ -192,6 +194,7 @@ impl Run {
             .collect();
         Action::Invoke {
             task: task.id.clone(),
+            parent_expansion: workflow.parent_expansion(index).map(str::to_owned),
             callback: step.callback.to_owned(),
             invocation,
             completion: workflow.mode(index),

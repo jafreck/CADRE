@@ -40,23 +40,36 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_nested_and_empty_expansions_preserve_native_values_in_either_completion_order(self) -> None:
         native = {"__proto__": object(), "a/λ": object()}
+        before: dict[str, str | None] = {}
+        completed: dict[str, str | None] = {}
+
+        async def on_before(event: Attempt) -> None:
+            before[event.task] = event.parent_expansion
+
+        async def on_completed(event: CompletedAttempt) -> None:
+            completed[event.task] = event.parent_expansion
 
         async def discover(_: Context) -> dict[str, object]:
             return native
 
         source = Task("source", discover)
 
-        async with asyncio.timeout(5), Session(runtime=BINARY) as session:
+        async with asyncio.timeout(5), Session(runtime=BINARY, on_before_attempt=on_before,
+                                               on_attempt_completed=on_completed) as session:
             for first in native:
+                before.clear()
+                completed.clear()
                 order: list[str] = []
 
                 def build(manifest: dict[str, object]) -> list[Task[dict[str, object]]]:
                     async def prepare(ctx: Context) -> dict[str, object]:
+                        self.assertEqual(ctx.attempt.parent_expansion, "outer")
                         self.assertIs(ctx.output(source), manifest)
                         return manifest
 
                     def leaf(key: str, value: object) -> Task[object]:
-                        async def work(_: Context) -> object:
+                        async def work(ctx: Context) -> object:
+                            self.assertEqual(ctx.attempt.parent_expansion, "inner")
                             order.append(key)
                             return value
 
@@ -75,6 +88,9 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
                 use = Task("use", consume, (outer,))
                 run = await session.start([source, outer, use])
                 result = (await run.result()).output(use)
+                parents = {"source": None, "seed": "outer", "__proto__": "inner", "a/λ": "inner", "use": None}
+                self.assertEqual(before, parents)
+                self.assertEqual(completed, parents)
                 self.assertEqual(order[0], first)
                 self.assertEqual(result, {"seed": native, "inner": native, "empty": {}})
 

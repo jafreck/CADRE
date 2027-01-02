@@ -577,6 +577,7 @@ class Action3(TypedDict):
     failures: NotRequired[list[CheckFailure]]
     invocation: int
     iteration: NotRequired[int]
+    parentExpansion: NotRequired[str | None]
     retry: NotRequired[Retry | None]
     task: str
     type: Literal['invoke']
