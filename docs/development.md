@@ -66,10 +66,12 @@ files as `cadre-linux-x64-gnu`. It does not publish to a registry.
   that owns one scheduler and sequences its
   effects. A successful start yields a handle before any events. A response
   acknowledges an invocation; only the event stream dispatches or finishes work.
-- [Node](../node/src/cadre.ts) and [asyncio](../python/cadre/__init__.py) launch one
-  binary per session, register callbacks by task ID and keep native values by
+- The [Node](../node/src/cadre.ts) and [Python](../python/cadre/__init__.py)
+  sessions expose the public API. Their transports ([Node](../node/src/transport.ts),
+  [Python](../python/cadre/transport.py)) manage the subprocess, bounded pipe
+  and reply routing. Run handlers ([Node](../node/src/run.ts), [Python](../python/cadre/run.py))
+  dispatch callbacks and hooks, preserve local causes and keep native values by
   invocation ID. `ctx.output(task)` only reads bindings supplied by Rust.
-  Callback errors retain their local cause.
 
 The protocol 4 handshake negotiates capabilities, stream limits, pending
 request budgets and the methods that need admission or reserved reply capacity.
