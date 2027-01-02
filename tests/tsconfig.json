@@ -1,0 +1,10 @@
+{
+  "extends": "../node/tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "rootDir": "..",
+    "module": "preserve",
+    "typeRoots": ["../node/node_modules/@types"]
+  },
+  "include": ["integration/**/*.ts"]
+}

@@ -1,0 +1,171 @@
+name: Cadre
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+permissions:
+  contents: read
+
+jobs:
+  native:
+    uses: ./.github/workflows/native-feasibility.yml
+
+  sdk-boundary-and-scheduling:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v6
+      - run: npm ci --prefix node --ignore-scripts
+      - run: make wire && git diff --exit-code -- node/src/wire.ts python/cadre/wire.py
+      - run: make check
+  linux-confinement:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v6
+      - run: npm ci --prefix node --ignore-scripts
+      - &bubblewrap
+        name: Enable confined bubblewrap on Ubuntu
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y bubblewrap apparmor-profiles
+          if [[ $(sysctl -n kernel.apparmor_restrict_unprivileged_userns) == 1 ]]; then
+            sudo apparmor_parser -r /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+          fi
+          bwrap --unshare-all --unshare-user --disable-userns --cap-drop ALL \
+            --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 -- /usr/bin/true
+      - run: make factory migration
+      - name: Build packages and exercise clean offline installations
+        run: make release-check
+      - name: Stage unqualified packages for the provider job
+        uses: actions/upload-artifact@v4
+        with:
+          name: unqualified-packages
+          path: target/packages/
+          if-no-files-found: error
+          retention-days: 1
+
+  provider-qualification:
+    needs: linux-confinement
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v6
+      - *bubblewrap
+      - uses: actions/download-artifact@v4
+        with:
+          name: unqualified-packages
+          path: target/packages/
+      - name: Fetch pinned provider executables for loopback qualification
+        working-directory: ${{ runner.temp }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v1.0.129 -R github/copilot-cli -p copilot-linux-x64.tar.gz
+          gh release download 1.6.7 -R google-antigravity/antigravity-cli -p agy_cli_linux_x64.tar.gz
+          echo 'b505a3226876543e5f24a20fe00916b80ece8d349a78e7ab6d37dcb368bddf87  copilot-linux-x64.tar.gz' | sha256sum -c -
+          echo '5b977614001ccb9463753b89073c78ad2a38cb1f28f411512f9f1764e8d7f597  agy_cli_linux_x64.tar.gz' | sha256sum -c -
+          tar xzf copilot-linux-x64.tar.gz copilot
+          tar xzf agy_cli_linux_x64.tar.gz antigravity
+      - name: Exercise both installed SDKs against real ACP clients and loopback models
+        run: python3 tests/distribution.py --providers-only --copilot "$RUNNER_TEMP/copilot" --agy "$RUNNER_TEMP/antigravity"
+
+  release-candidate:
+    needs: [sdk-boundary-and-scheduling, linux-confinement, provider-qualification]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: unqualified-packages
+          path: target/packages/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cadre-linux-x64-gnu
+          path: target/packages/
+          if-no-files-found: error
+
+  build-and-test:
+    needs: [release-candidate, native]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require Linux qualification and every native target
+        run: |
+          test "${{ needs.release-candidate.result }}" = success
+          test "${{ needs.native.result }}" = success
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build-and-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: cadre-release
+    concurrency: cadre-registry-promotion
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Require a protected tag and explicit approval of this revision
+        env:
+          PROTECTED: ${{ github.ref_protected }}
+          APPROVED: ${{ vars.CADRE_QUALIFIED_SHA }}
+        run: test "$PROTECTED" = true && test "$APPROVED" = "$GITHUB_SHA"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cadre-*
+          path: target/promotion
+      - name: Promote the tested archives with trusted publishing
+        run: python3 -m tools.promote --publish
+
+  registry-install:
+    needs: publish
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-26, macos-26-intel, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v6
+      - run: python -m tests.registry

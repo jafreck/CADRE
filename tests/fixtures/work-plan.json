@@ -1,0 +1,9 @@
+{
+  "type": "object",
+  "properties": {
+    "edit": { "const": "implement" },
+    "details": { "type": "string" }
+  },
+  "required": ["edit", "details"],
+  "additionalProperties": false
+}
