@@ -12,17 +12,18 @@ const db = new DatabaseSync(resolve(root, "ledger.db"));
 const reopened = db.prepare("SELECT 1 FROM openings LIMIT 1").get();
 const saved = db.prepare("SELECT result FROM work WHERE name='plan' AND result IS NOT NULL").get();
 const pending = db.prepare("SELECT * FROM pending").get();
-if (pending && !pending.blob) throw new Error(`Factory ${pending.name} requires reconciliation (${pending.state})`);
+if (pending && !pending.tree) throw new Error(`Factory ${pending.name} requires reconciliation (${pending.state})`);
 const checked = Number(db.prepare("SELECT count(*) AS n FROM checks").get()!.n);
 const verified = db.prepare("SELECT * FROM verified").get();
 const attemptId = (event: Attempt) => `${phase}:${event.invocation}`;
 const tracked = new Set(["plan", "implement", "verify", "repair", "publish"]);
+const repository = resolve(root, "repo");
 const recording = scenario === "recorded" && !saved;
 const policy = { root: resolve(root, "branches"), writable: true, tool: resolve("tests/fixtures/acp_peer.py"),
   commandDirectory: resolve(root, "commands", phase),
   transcriptDirectory: recording ? resolve(root, "logs") : null };
 await using session = await Session.open({
-  runtime: process.env.CADRE_RUNTIME, policy, repository: resolve(root, "repo"),
+  runtime: process.env.CADRE_RUNTIME, policy, repository,
   onBeforeAttempt(event) {
     if (tracked.has(event.callback)) {
       db.prepare("INSERT INTO work(attempt, name) VALUES (?, ?)").run(attemptId(event), event.callback);
@@ -39,7 +40,7 @@ await using session = await Session.open({
 
 function git(...args: string[]) {
   return execFileSync("/usr/bin/git", ["--no-replace-objects", ...args], {
-    cwd: resolve(policy.root, "fix"), encoding: "utf8", env: { PATH: "/usr/bin:/bin", GIT_CONFIG_NOSYSTEM: "1" },
+    cwd: repository, encoding: "utf8", env: { PATH: "/usr/bin:/bin", GIT_CONFIG_NOSYSTEM: "1" },
   }).trimEnd();
 }
 
@@ -61,7 +62,7 @@ function expectedHead() {
   const head = git("rev-parse", "refs/heads/fix");
   if (git("show", "-s", "--format=%P%n%B", head) !== `${pending.parent}\n${message(String(pending.name), String(pending.attempt))}` ||
       git("diff-tree", "--no-commit-id", "--name-only", "-r", head) !== "value" ||
-      git("ls-tree", head, "value") !== `100644 blob ${pending.blob}\tvalue`) {
+      git("rev-parse", `${head}^{tree}`) !== pending.tree) {
     throw new Error("Unrecognized Factory commit");
   }
   const row = db.prepare("SELECT head FROM commits WHERE attempt=?").get(pending.attempt!);
@@ -124,9 +125,12 @@ async function edit(ctx: Context, name: string, mode: string) {
   const attempt = attemptId(ctx.attempt);
   const head = lastHead();
   await agent(ctx, name, mode);
-  assert.equal(db.prepare("UPDATE work SET parent=?, blob=? WHERE attempt=?")
-    .run(head, git("hash-object", "value"), attempt).changes, 1);
-  const commit = await ctx.use(lease).commit(message(name, attempt), head);
+  const workspace = ctx.use(lease);
+  const { stagedTree } = await workspace.stage(head);
+  assert(stagedTree);
+  assert.equal(db.prepare("UPDATE work SET parent=?, tree=? WHERE attempt=?")
+    .run(head, stagedTree, attempt).changes, 1);
+  const commit = await workspace.commit(message(name, attempt), head, stagedTree);
   assert(commit.clean);
   if (phase === name && scenario === "missing-receipt") process.exit(75);
   receipt(name, attempt, commit.head);

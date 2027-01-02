@@ -12,7 +12,7 @@ pub use cadre_runtime::execution::{
 };
 pub use cadre_runtime::schema::Schema;
 pub use cadre_runtime::session::PolicyCheck;
-pub use cadre_runtime::workspace::Info;
+pub use cadre_runtime::workspace::{Changes, Info};
 pub use cadre_runtime::{CommandSettlement, Verification};
 
 /// One atomic verification submission. Advisory indices count commands first,
@@ -396,16 +396,72 @@ impl Leased<'_> {
             .await
     }
 
+    pub async fn status(&self) -> Result<Info> {
+        self.workspace
+            .apply(Operation::Status {}, Some(self.id))
+            .await
+    }
+
+    /// Discard staged, unstaged and non-ignored untracked edits without moving HEAD.
+    pub async fn discard(&self, expected_head: impl Into<String>) -> Result<Info> {
+        self.workspace
+            .apply(
+                Operation::Discard {
+                    expected_head: expected_head.into(),
+                },
+                Some(self.id),
+            )
+            .await
+    }
+
+    /// Stage all edits and return the Git tree identity without advancing HEAD.
+    pub async fn stage(&self, expected_head: impl Into<String>) -> Result<Info> {
+        self.workspace
+            .apply(
+                Operation::Stage {
+                    expected_head: expected_head.into(),
+                },
+                Some(self.id),
+            )
+            .await
+    }
+
     pub async fn commit(
         &self,
         message: impl Into<String>,
         expected_head: impl Into<String>,
     ) -> Result<Info> {
+        self.commit_inner(message.into(), expected_head.into(), None)
+            .await
+    }
+
+    /// Re-stage all edits and reject a tree different from the recorded intent.
+    pub async fn commit_if_tree(
+        &self,
+        message: impl Into<String>,
+        expected_head: impl Into<String>,
+        expected_tree: impl Into<String>,
+    ) -> Result<Info> {
+        self.commit_inner(
+            message.into(),
+            expected_head.into(),
+            Some(expected_tree.into()),
+        )
+        .await
+    }
+
+    async fn commit_inner(
+        &self,
+        message: String,
+        expected_head: String,
+        expected_tree: Option<String>,
+    ) -> Result<Info> {
         self.workspace
             .apply(
                 Operation::Commit {
-                    message: message.into(),
-                    expected_head: expected_head.into(),
+                    message,
+                    expected_head,
+                    expected_tree,
                 },
                 Some(self.id),
             )

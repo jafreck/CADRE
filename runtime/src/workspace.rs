@@ -45,6 +45,7 @@ pub enum Operation {
     },
     Commit {
         expected_head: String,
+        expected_tree: Option<String>,
         message: String,
     },
     Inspect {},
@@ -58,6 +59,20 @@ pub enum Operation {
         branch: String,
         expected_head: String,
     },
+    Status {},
+    Discard {
+        expected_head: String,
+    },
+    Stage {
+        expected_head: String,
+    },
+}
+
+#[derive(Serialize, Debug, Default, JsonSchema)]
+pub struct Changes {
+    pub staged: Vec<String>,
+    pub unstaged: Vec<String>,
+    pub untracked: Vec<String>,
 }
 
 #[derive(Serialize, Debug, JsonSchema)]
@@ -70,6 +85,10 @@ pub struct Info {
     pub clean: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changed_paths: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changes: Option<Changes>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub staged_tree: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, PartialEq)]
@@ -598,10 +617,24 @@ impl Workspace {
             return match op {
                 Operation::Inspect {} => self.inspect(lease).await,
                 Operation::Diff {} => self.diff(lease).await,
+                Operation::Status {} => self.status(lease).await,
+                Operation::Discard { expected_head } => {
+                    self.discard_changes(lease, &expected_head, &mut stop).await
+                }
+                Operation::Stage { expected_head } => {
+                    let tree = self.stage(lease, &expected_head, &mut stop).await?;
+                    let mut info = self.inspect(lease).await?;
+                    info.staged_tree = Some(tree);
+                    Ok(info)
+                }
                 Operation::Commit {
                     expected_head,
+                    expected_tree,
                     message,
-                } => self.commit(lease, expected_head, message, &mut stop).await,
+                } => {
+                    self.commit(lease, expected_head, expected_tree, message, &mut stop)
+                        .await
+                }
                 Operation::Publish {
                     branch,
                     expected_head,
@@ -708,6 +741,7 @@ mod tests {
     fn commit(head: &str) -> Operation {
         Operation::Commit {
             expected_head: head.into(),
+            expected_tree: None,
             message: "edit".into(),
         }
     }
@@ -878,6 +912,94 @@ mod tests {
         assert!(stale.is_err());
         assert!(ws.access(&a.lease_id).is_err());
         assert_eq!(fs::read_dir(&ws.policy.root)?.count(), 0);
+        ws.close().await
+    }
+
+    #[tokio::test]
+    async fn resumed_edits_are_inspectable_and_discard_requires_the_current_head() -> io::Result<()>
+    {
+        let (_dir, ws, base) = fixture().await?;
+        let lease = ws.apply(checkout("fix", &base, None), None).await?;
+        let path = checkout_path(&ws, &lease.lease_id)?;
+        fs::write(path.join("value"), "edit")?;
+        fs::write(path.join("another file"), "content")?;
+        let staged = ws
+            .apply(
+                Operation::Stage {
+                    expected_head: base.clone(),
+                },
+                Some(&lease.lease_id),
+            )
+            .await?;
+        let tree = staged.staged_tree.unwrap();
+        fs::write(path.join("value"), "new edit")?;
+        fs::write(path.join("untracked"), "keep until discard")?;
+        fs::write(ws.repo.join(".git/info/exclude"), "cache/\n")?;
+        fs::create_dir(path.join("cache"))?;
+        fs::write(path.join("cache/data"), "cached")?;
+        ws.close().await?;
+
+        let ws = Workspace::new(ws.repo.clone(), ws.policy.clone())?;
+        let resumed = ws.apply(checkout("fix", &base, Some(&base)), None).await?;
+        let id = Some(resumed.lease_id.as_str());
+        let changes = ws.apply(Operation::Status {}, id).await?.changes.unwrap();
+        assert_eq!(changes.staged, ["another file", "value"]);
+        assert_eq!(changes.unstaged, ["value"]);
+        assert_eq!(changes.untracked, ["untracked"]);
+        assert!(
+            ws.apply(
+                Operation::Discard {
+                    expected_head: "stale".into()
+                },
+                id
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(path.join("value"))?, "new edit");
+        assert!(
+            ws.apply(
+                Operation::Commit {
+                    expected_head: base.clone(),
+                    expected_tree: Some(tree),
+                    message: "edit".into(),
+                },
+                id
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(git(&path, &["rev-parse", "HEAD"]).await?, base);
+        fs::write(path.join("extra"), "untracked")?;
+        let discard = || Operation::Discard {
+            expected_head: base.clone(),
+        };
+        let reader = ws.access(&resumed.lease_id)?;
+        cancel_when(&ws, discard(), id, || ws.access(&resumed.lease_id).is_err()).await?;
+        drop(reader);
+        assert!(path.join("extra").exists());
+        assert!(ws.apply(discard(), id).await?.clean);
+        assert_eq!(fs::read_to_string(path.join("value"))?, "initial");
+        assert_eq!(fs::read_to_string(path.join("cache/data"))?, "cached");
+        assert!(!path.join("another file").exists() && !path.join("extra").exists());
+        ws.close().await
+    }
+
+    #[tokio::test]
+    async fn discard_rejects_ignored_replacements_and_read_only_leases() -> io::Result<()> {
+        let (_dir, ws, base) = fixture().await?;
+        let discard = || Operation::Discard {
+            expected_head: base.clone(),
+        };
+        let reader = ws.apply(private(&base, false), None).await?;
+        assert!(ws.apply(discard(), Some(&reader.lease_id)).await.is_err());
+        let lease = ws.apply(checkout("fix", &base, None), None).await?;
+        let path = checkout_path(&ws, &lease.lease_id)?;
+        git(&path, &["rm", "--cached", "value"]).await?;
+        fs::write(path.join(".gitignore"), "value\n")?;
+        fs::write(path.join("value"), "protected")?;
+        assert!(ws.apply(discard(), Some(&lease.lease_id)).await.is_err());
+        assert_eq!(fs::read_to_string(path.join("value"))?, "protected");
         ws.close().await
     }
 

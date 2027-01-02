@@ -182,7 +182,7 @@ commands, process deaths and restarts are real.
    grant. Rust validates one fragmented [WorkPlan](../tests/fixtures/work-plan.json)
    with a 100,000-byte details field. Factory uses attempt hooks to record
    selected starts and results in SQLite. It reserves and settles each launch
-   and records the intended parent and file identity before committing.
+   and records the intended parent and staged Git tree before committing.
 2. The host exits inside verification. The next host checks the saved head
    and submits verification and publication without repeating implementation.
 3. An application diff guard and two offline commands check the candidate.

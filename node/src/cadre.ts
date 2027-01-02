@@ -146,8 +146,12 @@ export class Session implements AsyncDisposable {
       agent: (launch: Launch, agent: Agent, options: { signal?: AbortSignal } = {}) =>
         this.#agent(launch, agent, invocation, options.signal, leaseId),
       inspect: () => apply({ action: "inspect" }),
+      status: () => apply({ action: "status" }),
+      discard: (expectedHead: string) => apply({ action: "discard", expectedHead }),
+      stage: (expectedHead: string) => apply({ action: "stage", expectedHead }),
       diff: () => apply({ action: "diff" }),
-      commit: (message: string, expectedHead: string) => apply({ action: "commit", expectedHead, message }),
+      commit: (message: string, expectedHead: string, expectedTree?: string) =>
+        apply({ action: "commit", expectedHead, message, ...(expectedTree !== undefined && { expectedTree }) }),
       publish: (branch: string, expectedHead: string) => apply({ action: "publish", branch, expectedHead }),
       release: () => this.#workspace({ action: "release" }, null, leaseId),
     };

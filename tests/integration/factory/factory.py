@@ -52,7 +52,7 @@ class BudgetExhausted(Exception):
 
 def git(*args: str) -> str:
     return subprocess.check_output(["/usr/bin/git", "--no-replace-objects", *args],
-                                   cwd=root / "branches/fix", text=True,
+                                   cwd=root / "repo", text=True,
                                    env={"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1"}).rstrip()
 
 
@@ -60,11 +60,11 @@ def message(name: str, attempt: str) -> str:
     return f"Factory {name} {attempt} fix/{name}"
 
 
-def expected_head(name: str, attempt: str, parent: str, blob: str) -> str:
+def expected_head(name: str, attempt: str, parent: str, tree: str) -> str:
     head = git("rev-parse", "refs/heads/fix")
     if (git("show", "-s", "--format=%P%n%B", head) != f"{parent}\n{message(name, attempt)}"
             or git("diff-tree", "--no-commit-id", "--name-only", "-r", head) != "value"
-            or git("ls-tree", head, "value") != f"100644 blob {blob}\tvalue"):
+            or git("rev-parse", f"{head}^{{tree}}") != tree):
         raise RuntimeError("Unrecognized Factory commit")
     row = db.execute("SELECT head FROM commits WHERE attempt=?", (attempt,)).fetchone()
     if row and row[0] != head:
@@ -131,10 +131,13 @@ async def edit(ctx: Context, lease: Checkout, name: str, mode: str) -> str:
     attempt = attempt_id(ctx.attempt)
     head = last_head()
     await agent(ctx, lease, name, mode)
-    row = db.execute("UPDATE work SET parent=?, blob=? WHERE attempt=?", (head, git("hash-object", "value"), attempt))
+    workspace = ctx.use(lease)
+    tree = (await workspace.stage(expected_head=head)).staged_tree
+    assert tree
+    row = db.execute("UPDATE work SET parent=?, tree=? WHERE attempt=?", (head, tree, attempt))
     if row.rowcount != 1:
         raise RuntimeError("Missing Factory intent")
-    commit = await ctx.use(lease).commit(message(name, attempt), expected_head=head)
+    commit = await workspace.commit(message(name, attempt), expected_head=head, expected_tree=tree)
     assert commit.clean
     if phase == name and scenario == "missing-receipt":
         os._exit(75)
@@ -186,13 +189,13 @@ async def publish(ctx: Context, lease: Checkout, verified_head: str) -> str:
 async def execute(session: Session) -> None:
     reopened = db.execute("SELECT 1 FROM openings LIMIT 1").fetchone()
     saved = db.execute("SELECT result FROM work WHERE name='plan' AND result IS NOT NULL").fetchone()
-    pending = db.execute("SELECT name, attempt, parent, blob, state FROM pending").fetchone()
+    pending = db.execute("SELECT name, attempt, parent, tree, state FROM pending").fetchone()
     expected = last_head() if reopened else None
     if pending:
-        name, attempt, parent, blob, state = pending
-        if not blob:
+        name, attempt, parent, tree, state = pending
+        if not tree:
             raise RuntimeError(f"Factory {name} requires reconciliation ({state})")
-        expected = expected_head(name, attempt, parent, blob)
+        expected = expected_head(name, attempt, parent, tree)
     lease = await session.workspace.checkout("fix", base="main", base_sha=base, expected_head=expected)
     assert lease.clean
     if pending:

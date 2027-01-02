@@ -180,6 +180,7 @@ export type Operation =
   | {
       action: "commit";
       expectedHead: string;
+      expectedTree?: string | null;
       message: string;
     }
   | {
@@ -199,6 +200,17 @@ export type Operation =
   | {
       action: "prune";
       branch: string;
+      expectedHead: string;
+    }
+  | {
+      action: "status";
+    }
+  | {
+      action: "discard";
+      expectedHead: string;
+    }
+  | {
+      action: "stage";
       expectedHead: string;
     };
 export type OutputRequest =
@@ -672,9 +684,16 @@ export interface Info {
   baseSha: string;
   branch: string;
   changedPaths?: string[] | null;
+  changes?: Changes | null;
   clean: boolean;
   head: string;
   leaseId: string;
+  stagedTree?: string | null;
+}
+export interface Changes {
+  staged: string[];
+  unstaged: string[];
+  untracked: string[];
 }
 export interface GraphPlan {
   order: string[];

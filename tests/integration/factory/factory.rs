@@ -9,7 +9,7 @@ use cadre::{
 use ledger::Ledger;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{path::PathBuf, process::Command, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
 use tokio::sync::Notify;
 
 #[derive(Deserialize, Serialize)]
@@ -21,7 +21,6 @@ struct WorkPlan {
 #[derive(Clone)]
 struct Factory {
     db: Ledger,
-    root: PathBuf,
     phase: String,
     lease: Arc<Info>,
 }
@@ -286,24 +285,16 @@ async fn edit(ctx: &Context, mode: &str) -> Result<String> {
     let id = attempt_id(ctx.attempt());
     let parent = app.last_head()?;
     agent(ctx, mode, None).await?;
-    let hash = Command::new("/usr/bin/git")
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .current_dir(app.root.join("branches/fix"))
-        .args(["--no-replace-objects", "hash-object", "value"])
-        .output()?;
-    assert!(hash.status.success());
-    let blob = String::from_utf8(hash.stdout).unwrap();
+    let workspace = ctx.use_lease(&app.lease);
+    let tree = workspace.stage(&parent).await?.staged_tree.unwrap();
     let intent = app.db.query(
-        "UPDATE work SET parent=?, blob=? WHERE attempt=? RETURNING attempt",
-        json!([parent, blob.trim(), id]),
+        "UPDATE work SET parent=?, tree=? WHERE attempt=? RETURNING attempt",
+        json!([parent, tree, id]),
     )?;
     assert_eq!(intent.len(), 1);
     let operation = format!("fix/{name}");
-    let commit = ctx
-        .use_lease(&app.lease)
-        .commit(format!("Factory {name} {id} {operation}"), parent)
+    let commit = workspace
+        .commit_if_tree(format!("Factory {name} {id} {operation}"), parent, tree)
         .await?;
     assert!(commit.clean);
     app.db.query(
@@ -400,7 +391,6 @@ async fn main() -> Result<()> {
     )?;
     let app = Factory {
         db,
-        root,
         phase,
         lease: Arc::new(lease),
     };

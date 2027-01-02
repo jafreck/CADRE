@@ -254,6 +254,8 @@ class Checkout:
     clean: bool
     lease_id: str
     changed_paths: tuple[str, ...] | None = None
+    changes: wire.Changes | None = None
+    staged_tree: str | None = None
 
 
 class WorkspaceCancelled(asyncio.CancelledError):
@@ -284,11 +286,11 @@ class _Workspace:
             raise RuntimeError("Missing workspace result")
         changes = info.get("changedPaths")
         checkout = Checkout(info["branch"], info["head"], info["baseSha"], info["clean"], info["leaseId"],
-                            tuple(changes) if changes is not None else None)
+                            tuple(changes) if changes is not None else None, info.get("changes"), info.get("stagedTree"))
         if cancelled:
             if operation["action"] in ("checkout", "private"):
                 await self._session.use(checkout).release()
-            elif operation["action"] in ("commit", "publish", "prune"):
+            elif operation["action"] in ("commit", "publish", "prune", "discard", "stage"):
                 raise WorkspaceCancelled(checkout) from cancelled
             raise cancelled
         return checkout
@@ -325,8 +327,20 @@ class Leased(_Workspace):
     async def diff(self) -> Checkout:
         return await self._apply({"action": "diff"}, self._lease_id)
 
-    async def commit(self, message: str, *, expected_head: str) -> Checkout:
-        return await self._apply({"action": "commit", "message": message, "expectedHead": expected_head}, self._lease_id)
+    async def status(self) -> Checkout:
+        return await self._apply({"action": "status"}, self._lease_id)
+
+    async def discard(self, *, expected_head: str) -> Checkout:
+        return await self._apply({"action": "discard", "expectedHead": expected_head}, self._lease_id)
+
+    async def stage(self, *, expected_head: str) -> Checkout:
+        return await self._apply({"action": "stage", "expectedHead": expected_head}, self._lease_id)
+
+    async def commit(self, message: str, *, expected_head: str, expected_tree: str | None = None) -> Checkout:
+        operation: wire.Operation = {"action": "commit", "message": message, "expectedHead": expected_head}
+        if expected_tree is not None:
+            operation["expectedTree"] = expected_tree
+        return await self._apply(operation, self._lease_id)
 
     async def publish(self, branch: str, *, expected_head: str) -> Checkout:
         return await self._apply({"action": "publish", "branch": branch, "expectedHead": expected_head}, self._lease_id)

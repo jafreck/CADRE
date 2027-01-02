@@ -20,7 +20,7 @@ UNCERTAIN = ("plan-settled", "implement-unsettled", "repair-settled")
 
 LEDGER = """
 CREATE TABLE openings(phase TEXT PRIMARY KEY, head TEXT, proof TEXT);
-CREATE TABLE work(attempt TEXT PRIMARY KEY, name TEXT NOT NULL, parent TEXT, blob TEXT, result TEXT);
+CREATE TABLE work(attempt TEXT PRIMARY KEY, name TEXT NOT NULL, parent TEXT, tree TEXT, result TEXT);
 CREATE UNIQUE INDEX single_effect ON work(name) WHERE name != 'verify' AND result IS NOT NULL;
 CREATE TABLE budget(attempt TEXT PRIMARY KEY, name TEXT, state TEXT DEFAULT 'reserved',
                     invocation INTEGER, tokens INTEGER);
@@ -101,7 +101,7 @@ def run(root: Path, host: str, case: str) -> dict:
             name, state = phase.split("-")
             if state == "unsettled":
                 state = "reserved"
-            assert latest["name"] == name and latest["result"] is None and latest["blob"] is None
+            assert latest["name"] == name and latest["result"] is None and latest["tree"] is None
             charges = [dict(row) for row in db.execute("SELECT * FROM budget ORDER BY rowid")]
             assert charges[-1]["attempt"] == latest["attempt"] and charges[-1]["state"] == state
             before = list(db.iterdump())
@@ -125,6 +125,7 @@ def run(root: Path, host: str, case: str) -> dict:
         elif phase in ("implement", "repair"):
             assert latest["name"] == phase and latest["result"] is None
             assert git(root / "repo", "rev-parse", f"{live}^") == latest["parent"]
+            assert git(root / "repo", "rev-parse", f"{live}^{{tree}}") == latest["tree"]
             message = f"Factory {phase} {latest['attempt']} fix/{phase}"
             assert git(root / "repo", "show", "-s", "--format=%B", live) == message
             if phase == "implement":

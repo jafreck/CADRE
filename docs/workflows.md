@@ -213,6 +213,26 @@ or graceful shutdown removes private worktrees and preserves persistent
 branches. `workspace.prune` requires a matching inactive checkout.
 After abrupt loss, reconcile the actual checkout before resuming.
 
+On a resumed lease, `status()` returns `changes` with staged, unstaged and
+untracked paths relative to the checkout (renames appear as delete/add).
+Ignored paths are excluded. Git output must fit 64 KiB and be UTF-8; errors
+are not partial lists. On writable leases `discard(expected_head)` explicitly
+removes non-ignored untracked files and restores index and tracked edits to
+that same HEAD. It does not rewind a branch or remove ignored setup files.
+Conflicting ignored paths can prevent recovery. Use the pre-discard ignore
+rules; re-inspect after any failure, since filesystem changes are not atomic.
+Exclude competing writers even at the same head. Python takes `expected_head`
+by keyword.
+
+For a durable commit intent, `stage(expected_head)` stages all changes as
+`commit` would and returns `staged_tree` (`stagedTree` in Node). Persist this
+tree ID and the parent, then use `commit_if_tree(message, parent, tree)` in
+Rust, `commit(message, parent, tree)` in Node or `commit(message,
+expected_head=parent, expected_tree=tree)` in Python. A mismatch can leave
+the new changes staged but never advances HEAD. After interruption, compare
+the trusted repository ref, parent, tree and operation identity before
+adopting a commit. Cadre does not persist intents.
+
 ## Verification and repair
 
 Pass `loops` to `session.start`. A verification

@@ -3,7 +3,8 @@
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 use super::platform::run;
 use super::{
-    Info, Lease, Origin, Stop, Tree, Workspace, component, directory, git_path, metadata_text,
+    Changes, Info, Lease, Origin, Stop, Tree, Workspace, component, directory, git_path,
+    metadata_text,
 };
 use std::io;
 use std::path::Path;
@@ -187,7 +188,106 @@ impl Workspace {
             base_sha: lease.origin.base_sha.clone(),
             clean: lease.tree.clean().await?,
             changed_paths: None,
+            changes: None,
+            staged_tree: None,
         })
+    }
+
+    pub(super) async fn status(&self, lease: &Lease) -> io::Result<Info> {
+        let mut info = self.inspect(lease).await?;
+        let records = run(
+            &lease.tree.path,
+            &[
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--no-renames",
+                "--untracked-files=all",
+            ],
+        )
+        .await?;
+        let mut changes = Changes::default();
+        for entry in records.split_terminator('\0') {
+            let Some((code, path)) = entry.split_at_checked(3) else {
+                return Err(io::Error::other("invalid Git status"));
+            };
+            if code == "?? " {
+                changes.untracked.push(path.into());
+            } else {
+                if code.as_bytes()[0] != b' ' {
+                    changes.staged.push(path.into());
+                }
+                if code.as_bytes()[1] != b' ' {
+                    changes.unstaged.push(path.into());
+                }
+            }
+        }
+        info.clean = records.is_empty();
+        info.changes = Some(changes);
+        Ok(info)
+    }
+
+    pub(super) async fn discard_changes(
+        &self,
+        lease: &Lease,
+        expected: &str,
+        stop: &mut Stop,
+    ) -> io::Result<Info> {
+        if !lease.writable || lease.head != expected {
+            return Err(io::Error::other("read-only lease or stale head"));
+        }
+        let changes = self.status(lease).await?.changes.unwrap();
+        let path = &lease.tree.path;
+        // Restoring a deleted file can overwrite an ignored replacement, even
+        // though clean without -x would leave that replacement alone.
+        let ignored = run(
+            path,
+            &[
+                "ls-files",
+                "-z",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "--directory",
+            ],
+        )
+        .await?;
+        for name in ignored.split_terminator('\0') {
+            let protected = Path::new(name);
+            if changes
+                .staged
+                .iter()
+                .chain(&changes.unstaged)
+                .any(|file| protected.starts_with(file) || Path::new(file).starts_with(protected))
+            {
+                return Err(io::Error::other("ignored path blocks restore"));
+            }
+        }
+        self.verify(&lease.tree, &lease.origin, expected).await?;
+        stop.check()?;
+        // Use the pre-discard ignore rules. Never move the branch or re-clean
+        // after restoring a possibly different .gitignore.
+        run(path, &["clean", "-fdq", "--", "."]).await?;
+        if !changes.staged.is_empty() || !changes.unstaged.is_empty() {
+            run(
+                path,
+                &[
+                    "restore",
+                    "--source",
+                    expected,
+                    "--staged",
+                    "--worktree",
+                    "--",
+                    ".",
+                ],
+            )
+            .await?;
+        }
+        let info = self.inspect(lease).await?;
+        if !info.clean {
+            return Err(io::Error::other("checkout still dirty after discard"));
+        }
+        Ok(info)
     }
 
     pub(super) async fn diff(&self, lease: &Lease) -> io::Result<Info> {
@@ -210,26 +310,38 @@ impl Workspace {
         Ok(info)
     }
 
+    pub(super) async fn stage(
+        &self,
+        lease: &Lease,
+        expected: &str,
+        stop: &mut Stop,
+    ) -> io::Result<String> {
+        if !lease.writable || lease.head != expected {
+            return Err(io::Error::other("read-only lease or stale head"));
+        }
+        self.verify(&lease.tree, &lease.origin, expected).await?;
+        let path = &lease.tree.path;
+        stop.check()?;
+        run(path, &["add", "-A", "--", "."]).await?;
+        run(path, &["write-tree"]).await
+    }
+
     pub(super) async fn commit(
         &self,
         lease: &mut Lease,
         expected: String,
+        expected_tree: Option<String>,
         message: String,
         stop: &mut Stop,
     ) -> io::Result<Info> {
-        if !lease.writable
-            || lease.head != expected
-            || message.trim().is_empty()
-            || message.len() > 512
-        {
-            return Err(io::Error::other("invalid commit request or stale head"));
+        if message.trim().is_empty() || message.len() > 512 {
+            return Err(io::Error::other("invalid commit message"));
         }
-        self.verify(&lease.tree, &lease.origin, &expected).await?;
+        let tree = self.stage(lease, &expected, stop).await?;
+        if expected_tree.is_some_and(|id| id != tree) {
+            return Err(io::Error::other("candidate tree changed"));
+        }
         let path = &lease.tree.path;
-        stop.check()?;
-        run(path, &["add", "-A", "--", "."]).await?;
-        stop.check()?;
-        let tree = run(path, &["write-tree"]).await?;
         if run(path, &["rev-parse", "HEAD^{tree}"]).await? == tree {
             return Err(io::Error::other("nothing to commit"));
         }
@@ -346,6 +458,8 @@ impl Workspace {
             base_sha: String::new(),
             clean: true,
             changed_paths: None,
+            changes: None,
+            staged_tree: None,
         })
     }
 }

@@ -60,6 +60,12 @@ type AgentOutput = AgentOutput1 | AgentOutput2
 type AttemptStatus = Literal['success', 'failed', 'cancelled', 'retrying', 'repairing']
 
 
+class Changes(TypedDict):
+    staged: list[str]
+    unstaged: list[str]
+    untracked: list[str]
+
+
 class Chunk1(TypedDict):
     base64: str
     kind: Literal['chunk']
@@ -126,9 +132,11 @@ class Info(TypedDict):
     baseSha: str
     branch: str
     changedPaths: NotRequired[list[str] | None]
+    changes: NotRequired[Changes | None]
     clean: bool
     head: str
     leaseId: str
+    stagedTree: NotRequired[str | None]
 
 
 class Launch(TypedDict):
@@ -163,6 +171,7 @@ class Operation2(TypedDict):
 class Operation3(TypedDict):
     action: Literal['commit']
     expectedHead: str
+    expectedTree: NotRequired[str | None]
     message: str
 
 
@@ -190,7 +199,21 @@ class Operation8(TypedDict):
     expectedHead: str
 
 
-type Operation = Operation1 | Operation2 | Operation3 | Operation4 | Operation5 | Operation6 | Operation7 | Operation8
+class Operation9(TypedDict):
+    action: Literal['status']
+
+
+class Operation10(TypedDict):
+    action: Literal['discard']
+    expectedHead: str
+
+
+class Operation11(TypedDict):
+    action: Literal['stage']
+    expectedHead: str
+
+
+type Operation = Operation1 | Operation2 | Operation3 | Operation4 | Operation5 | Operation6 | Operation7 | Operation8 | Operation9 | Operation10 | Operation11
 
 
 class Outcome1(TypedDict):
