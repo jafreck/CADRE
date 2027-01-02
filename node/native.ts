@@ -10,7 +10,7 @@ const root = await mkdtemp(`${tmpdir()}/cadre-`);
 const logs = await mkdtemp(`${tmpdir()}/cadre-logs-`);
 try {
   await using session = await Session.open(resolve("target/debug/cadre-runtime"), {
-    root, writable: true, tool: resolve("tests/acp_peer.py"), transcriptDirectory: logs,
+    root, writable: true, tool: resolve("tests/acp_peer.py"), transcriptDirectory: logs, maxResultBytes: 9 * 1024 ** 2,
   });
   const { proof } = await session.verify();
   assert(proof?.networkDenied && proof.protectedWriteDenied && proof.workspaceWritable);
@@ -23,6 +23,10 @@ try {
   const prompt = { prompt: "test" };
   const text: Agent = { ...prompt, output: { mode: "text", maxBytes: 8 } };
   const launch = (mode: string) => ({ program: "/tool", args: [mode] });
+  const large = await session.agent(launch("large-text"), {
+    ...prompt, output: { mode: "text", maxBytes: 8 * 1024 ** 2 + 1 },
+  });
+  assert(large.output === "x".repeat(8 * 1024 ** 2) + "!");
   const direct = await session.agent(launch("deltas"), text);
   assert.equal(direct.output, "beginend");
   assert.equal(direct.report.agent?.usage.inputTokens, 150);

@@ -11,7 +11,7 @@ def launch(mode: str) -> Launch:
 
 async def main(root: str, logs: str) -> None:
     policy: Policy = {"root": root, "writable": True, "tool": str(Path("tests/acp_peer.py").resolve()),
-                      "transcriptDirectory": logs}
+                      "transcriptDirectory": logs, "maxResultBytes": 9 * 1024**2}
     async with Session(str(Path("target/debug/cadre-runtime").resolve()), policy) as session:
         proof = (await session.verify()).get("proof")
         assert proof and proof["networkDenied"] and proof["protectedWriteDenied"] and proof["workspaceWritable"]
@@ -20,6 +20,9 @@ async def main(root: str, logs: str) -> None:
         assert command.report["stdoutTruncated"] and command.report["stderrTruncated"]
         assert command.stdout == b"x" * 65536 and command.stderr == b"\0" * 65536
         text: Agent = {"prompt": "test", "output": {"mode": "text", "maxBytes": 8}}
+        large = await session.agent(launch("large-text"), {
+            "prompt": "test", "output": {"mode": "text", "maxBytes": 8 * 1024**2 + 1}})
+        assert large.output == "x" * (8 * 1024**2) + "!"
         direct = await session.agent(launch("deltas"), text)
         assert direct.output == "beginend"
         agent = direct.report.get("agent")

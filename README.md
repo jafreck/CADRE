@@ -4,7 +4,7 @@ One in-memory Rust scheduler, one slot per session, two host SDKs. This is the
 post-Review C slice of the [implementation plan](docs/greenfield-rust-plan.md),
 not a published package.
 
-## Review C: implement, verify, repair, publish
+## Review C: plan, implement, verify, repair, publish
 
 From the checkout root on Linux with stable Rust, Git, Node.js 26, Python 3.12
 and the native prerequisites below:
@@ -19,9 +19,11 @@ ledger. No real model, account, network connection or publication target
 is needed. The agents are deterministic; the checkouts, commits, offline
 commands, process deaths and restarts are real.
 
-1. A scan holds the first slot. Once it settles, the higher-priority
-   implementation wins over the queued second scan. Factory reserves and
-   settles each launch and flushes `lastGoodCommitSha` after committing.
+1. A scan holds the first slot. The higher-priority planner wins the next
+   grant. Rust validates one fragmented [WorkPlan](tests/work-plan.json)
+   with a 100,000-byte details field. Implementation reads the typed plan
+   through `ctx.output`, edits the checkout and flushes `lastGoodCommitSha`
+   after committing. Factory reserves and settles each launch.
 2. The host exits inside verification after a committed flush. A new session
    reopens the branch at that exact head and invalidates the interrupted,
    replay-safe check, retaining the implementation.
@@ -31,6 +33,12 @@ commands, process deaths and restarts are real.
 4. The application checks the live base and head, then exits after inserting
    the fake publication but before acknowledging it. On restart, it reconciles
    the operation key against the sink instead of publishing again.
+
+The `success` case runs in one language without recording. In `recorded`
+the harness deletes the planner's private transcript after the first crash
+and switches SDKs. The planner is unavailable on restart. Both directions
+must restore the full plan and reach the same outcome: five settled calls,
+two commits and one publication. No credentials or actual PR are involved.
 
 Inspect `target/factory-node.json` and `target/factory-python.json` for
 revisions, confinement proofs, branch heads, invocation charges, both check
@@ -109,11 +117,9 @@ cancels and drains outstanding work before releasing the slot. That run fails;
 the session remains usable. The Linux driver pins the namespace init before
 exec so cancellation during startup does not orphan a process holding a pipe.
 
-The handshake advertises chunk, capture and update limits. Each command
-drains both pipes, retaining the first 64 KiB of each in chunks of up to
-32 KiB. The four-process session cap, 32 updates of at most 8 KiB per turn
-and independent input and output processing bound buffering. Consumers
-must not block the host event loop. Event truncation does not discard usage.
+Each command drains both pipes, retaining the first 64 KiB of each with
+explicit truncation flags. This is diagnostic capture, not agent output.
+Do not use a truncated command capture as a complete value.
 The deadline defaults to 30 seconds (maximum five minutes), followed by at
 most 250 ms of ACP cancellation grace and bounded teardown.
 
@@ -121,7 +127,7 @@ The Rust ACP v1 subset supports text prompts, capability checks and one-shot
 permission decisions (deny by default, denial overrides allowance). The
 [upstream transport](https://github.com/agentclientprotocol/rust-sdk/blob/main/src/agent-client-protocol/src/jsonrpc/transport_actor.rs)
 uses an unbounded incoming channel. This driver instead bounds each frame
-and each event queue. `token_usage` adds deltas; `usage_update.cumulativeUsage`
+and keeps the original bytes available to the recorder. `token_usage` adds deltas; `usage_update.cumulativeUsage`
 and final `usage` report totals, not additional consumption. Unknown counts
 remain null. A 429 `retryAfterMs` cools the session's explicit `quotaKey` for
 up to 60 seconds; nothing implicitly retries. Direct and scheduled jobs use
@@ -129,6 +135,51 @@ the same Rust admission policy. Up to 16 cooldown waiters retain their original
 deadlines but hold no process slots. A running process retains its slot through
 teardown. A check group must fit as a whole. This is separate from the one
 graph callback slot.
+
+### Agent results and recording
+
+Omit `output` for edit-only calls. Request complete text with
+`{mode: "text", maxBytes: n}` or JSON with `{mode: "json", maxBytes: n, schema}`.
+These options go alongside `prompt` in the second argument of `session.agent`
+or `ctx.agent`. `maxBytes` is the application's UTF-8 budget for the full
+final response. The session policy `maxResultBytes` defaults to 8 MiB;
+raise it explicitly for larger workloads. The native examples verify
+8 MiB plus one byte, including the final sentinel, across 257 frames.
+No preview, prefix or best-effort substitute is accepted. Overflow,
+ambiguous or malformed output, a refusal and token exhaustion fail the call.
+`AgentError.execution` carries the available report, including usage,
+recording status and the launch decision. Transport loss means the outcome
+may be unknown. Never infer a refund or a retry from missing output.
+
+`result.output` is the validated portable value. `result.decode(fn)` maps it
+to a typed host value. Declare the **task's** output schema separately
+(`task(id, fn, deps, schema)` or `Task(id, fn, output_schema=schema)`) if
+the contract should be checked on return, reconciliation and restore. It
+may differ from the agent's schema when a callback transforms the result.
+Rust uses a reference-free JSON Schema Draft 7 subset: `type` (including
+nullable unions), `const`, `enum`, `properties`, `required`, boolean
+`additionalProperties`, one `items` schema, `minimum`, `maximum`,
+`minLength`, `maxLength`, `minItems`, `maxItems`. Other keywords are
+rejected before launch. Rust does not coerce values or supply defaults.
+
+Recording is independent. Grant a dedicated, owner-only `transcriptDirectory`
+outside the workspace and runtime mounts in the session policy, then supply
+`transcript: "unique_attempt_id"` per invocation (1-128 ASCII letters,
+digits, `_` or `-`). Keep this directory private and on a local filesystem.
+Each new mode-0600 file starts as `<id>.partial`. Only after teardown,
+drain, sync and close does Rust publish `<id>.transcript` without replacement.
+The application controls access, retention and deletion. These files may
+contain credentials and private application data. They are not checkpoints.
+
+Tail complete records at an offset or read the file later. The header is
+`CADRE` followed by byte `0x01`. Each record contains a big-endian u64
+sequence starting at zero, u8 channel (1 to agent, 2 from agent, 3 agent
+stderr), big-endian u16 byte count, then the original bytes. Reassemble
+each channel in order, including malformed frames and binary data.
+There is no cumulative log cap or SDK progress subscription. The writer
+queues up to 32 records of 8 KiB each. Storage failure or a two-second
+writer stall fails that invocation, never silently drops records or retries.
+A cancelled agent can still produce a complete log.
 
 ### Separate provider qualification
 
@@ -140,8 +191,13 @@ On Linux x86-64, GitHub Copilot CLI 1.0.129 ran as `/tool --acp` in a fresh
 read-only work directory. The opt-in check uses `COPILOT_OFFLINE=true`, an
 explicit network grant and a controlled loopback OpenAI-compatible endpoint;
 no GitHub credentials or live model subscription. Verified: ACP initialization,
-session creation, model ID `cadre-local` requested at the endpoint, streamed
-`CADRE_OK`, reported usage 10 input / 2 output, cancellation and teardown.
+session creation, model ID `cadre-local` requested at the endpoint,
+misleading assistant JSON, a file-view tool call, a fragmented final
+`{"edit":"CADRE_OK"}`, reported usage 20 input / 4 output, cancellation
+and teardown. For this version or a peer explicitly advertising
+`cadreFinalMessage`, Rust requires a single identified assistant text
+message after the last tool activity and `end_turn`. Other peers can
+run without output but cannot request this convention.
 Live inference, vendor authentication, real-provider tool approval and billing
 are unverified. The fake ACP peer independently exercises permission enforcement.
 
@@ -255,11 +311,18 @@ the exact replay-safe interrupted task. IDs containing `/` are opaque.
 The v1 `tasks` and `checkpoints` capabilities cover fail-fast task graphs
 and bounded verification recovery.
 There are at most 64 concurrent runs, 1 to 64 tasks per graph and 1 to 64 UTF-8 bytes
-per task ID. Each request or event must fit in 64 KiB including the newline;
-larger graphs are rejected, not chunked. Ephemeral outputs never cross the pipe.
+per task ID. The 64 KiB limit applies to **individual encoded frames**
+including the newline. Larger logical messages use identified 32 KiB
+chunks in both directions. Ordinary native outputs stay in the host;
+explicitly schema-constrained values also cross the pipe for validation.
 Durable values are plain JSON, up to 48 nested containers, with finite numbers,
-safe integers, no negative zero, and no lossy conversions. Full snapshots
-including the definition are capped at 24 KiB to leave room for reload.
+safe integers, no negative zero, and no lossy conversions. Budget for
+the full snapshot including the definition and all retained values.
+The default is 8 MiB, adjustable via the fourth `Session.open` argument
+in Node or `snapshot_bytes` in Python. Exceeding the budget fails the
+save before dispatch. Restart with the same or larger budget. For data
+not suited to in-memory JSON, persist it in application storage and return
+a stable, content-identified reference, not a transcript path.
 The generators preserve tagged unions and maps but not integer ranges; Rust
 enforces the wire bounds. `cadre-runtime schema` prints the source schema.
 
@@ -278,7 +341,9 @@ pipe tests, TypeScript compilation, Pyright, and both SDK suites. The SDK tests
 also use a [deliberately broken peer](tests/peer.py) for lifecycle faults.
 The native gate also replays early callback return, a competing quota key
 while four agents wait, and non-pair check groups in both SDKs. The dedicated
-stdin reader, stdout writer and stall watchdog remain independent: a blocked
-OS pipe must not prevent cancellation or keep a session alive indefinitely.
+stdin reader stays independent of nonblocking output. The writer rotates
+bulk transfers one frame at a time. Under pressure new admissions can
+receive `BUSY`; accepted results are not dropped. Five seconds without
+write progress triggers session teardown, not a transparent restart.
 Review all changes relative to the clean starting commit `38769d0`, or
 milestone 4.5 relative to Review C at `4e97c33`.

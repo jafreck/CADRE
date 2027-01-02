@@ -1,15 +1,19 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fixtureStore } from "./fixture.ts";
-import { Recovery, Session, task, UncertainAttempt, RuntimeError, type Context, type Durability } from "./src/cadre.ts";
+import { AgentError, Recovery, Session, task, UncertainAttempt, RuntimeError,
+  type Agent, type Context, type Durability, type Execution } from "./src/cadre.ts";
 
 const [, , root, base, scenario, phase] = process.argv;
 if (!root || !base || !scenario || !phase) throw new Error("Run make review-c");
 const db = new DatabaseSync(resolve(root, "ledger.db"));
 const store = fixtureStore(db);
 const saved = await store.load("fix");
-const policy = { root: resolve(root, "branches"), writable: true, tool: resolve("tests/acp_peer.py") };
+const recording = scenario === "recorded" && !saved;
+const policy = { root: resolve(root, "branches"), writable: true, tool: resolve("tests/acp_peer.py"),
+  transcriptDirectory: recording ? resolve(root, "logs") : null };
 await using session = await Session.open(resolve("target/debug/cadre-runtime"), policy, resolve(root, "repo"));
 const expected = saved?.metadata.lastGoodCommitSha;
 if (saved && typeof expected !== "string") throw new Error("Missing last good commit");
@@ -20,24 +24,27 @@ const { proof } = await session.verify();
 assert(proof?.networkDenied && proof.protectedWriteDenied && proof.workspaceWritable);
 db.prepare("INSERT INTO openings VALUES (?, ?, ?)").run(phase, lease.head, JSON.stringify(proof));
 
-async function agent(ctx: Context, name: string, mode: string) {
+async function agent(ctx: Context, name: string, mode: string, options: Agent = { prompt: name }) {
   const attempt = ctx.checkpoint?.attempt.attemptId ?? name;
   const reservation = db.prepare("INSERT INTO budget(attempt,name) SELECT ?,? WHERE (SELECT count(*) FROM budget WHERE state!='released') < ?")
-    .run(attempt, name, scenario === "budget" ? 3 : 4);
+    .run(attempt, name, scenario === "budget" ? 4 : 5);
   if (!reservation.changes) throw new Error("Budget exhausted");
-  const result = await ctx.agent({ program: "/tool", args: [mode], writable: mode !== "scan",
-    network: scenario === "denied" && name === "repair" }, { prompt: name }).catch(error => {
-    const rejected = error instanceof RuntimeError && error.problem.code === "LAUNCH_REJECTED";
-    db.prepare("UPDATE budget SET state=? WHERE attempt=? AND state='reserved'")
-      .run(rejected ? "released" : "unknown", attempt);
+  function settle(execution?: Execution, rejected = false) {
+    const outcome = execution?.report.agent;
+    const state = outcome?.launched ? "settled" : outcome || rejected ? "released" : "unknown";
+    const row = db.prepare("UPDATE budget SET state=?,invocation=?,tokens=? WHERE attempt=? AND state='reserved'")
+      .run(state, execution?.invocation ?? null, outcome?.usage.totalTokens ?? null, attempt);
+    assert.equal(row.changes, 1);
+  }
+  const result = await ctx.agent({ program: "/tool", args: [mode], writable: !["scan", "plan"].includes(mode),
+    network: scenario === "denied" && name === "repair" }, options).catch(error => {
+    settle(error instanceof AgentError ? error.execution : undefined,
+      error instanceof RuntimeError && error.problem.code === "LAUNCH_REJECTED");
     throw error;
   });
-  const outcome = result.report.agent;
-  assert(outcome && result.invocation);
-  const settled = db.prepare("UPDATE budget SET state=?,invocation=?,tokens=? WHERE attempt=? AND state='reserved'")
-    .run(outcome.launched ? "settled" : "released", result.invocation, outcome.usage.totalTokens ?? null, attempt);
-  assert.equal(settled.changes, 1);
-  assert.equal(outcome.stopReason, "end_turn");
+  settle(result);
+  assert.equal(result.report.agent?.stopReason, "end_turn");
+  return result;
 }
 
 async function edit(ctx: Context, name: string, mode: string) {
@@ -54,7 +61,21 @@ async function edit(ctx: Context, name: string, mode: string) {
   return commit.head;
 }
 
-const implement = task("implement", ctx => edit(ctx, "implement", "implement"));
+const workPlan: Record<string, unknown> = JSON.parse(readFileSync("tests/work-plan.json", "utf8"));
+function decodePlan(value: unknown) {
+  assert(value && typeof value === "object" && "edit" in value && typeof value.edit === "string" &&
+    "details" in value && typeof value.details === "string");
+  return { edit: value.edit, details: value.details };
+}
+const plan = task("plan", async ctx => {
+  assert(!saved, "planner unavailable after restart");
+  const result = await agent(ctx, "plan", "plan", {
+    prompt: "Return a WorkPlan", output: { mode: "json", schema: workPlan, maxBytes: 150000 },
+    transcript: recording ? "planner" : null,
+  });
+  return result.decode(decodePlan);
+}, [], workPlan);
+const implement = task("implement", ctx => edit(ctx, "implement", ctx.output(plan).edit), [plan]);
 const verify = task("verify", async ctx => {
   const cp = ctx.checkpoint;
   assert(cp);
@@ -92,7 +113,7 @@ if (phase === "publish" && saved) {
   durable.recovery = Recovery.invalidate(verify, saved.revision);
 }
 const loops = [{ body: verify, repair, maxIterations: scenario === "no-repair" ? 1 : 2 }];
-const start = () => session.start([implement, verify, publish], { priority: 10, durable, loops });
+const start = () => session.start([plan, implement, verify, publish], { priority: 10, durable, loops });
 const entered = Promise.withResolvers<void>();
 const release = Promise.withResolvers<void>();
 let scan;
@@ -116,7 +137,9 @@ try {
     const row = db.prepare("SELECT head FROM publications WHERE operation=?").get(error.attempt.operationKey);
     assert(row && row.head === lease.head);
     durable.recovery = Recovery.complete(error, row.head);
-    console.log((await (await start()).result).output(publish));
+    const restored = await (await start()).result;
+    assert.equal(restored.output(plan).details, "x".repeat(100000));
+    console.log(restored.output(publish));
   } else if (error instanceof Error && (error.message === "verification exhausted" ||
       (error.cause instanceof RuntimeError && error.cause.problem.code === "LAUNCH_REJECTED") ||
       (error.cause instanceof Error && error.cause.message === "Budget exhausted"))) {

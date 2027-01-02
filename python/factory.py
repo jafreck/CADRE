@@ -5,8 +5,10 @@ import sqlite3
 import sys
 from dataclasses import replace
 from pathlib import Path
+from typing import TypedDict
 
-from cadre import (Context, Durability, Launch, Policy, Recovery, RuntimeFailure,
+from cadre import (Agent, AgentError, AgentResult, Context, Durability, Execution, ExecutionCancelled,
+                   Launch, Policy, Recovery, RuntimeFailure,
                    Session, Task, UncertainAttempt, VerificationLoop)
 from fixture import Store
 
@@ -20,26 +22,43 @@ class BudgetExhausted(Exception):
     pass
 
 
-async def agent(ctx: Context, name: str, mode: str) -> None:
+async def agent(ctx: Context, name: str, mode: str, options: Agent | None = None) -> AgentResult:
     attempt = ctx.checkpoint.attempt["attemptId"] if ctx.checkpoint else name
     reservation = db.execute("INSERT INTO budget(attempt,name) SELECT ?,? WHERE (SELECT count(*) FROM budget WHERE state!='released') < ?",
-                             (attempt, name, 3 if scenario == "budget" else 4))
+                             (attempt, name, 4 if scenario == "budget" else 5))
     if not reservation.rowcount:
         raise BudgetExhausted()
+
+    def settle(execution: Execution | None, rejected: bool = False) -> None:
+        outcome = execution.report.get("agent") if execution else None
+        state = "settled" if outcome and outcome["launched"] else "released" if outcome or rejected else "unknown"
+        row = db.execute("UPDATE budget SET state=?,invocation=?,tokens=? WHERE attempt=? AND state='reserved'",
+                         (state, execution and execution.invocation, outcome and outcome["usage"].get("totalTokens"), attempt))
+        assert row.rowcount == 1
+
     try:
-        result = await ctx.agent({"program": "/tool", "args": [mode], "writable": mode != "scan",
-                                  "network": scenario == "denied" and name == "repair"}, {"prompt": name})
-    except (Exception, asyncio.CancelledError) as error:
-        rejected = isinstance(error, RuntimeFailure) and error.problem["code"] == "LAUNCH_REJECTED"
-        db.execute("UPDATE budget SET state=? WHERE attempt=? AND state='reserved'",
-                   ("released" if rejected else "unknown", attempt))
+        result = await ctx.agent({"program": "/tool", "args": [mode], "writable": mode not in ("scan", "plan"),
+                                  "network": scenario == "denied" and name == "repair"}, options or {"prompt": name})
+    except (AgentError, ExecutionCancelled) as error:
+        settle(error.execution)
         raise
+    except (Exception, asyncio.CancelledError) as error:
+        settle(None, isinstance(error, RuntimeFailure) and error.problem["code"] == "LAUNCH_REJECTED")
+        raise
+    settle(result)
     outcome = result.report.get("agent")
-    assert outcome and result.invocation
-    settled = db.execute("UPDATE budget SET state=?,invocation=?,tokens=? WHERE attempt=? AND state='reserved'",
-                         ("settled" if outcome["launched"] else "released", result.invocation,
-                          outcome["usage"].get("totalTokens"), attempt))
-    assert settled.rowcount == 1 and outcome.get("stopReason") == "end_turn"
+    assert outcome and outcome.get("stopReason") == "end_turn"
+    return result
+
+
+class WorkPlan(TypedDict):
+    edit: str
+    details: str
+
+
+def decode_plan(value: object) -> WorkPlan:
+    assert isinstance(value, dict) and isinstance(value["edit"], str) and isinstance(value["details"], str)
+    return {"edit": value["edit"], "details": value["details"]}
 
 
 async def edit(ctx: Context, name: str, mode: str) -> str:
@@ -101,10 +120,20 @@ async def execute(session: Session) -> None:
     proof = (await session.verify()).get("proof")
     assert proof and proof["networkDenied"] and proof["protectedWriteDenied"] and proof["workspaceWritable"]
     db.execute("INSERT INTO openings VALUES (?, ?, ?)", (phase, lease.head, json.dumps(proof)))
-    implemented = Task("implement", lambda ctx: edit(ctx, "implement", "implement"))
+    schema = json.loads(Path("tests/work-plan.json").read_text())
+
+    async def plan(ctx: Context) -> WorkPlan:
+        assert not saved, "planner unavailable after restart"
+        result = await agent(ctx, "plan", "plan", {
+            "prompt": "Return a WorkPlan", "output": {"mode": "json", "schema": schema, "maxBytes": 150000},
+            "transcript": "planner" if scenario == "recorded" else None})
+        return result.decode(decode_plan)
+
+    planned = Task("plan", plan, output_schema=schema)
+    implemented = Task("implement", lambda ctx: edit(ctx, "implement", ctx.output(planned)["edit"]), (planned,))
     verified = Task("verify", check, (implemented,))
     published = Task("publish", lambda ctx: publish(ctx, ctx.output(verified)), (verified,))
-    tasks = [implemented, verified, published]
+    tasks = [planned, implemented, verified, published]
     loop = VerificationLoop(verified, Task("repair", repair), 1 if scenario == "no-repair" else 2)
     durable = Durability("factory", "1", "fix", store, replay_safe=(verified,))
     if phase == "publish" and saved:
@@ -138,7 +167,9 @@ async def execute(session: Session) -> None:
         assert row and row[0] == lease.head
         reconciled = replace(durable, recovery=Recovery.complete(error, row[0]))
         fix = await session.start(tasks, durable=reconciled, loops=[loop], priority=10)
-        print((await fix.result()).output(published))
+        restored = await fix.result()
+        assert restored.output(planned)["details"] == "x" * 100000
+        print(restored.output(published))
     except RuntimeError as error:
         rejected = isinstance(error.__cause__, RuntimeFailure) and error.__cause__.problem["code"] == "LAUNCH_REJECTED"
         if str(error) != "verification exhausted" and not isinstance(error.__cause__, BudgetExhausted) and not rejected:
@@ -157,6 +188,8 @@ async def execute(session: Session) -> None:
 async def main() -> None:
     policy: Policy = {"root": str(root / "branches"), "writable": True,
                            "tool": str(Path("tests/acp_peer.py").resolve())}
+    if scenario == "recorded" and phase == "interrupt":
+        policy["transcriptDirectory"] = str(root / "logs")
     async with Session(str(Path("target/debug/cadre-runtime").resolve()), policy, str(root / "repo")) as session:
         await execute(session)
 

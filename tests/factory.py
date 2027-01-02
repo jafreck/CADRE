@@ -23,12 +23,16 @@ def run(root: Path, host: str, case: str) -> dict:
     db = sqlite3.connect(root / "ledger.db", isolation_level=None)
     db.row_factory = sqlite3.Row
     db.executescript((ROOT / "tests/store.sql").read_text() + LEDGER)
-    cmd = ["node", "node/factory.ts"] if host == "node" else [sys.executable, "python/factory.py"]
-    steps = [("interrupt", 75), ("publish", 75), ("resume", 0)] if case == "success" else [("normal", 2)]
+    commands = {"node": ["node", "node/factory.ts"], "python": [sys.executable, "python/factory.py"]}
+    success = case in ("success", "recorded")
+    steps = [("interrupt", 75), ("publish", 75), ("resume", 0)] if success else [("normal", 2)]
+    if case == "recorded":
+        (root / "logs").mkdir(mode=0o700)
     boundaries = []
     snapshots = []
     for phase, code in steps:
-        result = subprocess.run([*cmd, root, base, case, phase], cwd=ROOT, text=True,
+        sdk = host if case != "recorded" or phase == "interrupt" else ("python" if host == "node" else "node")
+        result = subprocess.run([*commands[sdk], root, base, case, phase], cwd=ROOT, text=True,
                                 capture_output=True, timeout=40)
         assert result.returncode == code, (host, case, phase, result.stdout, result.stderr)
         snapshot = json.loads(db.execute("SELECT snapshot FROM saves ORDER BY revision DESC LIMIT 1").fetchone()[0])
@@ -36,15 +40,21 @@ def run(root: Path, host: str, case: str) -> dict:
         assert live == snapshot["metadata"]["lastGoodCommitSha"]
         assert not git(root / "branches/fix", "status", "--porcelain")
         state = snapshot["state"]
+        assert snapshot["outputs"]["plan"] == {"edit": "implement", "details": "x" * 100000}
         if phase == "interrupt":
             assert state["attempt"]["task"] == "verify" and not snapshot["outputs"].get("verify")
+            if case == "recorded":
+                log = root / "logs/planner.transcript"
+                assert log.stat().st_size > 100000
+                log.unlink()
+                log.parent.rmdir()
         if phase == "publish":
             assert state["attempt"]["task"] == "publish"
             assert db.execute("SELECT head FROM publications").fetchone()[0] == live
         if phase == "resume":
             assert result.stdout.strip() == live
         snapshots.append(snapshot)
-        boundaries.append({"phase": phase, "revision": snapshot["revision"], "head": live, "state": state})
+        boundaries.append({"phase": phase, "sdk": sdk, "revision": snapshot["revision"], "head": live, "state": state})
 
     def rows(table: str) -> list[dict]:
         return [dict(row) for row in db.execute(f"SELECT * FROM {table} ORDER BY rowid")]
@@ -56,12 +66,12 @@ def run(root: Path, host: str, case: str) -> dict:
         entry["proof"] = json.loads(entry["proof"])
         assert all(entry["proof"].values())
     assert [item["head"] for item in openings] == [base] + [b["head"] for b in boundaries[:-1]]
-    repaired = case in ("success", "exhausted")
+    repaired = success or case == "exhausted"
     if case == "denied":
         rejected = invocations.pop()
         assert rejected["name"] == "repair" and rejected["state"] == "released"
         assert rejected["invocation"] is None and rejected["tokens"] is None
-    names = ["scan", "implement", "scan-next"] + (["repair"] if repaired else [])
+    names = ["scan", "plan", "scan-next", "implement"] + (["repair"] if repaired else [])
     assert [item["name"] for item in invocations] == names
     assert all(item["state"] == "settled" and item["tokens"] == 12 for item in invocations)
     assert [item["name"] for item in commits] == (["implement", "repair"] if repaired else ["implement"])
@@ -74,19 +84,19 @@ def run(root: Path, host: str, case: str) -> dict:
         assert check["iteration"] == i+1 and check["head"] == commits[i]["head"]
         check["report"] = json.loads(check["report"])
         failures = check["report"]["failures"]
-        if i == 1 and case == "success":
+        if i == 1 and success:
             assert not failures
         else:
             assert [item["reason"] for item in failures] == ["exit 11", "exit 12"]
     terminal = snapshots[-1]
-    if case == "success":
+    if success:
         assert terminal["state"]["status"] == "completed"
         assert terminal["outputs"]["publish"] == commits[-1]["head"]
         assert publications == [{"operation": boundaries[1]["state"]["attempt"]["operationKey"],
                                   "head": commits[-1]["head"]}]
         revision = boundaries[0]["revision"]
         invalidated = json.loads(db.execute("SELECT snapshot FROM saves WHERE revision=?", (revision+1,)).fetchone()[0])
-        assert invalidated["state"]["status"] == "ready" and list(invalidated["outputs"]) == ["implement"]
+        assert invalidated["state"]["status"] == "ready" and set(invalidated["outputs"]) == {"plan", "implement"}
     else:
         assert not publications and terminal["state"]["status"] == "failed"
     db.close()
@@ -98,7 +108,7 @@ def run(root: Path, host: str, case: str) -> dict:
 if __name__ == "__main__":
     for sdk in ("node", "python"):
         records = {}
-        for scenario in ("success", "no-repair", "exhausted", "budget", "denied"):
+        for scenario in ("success", "recorded", "no-repair", "exhausted", "budget", "denied"):
             with tempfile.TemporaryDirectory() as tmp:
                 records[scenario] = run(Path(tmp), sdk, scenario)
         (ROOT / f"target/factory-{sdk}.json").write_text(json.dumps(records, indent=2) + "\n")

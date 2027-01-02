@@ -73,6 +73,11 @@ for raw in sys.stdin:
             send(id=request["id"], result={"stopReason": "end_turn"})
         elif mode == "malformed":
             print("not json", flush=True)
+        elif mode == "large-text":
+            for _ in range(2048):
+                update("agent_message_chunk", messageId="response", content={"type": "text", "text": "x" * 4096})
+            update("agent_message_chunk", messageId="response", content={"type": "text", "text": "!"})
+            send(id=request["id"], result={"stopReason": "end_turn"})
         elif mode == "disk":
             update("token_usage", usage={"totalTokens": 12})
             while True:
