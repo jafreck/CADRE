@@ -6,19 +6,31 @@ from __future__ import annotations
 from typing import Any, Literal, NotRequired, TypedDict
 
 
+class Action1(TypedDict):
+    expansion: str
+    source: int
+    type: Literal['build']
+
+
 class Action2(TypedDict):
+    entries: dict[str, int]
+    reference: int
+    type: Literal['assemble']
+
+
+class Action4(TypedDict):
     type: Literal['restore']
     values: dict[str, Any]
 
 
-class Action4(TypedDict):
+class Action6(TypedDict):
     committed: bool
     invocation: int
     revision: int
     type: Literal['flushed']
 
 
-class Action5(TypedDict):
+class Action7(TypedDict):
     invocation: int
     type: Literal['cancel']
 
@@ -321,44 +333,58 @@ class Request9(TypedDict):
     params: Params6
 
 
-class Params9(TypedDict):
+class Request12(TypedDict):
+    id: int
+    kind: Literal['request']
+    method: Literal['graph.pause']
+    params: Params6
+
+
+class Request13(TypedDict):
+    id: int
+    kind: Literal['request']
+    method: Literal['graph.resume']
+    params: Params6
+
+
+class Params12(TypedDict):
     error: NotRequired[str | None]
     handleId: int
     invocation: int
     output: NotRequired[Completion | None]
 
 
-class Request12(TypedDict):
+class Request15(TypedDict):
     id: int
     kind: Literal['request']
     method: Literal['graph.respond']
-    params: Params9
+    params: Params12
 
 
-class Params10(TypedDict):
+class Params13(TypedDict):
     changes: dict[str, Any]
     handleId: int
     invocation: int
 
 
-class Request13(TypedDict):
+class Request16(TypedDict):
     id: int
     kind: Literal['request']
     method: Literal['graph.flush']
-    params: Params10
+    params: Params13
 
 
-class Params11(TypedDict):
+class Params14(TypedDict):
     committed: NotRequired[int | None]
     handleId: int
     revision: int
 
 
-class Request14(TypedDict):
+class Request17(TypedDict):
     id: int
     kind: Literal['request']
     method: Literal['graph.saved']
-    params: Params11
+    params: Params14
 
 
 class ResultBody4(TypedDict):
@@ -414,6 +440,7 @@ class StreamLimits(TypedDict):
 
 class Task(TypedDict):
     dependencies: list[str]
+    expand: NotRequired[bool]
     id: str
     lane: NotRequired[str]
     outputSchema: NotRequired[dict[str, Any] | None]
@@ -442,7 +469,7 @@ class VerificationLoop(TypedDict):
     repair: str
 
 
-class Action1(TypedDict):
+class Action3(TypedDict):
     bindings: dict[str, int]
     callback: str
     durable: NotRequired[Context | None]
@@ -452,7 +479,7 @@ class Action1(TypedDict):
     type: Literal['invoke']
 
 
-class Action6(TypedDict):
+class Action8(TypedDict):
     outcome: Outcome
     type: Literal['finish']
 
@@ -478,6 +505,11 @@ class AgentOutcome(TypedDict):
     stopReason: NotRequired[str | None]
     transcript: NotRequired[Transcript | None]
     usage: Usage
+
+
+class Expansion(TypedDict):
+    id: str
+    tasks: list[Task]
 
 
 class Fingerprint(TypedDict):
@@ -521,6 +553,20 @@ class Request10(TypedDict):
     params: Params7
 
 
+class Params8(TypedDict):
+    error: NotRequired[str | None]
+    expansion: str
+    handleId: int
+    tasks: list[Task]
+
+
+class Request11(TypedDict):
+    id: int
+    kind: Literal['request']
+    method: Literal['graph.built']
+    params: Params8
+
+
 class ResultBody1(TypedDict):
     capabilities: list[str]
     maxFrameBytes: int
@@ -546,6 +592,7 @@ type ResultBody = ResultBody1 | ResultBody2 | ResultBody3 | ResultBody4 | Result
 
 
 class Snapshot(TypedDict):
+    expansions: NotRequired[list[Expansion]]
     fingerprint: Fingerprint
     metadata: dict[str, Any]
     outputs: dict[str, Any]
@@ -559,13 +606,13 @@ class Snapshot(TypedDict):
     writer: str
 
 
-class Action3(TypedDict):
+class Action5(TypedDict):
     expectedRevision: int
     snapshot: Snapshot
     type: Literal['saveCheckpoint']
 
 
-type Action = Action1 | Action2 | Action3 | Action4 | Action5 | Action6
+type Action = Action1 | Action2 | Action3 | Action4 | Action5 | Action6 | Action7 | Action8
 
 
 class Durable(TypedDict):
@@ -594,21 +641,21 @@ class Reply3(TypedDict):
 type Reply = Reply1 | Reply2 | Reply3
 
 
-class Params8(TypedDict):
+class Params11(TypedDict):
     durable: NotRequired[Durable | None]
     loops: NotRequired[list[VerificationLoop]]
     priority: int
     tasks: list[Task]
 
 
-class Request11(TypedDict):
+class Request14(TypedDict):
     id: int
     kind: Literal['request']
     method: Literal['graph.start']
-    params: Params8
+    params: Params11
 
 
-type Request = Request1 | Request2 | Request3 | Request4 | Request5 | Request6 | Request7 | Request8 | Request9 | Request10 | Request11 | Request12 | Request13 | Request14
+type Request = Request1 | Request2 | Request3 | Request4 | Request5 | Request6 | Request7 | Request8 | Request9 | Request10 | Request11 | Request12 | Request13 | Request14 | Request15 | Request16 | Request17
 
 
 type Frame = Request | Reply | Chunk

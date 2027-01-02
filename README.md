@@ -234,6 +234,17 @@ Weights estimate remaining work, not the number of slots a callback needs.
 `tails` without invoking callbacks. `session.runSlot` / `session.run_slot`
 runs an individual callback on that same scheduler, not a separate pool.
 
+`expand(id, source, build)` returns a task whose value is a map keyed by
+child ID. `source` is a scheduled manifest task. Its synchronous, pure
+builder returns a list of tasks with unique IDs across the run and
+dependencies on the source or one another. Nest expansions up to 16 levels.
+Rust validates the whole graph before granting any child. On restart it
+checks the rebuilt definitions against the checkpoint without rerunning
+committed discovery. `run.pause()` stops new grants without cancelling
+active work. `run.resume()` resumes scheduling within the same session.
+`make scheduling` runs the [Node](node/review-d.ts) and
+[Python](python/review_d.py) examples and compares their normalized traces.
+
 ## Review B: interrupt and recover across languages
 
 ```sh
@@ -330,7 +341,7 @@ the exact replay-safe interrupted task. IDs containing `/` are opaque.
 
 The v1 `tasks` and `checkpoints` capabilities cover fail-fast task graphs
 and bounded verification recovery.
-There are at most 64 concurrent runs, 1 to 64 tasks per graph and 1 to 64 UTF-8 bytes
+There are at most 64 concurrent runs, 1 to 1024 tasks per expanded graph and 1 to 64 UTF-8 bytes
 per task ID. The 64 KiB limit applies to **individual encoded frames**
 including the newline. Larger logical messages use identified 32 KiB
 chunks in both directions. Ordinary native outputs stay in the host;

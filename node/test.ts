@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { PersistenceError, RuntimeError, Session, task, type CheckpointStore, type Snapshot } from "./src/cadre.ts";
+import { expand, PersistenceError, RuntimeError, Session, task, type CheckpointStore, type Snapshot, type Task } from "./src/cadre.ts";
 
 const binary = fileURLToPath(new URL("../target/debug/cadre-runtime", import.meta.url));
 const peer = fileURLToPath(new URL("../tests/peer.py", import.meta.url));
@@ -20,6 +20,91 @@ test("native objects stay local; null is distinct from an absent dependency", as
   }, [a, b]);
   const run = await session.start([use, unrelated, b, a]);
   assert.equal((await run.result).output(use), native);
+});
+
+test("nested and empty expansions preserve native values by opaque key in either completion order", async () => {
+  await using session = await Session.open(binary);
+  const native = new Map([["__proto__", Symbol()], ["a/λ", Symbol()]]);
+  const source = task("source", () => native);
+  for (const first of native.keys()) {
+    const order: string[] = [];
+    const outer = expand("outer", source, manifest => {
+      const seed = task("seed", ctx => {
+        assert.equal(ctx.output(source), manifest);
+        return Object.fromEntries(manifest);
+      }, [source]);
+      const inner = expand("inner", seed, entries => Object.entries(entries).map(([id, value]) =>
+        task(id, () => { order.push(id); return value; }, [], { weight: id === first ? 2 : 1 })));
+      const empty = expand("empty", seed, (): Task<symbol>[] => []);
+      return [inner, empty, seed];
+    });
+    const use = task("use", ctx => ctx.output(outer), [outer]);
+    const run = await session.start([source, outer, use]);
+    const result = (await run.result).output(use);
+    assert.equal(order[0], first);
+    assert.deepEqual(result, { seed: Object.fromEntries(native), inner: Object.fromEntries(native), empty: {} });
+  }
+});
+
+test("a throwing expansion builder fails only its run and preserves the local cause", async () => {
+  await using session = await Session.open(binary);
+  const source = task("source", () => null);
+  const cause = new Error("private detail");
+  const broken = expand("broken", source, () => { throw cause; });
+  const run = await session.start([source, broken]);
+  await assert.rejects(run.result, (error: unknown) =>
+    error instanceof Error && error.cause === cause && !error.message.includes("private detail"));
+  assert.equal(await session.runSlot(() => "ok"), "ok");
+});
+
+test("pausing an expansion lets siblings settle but withholds new grants until resume", async () => {
+  await using session = await Session.open(binary, undefined, undefined, { lanes: { default: 2 } });
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const resumed = Promise.withResolvers<void>();
+  const order: string[] = [];
+  const source = task("source", () => null);
+  const group = expand("group", source, () => {
+    const a = task("a", async () => { await release.promise; order.push("a"); });
+    const b = task("b", async ({ signal }) => {
+      entered.resolve();
+      await resumed.promise;
+      assert.equal(signal.aborted, false);
+      order.push("b");
+    });
+    const next = task("next", () => { order.push("next"); resumed.resolve(); }, [a]);
+    return [a, b, next];
+  });
+  const run = await session.start([source, group]);
+  await entered.promise;
+  await run.pause();
+  release.resolve();
+  await session.runSlot(() => order.push("other"), { priority: -1 });
+  assert.deepEqual(order, ["a", "other"]);
+  await run.resume();
+  await run.result;
+  assert.deepEqual(order, ["a", "other", "next", "b"]);
+});
+
+test("cancelled expansion drains late child results without dispatching the join consumer", async () => {
+  await using session = await Session.open(binary, undefined, undefined, { lanes: { default: 2 } });
+  const stop = new AbortController();
+  const entered = Promise.withResolvers<void>();
+  let active = 0, settled = 0, consumed = false;
+  const source = task("source", () => ["a", "b"]);
+  const group = expand("group", source, ids => ids.map(id => task(id, async ({ signal }) => {
+    if (++active === 2) entered.resolve();
+    await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+    return ++settled;
+  })));
+  const use = task("use", () => { consumed = true; }, [group]);
+  const run = await session.start([source, group, use], { signal: stop.signal });
+  const cancelled = assert.rejects(run.result, { name: "AbortError" });
+  await entered.promise;
+  stop.abort();
+  await cancelled;
+  assert.equal(settled, 2);
+  assert.equal(consumed, false);
 });
 
 test("Rust rejects invalid graphs; callback failures retain their local cause", async () => {

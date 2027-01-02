@@ -74,6 +74,17 @@ enum Call {
     Cancel { handle_id: u32 },
     #[serde(rename = "graph.plan")]
     Plan { tasks: Vec<Task> },
+    #[serde(rename = "graph.built")]
+    Built {
+        handle_id: u32,
+        expansion: String,
+        tasks: Vec<Task>,
+        error: Option<String>,
+    },
+    #[serde(rename = "graph.pause")]
+    Pause { handle_id: u32 },
+    #[serde(rename = "graph.resume")]
+    Resume { handle_id: u32 },
     #[serde(rename = "graph.start")]
     Start {
         priority: i32,
@@ -237,7 +248,7 @@ impl Session {
                     "expected a single protocol v1 hello",
                 )];
             }
-            let mut capabilities = vec!["tasks", "checkpoints", "lanes"];
+            let mut capabilities = vec!["tasks", "checkpoints", "lanes", "expansion"];
             let result_bytes = policy
                 .as_ref()
                 .and_then(|p| p.max_result_bytes)
@@ -407,6 +418,19 @@ impl Session {
                 committed,
             },
             Call::Cancel { handle_id } => Input::Cancel(handle_id),
+            Call::Pause { handle_id } => Input::Pause(handle_id),
+            Call::Resume { handle_id } => Input::Resume(handle_id),
+            Call::Built {
+                handle_id,
+                expansion,
+                tasks,
+                error,
+            } => Input::Built {
+                run: handle_id,
+                expansion,
+                tasks,
+                error,
+            },
             Call::Respond {
                 handle_id,
                 invocation,

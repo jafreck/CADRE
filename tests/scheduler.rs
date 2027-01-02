@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 fn task(id: &str, dependencies: &[&str]) -> Task {
     Task {
         id: id.into(),
+        expand: false,
         dependencies: dependencies.iter().map(|s| s.to_string()).collect(),
         lane: "default".into(),
         weight: 1,
@@ -20,6 +21,88 @@ fn weighted(id: &str, dependencies: &[&str], weight: u32) -> Task {
     Task {
         weight,
         ..task(id, dependencies)
+    }
+}
+
+#[test]
+fn expansion_replaces_its_estimate_and_joins_by_key_after_pause() {
+    let mut scheduler = Scheduler::default();
+    let mut group = task("group", &["discover"]);
+    group.expand = true;
+    let graph = vec![
+        task("discover", &[]),
+        group,
+        weighted("consumer", &["group"], 100),
+        weighted("other", &[], 50),
+    ];
+    scheduler.advance(0, start(0, graph)).unwrap();
+    let next = scheduler.advance(1, done(1, 1)).unwrap();
+    assert!(
+        matches!(&next.actions[..], [(1, Action::Build { expansion, source: 1 })] if expansion == "group")
+    );
+    let built = Input::Built {
+        run: 1,
+        expansion: "group".into(),
+        error: None,
+        tasks: vec![weighted("a", &[], 10), weighted("b", &["a"], 5)],
+    };
+    let launched = scheduler.advance(2, built).unwrap();
+    assert!(
+        matches!(&launched.actions[..], [(1, Action::Invoke {callback, ..})] if callback == "a")
+    );
+    assert!(
+        scheduler
+            .advance(3, Input::Pause(1))
+            .unwrap()
+            .actions
+            .is_empty()
+    );
+    assert!(scheduler.advance(4, done(1, 2)).unwrap().actions.is_empty());
+    let resume = scheduler.advance(5, Input::Resume(1)).unwrap();
+    assert!(matches!(&resume.actions[..], [(1, Action::Invoke {callback, ..})] if callback == "b"));
+    let joined = scheduler.advance(6, done(1, 3)).unwrap();
+    assert!(matches!(&joined.actions[..], [
+        (1, Action::Assemble {reference:4,entries}),
+        (1, Action::Invoke {callback,bindings,..})
+    ] if entries["a"] == 2 && entries["b"] == 3 && callback == "consumer" && bindings["group"] == 4));
+}
+
+#[test]
+fn invalid_dynamic_graphs_fail_before_dispatch_or_partial_admission() {
+    for tasks in [
+        vec![task("x", &[]), task("y", &["y"])],
+        vec![task("x", &[]), task("x", &[])],
+        vec![task("discover", &[])],
+        vec![task("x", &["unknown"])],
+        (0..1024).map(|i| task(&i.to_string(), &[])).collect(),
+    ] {
+        let mut scheduler = Scheduler::default();
+        let mut group = task("group", &["discover"]);
+        group.expand = true;
+        scheduler
+            .advance(0, start(0, vec![task("discover", &[]), group]))
+            .unwrap();
+        scheduler.advance(1, done(1, 1)).unwrap();
+        let failed = scheduler
+            .advance(
+                2,
+                Input::Built {
+                    run: 1,
+                    expansion: "group".into(),
+                    tasks,
+                    error: None,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            &failed.actions[..],
+            [(
+                1,
+                Action::Finish {
+                    outcome: Outcome::Failed { .. }
+                }
+            )]
+        ));
     }
 }
 

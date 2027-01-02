@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) const MAX_TASKS: usize = 64;
+pub(super) const MAX_TASKS: usize = 1024;
 pub(super) const MAX_ITERATIONS: u8 = 8;
 
 fn default_lane() -> String {
@@ -23,6 +23,8 @@ fn default_weight() -> u32 {
 pub struct Task {
     pub id: String,
     pub dependencies: Vec<String>,
+    #[serde(default)]
+    pub expand: bool,
     #[serde(default = "default_lane")]
     pub lane: String,
     #[serde(default = "default_weight")]
@@ -166,6 +168,8 @@ pub(super) enum Resume {
 
 pub(super) struct Workflow {
     pub definition: Fingerprint,
+    pub original: Option<Vec<Task>>,
+    pub expansions: Vec<Expansion>,
     validators: BTreeMap<String, Validator>,
     pub tails: BTreeMap<String, u32>,
     pub outputs: BTreeMap<String, Output>,
@@ -181,7 +185,7 @@ impl Workflow {
         lanes: &BTreeMap<String, u32>,
     ) -> Result<(Self, Vec<String>), &'static str> {
         if !(1..=MAX_TASKS).contains(&tasks.len()) {
-            return Err("expected 1 to 64 tasks");
+            return Err("expected 1 to 1024 tasks");
         }
         let mut ids = BTreeSet::new();
         let mut validators = BTreeMap::new();
@@ -191,6 +195,13 @@ impl Workflow {
             }
             if task.lane != "default" && !lanes.contains_key(&task.lane) {
                 return Err("unknown task lane");
+            }
+            if task.expand
+                && (task.dependencies.len() != 1
+                    || task.output_schema.is_some()
+                    || loops.iter().any(|l| l.body == task.id))
+            {
+                return Err("an expansion requires exactly one manifest task");
             }
             if let Some(schema) = &task.output_schema {
                 validators.insert(task.id.clone(), schema.compile()?);
@@ -251,6 +262,8 @@ impl Workflow {
                     replay_safe: BTreeSet::new(),
                 },
                 validators,
+                original: None,
+                expansions: Vec::new(),
                 tails,
                 outputs: BTreeMap::new(),
                 rounds: Rounds::new(),
@@ -396,6 +409,13 @@ impl Workflow {
             return Err("unknown invalidation target");
         }
         let mut removed = BTreeSet::from([task.clone()]);
+        // Explicitly invalidating a composite drops its subtree. Recomputing
+        // a join because one child changed must preserve the other children.
+        for expansion in &self.expansions {
+            if removed.contains(&expansion.id) {
+                removed.extend(expansion.tasks.iter().map(|t| t.id.clone()));
+            }
+        }
         loop {
             let before = removed.len();
             for t in &self.definition.tasks {
@@ -418,6 +438,116 @@ impl Workflow {
         {
             self.failure = None;
         }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Expansion {
+    pub id: String,
+    pub tasks: Vec<Task>,
+}
+
+impl Workflow {
+    pub fn install(
+        &mut self,
+        expansion: Expansion,
+        lanes: &BTreeMap<String, u32>,
+    ) -> Result<(), &'static str> {
+        let mut graph = self.definition.tasks.clone();
+        let count = graph.len();
+        let parent = graph
+            .iter_mut()
+            .find(|t| t.id == expansion.id && t.expand)
+            .ok_or("unknown or duplicate expansion")?;
+        let source = parent.dependencies[0].clone();
+        let keys: BTreeSet<_> = expansion.tasks.iter().map(|t| &t.id).collect();
+        if count + expansion.tasks.len() > MAX_TASKS
+            || expansion.tasks.iter().any(|t| {
+                t.dependencies
+                    .iter()
+                    .any(|dep| dep != &source && !keys.contains(dep))
+            })
+        {
+            return Err("invalid expansion size or dependency scope");
+        }
+        let mut depth = 1;
+        let mut ancestor = &expansion.id;
+        for prior in self.expansions.iter().rev() {
+            if prior.tasks.iter().any(|t| &t.id == ancestor) {
+                ancestor = &prior.id;
+                depth += 1;
+            }
+        }
+        if depth > 16 {
+            return Err("expansion nesting limit");
+        }
+        // Preserve existing indices (including active grants) and replace the
+        // estimate with a zero-cost join. The manifest precedes every child.
+        parent.expand = false;
+        parent.weight = 0;
+        parent
+            .dependencies
+            .extend(expansion.tasks.iter().map(|t| t.id.clone()));
+        for mut task in expansion.tasks.clone() {
+            if task.dependencies.is_empty() && !task.expand {
+                task.dependencies.push(source.clone());
+            }
+            graph.push(task);
+        }
+        let (rebuilt, _) = Self::analyze(
+            self.definition.priority,
+            graph,
+            self.definition.loops.clone(),
+            lanes,
+        )?;
+        let old = std::mem::replace(&mut self.definition.tasks, rebuilt.definition.tasks);
+        self.original.get_or_insert(old);
+        self.validators = rebuilt.validators;
+        self.tails = rebuilt.tails;
+        self.expansions.push(expansion);
+        Ok(())
+    }
+
+    pub fn fingerprint(&self) -> Fingerprint {
+        Fingerprint {
+            tasks: self
+                .original
+                .as_ref()
+                .unwrap_or(&self.definition.tasks)
+                .clone(),
+            priority: self.definition.priority,
+            loops: self.definition.loops.clone(),
+            replay_safe: self.definition.replay_safe.clone(),
+        }
+    }
+
+    pub fn prune_expansions(&mut self, lanes: &BTreeMap<String, u32>) -> Result<(), &'static str> {
+        let Some(original) = self.original.take() else {
+            return Ok(());
+        };
+        let (mut rebuilt, _) = Self::analyze(
+            self.definition.priority,
+            original,
+            self.definition.loops.clone(),
+            lanes,
+        )?;
+        for expansion in std::mem::take(&mut self.expansions) {
+            if rebuilt
+                .definition
+                .tasks
+                .iter()
+                .any(|t| t.id == expansion.id && t.ready(&self.outputs))
+            {
+                rebuilt.install(expansion, lanes)?;
+            }
+        }
+        rebuilt.definition.replay_safe = std::mem::take(&mut self.definition.replay_safe);
+        rebuilt.outputs = std::mem::take(&mut self.outputs);
+        rebuilt.failure = self.failure.take();
+        rebuilt.rounds = std::mem::take(&mut self.rounds);
+        *self = rebuilt;
         Ok(())
     }
 }

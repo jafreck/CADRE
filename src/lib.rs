@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, VecDeque};
 pub use workflow::{CheckFailure, Task, Verification, VerificationLoop};
-use workflow::{Failure, MAX_ITERATIONS, MAX_TASKS, Output, Resume, Workflow};
+use workflow::{Expansion, Failure, MAX_ITERATIONS, MAX_TASKS, Output, Resume, Workflow};
 
 pub const PROCESS_LIMIT: usize = 4;
 pub const DEFAULT_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
@@ -53,6 +53,14 @@ pub enum Input {
         revision: u32,
         committed: Option<u32>,
     },
+    Built {
+        run: u32,
+        expansion: String,
+        tasks: Vec<Task>,
+        error: Option<String>,
+    },
+    Pause(u32),
+    Resume(u32),
     Cancel(u32),
 }
 
@@ -99,6 +107,14 @@ fn first_iteration(iteration: &u8) -> bool {
     rename_all_fields = "camelCase"
 )]
 pub enum Action {
+    Build {
+        expansion: String,
+        source: u32,
+    },
+    Assemble {
+        reference: u32,
+        entries: Bindings,
+    },
     Invoke {
         callback: String,
         invocation: u32,
@@ -164,6 +180,10 @@ struct Run {
     launching: Option<u32>,
     saving: Option<Barrier>,
     pending: VecDeque<Change>,
+    building: Option<String>,
+    registered: usize,
+    graph_dirty: bool,
+    paused: bool,
     cancelled: bool,
     persistence_error: Option<String>,
 }
@@ -380,6 +400,7 @@ impl Scheduler {
                             *options,
                             &mut workflow,
                             self.snapshot_bytes.unwrap_or(DEFAULT_SNAPSHOT_BYTES),
+                            &self.lanes,
                         )?;
                         (Some(journal), resume)
                     }
@@ -396,6 +417,10 @@ impl Scheduler {
                         launching: None,
                         saving: None,
                         pending: VecDeque::new(),
+                        building: None,
+                        registered: 0,
+                        graph_dirty: false,
+                        paused: false,
                         cancelled: false,
                         persistence_error: None,
                     },
@@ -404,6 +429,61 @@ impl Scheduler {
                     Resume::Commit => self.save(run, Barrier::Progress, &mut actions),
                     Resume::Continue => self.progress(run, &mut actions),
                 }
+                run
+            }
+            Input::Pause(run) | Input::Resume(run) => {
+                let state = self.runs.get_mut(&run).ok_or("unknown run")?;
+                state.paused = matches!(input, Input::Pause(_));
+                self.progress(run, &mut actions);
+                run
+            }
+            // A builder can cross a terminal cancellation or sibling failure.
+            Input::Built { run, .. }
+                if run != 0 && run <= self.last_run && !self.runs.contains_key(&run) =>
+            {
+                run
+            }
+            Input::Built {
+                run,
+                expansion,
+                tasks,
+                error,
+            } => {
+                let state = self.runs.get_mut(&run).ok_or("unknown run")?;
+                if state.building.as_ref() != Some(&expansion) {
+                    return Err("unexpected expansion");
+                }
+                state.building = None;
+                if !state.stopping() {
+                    let shape = Expansion {
+                        id: expansion.clone(),
+                        tasks,
+                    };
+                    let result = if error.is_some() {
+                        Err("expansion builder failed")
+                    } else if let Some(saved) = state.workflow.expansions.get(state.registered) {
+                        if saved == &shape {
+                            Ok(())
+                        } else {
+                            Err("expansion changed since checkpoint")
+                        }
+                    } else {
+                        state.graph_dirty = true;
+                        state.workflow.install(shape, &self.lanes)
+                    };
+                    match result {
+                        Ok(()) => state.registered += 1,
+                        Err(message) => {
+                            state.workflow.failure = Some(Failure {
+                                task: expansion,
+                                message: message.into(),
+                                invocation: None,
+                            });
+                            state.stop(run, &mut actions);
+                        }
+                    }
+                }
+                self.progress(run, &mut actions);
                 run
             }
             Input::Cancel(run) => {
@@ -672,13 +752,90 @@ impl Scheduler {
         if !values.is_empty() {
             actions.push((run, Action::Restore { values }));
         }
+        if state.building.is_some() {
+            return;
+        }
+        if !state.paused {
+            // Rebuild callback registrations in recorded order before any
+            // resumed child can run. Builders receive an existing value ref.
+            if let Some(id) = workflow
+                .expansions
+                .get(state.registered)
+                .map(|e| &e.id)
+                .or_else(|| {
+                    workflow
+                        .definition
+                        .tasks
+                        .iter()
+                        .find(|t| t.expand && t.ready(&workflow.outputs))
+                        .map(|t| &t.id)
+                })
+            {
+                let parent = workflow
+                    .definition
+                    .tasks
+                    .iter()
+                    .find(|t| &t.id == id)
+                    .unwrap();
+                state.building = Some(id.clone());
+                actions.push((
+                    run,
+                    Action::Build {
+                        expansion: id.clone(),
+                        source: workflow.outputs[&parent.dependencies[0]].reference.unwrap(),
+                    },
+                ));
+                return;
+            }
+            // Nested joins may make their parents ready in the same turn.
+            while let Some(join) = workflow.expansions.iter().find(|join| {
+                !workflow.outputs.contains_key(&join.id)
+                    && join
+                        .tasks
+                        .iter()
+                        .all(|t| workflow.outputs.contains_key(&t.id))
+            }) {
+                let entries = join
+                    .tasks
+                    .iter()
+                    .map(|t| (t.id.clone(), workflow.outputs[&t.id].reference.unwrap()))
+                    .collect();
+                self.last_invocation += 1;
+                let reference = self.last_invocation;
+                actions.push((run, Action::Assemble { reference, entries }));
+                let value = state.journal.as_ref().map(|_| {
+                    Value::Object(
+                        join.tasks
+                            .iter()
+                            .map(|t| (t.id.clone(), workflow.outputs[&t.id].value.clone().unwrap()))
+                            .collect(),
+                    )
+                });
+                workflow.outputs.insert(
+                    join.id.clone(),
+                    Output {
+                        reference: Some(reference),
+                        value,
+                    },
+                );
+                state.graph_dirty = true;
+            }
+            if std::mem::take(&mut state.graph_dirty) {
+                if state.journal.is_some() {
+                    self.save(run, Barrier::Progress, actions);
+                } else {
+                    self.progress(run, actions);
+                }
+                return;
+            }
+        }
         if workflow.completed() {
             let outputs = std::mem::take(&mut workflow.outputs)
                 .into_iter()
                 .map(|(id, output)| (id, output.reference.unwrap()))
                 .collect();
             actions.push(self.finish(run, Outcome::Completed { outputs }));
-        } else {
+        } else if !state.paused {
             self.enqueue(run);
         }
     }
@@ -703,6 +860,7 @@ impl Scheduler {
         }
         for (index, task) in workflow.definition.tasks.iter().enumerate() {
             if !queued[index]
+                && !task.expand
                 && !workflow.outputs.contains_key(&task.id)
                 && task.ready(&workflow.outputs)
             {
@@ -729,6 +887,8 @@ impl Scheduler {
             .filter(|(_, (id, index))| {
                 let state = &self.runs[id];
                 !state.stopping()
+                    && !state.paused
+                    && state.building.is_none()
                     && state.saving.is_none()
                     && available[&state.workflow.definition.tasks[*index].lane] > 0
             })

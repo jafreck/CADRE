@@ -1,7 +1,8 @@
 //! Portable projection and recovery. No invocation handles, host references or lane grants.
 use crate::schema;
 use crate::workflow::{
-    Failure, Fingerprint, Output, Resume, Rounds, Step, Workflow, valid_failures, valid_id,
+    Expansion, Failure, Fingerprint, Output, Resume, Rounds, Step, Workflow, valid_failures,
+    valid_id,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -104,6 +105,8 @@ pub struct Snapshot {
     pub version: String,
     pub run_key: String,
     pub fingerprint: Fingerprint,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expansions: Vec<Expansion>,
     pub revision: u32,
     pub writer: String,
     #[serde(deserialize_with = "schema::read_outputs")]
@@ -130,6 +133,7 @@ impl Journal {
         options: Durable,
         workflow: &mut Workflow,
         budget: usize,
+        lanes: &BTreeMap<String, u32>,
     ) -> Result<(Self, Resume), &'static str> {
         let Durable {
             workflow_id,
@@ -182,6 +186,18 @@ impl Journal {
         if saved.fingerprint != workflow.definition {
             return Err("workflow structure or policy mismatch");
         }
+        for expansion in &saved.expansions {
+            let parent = workflow
+                .definition
+                .tasks
+                .iter()
+                .find(|t| t.id == expansion.id && t.expand)
+                .ok_or("unknown expansion in snapshot")?;
+            if !parent.ready(&saved.outputs) {
+                return Err("missing committed manifest");
+            }
+            workflow.install(expansion.clone(), lanes)?;
+        }
         saved.validate(workflow, budget)?;
         journal.revision = saved.revision;
         if !matches!(recovery, Some(Recovery::Reset { .. })) {
@@ -204,7 +220,14 @@ impl Journal {
             State::Running { attempts } => journal.attempts = attempts,
             _ => {}
         }
+        let pruning = matches!(
+            recovery,
+            Some(Recovery::Reset { .. } | Recovery::Invalidate { .. })
+        );
         let action = workflow.resume(&mut journal.attempts, recovery, journal.revision)?;
+        if pruning {
+            workflow.prune_expansions(lanes)?;
+        }
         if matches!(action, Resume::Commit) {
             journal.snapshot(workflow).check_size(budget)?;
         }
@@ -231,7 +254,8 @@ impl Journal {
             workflow_id: self.workflow_id.clone(),
             version: self.version.clone(),
             run_key: self.run_key.clone(),
-            fingerprint: workflow.definition.clone(),
+            fingerprint: workflow.fingerprint(),
+            expansions: workflow.expansions.clone(),
             revision: self.revision,
             writer: self.writer.clone(),
             metadata: self.metadata.clone(),
@@ -251,8 +275,25 @@ impl Snapshot {
         if self.revision == 0 || !valid_id(&self.writer) {
             return Err("invalid checkpoint revision or writer");
         }
-        let tasks = &self.fingerprint.tasks;
-        let ready = |id: &str| tasks.iter().any(|t| t.id == id && t.ready(&self.outputs));
+        let tasks = &workflow.definition.tasks;
+        let ready = |id: &str| {
+            tasks
+                .iter()
+                .any(|t| t.id == id && !t.expand && t.ready(&self.outputs))
+        };
+        for expansion in &self.expansions {
+            if let Some(value) = self.outputs.get(&expansion.id) {
+                let object = value.as_object().ok_or("invalid joined output")?;
+                if object.len() != expansion.tasks.len()
+                    || expansion.tasks.iter().any(|child| {
+                        !object.contains_key(&child.id)
+                            || object.get(&child.id) != self.outputs.get(&child.id)
+                    })
+                {
+                    return Err("inconsistent joined output");
+                }
+            }
+        }
         for (id, value) in &self.outputs {
             if !ready(id) {
                 return Err("checkpoint contains unknown or unreachable outputs");
@@ -309,6 +350,7 @@ impl Snapshot {
                         || (launch == self.revision && writer != self.writer)
                         || !seen.insert(&attempt.task)
                         || !ready(&attempt.task)
+                        || self.expansions.iter().any(|e| e.id == attempt.task)
                         || self.outputs.contains_key(&attempt.task)
                         || *attempt
                             != Attempt::new(
@@ -334,7 +376,12 @@ impl Snapshot {
     }
 
     pub(crate) fn check_size(&self, budget: usize) -> Result<(), &'static str> {
-        if !self.metadata.values().all(schema::portable) {
+        if !self
+            .metadata
+            .values()
+            .chain(self.outputs.values())
+            .all(schema::portable)
+        {
             return Err("non-portable checkpoint value");
         }
         if serde_json::to_vec(self)

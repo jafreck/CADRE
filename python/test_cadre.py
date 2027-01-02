@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import wire
-from cadre import Context, Durability, PersistenceError, Recovery, RuntimeFailure, Session, Task
+from cadre import Context, Durability, PersistenceError, Recovery, RuntimeFailure, Session, Task, expand
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = str(ROOT / "target/debug/cadre-runtime")
@@ -49,6 +49,137 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         async with Session(BINARY) as session:
             run = await session.start([use, unrelated, b, a])
             self.assertIs((await run.result()).output(use), native)
+
+    async def test_nested_and_empty_expansions_preserve_native_values_in_either_completion_order(self) -> None:
+        native = {"__proto__": object(), "a/λ": object()}
+
+        async def discover(_: Context) -> dict[str, object]:
+            return native
+
+        source = Task("source", discover)
+
+        async with asyncio.timeout(5), Session(BINARY) as session:
+            for first in native:
+                order: list[str] = []
+
+                def build(manifest: dict[str, object]) -> list[Task[dict[str, object]]]:
+                    async def prepare(ctx: Context) -> dict[str, object]:
+                        self.assertIs(ctx.output(source), manifest)
+                        return manifest
+
+                    def leaf(key: str, value: object) -> Task[object]:
+                        async def work(_: Context) -> object:
+                            order.append(key)
+                            return value
+
+                        return Task(key, work, weight=2 if key == first else 1)
+
+                    seed = Task("seed", prepare, (source,))
+                    inner = expand("inner", seed, lambda entries: [leaf(k, v) for k, v in entries.items()])
+                    empty = expand("empty", seed, lambda _: [])
+                    return [inner, empty, seed]
+
+                outer = expand("outer", source, build)
+
+                async def consume(ctx: Context) -> dict[str, dict[str, object]]:
+                    return ctx.output(outer)
+
+                use = Task("use", consume, (outer,))
+                run = await session.start([source, outer, use])
+                result = (await run.result()).output(use)
+                self.assertEqual(order[0], first)
+                self.assertEqual(result, {"seed": native, "inner": native, "empty": {}})
+
+    async def test_throwing_expansion_builder_fails_only_its_run_and_preserves_local_cause(self) -> None:
+        cause = ValueError("private detail")
+
+        async def discover(_: Context) -> str:
+            return "ok"
+
+        def broken(_: str) -> list[Task[str]]:
+            raise cause
+
+        async with asyncio.timeout(5), Session(BINARY) as session:
+            source = Task("source", discover)
+            run = await session.start([source, expand("broken", source, broken)])
+            with self.assertRaises(RuntimeError) as failed:
+                await run.result()
+            self.assertIs(failed.exception.__cause__, cause)
+            self.assertNotIn("private detail", str(failed.exception))
+            self.assertEqual(await session.run_slot(discover), "ok")
+
+    async def test_pausing_expansion_lets_siblings_settle_but_withholds_new_grants_until_resume(self) -> None:
+        entered, release, resumed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        order: list[str] = []
+
+        async def discover(_: Context) -> None:
+            pass
+
+        async def first(_: Context) -> None:
+            await release.wait()
+            order.append("a")
+
+        async def sibling(_: Context) -> None:
+            entered.set()
+            await resumed.wait()
+            order.append("b")
+
+        async def following(_: Context) -> None:
+            order.append("next")
+            resumed.set()
+
+        async def other(_: Context) -> None:
+            order.append("other")
+
+        def build(_: None) -> list[Task[None]]:
+            a = Task("a", first)
+            return [a, Task("b", sibling), Task("next", following, (a,))]
+
+        async with asyncio.timeout(5), Session(BINARY, lanes={"default": 2}) as session:
+            source = Task("source", discover)
+            run = await session.start([source, expand("group", source, build)])
+            await entered.wait()
+            await run.pause()
+            release.set()
+            await session.run_slot(other, priority=-1)
+            self.assertEqual(order, ["a", "other"])
+            await run.resume()
+            await run.result()
+            self.assertEqual(order, ["a", "other", "next", "b"])
+
+    async def test_cancelled_expansion_drains_late_child_results_without_dispatching_join_consumer(self) -> None:
+        entered = asyncio.Event()
+        active = settled = 0
+        consumed = False
+
+        async def discover(_: Context) -> list[str]:
+            return ["a", "b"]
+
+        async def work(_: Context) -> int:
+            nonlocal active, settled
+            active += 1
+            if active == 2:
+                entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                settled += 1
+            return settled
+
+        async def consume(_: Context) -> None:
+            nonlocal consumed
+            consumed = True
+
+        async with asyncio.timeout(5), Session(BINARY, lanes={"default": 2}) as session:
+            source = Task("source", discover)
+            group = expand("group", source, lambda ids: [Task(key, work) for key in ids])
+            run = await session.start([source, group, Task("use", consume, (group,))])
+            await entered.wait()
+            await run.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await run.result()
+            self.assertEqual(settled, 2)
+            self.assertFalse(consumed)
 
     async def test_graph_rejection_and_callback_error_preserve_cause(self) -> None:
         cause = ValueError("bad")

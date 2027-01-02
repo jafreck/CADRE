@@ -15,6 +15,7 @@ from checkpoint import Checkpoint, Durability, PersistenceError, Recovery, Uncer
 from wire import Agent, Launch, Policy, Snapshot, Verification
 
 _LIMIT = 64 * 1024
+_BUILD_ERROR = "expansion builder failed"
 
 
 @dataclass(frozen=True)
@@ -52,20 +53,29 @@ class AgentResult(Execution):
 @dataclass(frozen=True, eq=False)
 class Task[T]:
     id: str
-    callback: Callable[[Context], Awaitable[T]]
+    callback: Callable[[Context], Awaitable[T]] | None
     dependencies: tuple[Task[object], ...] = ()
     output_schema: dict[str, object] | None = None
     _: KW_ONLY
     lane: str = "default"
     weight: int = 1
+    _build: Callable[[object], Sequence[Task[object]]] | None = None
+
+
+def expand[S, T](id: str, source: Task[S], build: Callable[[S], Sequence[Task[T]]]) -> Task[dict[str, T]]:
+    """Build a child DAG with a pure builder that reuses run-unique IDs on restore."""
+    return Task(id, None, (source,), _build=lambda value: build(cast(S, value)))
 
 
 def _lower(tasks: Sequence[Task[object]]) -> list[wire.Task]:
     definitions: list[wire.Task] = []
     for task in tasks:
         portable(task.output_schema)
-        definitions.append({"id": task.id, "dependencies": [d.id for d in task.dependencies],
-                            "outputSchema": task.output_schema, "lane": task.lane, "weight": task.weight})
+        definition: wire.Task = {"id": task.id, "dependencies": [d.id for d in task.dependencies],
+                                 "outputSchema": task.output_schema, "lane": task.lane, "weight": task.weight}
+        if task._build is not None:
+            definition["expand"] = True
+        definitions.append(definition)
     return definitions
 
 
@@ -167,10 +177,23 @@ class Run:
         self._cancelling = False
         self._active: dict[int, asyncio.Task[object]] = {}
         self._causes: dict[int, BaseException] = {}
+        self._build_cause: BaseException | None = None
         self._error: BaseException | None = None
         self._result: Outputs | None = None
         self._seq = 0
         self._handle: int
+
+    async def pause(self) -> None:
+        await self._session._settle({
+            "kind": "request", "id": next(self._session._ids), "method": "graph.pause",
+            "params": {"handleId": self._handle},
+        })
+
+    async def resume(self) -> None:
+        await self._session._settle({
+            "kind": "request", "id": next(self._session._ids), "method": "graph.resume",
+            "params": {"handleId": self._handle},
+        })
 
     async def cancel(self) -> None:
         if not self._finished.is_set() and not self._cancelling:
@@ -197,6 +220,10 @@ class Run:
             raise RuntimeError("Unexpected event sequence")
         if event["type"] == "restore":
             self._values.update({int(key): value for key, value in event["values"].items()})
+        elif event["type"] == "build":
+            self._build(event["expansion"], event["source"])
+        elif event["type"] == "assemble":
+            self._values[event["reference"]] = {key: self._values[ref] for key, ref in event["entries"].items()}
         elif event["type"] == "saveCheckpoint":
             if self._saving and not self._saving.done():
                 raise RuntimeError("Overlapping checkpoint saves")
@@ -216,6 +243,9 @@ class Run:
             if invocation in self._active:
                 raise RuntimeError("Duplicate invocation")
             task = self._tasks[event["callback"]]
+            callback = task.callback
+            if callback is None:
+                raise RuntimeError("Unknown callback")
             data = event.get("durable")
             if bool(data) != bool(self._durable):
                 raise RuntimeError("Wrong invocation mode")
@@ -224,7 +254,7 @@ class Run:
                           event.get("failures", []))
 
             async def invoke() -> object:
-                return await task.callback(ctx)
+                return await callback(ctx)
 
             active = self._active[invocation] = asyncio.create_task(invoke())
             # A task cancelled before its first poll never enters the coroutine.
@@ -244,6 +274,8 @@ class Run:
                 invocation = outcome.get("invocation")
                 if invocation is not None:
                     self._error.__cause__ = self._causes.get(invocation)
+                elif outcome["message"] == _BUILD_ERROR:
+                    self._error.__cause__ = self._build_cause
             elif outcome["status"] == "uncertain":
                 self._error = UncertainAttempt(outcome["attempt"], outcome["revision"], outcome["metadata"])
             elif outcome["status"] == "persistenceError":
@@ -256,6 +288,26 @@ class Run:
             self._finished.set()
         else:
             raise RuntimeError("Unknown runtime action")
+
+    def _build(self, expansion: str, source: int) -> None:
+        build = self._tasks[expansion]._build
+        if build is None:
+            raise RuntimeError("Unknown expansion")
+        value = self._values[source]
+        error = None
+        try:
+            children = build(deepcopy(value) if self._durable else value)
+            tasks = _lower(children)
+            for child in children:
+                self._tasks.setdefault(child.id, child)
+        except (Exception, asyncio.CancelledError) as cause:
+            self._build_cause = cause
+            tasks = []
+            error = _BUILD_ERROR
+        self._session._control({
+            "kind": "request", "id": next(self._session._ids), "method": "graph.built",
+            "params": {"handleId": self._handle, "expansion": expansion, "tasks": tasks, "error": error},
+        })
 
     async def _save(self, expected: int, snapshot: wire.Snapshot) -> None:
         committed = None

@@ -79,6 +79,27 @@ export type Request = (
       };
     }
   | {
+      method: "graph.built";
+      params: {
+        error?: string | null;
+        expansion: string;
+        handleId: number;
+        tasks: Task[];
+      };
+    }
+  | {
+      method: "graph.pause";
+      params: {
+        handleId: number;
+      };
+    }
+  | {
+      method: "graph.resume";
+      params: {
+        handleId: number;
+      };
+    }
+  | {
       method: "graph.start";
       params: {
         durable?: Durable | null;
@@ -287,6 +308,18 @@ export type AgentOutput =
 export type Status = "completed" | "failed" | "cancelled" | "timedOut";
 export type Action =
   | {
+      expansion: string;
+      source: number;
+      type: "build";
+    }
+  | {
+      entries: {
+        [k: string]: number;
+      };
+      reference: number;
+      type: "assemble";
+    }
+  | {
       bindings: {
         [k: string]: number;
       };
@@ -412,6 +445,10 @@ export interface Agent {
 }
 export interface Task {
   dependencies: string[];
+  /**
+   * @default false
+   */
+  expand?: boolean;
   id: string;
   /**
    * @default "default"
@@ -440,6 +477,7 @@ export interface Durable {
   writer: string;
 }
 export interface Snapshot {
+  expansions?: Expansion[];
   fingerprint: Fingerprint;
   metadata: {
     [k: string]: unknown;
@@ -457,6 +495,10 @@ export interface Snapshot {
   version: string;
   workflowId: string;
   writer: string;
+}
+export interface Expansion {
+  id: string;
+  tasks: Task[];
 }
 export interface Fingerprint {
   loops?: VerificationLoop[];

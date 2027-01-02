@@ -8,10 +8,14 @@ import { checkpointView, load, PersistenceError, portable, UncertainAttempt,
 export { PersistenceError, Recovery, UncertainAttempt, type CheckpointStore, type Durability } from "./checkpoint.ts";
 
 const limit = 64 * 1024;
+const buildError = "expansion builder failed";
+
+type Callback<T> = (ctx: Context) => T | Promise<T>;
 
 export interface Task<T> {
   readonly id: string;
-  readonly callback: (ctx: Context) => T | Promise<T>;
+  readonly callback: Callback<T> | null;
+  readonly build?: (source: unknown) => readonly Task<unknown>[];
   readonly dependencies: readonly Task<unknown>[];
   readonly outputSchema: Record<string, unknown> | null;
   readonly lane: string;
@@ -20,18 +24,29 @@ export interface Task<T> {
 
 export function task<T>(
   id: string,
-  callback: Task<T>["callback"],
+  callback: Callback<T>,
   dependencies: readonly Task<unknown>[] = [],
   options: { outputSchema?: Record<string, unknown>; lane?: string; weight?: number } = {},
-): Task<T> {
+): Task<T> & { readonly callback: Callback<T> } {
   const { outputSchema = null, lane = "default", weight = 1 } = options;
   if (outputSchema) portable(outputSchema);
   return Object.freeze({ id, callback, dependencies, outputSchema, lane, weight });
 }
 
+/** Build a child DAG from a manifest. The builder must be pure and reuse run-unique IDs on restore. */
+export function expand<S, T>(
+  id: string, source: Task<S>, build: (value: S) => readonly Task<T>[],
+): Task<Record<string, T>> {
+  return Object.freeze({
+    id, callback: null, dependencies: [source], outputSchema: null, lane: "default", weight: 1,
+    build: (value: unknown) => build(value as S),
+  });
+}
+
 function lower(tasks: readonly Task<unknown>[]): TaskDefinition[] {
-  return tasks.map(({ id, dependencies, outputSchema, lane, weight }) => ({
+  return tasks.map(({ id, dependencies, outputSchema, lane, weight, build }) => ({
     id, dependencies: dependencies.map(d => d.id), outputSchema, lane, weight,
+    ...(build && { expand: true }),
   }));
 }
 
@@ -107,6 +122,7 @@ class Callbacks {
   seq = 0;
   readonly active = new Map<number, Invocation>();
   readonly causes = new Map<number, unknown>();
+  buildCause?: unknown;
   store: CheckpointStore | undefined;
   saving = false;
   saveError?: unknown;
@@ -117,12 +133,17 @@ class Callbacks {
     this.tasks = new Map(tasks.map(t => [t.id, t]));
   }
 
+  value(ref: number): unknown {
+    if (!this.values.has(ref)) throw new Error("Unknown output reference");
+    return this.values.get(ref);
+  }
+
   view(refs: Record<string, number>): Outputs {
     const outputs = new Map<Task<unknown>, unknown>();
     for (const [name, ref] of Object.entries(refs)) {
       const task = this.tasks.get(name);
-      if (!task || !this.values.has(ref)) throw new Error("Unknown output reference");
-      const value = this.values.get(ref);
+      if (!task) throw new Error("Unknown output task");
+      const value = this.value(ref);
       outputs.set(task, this.store ? structuredClone(value) : value);
     }
     return {
@@ -301,7 +322,7 @@ export class Session implements AsyncDisposable {
     return plan;
   }
 
-  async runSlot<T>(callback: Task<T>["callback"], options: {
+  async runSlot<T>(callback: Callback<T>, options: {
     lane?: string; weight?: number; priority?: number; signal?: AbortSignal;
   } = {}): Promise<T> {
     const { lane = "default", weight = 1, ...run } = options;
@@ -329,7 +350,8 @@ export class Session implements AsyncDisposable {
       ...this.#header(), method: "graph.start",
       params: { priority, durable, loops, tasks: lower(tasks) },
     }, run);
-    if (signal && handleId !== undefined && this.#runs.has(handleId)) {
+    if (handleId === undefined) throw new Error("Missing run handle");
+    if (signal && this.#runs.has(handleId)) {
       const abort = () => {
         if (!this.#closing) {
           this.#send({ ...this.#header(), method: "runtime.cancel", params: { handleId } })
@@ -340,7 +362,10 @@ export class Session implements AsyncDisposable {
       if (signal.aborted) abort();
       else signal.addEventListener("abort", abort, { once: true });
     }
-    return { result: run.done.promise };
+    const control = async (method: "graph.pause" | "graph.resume") => {
+      await this.#send({ ...this.#header(), method, params: { handleId } });
+    };
+    return { result: run.done.promise, pause: () => control("graph.pause"), resume: () => control("graph.resume") };
   }
 
   #header() {
@@ -416,6 +441,14 @@ export class Session implements AsyncDisposable {
       case "restore":
         for (const [id, value] of Object.entries(event.values)) run.values.set(Number(id), value);
         break;
+      case "build":
+        this.#build(handleId, run, event).catch(error => this.#fail(error));
+        break;
+      case "assemble":
+        run.values.set(event.reference, Object.fromEntries(
+          Object.entries(event.entries).map(([key, ref]) => [key, run.value(ref)]),
+        ));
+        break;
       case "saveCheckpoint":
         this.#save(handleId, run, event).catch(error => this.#fail(error));
         break;
@@ -446,7 +479,8 @@ export class Session implements AsyncDisposable {
         } else if (outcome.status === "persistenceError") {
           run.done.reject(new PersistenceError(outcome.message, { cause: run.saveError }));
         } else if (outcome.status === "failed") {
-          const cause = outcome.invocation == null ? undefined : run.causes.get(outcome.invocation);
+          const cause = outcome.invocation != null ? run.causes.get(outcome.invocation)
+            : outcome.message === buildError ? run.buildCause : undefined;
           run.done.reject(new Error(outcome.message, { cause }));
         } else if (outcome.status === "cancelled") run.done.reject(new DOMException("Cancelled", "AbortError"));
         else throw new Error("Unknown outcome");
@@ -454,6 +488,28 @@ export class Session implements AsyncDisposable {
         break;
       }
       default: throw new Error("Unknown runtime action");
+    }
+  }
+
+  async #build(handleId: number, run: Callbacks, { expansion, source }: Extract<Action, { type: "build" }>) {
+    const build = run.tasks.get(expansion)?.build;
+    if (!build) throw new Error("Unknown expansion");
+    const value = run.value(source);
+    let tasks: TaskDefinition[];
+    let error: string | null = null;
+    try {
+      const children = build(run.store ? structuredClone(value) : value);
+      tasks = lower(children);
+      for (const child of children) {
+        if (!run.tasks.has(child.id)) run.tasks.set(child.id, child);
+      }
+    } catch (cause) {
+      run.buildCause = cause;
+      tasks = [];
+      error = buildError;
+    }
+    if (!this.#closing && !this.#failure) {
+      await this.#send({ ...this.#header(), method: "graph.built", params: { handleId, expansion, tasks, error } });
     }
   }
 
@@ -480,7 +536,8 @@ export class Session implements AsyncDisposable {
 
   async #invoke(handleId: number, run: Callbacks, event: Extract<Action, { type: "invoke" }>) {
     const task = run.tasks.get(event.callback);
-    if (!task) throw new Error("Unknown callback");
+    if (!task?.callback) throw new Error("Unknown callback");
+    const { callback } = task;
     const controller = new AbortController();
     const { invocation } = event;
     if (run.active.has(invocation)) throw new Error("Duplicate invocation");
@@ -509,7 +566,7 @@ export class Session implements AsyncDisposable {
     let error: string | null = null;
     let output: Completion | null = null;
     try {
-      const value = await Promise.resolve().then(() => task.callback(ctx));
+      const value = await Promise.resolve().then(() => callback(ctx));
       if (checkpoint || task.outputSchema) {
         portable(value);
         output = { value: structuredClone(value), changes: checkpoint?.changes ?? {} };

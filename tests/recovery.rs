@@ -12,6 +12,7 @@ fn graph() -> Vec<Task> {
     ]
     .into_iter()
     .map(|(id, deps)| Task {
+        expand: false,
         id: id.into(),
         dependencies: deps.into_iter().map(String::from).collect(),
         lane: "default".into(),
