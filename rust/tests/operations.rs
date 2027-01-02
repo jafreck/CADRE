@@ -314,6 +314,38 @@ mod linux {
 
     #[tokio::test]
     #[ignore = "requires the Linux confinement prerequisites"]
+    async fn direct_process_bursts_wait_beyond_the_admission_window() -> Result<()> {
+        let fixture = Fixture::new("burst");
+        let session = std::sync::Arc::new(
+            Session::builder()
+                .limits(cadre::Limits {
+                    max_processes: 2,
+                    max_callbacks: 1,
+                    ..Default::default()
+                })
+                .policy(fixture.policy())
+                .open()
+                .await?,
+        );
+        let mut work = tokio::task::JoinSet::new();
+        for i in 0..100 {
+            let session = session.clone();
+            work.spawn(async move {
+                let result = session
+                    .exec(Launch::new("/usr/bin/echo", [i.to_string()]))
+                    .await?;
+                assert_eq!(result.stdout, format!("{i}\n").as_bytes());
+                Ok::<_, Error>(())
+            });
+        }
+        while let Some(done) = work.join_next().await {
+            done.unwrap()?;
+        }
+        std::sync::Arc::into_inner(session).unwrap().close().await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the Linux confinement prerequisites"]
     async fn cancellation_drains_agent_usage_even_after_dropping_the_callback() -> Result<()> {
         use std::{sync::Arc, time::Duration};
         use tokio::sync::{Notify, mpsc};

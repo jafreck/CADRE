@@ -119,6 +119,7 @@ enum Returned {
 }
 
 struct Pending {
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
     reply: oneshot::Sender<Result<Delivery>>,
     acquires: bool,
     stoppable: bool,
@@ -127,6 +128,7 @@ struct Pending {
 }
 
 struct Write {
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
     invocation: Option<u32>,
     reply: oneshot::Sender<Result<Delivery>>,
     result: Result<Delivery>,
@@ -360,22 +362,8 @@ impl Driver {
             }));
             return Ok(());
         }
-        if request.settlement.is_some()
-            && self.writes.len()
-                + self
-                    .pending
-                    .values()
-                    .filter(|p| p.settlement.is_some())
-                    .count()
-                >= 64
-        {
-            let _ = request.reply.send(Err(Error::Runtime {
-                code: "BUSY",
-                message: "too many pending agent settlements",
-            }));
-            return Ok(());
-        }
         let mut pending = Pending {
+            permit: request.permit,
             reply: request.reply,
             invocation,
             settlement: None,
@@ -433,6 +421,7 @@ impl Driver {
                             self.writes.insert(
                                 task.id(),
                                 Write {
+                                    _permit: pending.permit,
                                     invocation: pending.invocation,
                                     reply: pending.reply,
                                     result,

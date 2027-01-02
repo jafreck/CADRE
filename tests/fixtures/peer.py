@@ -18,7 +18,7 @@ def close_after(last_id: int) -> None:
     sys.exit(0)
 
 
-def slow_reader(chunk: dict) -> None:
+def slow_reader(chunk: dict) -> int:
     # Keep the pipe blocked across multiple writes, then check the entire transfer.
     if "CADRE_TEST_STALL" in os.environ:
         time.sleep(30)
@@ -36,9 +36,9 @@ def slow_reader(chunk: dict) -> None:
         chunk = json.loads(input())
     request = json.loads(data)
     assert request["id"] == transfer and request["method"] == "graph.plan"
-    assert request["params"]["tasks"][0]["id"] == "λ" * 500000
+    assert request["params"]["tasks"][0]["id"] in ("λ" * 500000, "x" * 600000)
     ok(request, plan={"order": ["received"], "tails": {"received": 1}})
-    close_after(transfer)
+    return transfer
 
 
 def cancel_checkout(request: dict) -> None:
@@ -70,7 +70,10 @@ def cancel_checkout(request: dict) -> None:
 def reply(result: dict[str, object]) -> None:
     request = json.loads(input())
     if request["kind"] == "chunk":
-        slow_reader(request)
+        first = slow_reader(request)
+        second = slow_reader(json.loads(input()))
+        assert second > first
+        close_after(second)
     if request["method"] == "graph.start" and request["params"]["tasks"][0]["id"] == "acquire":
         cancel_checkout(request)
     if request["method"] == "workspace.apply" and request["params"]["operation"]["action"] == "commit":

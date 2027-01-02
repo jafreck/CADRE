@@ -151,13 +151,17 @@ slot. A check group must fit as a whole; requests needing more than the
 [configured capacity](workflows.md#shared-scheduling) are rejected.
 Running work keeps its slots through teardown.
 
-Up to 16 requests can wait for capacity or a quota cooldown without holding
-slots. A further request that needs to wait receives `BUSY`. Eligible requests
+When the session fills, the SDK waits for admission instead of rejecting the
+next request. Requests admitted by the runtime can wait for capacity or a
+quota cooldown without holding process slots. Eligible requests
 run in arrival order: a smaller request cannot jump ahead of an older group,
 but a cooling quota key does not block unrelated work. Cancelling a waiting
 request starts no process. Waiting counts against each command or agent's
 original timeout. If any command in a group expires before dispatch, the
-whole group times out without launching.
+whole group times out without launching. Expiry while still waiting in the
+SDK returns `TIMED_OUT` before submission; there is no agent settlement for
+an unsubmitted request. An operation that conflicts with a pending lease
+mutation can still return `BUSY`.
 
 ## Command output
 
@@ -257,8 +261,8 @@ content. `launched: None` means unknown. Attempts can contain multiple calls.
 
 Teardown frees process capacity before the write. The caller and run wait
 for acknowledgement; failures prevent publication and are retained in
-`run.hook_errors()` even during cancellation. Up to 64 calls can await
-settlement in one session. Bound the write and don't wait on the current
+`run.hook_errors()` even during cancellation. A pending settlement retains
+its admission permit. Bound the write and don't wait on the current
 run. Graceful close drains writes within its shutdown deadline; process
 death, unsubmitted requests and interrupted shutdown can leave outstanding
 reservations. Reconcile those in the application, not by repeating the call.

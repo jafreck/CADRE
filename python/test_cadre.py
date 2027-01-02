@@ -678,17 +678,34 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError, "Invalid output chunk"):
                 await session.exec({"program": "oversized"})
 
-    async def test_slow_reader_bounds_admissions_and_drains_transfer_before_close(self) -> None:
+    async def test_slow_reader_backpressures_admissions_without_interleaving_transfers(self) -> None:
         async def unused(_: Context) -> None:
             self.fail("no invocation")
 
         async with asyncio.timeout(5), Session(runtime=PEER) as session:
             bulk = asyncio.create_task(session.plan([Task("λ" * 500000, unused)]))
             await asyncio.sleep(0)
-            with self.assertRaisesRegex(RuntimeError, "request queue full"):
-                await session.plan([Task("x" * 600000, unused)])
-            await session.aclose()
+            later = asyncio.create_task(session.plan([Task("x" * 600000, unused)]))
+            await asyncio.sleep(0)
+            with self.assertRaisesRegex(RuntimeFailure, "TIMED_OUT"):
+                await session.exec({"program": "never", "timeoutMs": 5})
+            cancelled = asyncio.create_task(session.exec({"program": "never"}))
+            await asyncio.sleep(0)
+            cancelled.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await cancelled
             self.assertEqual((await bulk)["order"], ["received"])
+            self.assertEqual((await later)["order"], ["received"])
+
+    async def test_bursts_above_the_negotiated_window_wait_without_losing_handles(self) -> None:
+        async def worker(i: int) -> int:
+            async def run(_: Context) -> int:
+                return i
+
+            return await session.run_slot(run)
+
+        async with Session(runtime=BINARY, limits={"maxCallbacks": 2, "maxProcesses": 1}) as session:
+            self.assertEqual(await asyncio.gather(*(worker(i) for i in range(200))), list(range(200)))
 
     async def test_stalled_request_writer_fails_pending_work_without_close(self) -> None:
         async def unused(_: Context) -> None:

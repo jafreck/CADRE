@@ -43,6 +43,19 @@ impl Default for Limits {
         }
     }
 }
+
+impl Limits {
+    /// Bound accepted requests separately from work allowed to run concurrently.
+    pub fn admission_window(&self) -> usize {
+        self.max_processes as usize + self.max_callbacks as usize + 64
+    }
+
+    fn max_pending(&self) -> usize {
+        // Leave space for stops, acknowledgements, and lease cleanup under pressure.
+        self.admission_window() * 2 + self.max_callbacks as usize * 2 + 512
+    }
+}
+
 pub type Bindings = BTreeMap<String, u32>;
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]

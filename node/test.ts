@@ -495,12 +495,23 @@ test("the negotiated byte limits allow fragmented output but reject oversized ch
   await assert.rejects(invalid.exec({ program: "oversized" }), /Invalid runtime stream/);
 });
 
-test("a slow reader bounds admissions and drains one contiguous transfer before close", async () => {
+test("a slow reader backpressures admissions without interleaving transfers", async () => {
   await using session = await Session.open({ runtime: peer });
   const bulk = session.plan([task("λ".repeat(500000), () => null)]);
-  const rejected = assert.rejects(session.plan([task("x".repeat(600000), () => null)]), /request queue full/);
-  const [plan] = await Promise.all([bulk, rejected, session.close()]);
-  assert.deepEqual(plan.order, ["received"]);
+  const later = session.plan([task("x".repeat(600000), () => null)]);
+  await assert.rejects(session.exec({ program: "never", timeoutMs: 5 }),
+    (e: unknown) => e instanceof RuntimeError && e.problem.code === "TIMED_OUT");
+  const cancel = new AbortController();
+  const cancelled = session.exec({ program: "never" }, cancel.signal);
+  cancel.abort();
+  await assert.rejects(cancelled, { name: "AbortError" });
+  for (const plan of await Promise.all([bulk, later])) assert.deepEqual(plan.order, ["received"]);
+});
+
+test("bursts above the negotiated window wait without losing run handles", async () => {
+  await using session = await Session.open({ runtime, limits: { maxCallbacks: 2, maxProcesses: 1 } });
+  const results = await Promise.all(Array.from({ length: 200 }, (_, i) => session.runSlot(() => i)));
+  assert.deepEqual(results, Array.from({ length: 200 }, (_, i) => i));
 });
 
 test("a stalled request writer fails pending work without requiring close", { timeout: 10000 }, async () => {

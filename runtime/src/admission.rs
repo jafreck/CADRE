@@ -2,9 +2,6 @@
 use crate::PROCESS_LIMIT;
 use std::collections::BTreeMap;
 
-const MAX_WAITING: usize = 16;
-const MAX_KEYS: usize = 64;
-
 #[derive(Debug, PartialEq)]
 pub enum Permit {
     Run,
@@ -90,34 +87,15 @@ impl Admission {
         if self.running.contains_key(&id) || self.waiting.iter().any(|w| w.id == id) {
             return Err(Rejected::Busy);
         }
-        if let Some(key) = quota {
-            // Reserve room for hints from every admitted key, even before it returns a 429.
-            self.cooldowns.retain(|k, until| {
-                *until > now
-                    || self
-                        .running
-                        .values()
-                        .any(|grant| grant.key.as_ref() == Some(k))
-                    || self.waiting.iter().any(|w| w.grant.key.as_ref() == Some(k))
-            });
-            if !(1..=128).contains(&key.len())
-                || (self.cooldowns.len() >= MAX_KEYS && !self.cooldowns.contains_key(key))
-            {
-                return Err(Rejected::QuotaLimit);
-            }
+        if quota.is_some_and(|key| !(1..=128).contains(&key.len())) {
+            return Err(Rejected::QuotaLimit);
         }
         let wait = slots > self.available()
             || self.ready_at(quota) > now
             || self.waiting.iter().any(|w| {
                 !w.cancelled && w.deadline > now && self.ready_at(w.grant.key.as_deref()) <= now
             });
-        if wait && self.waiting.len() >= MAX_WAITING {
-            return Err(Rejected::Busy);
-        }
         let key = quota.map(str::to_owned);
-        if let Some(key) = &key {
-            self.cooldowns.entry(key.clone()).or_default();
-        }
         let grant = Grant { slots, key };
         if wait {
             self.waiting.push(Waiter {
@@ -144,6 +122,7 @@ impl Admission {
         if let Some(grant) = self.running.remove(&id)
             && let (Some(key), Some(delay)) = (grant.key, retry_after_ms)
         {
+            self.cooldowns.retain(|_, until| *until > now);
             let until = self.cooldowns.entry(key).or_default();
             *until = (*until).max(now.saturating_add(delay.into()));
         }
@@ -298,29 +277,37 @@ mod tests {
     }
 
     #[test]
-    fn waiting_has_its_own_bound_and_groups_must_fit() {
+    fn large_bursts_wait_and_independent_quota_keys_can_still_run() {
         let mut admission = cooling();
-        for id in 2..2 + MAX_WAITING as u32 {
+        for id in 2..202 {
             assert_eq!(
                 admission.request(20, id, 1, 500, Some("a")),
                 Ok(Permit::Wait)
             );
         }
-        assert_eq!(
-            admission.request(20, 50, 1, 500, Some("a")),
-            Err(Rejected::Busy)
-        );
+        for id in 202..302 {
+            assert_eq!(
+                admission.request(20, id, 1, 500, Some(&id.to_string())),
+                Ok(Permit::Run)
+            );
+            admission.finish(20, id, Some(100));
+        }
         for size in [0, PROCESS_LIMIT + 1] {
             assert_eq!(
-                admission.request(20, 51, size, 500, None),
+                admission.request(20, 302, size, 500, None),
                 Err(Rejected::InvalidGroup)
             );
         }
         assert_eq!(
-            admission.request(20, 52, PROCESS_LIMIT, 500, None),
+            admission.request(20, 302, PROCESS_LIMIT, 500, None),
             Ok(Permit::Run)
         );
-        assert_eq!(admission.request(20, 53, 1, 500, None), Err(Rejected::Busy));
+        assert_eq!(admission.request(20, 303, 1, 500, None), Ok(Permit::Wait));
+        admission.finish(30, 302, None);
+        assert_eq!(
+            admission.advance(30),
+            Some((303, Wake::Run { remaining_ms: 490 }))
+        );
     }
 
     #[test]

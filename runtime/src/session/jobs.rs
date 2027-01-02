@@ -1,5 +1,4 @@
 use super::engine::{Event, Response, invalid};
-use super::{ADMISSION_PENDING, MAX_PENDING};
 use crate::admission::{Admission, Permit, Rejected, Wake};
 use crate::execution::{Agent, AgentOutcome, Effective, Execution, Launch, Sandbox, Status};
 use crate::workspace::{Access, Info, Operation, Workspace};
@@ -59,6 +58,7 @@ impl Pending {
 
 #[derive(Default)]
 struct Job {
+    release: bool,
     invocation: Option<u32>,
     cancel: Option<oneshot::Sender<()>>,
     pending: Option<Box<Pending>>,
@@ -92,6 +92,7 @@ struct Invocation {
 
 #[derive(Default)]
 pub struct Jobs {
+    releasing: usize,
     live: BTreeMap<u32, Job>,
     workers: JoinSet<(u32, Completed)>,
     pub sandbox: Option<Arc<Sandbox>>,
@@ -131,6 +132,9 @@ impl Jobs {
     }
 
     fn track(&mut self, id: u32, job: Job) {
+        if job.release {
+            self.releasing += 1;
+        }
         if let Some(owner) = job.invocation {
             self.scopes.get_mut(&owner).unwrap().pending += 1;
         }
@@ -144,15 +148,6 @@ impl Jobs {
         invocation: Option<u32>,
         lease_id: Option<String>,
     ) -> Vec<Event> {
-        let release = matches!(operation, Operation::Release {});
-        let limit = if release {
-            MAX_PENDING
-        } else {
-            ADMISSION_PENDING
-        };
-        if self.live.len() >= limit {
-            return vec![invalid(id, "BUSY", "too many pending operations")];
-        }
         let Some(workspace) = self.workspace.clone() else {
             return vec![invalid(id, "NOT_AUTHORIZED", "no workspace grant")];
         };
@@ -160,6 +155,7 @@ impl Jobs {
         self.track(
             id,
             Job {
+                release: matches!(operation, Operation::Release {}),
                 invocation,
                 cancel: Some(cancel),
                 ..Default::default()
@@ -175,6 +171,14 @@ impl Jobs {
     }
     pub fn active(&self) -> bool {
         !self.live.is_empty()
+    }
+
+    pub fn pending(&self) -> usize {
+        self.live.len() - self.releasing
+    }
+
+    pub fn releasing(&self) -> usize {
+        self.releasing
     }
 
     pub fn owns(&self, invocation: u32) -> bool {
@@ -383,8 +387,8 @@ impl Jobs {
                         "INVALID_REQUEST",
                         "expected a nonempty check group within the process limit",
                     ),
-                    Rejected::Busy => ("BUSY", "process wait queue full"),
-                    Rejected::QuotaLimit => ("QUOTA_LIMIT", "invalid or excessive quota keys"),
+                    Rejected::Busy => ("BUSY", "duplicate process request"),
+                    Rejected::QuotaLimit => ("QUOTA_LIMIT", "invalid quota key"),
                 };
                 return vec![invalid(id, code, message)];
             }
@@ -501,6 +505,9 @@ impl Jobs {
             break (id, pending.interrupted(status));
         };
         let job = self.live.remove(&id).unwrap();
+        if job.release {
+            self.releasing -= 1;
+        }
         let handle = job.invocation.map(|owner| {
             let scope = self.scopes.get_mut(&owner).unwrap();
             scope.pending -= 1;

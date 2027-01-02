@@ -83,6 +83,16 @@ pub enum Command {
 }
 
 impl Command {
+    pub fn needs_admission(&self) -> bool {
+        match self {
+            Self::Workspace { operation, .. } => !matches!(operation, Operation::Release {}),
+            Self::Agent { .. } | Self::Exec { .. } | Self::Verify { .. } | Self::Check { .. } => {
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Invocation whose lifetime bounds this operation, if any.
     pub fn owner(&self) -> Option<u32> {
         match self {
@@ -261,6 +271,12 @@ impl Engine {
         }
         self.last_id = id;
         let now = self.now();
+        // SDKs wait before submitting. Bound a raw client that ignores the window.
+        if command.needs_admission()
+            && self.jobs.pending() >= self.scheduler.limits.admission_window()
+        {
+            return vec![invalid(id, "BUSY", "session admission window exceeded")];
+        }
         // Cleanup remains available after the owning callback is cancelled.
         if let Command::Workspace {
             operation: Operation::Release {},
@@ -268,6 +284,9 @@ impl Engine {
             ..
         } = command
         {
+            if self.jobs.releasing() >= self.scheduler.limits.max_pending() {
+                return vec![invalid(id, "BUSY", "session cleanup window exceeded")];
+            }
             return self.jobs.manage(id, Operation::Release {}, None, lease_id);
         }
         let owner = command.owner();

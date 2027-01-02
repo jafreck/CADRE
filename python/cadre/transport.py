@@ -49,6 +49,8 @@ class Transport:
         self._ids = itertools.count(1)
         self._pending: dict[int, tuple[asyncio.Future[wire.ResultBody], Run | None]] = {}
         self._outbox: deque[tuple[int, bytes, bool]] = deque()
+        self._admissions = asyncio.Lock()
+        self._space = asyncio.Event()
         self._queued_bytes = 0
         self._reply_bytes = 0
         self._writer: asyncio.Task[None] | None = None
@@ -72,7 +74,59 @@ class Transport:
         self._reader = asyncio.create_task(self._read(self._child.stdout))
 
     async def _wait_reply(self, request: wire.Request) -> tuple[wire.ResultBody, asyncio.CancelledError | None]:
-        return await _shield(self._send(request), lambda: self._stop_request(request["id"]))
+        pending = await self._admit(request)
+        return await _shield(pending, lambda: self._stop_request(request["id"]))
+
+    async def _admit(self, request: wire.Request, run: Run | None = None) -> asyncio.Future[wire.ResultBody]:
+        if not self._child:
+            raise RuntimeError("Session not open")
+        if (request["method"] not in self._limits["admissionMethods"]
+                or (request["method"] == "workspace.apply" and request["params"]["operation"]["action"] == "release")):
+            return self._send(request, run)
+        # Serialize only admission, never execution or replies. A control message
+        # may overtake a waiter, so assign the wire ID only when ready to send.
+        launches: list[wire.Launch] = []
+        if request["method"] == "sandbox.exec" or request["method"] == "agent.run":
+            launches = [request["params"]["launch"]]
+        elif request["method"] == "sandbox.check":
+            launches = request["params"]["commands"]
+        budgets = [ms if (ms := item.get("timeoutMs")) is not None else 30_000 for item in launches]
+        # Keep invalid values intact for the runtime's normal policy rejection.
+        if any(type(ms) is not int or not 1 <= ms <= 3_600_000 for ms in budgets):
+            budgets = []
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        timeout = min(budgets) / 1000 if budgets else None
+        try:
+            async with asyncio.timeout(timeout), self._admissions:
+                while True:
+                    if self._failure:
+                        raise self._failure
+                    if self._closing or not self._child or not self._child.stdin:
+                        raise RuntimeError("Session is closing")
+                    total = self._queued_bytes + self._reply_bytes + self._child.stdin.transport.get_write_buffer_size()
+                    if len(self._pending) < self._limits["admissionPending"]:
+                        request["id"] = next(self._ids)
+                        elapsed = int((loop.time() - started) * 1000)
+                        if elapsed and budgets:
+                            if elapsed >= min(budgets):
+                                raise TimeoutError
+                            adjusted: list[wire.Launch] = [
+                                {**item, "timeoutMs": ms - elapsed} for item, ms in zip(launches, budgets)
+                            ]
+                            if request["method"] == "sandbox.check":
+                                request["params"]["commands"] = adjusted
+                            elif request["method"] == "sandbox.exec" or request["method"] == "agent.run":
+                                request["params"]["launch"] = adjusted[0]
+                        data = _encode(request)
+                        if len(data) > self._limits["logicalBytes"]:
+                            raise ValueError("Request exceeds logical budget")
+                        if not total or total + len(data) <= self._limits["inFlightBytes"]:
+                            return self._send(request, run, data)
+                    self._space.clear()
+                    await self._space.wait()
+        except TimeoutError as exc:
+            raise RuntimeFailure({"domain": "runtime", "code": "TIMED_OUT", "message": "timed out before admission"}) from exc
 
     async def _settle(self, request: wire.Request) -> wire.ResultBody:
         result, cancelled = await self._wait_reply(request)
@@ -84,14 +138,15 @@ class Transport:
         self._control({"kind": "request", "id": next(self._ids), "method": "runtime.stop",
                        "params": {"requestId": request_id}})
 
-    def _send(self, request: wire.Request, run: Run | None = None) -> asyncio.Future[wire.ResultBody]:
+    def _send(self, request: wire.Request, run: Run | None = None, data: bytes | None = None) -> asyncio.Future[wire.ResultBody]:
         if self._failure:
             raise self._failure
         if self._closing and request["method"] != "runtime.close":
             raise RuntimeError("Session is closing")
         if not self._child or not self._child.stdin:
             raise RuntimeError("Session not open")
-        data = _encode(request)
+        if data is None:
+            data = _encode(request)
         stdin = self._child.stdin
         limits = None if request["method"] == "runtime.hello" else self._limits
         logical = limits["logicalBytes"] if limits else _LIMIT - 1
@@ -100,15 +155,10 @@ class Transport:
         reply = limits is not None and request["method"] in limits["replyMethods"]
         if limits:
             window = limits["inFlightBytes"]
-            admission = request["method"] in limits["admissionMethods"]
-            if request["method"] == "workspace.apply" and request["params"]["operation"]["action"] == "release":
-                admission = False
             # Allow one oversized admission on an idle pipe. Reserve a control window and one reply per grant.
-            total = self._queued_bytes + self._reply_bytes + stdin.transport.get_write_buffer_size()
-            pressured = len(self._pending) >= limits["admissionPending"] or (total > 0 and total + len(data) > window)
             full = (self._reply_bytes + len(data) > limits["maxGrants"] * logical if reply
                     else self._queued_bytes + len(data) > max(logical, window) + max(_LIMIT, window))
-            if full or len(self._pending) >= limits["maxPending"] or (admission and pressured):
+            if full or len(self._pending) >= limits["maxPending"]:
                 raise RuntimeError("Runtime request queue full")
         response = asyncio.get_running_loop().create_future()
         self._pending[request["id"]] = (response, run)
@@ -141,6 +191,7 @@ class Transport:
                     self._reply_bytes -= len(data)
                 else:
                     self._queued_bytes -= len(data)
+                self._space.set()
         except TimeoutError:
             self._fail(TimeoutError("Runtime writer stalled"))
         except Exception as exc:
@@ -182,7 +233,7 @@ class Transport:
             expected, data = self._transfers.setdefault(key, (total, bytearray()))
             part = base64.b64decode(reply["base64"], validate=True)
             if (not _LIMIT <= total <= self._limits["logicalBytes"] or total != expected or offset != len(data)
-                    or len(part) != min(self._limits["chunkBytes"], total - offset) or len(self._transfers) > 128):
+                    or len(part) != min(self._limits["chunkBytes"], total - offset) or len(self._transfers) > self._limits["maxPending"]):
                 raise RuntimeError("Invalid output chunk")
             data.extend(part)
             if len(data) == total:
@@ -213,6 +264,7 @@ class Transport:
         else:
             raise RuntimeError("Invalid runtime reply")
         del self._pending[reply["id"]]
+        self._space.set()
 
     async def _drain(self, stream: asyncio.StreamReader) -> None:
         while data := await stream.read(4096):
@@ -240,6 +292,7 @@ class Transport:
         if self._failure:
             return
         self._failure = error
+        self._space.set()
         for future, _ in self._pending.values():
             if not future.done():
                 future.set_exception(error)
@@ -280,6 +333,7 @@ class Transport:
             async with asyncio.timeout(5):
                 if not self._closing:
                     self._closing = True
+                    self._space.set()
                     await self._send({
                         "kind": "request", "id": next(self._ids),
                         "method": "runtime.close", "params": {},

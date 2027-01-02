@@ -192,7 +192,7 @@ class Session(Transport):
         }
         if self._settled is not None or (loops and self._settlements):
             request["params"]["observeAttempts"] = True
-        started = self._send(request, run)
+        started = await self._admit(request, run)
         _, cancelled = await _shield(started)
         if cancelled:
             await run.cancel()

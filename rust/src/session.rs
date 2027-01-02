@@ -14,7 +14,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::{
-    sync::{mpsc, oneshot, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
     task::JoinHandle,
 };
 
@@ -175,7 +175,10 @@ impl SessionBuilder {
         let (tx, rx) = mpsc::channel(64);
         let (cleanup, abandoned) = mpsc::unbounded_channel();
         let (stop, closing) = oneshot::channel();
-        let client = Client(tx);
+        let client = Client {
+            tx,
+            admissions: Arc::new(Semaphore::new(self.limits.admission_window())),
+        };
         let await_completion = self.hooks.completed.is_some();
         let driver = Driver::new(engine, client.clone(), self.hooks, cleanup);
         Ok(Session {
@@ -192,6 +195,7 @@ pub(crate) struct Request {
     pub reply: oneshot::Sender<Result<Delivery>>,
     pub start: Option<Box<crate::driver::State>>,
     pub settlement: Option<crate::operations::SettlementHook>,
+    pub permit: Option<OwnedSemaphorePermit>,
 }
 
 // A cancelled waiter may disappear even after a successful send. Retire the
@@ -219,22 +223,67 @@ impl Drop for Delivery {
 }
 
 #[derive(Clone)]
-pub(crate) struct Client(mpsc::Sender<Request>);
+pub(crate) struct Client {
+    tx: mpsc::Sender<Request>,
+    admissions: Arc<Semaphore>,
+}
 
 impl Client {
     pub(crate) async fn send(
         &self,
-        command: Command,
+        mut command: Command,
         start: Option<Box<crate::driver::State>>,
         settlement: Option<crate::operations::SettlementHook>,
     ) -> Result<Response> {
+        let permit = if command.needs_admission() {
+            let launches: &mut [_] = match &mut command {
+                Command::Agent { launch, .. } | Command::Exec { launch, .. } => {
+                    std::slice::from_mut(launch)
+                }
+                Command::Check { commands, .. } => commands.as_mut_slice(),
+                _ => &mut [],
+            };
+            let acquire = self.admissions.clone().acquire_owned();
+            let budget = launches
+                .iter()
+                .map(|launch| launch.timeout_ms.unwrap_or(30_000));
+            let valid = budget.clone().all(|ms| (1..=3_600_000).contains(&ms));
+            let permit = if let Some(ms) = budget.min().filter(|_| valid) {
+                let timeout = Error::Runtime {
+                    code: "TIMED_OUT",
+                    message: "timed out before admission",
+                };
+                let started = tokio::time::Instant::now();
+                let permit =
+                    tokio::time::timeout(std::time::Duration::from_millis(ms.into()), acquire)
+                        .await
+                        .map_err(|_| timeout.clone())?;
+                let elapsed = started.elapsed().as_millis();
+                if elapsed > 0 {
+                    if elapsed >= u128::from(ms) {
+                        return Err(timeout);
+                    }
+                    for launch in launches {
+                        launch.timeout_ms =
+                            Some(launch.timeout_ms.unwrap_or(30_000) - elapsed as u32);
+                    }
+                }
+                permit
+            } else {
+                acquire.await
+            };
+            Some(permit.map_err(|_| Error::Closed)?)
+        } else {
+            None
+        };
         let (reply, response) = oneshot::channel();
-        self.0
+        self.tx
             .send(Request {
                 command,
                 reply,
                 start,
                 settlement,
+                permit,
             })
             .await
             .map_err(|_| Error::Closed)?;

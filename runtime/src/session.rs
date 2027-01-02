@@ -17,8 +17,6 @@ use transport::{Chunk, Outbox, RequestBuffer};
 const LIMIT: usize = 64 * 1024;
 const MAX_RESULT_BYTES: usize = (u32::MAX as usize - LIMIT) / 6;
 const VERSION: u32 = 4;
-const ADMISSION_PENDING: usize = 64;
-const MAX_PENDING: usize = 512;
 const ADMISSION_METHODS: &[&str] = &[
     "graph.start",
     "graph.plan",
@@ -335,8 +333,8 @@ impl Session {
                         admission_methods: ADMISSION_METHODS,
                         reply_methods: REPLY_METHODS,
                         max_grants: limits.max_callbacks,
-                        admission_pending: ADMISSION_PENDING,
-                        max_pending: MAX_PENDING + limits.max_callbacks as usize * 2,
+                        admission_pending: limits.admission_window(),
+                        max_pending: limits.max_pending(),
                     },
                     capabilities,
                 },
@@ -345,31 +343,6 @@ impl Session {
         let Some(engine) = &mut self.engine else {
             return vec![invalid(id, "HELLO_REQUIRED", "send runtime.hello first")];
         };
-        if out.congested()
-            && !matches!(
-                call,
-                Call::Workspace {
-                    operation: Operation::Release {},
-                    ..
-                }
-            )
-            && matches!(
-                call,
-                Call::Start { .. }
-                    | Call::Plan { .. }
-                    | Call::Workspace { .. }
-                    | Call::Check { .. }
-                    | Call::Exec { .. }
-                    | Call::Verify { .. }
-                    | Call::Agent { .. }
-            )
-        {
-            return vec![invalid(
-                id,
-                "BUSY",
-                "drain pending results before submitting work",
-            )];
-        }
         let command = match call {
             Call::Plan { tasks } => Command::Plan { tasks },
             Call::Stop { request_id } => Command::Stop { request_id },

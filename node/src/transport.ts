@@ -31,6 +31,7 @@ export function validateLimits(bounds: StreamLimits) {
 export class Transport {
   readonly child: ChildProcessWithoutNullStreams;
   readonly pending = new Map<number, Pending>();
+  readonly #waiters = new Set<() => void>();
   readonly #outbox: { id: number; data: Buffer; offset: number; reply: boolean }[] = [];
   #queuedBytes = 0;
   #replyBytes = 0;
@@ -51,7 +52,10 @@ export class Transport {
     const fail = (error: Error) => this.fail(error);
     child.on("error", fail);
     child.stdin.on("error", fail);
-    child.stdin.on("drain", () => this.#write());
+    child.stdin.on("drain", () => {
+      this.#write();
+      this.#wake();
+    });
     child.stdout.on("error", fail);
     child.stderr.on("error", fail);
     child.stderr.on("data", (chunk: Buffer) => {
@@ -97,10 +101,73 @@ export class Transport {
     return Buffer.from(json);
   }
 
-  async send(request: Request, run?: Callbacks): Promise<ResultBody> {
+  #wake() {
+    if (this.failure || this.closing) {
+      for (const wake of this.#waiters) wake();
+      this.#waiters.clear();
+    } else {
+      this.#waiters.values().next().value?.();
+    }
+  }
+
+  async send(request: Request, run?: Callbacks, signal?: AbortSignal): Promise<ResultBody> {
     if (this.failure) throw this.failure;
     if (this.closing && request.method !== "runtime.close") throw new Error("Session is closing");
-    return this.enqueue(request, this.encode(request), run);
+    const release = request.method === "workspace.apply" && request.params.operation.action === "release";
+    if (request.method === "runtime.hello" || release || !this.limits.admissionMethods.includes(request.method)) {
+      return this.enqueue(request, this.encode(request), run);
+    }
+    // Only the first waiter encodes a request. Control messages and callback replies
+    // bypass admission, so a cancellation can always unblock a saturated session.
+    const launches = request.method === "sandbox.check" ? request.params.commands
+      : request.method === "sandbox.exec" || request.method === "agent.run" ? [request.params.launch] : [];
+    const started = performance.now();
+    // Preserve invalid timeout values for the runtime's normal policy rejection.
+    const budgets = launches.map(launch => launch.timeoutMs ?? 30000);
+    const budget = budgets.every(ms => Number.isInteger(ms) && ms >= 1 && ms <= 3_600_000)
+      ? budgets.reduce((a, b) => Math.min(a, b), Infinity) : Infinity;
+    let resume: (() => void) | undefined;
+    let timer: NodeJS.Timeout | undefined;
+    const wake = () => resume?.();
+    try {
+      while (true) {
+        signal?.throwIfAborted();
+        if (this.failure) throw this.failure;
+        if (this.closing) throw new Error("Session is closing");
+        const elapsed = Math.floor(performance.now() - started);
+        if (resume && elapsed >= budget) {
+          throw new RuntimeError({ domain: "runtime", code: "TIMED_OUT", message: "timed out before admission" });
+        }
+        if (this.pending.size < this.limits.admissionPending &&
+            (!this.#waiters.size || this.#waiters.values().next().value === wake)) {
+          if (resume) {
+            request.id = ++this.#id;
+          }
+          if (resume && Number.isFinite(budget)) {
+            const adjusted = launches.map((launch, i) => ({ ...launch, timeoutMs: budgets[i]! - elapsed }));
+            if (request.method === "sandbox.check") request.params.commands = adjusted;
+            if (request.method === "sandbox.exec" || request.method === "agent.run") request.params.launch = adjusted[0]!;
+          }
+          const data = this.encode(request);
+          const total = this.#queuedBytes + this.#replyBytes + this.child.stdin.writableLength;
+          if (!total || total + data.length <= this.limits.inFlightBytes) {
+            return this.enqueue(request, data, run);
+          }
+        }
+        const ready = Promise.withResolvers<void>();
+        resume = ready.resolve;
+        this.#waiters.add(wake);
+        if (Number.isFinite(budget)) timer = setTimeout(wake, budget - elapsed);
+        signal?.addEventListener("abort", wake, { once: true });
+        try { await ready.promise; }
+        finally {
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", wake);
+        }
+      }
+    } finally {
+      if (this.#waiters.delete(wake)) this.#wake();
+    }
   }
 
   enqueue(request: Request, data: Buffer, run?: Callbacks): Promise<ResultBody> {
@@ -116,16 +183,12 @@ export class Transport {
   }
 
   #checkQueue(request: Request, bytes: number) {
-    const { admissionMethods, replyMethods, admissionPending, maxPending, maxGrants, logicalBytes, inFlightBytes } = this.limits;
-    const release = request.method === "workspace.apply" && request.params.operation.action === "release";
-    const admission = admissionMethods.includes(request.method) && !release;
+    const { replyMethods, maxPending, maxGrants, logicalBytes, inFlightBytes } = this.limits;
     const reply = replyMethods.includes(request.method);
     // Allow one oversized admission on an idle pipe. Reserve a control window and one reply per grant.
-    const total = this.#queuedBytes + this.#replyBytes + this.child.stdin.writableLength;
-    const pressured = this.pending.size >= admissionPending || (total > 0 && total + bytes > inFlightBytes);
     const full = reply ? this.#replyBytes + bytes > maxGrants * logicalBytes
       : this.#queuedBytes + bytes > Math.max(logicalBytes, inFlightBytes) + Math.max(limit, inFlightBytes);
-    if (full || this.pending.size >= maxPending || (admission && pressured)) {
+    if (full || this.pending.size >= maxPending) {
       throw new Error("Runtime request queue full");
     }
     return reply;
@@ -169,7 +232,7 @@ export class Transport {
     if (!Number.isSafeInteger(total) || total < limit || total > this.limits.logicalBytes ||
         !Number.isSafeInteger(transfer) || partial.total !== total || offset !== partial.used ||
         data.length !== Math.min(this.limits.chunkBytes, total - offset) ||
-        data.toString("base64") !== chunk.base64 || this.#transfers.size > 128) throw new Error("Invalid output chunk");
+        data.toString("base64") !== chunk.base64 || this.#transfers.size > this.limits.maxPending) throw new Error("Invalid output chunk");
     partial.parts.push(data);
     partial.used += data.length;
     if (partial.used < total) this.#transfers.set(transfer, partial);
@@ -196,6 +259,7 @@ export class Transport {
         pending.resolve(reply.result);
       } else throw new Error("Invalid runtime reply");
       this.pending.delete(reply.id);
+      this.#wake();
       return;
     }
     const { handleId, event } = reply;
@@ -207,6 +271,7 @@ export class Transport {
   fail(error: Error) {
     if (this.failure) return;
     this.failure = error;
+    this.#wake();
     clearTimeout(this.#stall);
     this.#outbox.length = 0;
     this.#queuedBytes = this.#replyBytes = 0;
@@ -226,7 +291,9 @@ export class Transport {
   }
 
   close(): Promise<void> {
-    return this.closing ??= this.#shutdown();
+    this.closing ??= this.#shutdown();
+    this.#wake();
+    return this.closing;
   }
 
   async #shutdown() {

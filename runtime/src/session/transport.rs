@@ -220,10 +220,6 @@ impl Outbox {
         self.limit = (6 * result).max(4 * CAPTURE) + LIMIT;
     }
 
-    pub fn congested(&self) -> bool {
-        self.bytes >= ADMISSION_BYTES || self.streams.len() >= 1024
-    }
-
     pub fn can_read(&self) -> bool {
         self.bytes < self.limit + 2 * ADMISSION_BYTES && self.streams.len() < 2048
     }

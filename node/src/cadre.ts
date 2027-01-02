@@ -86,13 +86,13 @@ export class Session implements AsyncDisposable {
 
   #operations(invocation: number, signal: AbortSignal): Pick<Context, "exec" | "agent" | "check" | "workspace" | "use"> {
     return {
-      exec: launch => this.#process(launch, null, invocation),
-      agent: (launch, agent) => this.#agent(launch, agent, invocation),
-      check: (commands, options) => this.#check(commands, invocation, null, options),
+      exec: launch => this.#process(launch, null, invocation, signal),
+      agent: (launch, agent) => this.#agent(launch, agent, invocation, signal),
+      check: (commands, options) => this.#check(commands, invocation, null, options, signal),
       workspace: workspace(operation => this.#workspace(operation, invocation, null, signal)),
       use: ({ leaseId }) => ({
-        ...this.#use(leaseId, invocation),
-        check: (commands, options) => this.#check(commands, invocation, leaseId, options),
+        ...this.#use(leaseId, invocation, signal),
+        check: (commands, options) => this.#check(commands, invocation, leaseId, options, signal),
       }),
     };
   }
@@ -139,14 +139,15 @@ export class Session implements AsyncDisposable {
     return this.#use(lease.leaseId, null);
   }
 
-  #use(leaseId: string, invocation: number | null) {
+  #use(leaseId: string, invocation: number | null, owner?: AbortSignal) {
     if (!leaseId) throw new Error("Missing workspace lease");
-    const apply = (operation: Operation) => this.#workspace(operation, invocation, leaseId);
+    const apply = (operation: Operation) => this.#workspace(operation, invocation, leaseId, owner);
+    const combined = (signal?: AbortSignal) => owner && signal ? AbortSignal.any([owner, signal]) : owner ?? signal;
     return {
-      verify: () => this.#verify(invocation, leaseId),
-      exec: (launch: Launch, signal?: AbortSignal) => this.#process(launch, null, invocation, signal, leaseId),
+      verify: () => this.#verify(invocation, leaseId, owner),
+      exec: (launch: Launch, signal?: AbortSignal) => this.#process(launch, null, invocation, combined(signal), leaseId),
       agent: (launch: Launch, agent: Agent, options: { signal?: AbortSignal } = {}) =>
-        this.#agent(launch, agent, invocation, options.signal, leaseId),
+        this.#agent(launch, agent, invocation, combined(options.signal), leaseId),
       inspect: () => apply({ action: "inspect" }),
       status: () => apply({ action: "status" }),
       discard: (expectedHead: string) => apply({ action: "discard", expectedHead }),
@@ -163,8 +164,8 @@ export class Session implements AsyncDisposable {
     return this.#verify(null, null);
   }
 
-  async #verify(invocation: number | null, leaseId: string | null) {
-    const result = await this.#transport.send({ ...this.#transport.header(), method: "sandbox.verify", params: { invocation, leaseId } });
+  async #verify(invocation: number | null, leaseId: string | null, signal?: AbortSignal) {
+    const result = await this.#transport.send({ ...this.#transport.header(), method: "sandbox.verify", params: { invocation, leaseId } }, undefined, signal);
     if (!result.execution?.proof || (result.invocation ?? null) !== invocation) throw new Error("Missing confinement proof");
     return result.execution;
   }
@@ -172,7 +173,7 @@ export class Session implements AsyncDisposable {
   async #workspace(operation: Operation, invocation: number | null, leaseId: string | null = null, signal?: AbortSignal) {
     signal?.throwIfAborted();
     const { workspace } = await this.#transport.send({ ...this.#transport.header(), method: "workspace.apply",
-      params: { operation, invocation, leaseId } });
+      params: { operation, invocation, leaseId } }, undefined, signal);
     if (!workspace) throw new Error("Missing workspace result");
     if (signal?.aborted && (operation.action === "checkout" || operation.action === "private")) {
       // A cancelled invocation cannot submit cleanup work. Release the undelivered lease on the session.
@@ -182,10 +183,10 @@ export class Session implements AsyncDisposable {
     return Object.freeze(workspace);
   }
 
-  async #check(commands: readonly Launch[], invocation: number, leaseId: string | null, options: CheckOptions = {}) {
+  async #check(commands: readonly Launch[], invocation: number, leaseId: string | null, options: CheckOptions = {}, signal?: AbortSignal) {
     const result = await this.#transport.send({ ...this.#transport.header(), method: "sandbox.check",
       params: { commands: [...commands], invocation, leaseId,
-        policies: [...options.policies ?? []], advisory: [...options.advisory ?? []] } });
+        policies: [...options.policies ?? []], advisory: [...options.advisory ?? []] } }, undefined, signal);
     if (!result.verification || result.invocation !== invocation) throw new Error("Unexpected verification result");
     if (result.verification.errorCode != null) throw new VerificationError(result.verification);
     return result.verification;
@@ -226,14 +227,14 @@ export class Session implements AsyncDisposable {
       ? { ...header, method: "agent.run", params: { launch, agent, invocation, leaseId } }
       : { ...header, method: "sandbox.exec", params: { launch, invocation, leaseId } };
     const abort = () => {
-      if (!this.#transport.closing && this.#transport.pending.has(header.id)) {
-        this.#transport.send({ ...this.#transport.header(), method: "runtime.stop", params: { requestId: header.id } })
+      if (!this.#transport.closing && this.#transport.pending.has(request.id)) {
+        this.#transport.send({ ...this.#transport.header(), method: "runtime.stop", params: { requestId: request.id } })
           .catch(error => this.#transport.fail(error));
       }
     };
     signal?.addEventListener("abort", abort, { once: true });
     try {
-      const result = await this.#transport.send(request);
+      const result = await this.#transport.send(request, undefined, signal);
       if (!result.execution || (result.invocation ?? null) !== invocation) throw new Error("Unexpected process result");
       const stdout = Buffer.from(result.stdout, "base64"), stderr = Buffer.from(result.stderr, "base64");
       if ([stdout, stderr].some(data => data.length > this.#transport.limits.captureBytes)) throw new Error("Invalid command capture");
@@ -279,7 +280,7 @@ export class Session implements AsyncDisposable {
       ...this.#transport.header(), method: "graph.start",
       params: { priority, awaitCompletion: Boolean(this.#options.onAttemptCompleted), loops, tasks: lower(tasks),
         ...((this.#options.onAttemptSettled || (loops.length && this.#settlements)) && { observeAttempts: true }) },
-    }, run);
+    }, run, signal);
     if (handleId === undefined) throw new Error("Missing run handle");
     if (signal && this.#transport.runs.has(handleId)) {
       const abort = () => {

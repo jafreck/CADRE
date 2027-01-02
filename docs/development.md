@@ -136,8 +136,12 @@ chunks in both directions. Both SDKs wait for pipe capacity, reserve space
 for replies and control requests, and reject new admissions under pressure.
 The [transport](../runtime/src/session/transport.rs) keeps the stdin reader
 independent of nonblocking output and rotates bulk replies one frame at a
-time. Under pressure new admissions can receive `BUSY`; accepted results
-are not dropped.
+time. The SDKs wait for room in the admission window, sized for the
+configured callbacks and processes plus 64 requests. Cancellation, lease
+release and callback replies bypass that wait. Pipe clients assign fresh
+request IDs after waiting so control traffic can overtake an admission.
+Raw clients exceeding the negotiated window can receive `BUSY`; accepted
+results are not dropped.
 A writer stalled for five seconds fails the session. A run's terminal event
 cannot overtake a scoped bulk reply. Ordinary native outputs stay in the host;
 explicitly schema-constrained values also cross the pipe for validation.
