@@ -138,6 +138,12 @@ or raising in either hook fails the run and preserves the local cause.
 Hooks hold the callback slot. They can overlap across slots; don't wait on
 work that requires the slot you're holding.
 
+To distinguish concurrent runs of the same graph, pass `session.start(tasks,
+{ context: issue })` or `session.start(tasks, context=issue)`. Both hooks and
+`ctx.attempt.context` receive that same host object, including on retries,
+repairs and expanded tasks. It is never sent to Rust or stored by Cadre.
+`runSlot` / `run_slot` accepts the same option.
+
 Each grant, including a retry or repair, has a fresh `invocation`. The event
 and `ctx.attempt` identify the run (`handleId` / `handle_id`), logical `task`,
 actual `callback`, `iteration` and optional `retry` feedback. For a generated

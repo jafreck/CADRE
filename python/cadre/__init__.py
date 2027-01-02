@@ -242,6 +242,7 @@ class Attempt:
     retry: wire.Retry | None
     _: KW_ONLY
     parent_expansion: str | None = None
+    context: object = None
 
 
 @dataclass(frozen=True)
@@ -281,7 +282,9 @@ class RuntimeFailure(RuntimeError):
 
 
 class Run:
-    def __init__(self, session: Session, tasks: Sequence[Task[object]], loops: Sequence[VerificationLoop]) -> None:
+    def __init__(self, session: Session, tasks: Sequence[Task[object]], loops: Sequence[VerificationLoop],
+                 context: object = None) -> None:
+        self._context = context
         self._session = session
         self._completions: dict[int, CompletedAttempt] = {}
         self._hooks: set[asyncio.Task[None]] = set()
@@ -364,7 +367,7 @@ class Run:
                 raise RuntimeError("Unknown callback")
             attempt = Attempt(self._handle, invocation, event["task"], name,
                               event.get("iteration", 1), event.get("retry"),
-                              parent_expansion=event.get("parentExpansion"))
+                              parent_expansion=event.get("parentExpansion"), context=self._context)
             ctx = Context(self, attempt, event["bindings"], event.get("failures", []))
 
             async def invoke() -> object:
@@ -477,7 +480,7 @@ class Run:
                 result = deepcopy(output["value"]) if output else self._values.get(invocation)
                 self._completions[invocation] = CompletedAttempt(
                     self._handle, invocation, attempt.task, attempt.callback, attempt.iteration, attempt.retry, result,
-                    parent_expansion=attempt.parent_expansion)
+                    parent_expansion=attempt.parent_expansion, context=attempt.context)
         except (Exception, asyncio.CancelledError) as exc:
             self._causes[invocation] = exc
             output = None
@@ -672,16 +675,16 @@ class Session:
         return plan
 
     async def run_slot[T](self, fn: Callable[[Context], Awaitable[T]], *, lane: str = "default",
-                          weight: int = 1, priority: int = 0) -> T:
+                          weight: int = 1, priority: int = 0, context: object = None) -> T:
         slot = Task("slot", fn, lane=lane, weight=weight)
-        run = await self.start([slot], priority=priority)
+        run = await self.start([slot], priority=priority, context=context)
         return (await run.result()).output(slot)
 
     async def start(self, tasks: Sequence[Task[object]], *, priority: int = 0,
-                    loops: Sequence[VerificationLoop] = ()) -> Run:
+                    loops: Sequence[VerificationLoop] = (), context: object = None) -> Run:
         if self._closing:
             raise RuntimeError("Session is closing")
-        run = Run(self, tasks, loops)
+        run = Run(self, tasks, loops, context)
         started = self._send({
             "kind": "request", "id": next(self._ids), "method": "graph.start",
             "params": {"tasks": _lower(tasks), "priority": priority, "awaitCompletion": self._completed is not None,

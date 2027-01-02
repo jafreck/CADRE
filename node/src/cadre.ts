@@ -87,6 +87,7 @@ export interface CheckOptions {
 }
 
 export interface Attempt {
+  readonly context: unknown;
   readonly handleId: number;
   readonly invocation: number;
   readonly task: string;
@@ -150,6 +151,7 @@ export class RuntimeError extends Error {
 }
 
 class Callbacks {
+  readonly context: unknown;
   readonly signal: AbortSignal | undefined;
   readonly tasks: Map<string, Task<unknown>>;
   readonly repairs = new Map<string, Callback<unknown>>();
@@ -163,7 +165,8 @@ class Callbacks {
   readonly causes = new Map<number | string, unknown>();
   detach?: () => void;
 
-  constructor(tasks: readonly Task<unknown>[], signal: AbortSignal | undefined) {
+  constructor(tasks: readonly Task<unknown>[], signal: AbortSignal | undefined, context: unknown) {
+    this.context = context;
     this.signal = signal;
     this.tasks = new Map(tasks.map(t => [t.id, t]));
   }
@@ -430,7 +433,7 @@ export class Session implements AsyncDisposable {
   }
 
   async runSlot<T>(callback: Callback<T>, options: {
-    lane?: string; weight?: number; priority?: number; signal?: AbortSignal;
+    lane?: string; weight?: number; priority?: number; signal?: AbortSignal; context?: unknown;
   } = {}): Promise<T> {
     const { lane = "default", weight = 1, ...run } = options;
     const slot = task("slot", callback, [], { lane, weight });
@@ -439,13 +442,13 @@ export class Session implements AsyncDisposable {
   }
 
   async start(tasks: readonly Task<unknown>[], options: {
-    priority?: number; signal?: AbortSignal; loops?: readonly VerificationLoop[];
+    priority?: number; signal?: AbortSignal; loops?: readonly VerificationLoop[]; context?: unknown;
   } = {}) {
     if (this.#closing) throw new Error("Session is closing");
     if ("durable" in options) throw new TypeError("Durable runs are no longer supported");
     const { priority = 0, signal } = options;
     signal?.throwIfAborted();
-    const run = new Callbacks(tasks, signal);
+    const run = new Callbacks(tasks, signal, options.context);
     const loops = (options.loops ?? []).map(({ body, repair, maxIterations }) => {
       if (typeof repair?.id !== "string" || typeof repair.run !== "function" || "callback" in repair) {
         throw new TypeError("Expected a named repair callback { id, run }, not a task");
@@ -684,7 +687,7 @@ export class Session implements AsyncDisposable {
     if (!["native", "portable", "ignore"].includes(completion)) throw new Error("Unknown completion mode");
     if (run.active.has(invocation)) throw new Error("Duplicate invocation");
     run.active.set(invocation, controller);
-    const attempt = Object.freeze({ handleId, invocation, task: event.task, callback: event.callback,
+    const attempt = Object.freeze({ context: run.context, handleId, invocation, task: event.task, callback: event.callback,
       ...(event.parentExpansion != null && { parentExpansion: event.parentExpansion }),
       iteration: event.iteration ?? 1, retry: event.retry });
     const ctx: Context = { ...run.view(event.bindings), signal: controller.signal, attempt,

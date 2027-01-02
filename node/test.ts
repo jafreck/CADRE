@@ -431,6 +431,22 @@ test("hooks gate callbacks and consumers without serializing unrelated work or n
   assert.deepEqual(calls, ["a", "b"]);
 });
 
+test("concurrent copies of a graph keep their native application identity", async () => {
+  const started = new Map<number, unknown>(), completed = new Map<number, unknown>();
+  await using session = await Session.open({ runtime, lanes: { default: 2 },
+    onBeforeAttempt(e) { started.set(e.invocation, e.context); },
+    onAttemptCompleted(e) { completed.set(e.invocation, e.context); },
+  });
+  const work = task("publish", ctx => ctx.attempt);
+  await Promise.all([Symbol("A"), Symbol("B")].map(async context => {
+    const run = await session.start([work], { context });
+    const attempt = (await run.result).output(work);
+    assert.equal(attempt.context, context);
+    assert.equal(started.get(attempt.invocation), context);
+    assert.equal(completed.get(attempt.invocation), context);
+  }));
+});
+
 test("hook failures are local and invalid outputs never trigger completion", async () => {
   const cause = new Error("storage unavailable");
   const calls: string[] = [];

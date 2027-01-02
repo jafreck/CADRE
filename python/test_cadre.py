@@ -586,6 +586,31 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs((await run.result()).output(b), native)
             self.assertEqual(calls, ["a", "slot", "b"])
 
+    async def test_concurrent_runs_keep_application_identity(self) -> None:
+        started, completed = {}, {}
+
+        async def before(event: Attempt) -> None:
+            started[event.invocation] = event.context
+
+        async def after(event: CompletedAttempt) -> None:
+            completed[event.invocation] = event.context
+
+        async def work(ctx: Context) -> Attempt:
+            return ctx.attempt
+
+        async with Session(runtime=BINARY, lanes={"default": 2}, on_before_attempt=before,
+                           on_attempt_completed=after) as session:
+            task = Task("publish", work)
+
+            async def check(context: object) -> None:
+                run = await session.start([task], context=context)
+                attempt = (await run.result()).output(task)
+                self.assertIs(attempt.context, context)
+                self.assertIs(started[attempt.invocation], context)
+                self.assertIs(completed[attempt.invocation], context)
+
+            await asyncio.gather(check(object()), check(object()))
+
     async def test_hook_failure_preserves_cause_and_stops_only_its_run(self) -> None:
         cause = OSError("storage unavailable")
         calls = []
