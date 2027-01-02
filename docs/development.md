@@ -150,6 +150,21 @@ reconciles the commit against the recorded intent, with or without a ledger
 receipt. A conflicting receipt, unexpected commit or moved base must stop
 recovery rather than repeat an edit or silently accept a different tree.
 
+`callback-gap` and `command-gap` switch SDKs at each interruption. The
+application ledger, not the runtime, determines what remains:
+
+- A planner or edit start without a reservation is safe to retry. A charged
+  or possibly launched call without a plan or commit intent instead requires
+  reconciliation. The refusal cases preserve the charge and any dirty files.
+- Each session has a fresh command log directory. Finalized logs without
+  a saved check report allow a read-only retry, not publication. A saved
+  successful report for the live revision lets Factory finish recording
+  verification and submit only publication, even at the iteration limit.
+  A failed final check stays exhausted.
+- A publication start alone is not a receipt. Factory retries the same
+  operation only if the local sink confirms absence; a matching receipt
+  completes the attempt without another call.
+
 Inspect `target/factory-node.json` and `target/factory-python.json` for
 revisions, confinement proofs, branch heads, invocation charges, both check
 results and publication receipts. Each run also covers no remaining iteration,

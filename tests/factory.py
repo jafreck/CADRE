@@ -8,14 +8,30 @@ from pathlib import Path
 
 from workspace import ROOT, git, setup
 
+RECOVERY = {
+    "success": ("interrupt",),
+    "recorded": ("interrupt",),
+    "commit-gap": ("implement", "repair"),
+    "missing-receipt": ("implement", "repair"),
+    "callback-gap": ("plan-start", "implement-start", "verified"),
+    "command-gap": ("logs", "checked", "publish-start"),
+}
+UNCERTAIN = ("plan-settled", "implement-unsettled", "repair-settled")
+
 LEDGER = """
 CREATE TABLE openings(phase TEXT PRIMARY KEY, head TEXT, proof TEXT);
 CREATE TABLE work(attempt TEXT PRIMARY KEY, name TEXT NOT NULL, parent TEXT, blob TEXT, result TEXT);
-CREATE UNIQUE INDEX single_effect ON work(name) WHERE name != 'verify';
+CREATE UNIQUE INDEX single_effect ON work(name) WHERE name != 'verify' AND result IS NOT NULL;
 CREATE TABLE budget(attempt TEXT PRIMARY KEY, name TEXT, state TEXT DEFAULT 'reserved',
                     invocation INTEGER, tokens INTEGER);
+-- Only an absent reservation or a confirmed non-launch permits another agent call.
+CREATE VIEW pending AS SELECT work.*, budget.state FROM work JOIN budget USING(attempt)
+    WHERE work.result IS NULL AND budget.state != 'released';
 CREATE TABLE commits(name TEXT, head TEXT, attempt TEXT PRIMARY KEY, operation TEXT UNIQUE);
-CREATE TABLE checks(iteration INTEGER, head TEXT, report TEXT);
+CREATE TABLE checks(iteration INTEGER PRIMARY KEY, head TEXT, report TEXT, attempt TEXT UNIQUE);
+CREATE VIEW verified AS SELECT checks.head, work.attempt, work.result FROM checks JOIN work USING(attempt)
+    WHERE work.name='verify' AND json_extract(report, '$.revision')=head
+    AND json_extract(report, '$.errorCode') IS NULL AND json_extract(report, '$.failures')='[]';
 -- No uniqueness constraint here: the idempotent sink alone would hide callback re-entry.
 CREATE TABLE publication_calls(operation TEXT, attempt TEXT);
 CREATE TABLE publications(operation TEXT PRIMARY KEY, head TEXT);
@@ -53,30 +69,58 @@ def run(root: Path, host: str, case: str) -> dict:
     db.row_factory = sqlite3.Row
     db.executescript(LEDGER)
     commands = {"node": ["node", "node/factory.ts"], "python": [sys.executable, "python/factory.py"]}
-    (root / "commands").mkdir(mode=0o700)
-    commit_gap = case in ("commit-gap", "missing-receipt")
-    success = commit_gap or case in ("success", "recorded")
-    steps = [("implement", 75), ("repair", 75)] if commit_gap else [("interrupt", 75)]
-    steps = steps + [("publish", 75), ("resume", 0)] if success else [("normal", 2)]
+    (root / "commands/refuse").mkdir(mode=0o700, parents=True)
+    success = case in RECOVERY
+    if success:
+        steps = [(phase, 75) for phase in RECOVERY[case]] + [("publish", 75), ("resume", 0)]
+    elif case in UNCERTAIN:
+        steps = [(case, 75)]
+    else:
+        steps = [("normal", 2)]
+        if case == "no-repair":
+            steps.append(("retry", 2))
     if case == "recorded":
         (root / "logs").mkdir(mode=0o700)
     boundaries = []
     outputs: dict[str, object] = {}
-    outputs = {}
     published = None
     other = "python" if host == "node" else "node"
     for index, (phase, code) in enumerate(steps):
-        sdk = other if (case == "recorded" and index) or (commit_gap and index % 2) else host
+        sdk = other if case != "success" and index % 2 else host
+        (root / "commands" / phase).mkdir(mode=0o700)
         result = subprocess.run([*commands[sdk], root, base, case, phase], cwd=ROOT, text=True,
                                 capture_output=True, timeout=40)
         assert result.returncode == code, (host, case, phase, result.stdout, result.stderr)
         work = [dict(row) for row in db.execute("SELECT * FROM work ORDER BY rowid")]
         outputs = {row["name"]: json.loads(row["result"]) for row in work if row["result"] is not None}
         live = git(root / "branches/fix", "rev-parse", "HEAD")
-        assert not git(root / "branches/fix", "status", "--porcelain")
-        assert outputs["plan"] == {"edit": "implement", "details": "x" * 100000}
         latest = work[-1]
-        if phase in ("implement", "repair"):
+        if case in UNCERTAIN:
+            name, state = phase.split("-")
+            if state == "unsettled":
+                state = "reserved"
+            assert latest["name"] == name and latest["result"] is None and latest["blob"] is None
+            charges = [dict(row) for row in db.execute("SELECT * FROM budget ORDER BY rowid")]
+            assert charges[-1]["attempt"] == latest["attempt"] and charges[-1]["state"] == state
+            before = list(db.iterdump())
+            dirty = git(root / "branches/fix", "diff")
+            assert bool(dirty) == (name != "plan")
+            refused = subprocess.run([*commands[other], root, base, case, "refuse"], cwd=ROOT,
+                                     text=True, capture_output=True, timeout=40)
+            reason = f"Factory {name} requires reconciliation ({state})"
+            assert refused.returncode != 0 and reason in refused.stderr, refused
+            assert list(db.iterdump()) == before and git(root / "branches/fix", "diff") == dirty
+            assert git(root / "branches/fix", "rev-parse", "HEAD") == live
+            db.close()
+            print(f"{host} {case}: {reason}")
+            return {"base": base, "head": live, "invocations": charges, "refusal": reason}
+        assert not git(root / "branches/fix", "status", "--porcelain")
+        if phase != "plan-start":
+            assert outputs["plan"] == {"edit": "implement", "details": "x" * 100000}
+        if phase in ("plan-start", "implement-start"):
+            assert live == base and latest["name"] == phase.removesuffix("-start") and latest["result"] is None
+            assert not db.execute("SELECT 1 FROM budget WHERE attempt=?", (latest["attempt"],)).fetchone()
+        elif phase in ("implement", "repair"):
             assert latest["name"] == phase and latest["result"] is None
             assert git(root / "repo", "rev-parse", f"{live}^") == latest["parent"]
             message = f"Factory {phase} {latest['attempt']} fix/{phase}"
@@ -91,6 +135,19 @@ def run(root: Path, host: str, case: str) -> dict:
                 assert receipt and receipt[0] == live
         else:
             assert live == db.execute("SELECT head FROM commits ORDER BY rowid DESC LIMIT 1").fetchone()[0]
+        if phase == "logs":
+            assert not db.execute("SELECT 1 FROM checks").fetchone()
+            for side in ("left", "right"):
+                assert (root / f"commands/logs/{side}-1.command/stderr").read_bytes().endswith(side.encode())
+        if phase in ("checked", "verified"):
+            assert latest["name"] == "verify" and ("verify" in outputs) == (phase == "verified")
+            assert db.execute("SELECT head FROM verified").fetchone()[0] == live
+            assert not db.execute("SELECT 1 FROM work WHERE name='publish'").fetchone()
+        if phase == "publish-start":
+            assert latest["name"] == "publish" and latest["result"] is None and outputs["verify"] == live
+            assert not db.execute("SELECT 1 FROM publications").fetchone()
+        if phase == "retry":
+            assert result.stdout.strip() == "verification exhausted"
         if phase == "interrupt":
             assert latest["name"] == "verify" and "verify" not in outputs
             if case == "recorded":
@@ -132,7 +189,9 @@ def run(root: Path, host: str, case: str) -> dict:
         rejected = invocations.pop()
         assert rejected["name"] == "repair" and rejected["state"] == "released"
         assert rejected["invocation"] is None and rejected["tokens"] is None
-    names = ["scan", "plan", "scan-next", "implement"] + (["repair"] if repaired else [])
+    names = ["scan", "plan"] + ([] if case == "callback-gap" else ["scan-next"]) + ["implement"]
+    if repaired:
+        names.append("repair")
     assert [item["name"] for item in invocations] == names, invocations
     assert all(item["state"] == "settled" and item["tokens"] == 12 for item in invocations)
     assert [item["name"] for item in commits] == (["implement", "repair"] if repaired else ["implement"])
@@ -152,7 +211,7 @@ def run(root: Path, host: str, case: str) -> dict:
             assert [item["reason"] for item in failures] == ["exit 11", "exit 12"]
             for side, failure in zip(("left", "right"), failures, strict=True):
                 assert failure["log"]["complete"]
-                log = root / "commands" / (failure["log"]["id"] + ".command")
+                log = root / "commands" / check["attempt"].split(":")[0] / (failure["log"]["id"] + ".command")
                 assert (log / "stderr").read_bytes() == b"x" * 70000 + side.encode()
     if success:
         assert outputs["implement"] == commits[0]["head"]
@@ -171,7 +230,7 @@ def run(root: Path, host: str, case: str) -> dict:
 if __name__ == "__main__":
     for sdk in ("node", "python"):
         records = {}
-        for scenario in ("success", "recorded", "commit-gap", "missing-receipt", "no-repair", "exhausted", "budget", "denied"):
+        for scenario in (*RECOVERY, *UNCERTAIN, "no-repair", "exhausted", "budget", "denied"):
             with tempfile.TemporaryDirectory() as tmp:
                 records[scenario] = run(Path(tmp), sdk, scenario)
         (ROOT / f"target/factory-{sdk}.json").write_text(json.dumps(records, indent=2) + "\n")

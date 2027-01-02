@@ -35,11 +35,15 @@ def record(attempt: str, result: object) -> None:
 async def before(event: Attempt) -> None:
     if event.callback in tracked:
         db.execute("INSERT INTO work(attempt, name) VALUES (?, ?)", (attempt_id(event), event.callback))
+        if phase == f"{event.callback}-start":
+            os._exit(75)
 
 
 async def completed(event: CompletedAttempt) -> None:
     if event.callback in tracked:
         record(attempt_id(event), last_head() if event.callback == "repair" else event.output)
+        if phase == "verified" and event.callback == "verify":
+            os._exit(75)
 
 
 class BudgetExhausted(Exception):
@@ -58,7 +62,7 @@ def message(name: str, attempt: str) -> str:
 
 def expected_head(name: str, attempt: str, parent: str, blob: str) -> str:
     head = git("rev-parse", "refs/heads/fix")
-    if (not blob or git("show", "-s", "--format=%P%n%B", head) != f"{parent}\n{message(name, attempt)}"
+    if (git("show", "-s", "--format=%P%n%B", head) != f"{parent}\n{message(name, attempt)}"
             or git("diff-tree", "--no-commit-id", "--name-only", "-r", head) != "value"
             or git("ls-tree", head, "value") != f"100644 blob {blob}\tvalue"):
         raise RuntimeError("Unrecognized Factory commit")
@@ -103,7 +107,11 @@ async def agent(ctx: Context, lease: Checkout, name: str, mode: str, options: Ag
     except (Exception, asyncio.CancelledError) as error:
         settle(None, isinstance(error, RuntimeFailure) and error.problem["code"] == "LAUNCH_REJECTED")
         raise
+    if phase == f"{name}-unsettled":
+        os._exit(75)
     settle(result)
+    if phase == f"{name}-settled":
+        os._exit(75)
     outcome = result.report.get("agent")
     assert outcome and outcome.get("stopReason") == "end_turn"
     return result
@@ -142,7 +150,7 @@ async def check(ctx: Context, lease: Checkout) -> str:
     assert info.clean and info.head == last_head()
     if phase == "interrupt":
         os._exit(75)
-    iteration = checked + ctx.iteration
+    iteration = checked + ctx.attempt.iteration
 
     def command(side: str) -> Launch:
         return {"program": "/usr/bin/python3", "args": ["-I", "check.py", side], "log": f"{side}-{iteration}"}
@@ -151,7 +159,11 @@ async def check(ctx: Context, lease: Checkout) -> str:
     report = await workspace.check((command("left"), command("right")),
                                    policies=[{"name": "diff-guard", "failure": failure}])
     assert report.get("revision") == info.head
-    db.execute("INSERT INTO checks VALUES (?, ?, ?)", (iteration, info.head, json.dumps(report)))
+    if phase == "logs":
+        os._exit(75)
+    db.execute("INSERT INTO checks VALUES (?, ?, ?, ?)", (iteration, info.head, json.dumps(report), attempt_id(ctx.attempt)))
+    if phase == "checked" and not report["failures"]:
+        os._exit(75)
     return info.head
 
 
@@ -172,15 +184,27 @@ async def publish(ctx: Context, lease: Checkout, verified_head: str) -> str:
 
 
 async def execute(session: Session) -> None:
-    saved = db.execute("SELECT result FROM work WHERE name='plan'").fetchone()
-    pending = db.execute("SELECT name, attempt, parent, blob FROM work WHERE name IN ('implement', 'repair') "
-                         "AND result IS NULL").fetchone()
-    expected = expected_head(*pending) if pending else last_head() if saved else None
+    reopened = db.execute("SELECT 1 FROM openings LIMIT 1").fetchone()
+    saved = db.execute("SELECT result FROM work WHERE name='plan' AND result IS NOT NULL").fetchone()
+    pending = db.execute("SELECT name, attempt, parent, blob, state FROM pending").fetchone()
+    expected = last_head() if reopened else None
+    if pending:
+        name, attempt, parent, blob, state = pending
+        if not blob:
+            raise RuntimeError(f"Factory {name} requires reconciliation ({state})")
+        expected = expected_head(name, attempt, parent, blob)
     lease = await session.workspace.checkout("fix", base="main", base_sha=base, expected_head=expected)
     assert lease.clean
     if pending:
         receipt(pending[0], pending[1], lease.head)
         record(pending[1], lease.head)
+    verified = db.execute("SELECT head, attempt, result FROM verified").fetchone()
+    if verified:
+        head, attempt, result = verified
+        if head != lease.head or result not in (None, json.dumps(lease.head)):
+            raise RuntimeError("Unconfirmed Factory verification")
+        if result is None:
+            record(attempt, lease.head)
     proof = (await session.use(lease).verify()).get("proof")
     assert proof and proof["networkDenied"] and proof["protectedWriteDenied"] and proof["workspaceWritable"]
     db.execute("INSERT INTO openings VALUES (?, ?, ?)", (phase, lease.head, json.dumps(proof)))
@@ -199,11 +223,9 @@ async def execute(session: Session) -> None:
 
     implemented = Task("implement", implement)
     remaining = (implemented,) if last_head() == base else ()
-    verified = Task("verify", lambda ctx: check(ctx, lease), remaining, output_schema={"type": "string"})
-    published = Task("publish", lambda ctx: publish(ctx, lease, ctx.output(verified)), (verified,))
-    tasks = [*remaining, verified, published]
-    limit = (1 if scenario == "no-repair" else 2) - checked
-    loop = VerificationLoop(verified, "repair", lambda ctx: repair(ctx, lease), limit)
+    verify = Task("verify", lambda ctx: check(ctx, lease), remaining, output_schema={"type": "string"})
+    published = Task("publish", lambda ctx: publish(ctx, lease, verified[0] if verified else ctx.output(verify)),
+                     () if verified else (verify,))
 
     entered, release = asyncio.Event(), asyncio.Event()
 
@@ -232,6 +254,8 @@ async def execute(session: Session) -> None:
 
     if saved:
         work = decode_plan(json.loads(saved[0]))
+    elif reopened:
+        work = (await (await session.start([planned])).result()).output(planned)
     else:
         scan = asyncio.create_task(background())
         scan.add_done_callback(lambda _: entered.set())
@@ -243,17 +267,26 @@ async def execute(session: Session) -> None:
         await scan
         work = (await planning.result()).output(planned)
     try:
-        prior = db.execute("SELECT attempt, result FROM work WHERE name='publish'").fetchone()
-        if prior:
-            verification = db.execute("SELECT result FROM work WHERE name='verify' AND result IS NOT NULL").fetchone()
-            publication = db.execute("SELECT head FROM publications WHERE operation='fix/publish'").fetchone()
-            if verification != (json.dumps(lease.head),) or publication != (lease.head,):
+        prior = db.execute("SELECT attempt, result FROM work WHERE name='publish' ORDER BY rowid DESC LIMIT 1").fetchone()
+        publication = db.execute("SELECT head FROM publications WHERE operation='fix/publish'").fetchone()
+        if publication or (prior and prior[1] is not None):
+            if not prior or not verified or publication != (lease.head,):
                 raise RuntimeError("Unconfirmed Factory publication")
             if prior[1] is None:
                 record(prior[0], lease.head)
+            else:
+                assert prior[1] == json.dumps(lease.head)
             print(lease.head)
             return
-        fix = await session.start(tasks, loops=[loop], priority=10)
+        if verified:
+            fix = await session.start([published], priority=10)
+        else:
+            assert not prior, "Unverified Factory publication"
+            limit = (1 if scenario == "no-repair" else 2) - checked
+            if limit <= 0:
+                raise RuntimeError("verification exhausted")
+            loop = VerificationLoop(verify, "repair", lambda ctx: repair(ctx, lease), limit)
+            fix = await session.start([*remaining, verify, published], loops=[loop], priority=10)
         print((await fix.result()).output(published))
     except RuntimeError as error:
         rejected = isinstance(error.__cause__, RuntimeFailure) and error.__cause__.problem["code"] == "LAUNCH_REJECTED"
@@ -272,7 +305,7 @@ async def execute(session: Session) -> None:
 
 async def main() -> None:
     policy: Policy = {"root": str(root / "branches"), "writable": True,
-                       "commandDirectory": str(root / "commands"),
+                       "commandDirectory": str(root / "commands" / phase),
                        "tool": str(Path("tests/acp_peer.py").resolve())}
     if scenario == "recorded" and phase == "interrupt":
         policy["transcriptDirectory"] = str(root / "logs")

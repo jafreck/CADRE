@@ -9,25 +9,30 @@ import { AgentError, expand, Session, task, RuntimeError,
 const [, , root, base, scenario, phase] = process.argv;
 if (!root || !base || !scenario || !phase) throw new Error("Run make review-c");
 const db = new DatabaseSync(resolve(root, "ledger.db"));
-const saved = db.prepare("SELECT result FROM work WHERE name='plan'").get();
-const pending = db.prepare("SELECT * FROM work WHERE name IN ('implement','repair') AND result IS NULL").get();
+const reopened = db.prepare("SELECT 1 FROM openings LIMIT 1").get();
+const saved = db.prepare("SELECT result FROM work WHERE name='plan' AND result IS NOT NULL").get();
+const pending = db.prepare("SELECT * FROM pending").get();
+if (pending && !pending.blob) throw new Error(`Factory ${pending.name} requires reconciliation (${pending.state})`);
 const checked = Number(db.prepare("SELECT count(*) AS n FROM checks").get()!.n);
+const verified = db.prepare("SELECT * FROM verified").get();
 const attemptId = (event: Attempt) => `${phase}:${event.invocation}`;
 const tracked = new Set(["plan", "implement", "verify", "repair", "publish"]);
 const recording = scenario === "recorded" && !saved;
 const policy = { root: resolve(root, "branches"), writable: true, tool: resolve("tests/acp_peer.py"),
-  commandDirectory: resolve(root, "commands"),
+  commandDirectory: resolve(root, "commands", phase),
   transcriptDirectory: recording ? resolve(root, "logs") : null };
 await using session = await Session.open({
   runtime: process.env.CADRE_RUNTIME, policy, repository: resolve(root, "repo"),
   onBeforeAttempt(event) {
     if (tracked.has(event.callback)) {
       db.prepare("INSERT INTO work(attempt, name) VALUES (?, ?)").run(attemptId(event), event.callback);
+      if (phase === `${event.callback}-start`) process.exit(75);
     }
   },
   onAttemptCompleted(event) {
     if (tracked.has(event.callback)) {
       record(attemptId(event), event.callback === "repair" ? lastHead() : event.output);
+      if (phase === "verified" && event.callback === "verify") process.exit(75);
     }
   },
 });
@@ -54,8 +59,7 @@ function message(name: string, attempt: string) {
 function expectedHead() {
   if (!pending) return lastHead();
   const head = git("rev-parse", "refs/heads/fix");
-  if (!pending.blob ||
-      git("show", "-s", "--format=%P%n%B", head) !== `${pending.parent}\n${message(String(pending.name), String(pending.attempt))}` ||
+  if (git("show", "-s", "--format=%P%n%B", head) !== `${pending.parent}\n${message(String(pending.name), String(pending.attempt))}` ||
       git("diff-tree", "--no-commit-id", "--name-only", "-r", head) !== "value" ||
       git("ls-tree", head, "value") !== `100644 blob ${pending.blob}\tvalue`) {
     throw new Error("Unrecognized Factory commit");
@@ -75,11 +79,16 @@ function receipt(name: string, attempt: string, head: string) {
 }
 
 const lease = await session.workspace.checkout("fix", { base: "main",
-  baseSha: base, expectedHead: saved ? expectedHead() : null });
+  baseSha: base, expectedHead: reopened ? expectedHead() : null });
 assert(lease.clean);
 if (pending) {
   receipt(String(pending.name), String(pending.attempt), lease.head);
   record(String(pending.attempt), lease.head);
+}
+if (verified) {
+  assert.equal(verified.head, lease.head);
+  if (verified.result == null) record(String(verified.attempt), lease.head);
+  else assert.equal(verified.result, JSON.stringify(lease.head));
 }
 const { proof } = await session.use(lease).verify();
 assert(proof?.networkDenied && proof.protectedWriteDenied && proof.workspaceWritable);
@@ -104,7 +113,9 @@ async function agent(ctx: Context, name: string, mode: string, options: Agent = 
       error instanceof RuntimeError && error.problem.code === "LAUNCH_REJECTED");
     throw error;
   });
+  if (phase === `${name}-unsettled`) process.exit(75);
   settle(result);
+  if (phase === `${name}-settled`) process.exit(75);
   assert.equal(result.report.agent?.stopReason, "end_turn");
   return result;
 }
@@ -142,6 +153,7 @@ const release = Promise.withResolvers<void>();
 
 async function discover(revision: string) {
   if (saved) return decodePlan(JSON.parse(String(saved.result)));
+  if (reopened) return (await (await session.start([plan])).result).output(plan);
   const checkout = await session.workspace.privateCheckout(revision);
   const first = task("scan", async ctx => {
     await agent(ctx, "scan", "scan", undefined, checkout);
@@ -170,14 +182,16 @@ const verify = task("verify", async ctx => {
   const info = await workspace.diff();
   assert(info.clean && info.head === lastHead());
   if (phase === "interrupt") process.exit(75);
-  const iteration = checked + ctx.iteration;
+  const iteration = checked + ctx.attempt.iteration;
   const command = (side: string) => ({ program: "/usr/bin/python3", args: ["-I", "check.py", side], log: `${side}-${iteration}` });
   const allowed = info.changedPaths?.length === 1 && info.changedPaths[0] === "value";
   const checks = await workspace.check([command("left"), command("right")], {
     policies: [{ name: "diff-guard", failure: allowed ? null : "unexpected change" }],
   });
   assert.equal(checks.revision, info.head);
-  db.prepare("INSERT INTO checks VALUES (?, ?, ?)").run(iteration, info.head, JSON.stringify(checks));
+  if (phase === "logs") process.exit(75);
+  db.prepare("INSERT INTO checks VALUES (?, ?, ?, ?)").run(iteration, info.head, JSON.stringify(checks), attemptId(ctx.attempt));
+  if (phase === "checked" && !checks.failures.length) process.exit(75);
   return info.head;
 }, remaining, { outputSchema: { type: "string" } });
 const repair = { id: "repair", run(ctx: Context) {
@@ -187,25 +201,30 @@ const repair = { id: "repair", run(ctx: Context) {
 const publish = task("publish", async ctx => {
   db.prepare("INSERT INTO publication_calls VALUES ('fix/publish', ?)").run(attemptId(ctx.attempt));
   const info = await ctx.use(lease).inspect();
-  assert(info.clean && info.baseSha === base && info.head === ctx.output(verify));
+  assert(info.clean && info.baseSha === base && info.head === (verified?.head ?? ctx.output(verify)));
   db.prepare("INSERT INTO publications VALUES ('fix/publish', ?) ON CONFLICT DO NOTHING").run(info.head);
   assert.equal(db.prepare("SELECT head FROM publications WHERE operation='fix/publish'").get()?.head, info.head);
   if (phase === "publish") process.exit(75);
   return info.head;
-}, [verify]);
+}, verified ? [] : [verify]);
 
-const loops = [{ body: verify, repair, maxIterations: (scenario === "no-repair" ? 1 : 2) - checked }];
 try {
-  const prior = db.prepare("SELECT attempt, result FROM work WHERE name='publish'").get();
-  if (prior) {
-    const verified = db.prepare("SELECT result FROM work WHERE name='verify' AND result IS NOT NULL").get();
-    assert.equal(verified?.result, JSON.stringify(lease.head));
-    assert.equal(db.prepare("SELECT head FROM publications WHERE operation='fix/publish'").get()?.head, lease.head);
+  const prior = db.prepare("SELECT attempt, result FROM work WHERE name='publish' ORDER BY rowid DESC LIMIT 1").get();
+  const published = db.prepare("SELECT head FROM publications WHERE operation='fix/publish'").get();
+  if (published || prior?.result != null) {
+    assert(prior && verified && published?.head === lease.head, "Unconfirmed Factory publication");
     if (prior.result == null) record(String(prior.attempt), lease.head);
+    else assert.equal(prior.result, JSON.stringify(lease.head));
     console.log(lease.head);
+  } else if (verified) {
+    const fix = await session.start([publish], { priority: 10 });
+    console.log((await fix.result).output(publish));
   } else {
+    assert(!prior, "Unverified Factory publication");
+    const maxIterations = (scenario === "no-repair" ? 1 : 2) - checked;
+    if (maxIterations <= 0) throw new Error("verification exhausted");
     const tasks = [...remaining, verify, publish];
-    const fix = await session.start(tasks, { priority: 10, loops });
+    const fix = await session.start(tasks, { priority: 10, loops: [{ body: verify, repair, maxIterations }] });
     console.log((await fix.result).output(publish));
   }
 } catch (error) {
