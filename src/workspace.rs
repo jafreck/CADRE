@@ -1,6 +1,8 @@
 //! Independently leased Git worktrees. An access guard pins a lease through
 //! process settlement; branch locks also cover other processes.
-use crate::execution::{Policy, Sandbox, capture};
+mod git;
+
+use crate::execution::{Policy, Sandbox};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rustix::fs::{Mode, OFlags, openat};
 use schemars::JsonSchema;
@@ -10,11 +12,9 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::process::Command;
-use tokio::sync::{OwnedRwLockReadGuard, RwLock};
+use tokio::sync::{OwnedRwLockReadGuard, RwLock, oneshot};
 use tokio::time::{sleep, timeout};
 
 #[derive(Deserialize, JsonSchema)]
@@ -146,44 +146,30 @@ pub struct Workspace {
     leases: Mutex<Option<Registry>>,
 }
 
-async fn git(cwd: &Path, args: &[&str]) -> io::Result<String> {
-    let mut child = Command::new("/usr/bin/git")
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .current_dir(cwd)
-        .args([
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "protocol.allow=never",
-        ])
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
-    let stdout = child.stdout.take().unwrap();
-    let result = timeout(Duration::from_secs(10), async {
-        tokio::try_join!(child.wait(), capture(stdout))
-    })
-    .await;
-    if result.is_err() {
-        let _ = child.kill().await;
+// Race only lock admission against cancellation. Once Git has started a
+// mutation, drain it and settle the lease before releasing any locks.
+struct Stop(Option<oneshot::Receiver<()>>);
+
+impl Stop {
+    fn check(&mut self) -> io::Result<()> {
+        if self.0.as_mut().is_some_and(|signal| {
+            !matches!(signal.try_recv(), Err(oneshot::error::TryRecvError::Empty))
+        }) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(())
     }
-    let (exit, (bytes, truncated)) = result??;
-    if !exit.success() || truncated {
-        return Err(io::Error::other("Git operation failed or output too large"));
+
+    async fn wait<T>(&mut self, lock: impl Future<Output = T>) -> io::Result<T> {
+        let Some(signal) = &mut self.0 else {
+            return Ok(lock.await);
+        };
+        tokio::select! {
+            biased;
+            _ = signal => Err(io::ErrorKind::Interrupted.into()),
+            guard = lock => Ok(guard),
+        }
     }
-    String::from_utf8(bytes)
-        .map(|s| s.trim_end_matches('\n').to_owned())
-        .map_err(io::Error::other)
 }
 
 fn token() -> io::Result<String> {
@@ -272,54 +258,6 @@ impl Tree {
         serde_json::from_str(&metadata_text(&self.admin.join("cadre-origin"))?)
             .map_err(io::Error::other)
     }
-
-    async fn verify(&self, repo: &Path, branch: &str, head: &str) -> io::Result<()> {
-        self.verify_links()?;
-        let reference = if branch.is_empty() {
-            "HEAD".to_owned()
-        } else {
-            format!("refs/heads/{branch}")
-        };
-        let raw = if branch.is_empty() {
-            head.to_owned()
-        } else {
-            format!("ref: {reference}")
-        };
-        if metadata_text(&self.admin.join("HEAD"))? != format!("{raw}\n")
-            || git(
-                &self.path,
-                &[
-                    "rev-parse",
-                    "--path-format=absolute",
-                    "--show-toplevel",
-                    "--git-common-dir",
-                    "--absolute-git-dir",
-                    "--symbolic-full-name",
-                    "HEAD",
-                ],
-            )
-            .await?
-                != format!(
-                    "{}\n{}/.git\n{}\n{reference}",
-                    text(&self.path)?,
-                    text(repo)?,
-                    text(&self.admin)?
-                )
-            || git(&self.path, &["rev-parse", "--verify", "HEAD^{commit}"]).await? != head
-        {
-            return Err(io::Error::other("worktree identity or head changed"));
-        }
-        Ok(())
-    }
-
-    async fn clean(&self) -> io::Result<bool> {
-        Ok(git(
-            &self.path,
-            &["status", "--porcelain", "--untracked-files=normal"],
-        )
-        .await?
-        .is_empty())
-    }
 }
 
 impl Workspace {
@@ -398,7 +336,7 @@ impl Workspace {
         if !self.inspect(lease).await?.clean {
             return Err(io::Error::other("verification requires a clean candidate"));
         }
-        self.acquire(Origin::private(lease.head.clone()), None, false)
+        self.acquire(Origin::private(lease.head.clone()), None, false, &mut Stop(None))
             .await
     }
 
@@ -409,14 +347,14 @@ impl Workspace {
 
     // Only worktree registration/removal and the publication check share this
     // short lock. Independent leases never hold it while running user code.
-    async fn metadata_lock(&self) -> io::Result<File> {
+    async fn metadata_lock(&self) -> io::Result<CheckoutLock> {
         let lock = File::open(self.repo.join(".git"))?;
         timeout(Duration::from_secs(30), async {
             loop {
                 match lock.try_lock() {
                     Ok(()) => {
                         self.validate()?;
-                        return Ok(lock);
+                        return Ok(CheckoutLock(lock));
                     }
                     Err(fs::TryLockError::WouldBlock) => sleep(Duration::from_millis(10)).await,
                     Err(fs::TryLockError::Error(error)) => return Err(error),
@@ -426,18 +364,9 @@ impl Workspace {
         .await?
     }
 
-    async fn check_branch(&self, name: &str) -> io::Result<()> {
-        if !(1..=128).contains(&name.len())
-            || name.starts_with('-')
-            || git(&self.repo, &["check-ref-format", "--branch", name]).await? != name
-        {
-            return Err(io::Error::other("invalid branch"));
-        }
-        Ok(())
-    }
-
-    async fn branch_lock(&self, branch: &str) -> io::Result<CheckoutLock> {
+    async fn branch_lock(&self, branch: &str, stop: &mut Stop) -> io::Result<CheckoutLock> {
         self.check_branch(branch).await?;
+        stop.check()?;
         // Never unlink a lock file: a waiter could still have its inode open.
         let lock = File::from(openat(
             &self.common,
@@ -448,56 +377,14 @@ impl Workspace {
         CheckoutLock::acquire(lock, "branch in use")
     }
 
-    async fn check_ref(&self, branch: &str, expected: &str) -> io::Result<()> {
-        let reference = format!("refs/heads/{branch}");
-        if git(&self.repo, &["show-ref", "--verify", "--hash", &reference]).await? != expected
-            || git(
-                &self.repo,
-                &["rev-parse", "--verify", "--symbolic-full-name", &reference],
-            )
-            .await?
-                != reference
-        {
-            return Err(io::Error::other("missing or stale branch"));
-        }
-        Ok(())
-    }
-
-    async fn verify(&self, tree: &Tree, origin: &Origin, head: &str) -> io::Result<()> {
-        self.validate()?;
-        tree.verify(&self.repo, &origin.branch, head).await?;
-        if tree.origin()? != *origin {
-            return Err(io::Error::other("checkout origin changed"));
-        }
-        if !origin.branch.is_empty() {
-            self.check_ref(&origin.base, &origin.base_sha).await?;
-        }
-        git(
-            &tree.path,
-            &["merge-base", "--is-ancestor", &origin.base_sha, head],
-        )
-        .await?;
-        Ok(())
-    }
-
-    async fn inspect(&self, lease: &Lease) -> io::Result<Info> {
-        self.verify(&lease.tree, &lease.origin, &lease.head).await?;
-        Ok(Info {
-            lease_id: lease.id.clone(),
-            branch: lease.origin.branch.clone(),
-            head: lease.head.clone(),
-            base_sha: lease.origin.base_sha.clone(),
-            clean: lease.tree.clean().await?,
-            changed_paths: None,
-        })
-    }
-
     async fn acquire(
         &self,
         origin: Origin,
         expected_head: Option<String>,
         writable: bool,
+        stop: &mut Stop,
     ) -> io::Result<(Info, Arc<Sandbox>)> {
+        stop.check()?;
         let id = token()?;
         let slot = Arc::new(RwLock::new(State::Vacant));
         let mut state = slot.write().await;
@@ -508,7 +395,7 @@ impl Workspace {
             .ok_or_else(|| io::Error::other("closed workspace"))?
             .insert(id.clone(), slot.clone());
         match self
-            .prepare(&id, &mut state, origin, expected_head, writable)
+            .prepare(&id, &mut state, origin, expected_head, writable, stop)
             .await
         {
             Ok((lease, info)) => {
@@ -530,6 +417,7 @@ impl Workspace {
         origin: Origin,
         expected_head: Option<String>,
         writable: bool,
+        stop: &mut Stop,
     ) -> io::Result<(Lease, Info)> {
         let (path, branch_lock) = if origin.branch.is_empty() {
             (
@@ -537,7 +425,7 @@ impl Workspace {
                 None,
             )
         } else {
-            let lock = self.branch_lock(&origin.branch).await?;
+            let lock = self.branch_lock(&origin.branch, stop).await?;
             self.check_branch(&origin.base).await?;
             self.check_ref(&origin.base, &origin.base_sha).await?;
             (self.policy.root.join(component(&origin.branch)), Some(lock))
@@ -546,7 +434,8 @@ impl Workspace {
             let dir = File::open(&path)?;
             (Tree::open(&self.repo, path, dir)?, head)
         } else {
-            let _guard = self.metadata_lock().await?;
+            let _guard = stop.wait(self.metadata_lock()).await??;
+            stop.check()?;
             fs::DirBuilder::new().mode(0o700).create(&path)?;
             let dir = File::open(&path)?;
             *state = State::Creating {
@@ -554,20 +443,11 @@ impl Workspace {
                 dir: dir.try_clone()?,
                 revision: origin.base_sha.clone(),
             };
-            git(
-                &self.repo,
-                &[
-                    "worktree",
-                    "add",
-                    "--detach",
-                    "--",
-                    text(&path)?,
-                    &origin.base_sha,
-                ],
-            )
-            .await?;
+            stop.check()?;
+            self.add_detached(&path, &origin.base_sha).await?;
             let tree = Tree::open(&self.repo, path, dir)?;
             tree.verify(&self.repo, "", &origin.base_sha).await?;
+            stop.check()?;
             File::create_new(tree.admin.join("cadre-origin"))?
                 .write_all(&serde_json::to_vec(&origin)?)?;
             (tree, origin.base_sha.clone())
@@ -580,7 +460,8 @@ impl Workspace {
         if matches!(state, State::Creating { .. }) && branch_lock.is_some() {
             // Attach only after checkout and policy setup succeeded. Never reset
             // an existing branch, even when its worktree has been pruned.
-            git(&tree.path, &["switch", "--no-track", "-c", &origin.branch]).await?;
+            stop.check()?;
+            tree.attach(&origin.branch).await?;
         }
         let lease = Lease {
             id: id.to_owned(),
@@ -595,6 +476,8 @@ impl Workspace {
         if !writable && !info.clean {
             return Err(io::Error::other("dirty private checkout"));
         }
+        // An undelivered acquisition must take the same rollback path as failure.
+        stop.check()?;
         Ok((lease, info))
     }
 
@@ -613,147 +496,17 @@ impl Workspace {
             let tree = Tree::open(&self.repo, path.to_owned(), dir.try_clone()?)?;
             if !metadata_text(&tree.admin.join("HEAD"))?.starts_with("ref: ") {
                 tree.verify(&self.repo, "", revision).await?;
-                git(
-                    &self.repo,
-                    &["worktree", "remove", "--force", "--", text(&tree.path)?],
-                )
-                .await?;
+                tree.discard(&self.repo).await?;
             }
         }
         Ok(())
-    }
-
-    async fn commit(
-        &self,
-        lease: &mut Lease,
-        expected: String,
-        message: String,
-    ) -> io::Result<Info> {
-        if !lease.writable
-            || lease.head != expected
-            || message.trim().is_empty()
-            || message.len() > 512
-        {
-            return Err(io::Error::other("invalid commit request or stale head"));
-        }
-        self.verify(&lease.tree, &lease.origin, &expected).await?;
-        let path = &lease.tree.path;
-        git(path, &["add", "-A", "--", "."]).await?;
-        let tree = git(path, &["write-tree"]).await?;
-        if git(path, &["rev-parse", "HEAD^{tree}"]).await? == tree {
-            return Err(io::Error::other("nothing to commit"));
-        }
-        let head = git(
-            path,
-            &["commit-tree", &tree, "-p", &expected, "-m", &message],
-        )
-        .await?;
-        self.verify(&lease.tree, &lease.origin, &expected).await?;
-        let reference = if lease.branch_lock.is_some() {
-            format!("refs/heads/{}", lease.origin.branch)
-        } else {
-            // A detached commit must survive release and reflog expiry. The
-            // application can later remove this content-addressed retention ref.
-            git(
-                path,
-                &[
-                    "update-ref",
-                    "--no-deref",
-                    &format!("refs/cadre/candidates/{head}"),
-                    &head,
-                ],
-            )
-            .await?;
-            "HEAD".to_owned()
-        };
-        git(
-            path,
-            &["update-ref", "--no-deref", &reference, &head, &expected],
-        )
-        .await?;
-        lease.head = head;
-        self.inspect(lease).await
-    }
-
-    async fn publish(&self, lease: &Lease, branch: String, expected: String) -> io::Result<Info> {
-        if lease.branch_lock.is_some() || !lease.writable {
-            return Err(io::Error::other("expected a writable private lease"));
-        }
-        let _branch = self.branch_lock(&branch).await?;
-        let _guard = self.metadata_lock().await?;
-        self.check_ref(&branch, &expected).await?;
-        let reference = format!("refs/heads/{branch}");
-        let checkouts = git(&self.repo, &["worktree", "list", "--porcelain", "-z"]).await?;
-        if checkouts
-            .split('\0')
-            .any(|line| line.strip_prefix("branch ") == Some(&reference))
-        {
-            return Err(io::Error::other("target branch checked out"));
-        }
-        let mut info = self.inspect(lease).await?;
-        if !info.clean {
-            return Err(io::Error::other("dirty candidate"));
-        }
-        git(
-            &self.repo,
-            &["merge-base", "--is-ancestor", &expected, &info.head],
-        )
-        .await?;
-        git(
-            &self.repo,
-            &[
-                "update-ref",
-                "--no-deref",
-                &reference,
-                &info.head,
-                &expected,
-            ],
-        )
-        .await?;
-        info.branch = branch;
-        Ok(info)
-    }
-
-    async fn prune(&self, branch: String, head: String) -> io::Result<Info> {
-        let _branch = self.branch_lock(&branch).await?;
-        let _guard = self.metadata_lock().await?;
-        let path = self.policy.root.join(component(&branch));
-        let dir = File::open(&path)?;
-        let tree = Tree::open(&self.repo, path, dir)?;
-        let origin = tree.origin()?;
-        if origin.branch != branch {
-            return Err(io::Error::other("wrong prune target"));
-        }
-        self.verify(&tree, &origin, &head).await?;
-        if !tree.clean().await? {
-            return Err(io::Error::other("dirty prune target"));
-        }
-        git(&self.repo, &["worktree", "remove", "--", text(&tree.path)?]).await?;
-        Ok(Info {
-            lease_id: String::new(),
-            branch,
-            head,
-            base_sha: String::new(),
-            clean: true,
-            changed_paths: None,
-        })
     }
 
     async fn dispose(&self, lease: &Lease) -> io::Result<()> {
         if lease.branch_lock.is_none() {
             let _guard = self.metadata_lock().await?;
             self.verify(&lease.tree, &lease.origin, &lease.head).await?;
-            git(
-                &self.repo,
-                &[
-                    "worktree",
-                    "remove",
-                    "--force",
-                    "--",
-                    text(&lease.tree.path)?,
-                ],
-            )
-            .await?;
+            lease.tree.discard(&self.repo).await?;
         }
         Ok(())
     }
@@ -777,41 +530,44 @@ impl Workspace {
     }
 
     pub async fn apply(&self, op: Operation, lease_id: Option<&str>) -> io::Result<Info> {
+        self.apply_inner(op, lease_id, Stop(None)).await
+    }
+
+    /// Cancel lock waits and pending mutations, but always drain a release.
+    pub async fn apply_cancellable(
+        &self,
+        op: Operation,
+        lease_id: Option<&str>,
+        stop: oneshot::Receiver<()>,
+    ) -> io::Result<Info> {
+        let signal = (!matches!(op, Operation::Release {})).then_some(stop);
+        self.apply_inner(op, lease_id, Stop(signal)).await
+    }
+
+    async fn apply_inner(
+        &self,
+        op: Operation,
+        lease_id: Option<&str>,
+        mut stop: Stop,
+    ) -> io::Result<Info> {
+        stop.check()?;
         if let Some(id) = lease_id {
-            let mut state = self.slot(id)?.write_owned().await;
+            let mut state = stop.wait(self.slot(id)?.write_owned()).await?;
+            stop.check()?;
             let State::Active(lease) = &mut *state else {
                 return Err(io::Error::other("inactive lease"));
             };
             return match op {
                 Operation::Inspect {} => self.inspect(lease).await,
-                Operation::Diff {} => {
-                    let mut info = self.inspect(lease).await?;
-                    let paths = git(
-                        &self.repo,
-                        &[
-                            "diff",
-                            "--no-ext-diff",
-                            "--no-renames",
-                            "--name-only",
-                            "-z",
-                            &info.base_sha,
-                            &info.head,
-                            "--",
-                        ],
-                    )
-                    .await?;
-                    info.changed_paths =
-                        Some(paths.split_terminator('\0').map(str::to_owned).collect());
-                    Ok(info)
-                }
+                Operation::Diff {} => self.diff(lease).await,
                 Operation::Commit {
                     expected_head,
                     message,
-                } => self.commit(lease, expected_head, message).await,
+                } => self.commit(lease, expected_head, message, &mut stop).await,
                 Operation::Publish {
                     branch,
                     expected_head,
-                } => self.publish(lease, branch, expected_head).await,
+                } => self.publish(lease, branch, expected_head, &mut stop).await,
                 Operation::Release {} => {
                     let result = self.inspect(lease).await;
                     self.release(id, &mut state).await?;
@@ -842,32 +598,21 @@ impl Workspace {
                     },
                     expected_head,
                     true,
+                    &mut stop,
                 )
                 .await
                 .map(|(info, _)| info)
             }
             Operation::Private { revision, writable } => {
-                if revision.is_empty() || revision.len() > 1024 {
-                    return Err(io::Error::other("invalid revision"));
-                }
-                let base_sha = git(
-                    &self.repo,
-                    &[
-                        "rev-parse",
-                        "--verify",
-                        "--end-of-options",
-                        &format!("{revision}^{{commit}}"),
-                    ],
-                )
-                .await?;
-                self.acquire(Origin::private(base_sha), None, writable)
+                let base_sha = self.resolve_revision(&revision).await?;
+                self.acquire(Origin::private(base_sha), None, writable, &mut stop)
                     .await
                     .map(|(info, _)| info)
             }
             Operation::Prune {
                 branch,
                 expected_head,
-            } => self.prune(branch, expected_head).await,
+            } => self.prune(branch, expected_head, &mut stop).await,
             _ => Err(io::Error::other("missing lease")),
         }
     }
@@ -887,6 +632,7 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
+    use super::git::run as git;
     use super::*;
     use crate::execution::Launch;
     use tempfile::TempDir;
@@ -937,6 +683,31 @@ mod tests {
 
     fn checkout_path(ws: &Workspace, id: &str) -> io::Result<PathBuf> {
         Ok(ws.access(id)?.0.tree.path.clone())
+    }
+
+    async fn cancel_when(
+        ws: &Workspace,
+        op: Operation,
+        id: Option<&str>,
+        ready: impl Fn() -> bool,
+    ) -> io::Result<()> {
+        let (cancel, stop) = oneshot::channel();
+        let (result, ()) = timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                biased;
+                ws.apply_cancellable(op, id, stop),
+                async {
+                    while !ready() {
+                        assert!(!cancel.is_closed(), "operation settled before cancellation");
+                        tokio::task::yield_now().await;
+                    }
+                    cancel.send(()).unwrap();
+                },
+            )
+        })
+        .await?;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        Ok(())
     }
 
     #[tokio::test]
@@ -1044,10 +815,12 @@ mod tests {
         )?;
         let access = ws.access(&a.lease_id)?;
         let sibling = checkout_path(&ws, &b.lease_id)?;
+        let (cancel, stop) = oneshot::channel();
+        cancel.send(()).unwrap();
         let (released, stale, drained) = timeout(Duration::from_secs(10), async {
             tokio::join!(
                 biased;
-                ws.apply(Operation::Release {}, Some(&a.lease_id)),
+                ws.apply_cancellable(Operation::Release {}, Some(&a.lease_id), stop),
                 ws.apply(Operation::Inspect {}, Some(&a.lease_id)),
                 async {
                     assert!(ws.access(&a.lease_id).is_err());
@@ -1067,6 +840,89 @@ mod tests {
         assert!(stale.is_err());
         assert!(ws.access(&a.lease_id).is_err());
         assert_eq!(fs::read_dir(&ws.policy.root)?.count(), 0);
+        ws.close().await
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_queued_commit_never_stages_or_retains_a_candidate() -> io::Result<()> {
+        let (_dir, ws, base) = fixture().await?;
+        let id = ws.apply(private(&base, true), None).await?.lease_id;
+        let reader = ws.access(&id)?;
+        let path = reader.0.tree.path.clone();
+        fs::write(path.join("value"), "edited")?;
+        cancel_when(&ws, commit(&base), Some(&id), || ws.access(&id).is_err()).await?;
+        assert!(ws.access(&id).is_ok());
+        drop(reader);
+        let info = ws.apply(Operation::Inspect {}, Some(&id)).await?;
+        assert_eq!(info.head, base);
+        assert!(!info.clean);
+        assert!(
+            git(&path, &["diff", "--cached", "--name-only"])
+                .await?
+                .is_empty()
+        );
+        assert!(
+            git(&ws.repo, &["for-each-ref", "refs/cadre/candidates"])
+                .await?
+                .is_empty()
+        );
+        ws.close().await?;
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_publication_releases_branch_while_metadata_is_busy() -> io::Result<()> {
+        let (_dir, ws, base) = fixture().await?;
+        git(&ws.repo, &["branch", "target"]).await?;
+        let id = ws.apply(private(&base, true), None).await?.lease_id;
+        fs::write(checkout_path(&ws, &id)?.join("value"), "edited")?;
+        let candidate = ws.apply(commit(&base), Some(&id)).await?;
+        let publish = || Operation::Publish {
+            branch: "target".into(),
+            expected_head: base.clone(),
+        };
+        let busy = ws.metadata_lock().await?;
+        let marker = ws.repo.join(".git/cadre-branch-target");
+        cancel_when(&ws, publish(), Some(&id), || marker.exists()).await?;
+        assert!(ws.access(&id).is_ok());
+        drop(busy);
+        assert_eq!(git(&ws.repo, &["rev-parse", "target"]).await?, base);
+        assert_eq!(ws.apply(publish(), Some(&id)).await?.head, candidate.head);
+        ws.close().await
+    }
+
+    #[tokio::test]
+    async fn cancellation_after_prune_locks_preserves_the_checkout() -> io::Result<()> {
+        let (_dir, ws, base) = fixture().await?;
+        let lease = ws.apply(checkout("edit", &base, None), None).await?;
+        ws.apply(Operation::Release {}, Some(&lease.lease_id))
+            .await?;
+        let prune = Operation::Prune {
+            branch: "edit".into(),
+            expected_head: base.clone(),
+        };
+        let path = ws.policy.root.join("edit");
+        // The checkout lock is held only after both branch and metadata admission.
+        cancel_when(&ws, prune, None, || {
+            CheckoutLock::acquire(File::open(&path).unwrap(), "busy").is_err()
+        })
+        .await?;
+        ws.apply(checkout("edit", &base, Some(&base)), None).await?;
+        ws.close().await
+    }
+
+    #[tokio::test]
+    async fn cancelled_checkout_drains_add_and_removes_the_undelivered_tree() -> io::Result<()> {
+        let (_dir, ws, base) = fixture().await?;
+        cancel_when(&ws, private(&base, true), None, || {
+            fs::read_dir(&ws.policy.root).unwrap().next().is_some()
+        })
+        .await?;
+        assert!(ws.leases.lock().unwrap().as_ref().unwrap().is_empty());
+        assert_eq!(fs::read_dir(&ws.policy.root)?.count(), 0);
+        let trees = git(&ws.repo, &["worktree", "list", "--porcelain"]).await?;
+        assert_eq!(trees.matches("worktree ").count(), 1);
         ws.close().await
     }
 

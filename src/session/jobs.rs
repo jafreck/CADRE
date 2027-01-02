@@ -127,15 +127,19 @@ impl Jobs {
         let Some(workspace) = self.workspace.clone() else {
             return vec![invalid(id, "NOT_AUTHORIZED", "no workspace grant")];
         };
+        let (cancel, stop) = oneshot::channel();
         self.track(
             id,
             Job {
                 invocation,
+                cancel: Some(cancel),
                 ..Default::default()
             },
         );
         self.workers.spawn(async move {
-            let result = workspace.apply(operation, lease_id.as_deref()).await;
+            let result = workspace
+                .apply_cancellable(operation, lease_id.as_deref(), stop)
+                .await;
             (id, Completed::Workspace(result))
         });
         vec![]
@@ -456,6 +460,11 @@ impl Jobs {
                             id,
                             result: ResultBody::Workspace { workspace },
                         },
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => invalid(
+                            id,
+                            "CANCELLED",
+                            "workspace operation cancelled before mutation",
+                        ),
                         Err(e) => invalid(
                             id,
                             "WORKSPACE_FAILED",

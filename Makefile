@@ -44,7 +44,7 @@ check: review-a review-b scheduling
 	cargo test --locked --lib --bins --test scheduler --test recovery --test pipe
 	npm --prefix node run build
 	npm --prefix node test
-	PYTHONPATH=python $(tools)/pyright --pythonversion 3.12 python tests/*.py tools/*.py
+	PYTHONPATH=python:tests $(tools)/pyright --pythonversion 3.12 python tests/*.py tools/*.py
 	python3 -X dev -W error -m unittest discover -s python
 
 native-check: build
