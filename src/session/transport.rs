@@ -1,12 +1,121 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use std::collections::VecDeque;
-use tokio::io::{Interest, unix::AsyncFd};
 
 pub const CHUNK: usize = 32 * 1024;
 pub const ADMISSION_BYTES: usize = 16 * LIMIT;
 const STALL: Duration = Duration::from_secs(5);
+
+#[cfg(unix)]
+struct Output(tokio::io::unix::AsyncFd<io::Stdout>);
+
+#[cfg(unix)]
+impl Output {
+    fn new() -> io::Result<Self> {
+        use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+        use tokio::io::{Interest, unix::AsyncFd};
+
+        let stdout = io::stdout();
+        fcntl_setfl(&stdout, fcntl_getfl(&stdout)? | OFlags::NONBLOCK)?;
+        // SAFETY: serve owns stdout for its lifetime and never replaces its fd.
+        Ok(Self(unsafe {
+            AsyncFd::register_with_interest(stdout, Interest::WRITABLE)?
+        }))
+    }
+
+    async fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0
+            .async_io(tokio::io::Interest::WRITABLE, |out| {
+                Ok(rustix::io::write(out, bytes)?)
+            })
+            .await
+    }
+}
+
+#[cfg(windows)]
+use blocking::Output;
+
+// Windows children inherit synchronous pipes. Neither the scheduler nor
+// Tokio shutdown can wait for a peer that has stopped reading.
+#[cfg(any(windows, test))]
+mod blocking {
+    use std::io::{self, Write};
+    use std::sync::mpsc;
+    use tokio::sync::oneshot;
+
+    type WriteRequest = (Vec<u8>, oneshot::Sender<io::Result<usize>>);
+
+    pub(super) struct Output {
+        sender: mpsc::SyncSender<WriteRequest>,
+        pending: Option<oneshot::Receiver<io::Result<usize>>>,
+    }
+
+    impl Output {
+        #[cfg(windows)]
+        pub(super) fn new() -> io::Result<Self> {
+            use std::os::windows::io::AsHandle;
+            // Do not hold Rust's stdout lock across a potentially stalled write.
+            let handle = io::stdout().as_handle().try_clone_to_owned()?;
+            Self::start(std::fs::File::from(handle))
+        }
+
+        fn start(mut writer: impl Write + Send + 'static) -> io::Result<Self> {
+            let (sender, requests) = mpsc::sync_channel::<WriteRequest>(1);
+            std::thread::Builder::new().spawn(move || {
+                for (bytes, reply) in requests {
+                    if reply.send(writer.write(&bytes)).is_err() {
+                        break;
+                    }
+                }
+            })?;
+            Ok(Self {
+                sender,
+                pending: None,
+            })
+        }
+
+        pub(super) async fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            // A different select! branch can win while the write is in flight.
+            // Resume waiting for its result rather than sending the frame twice.
+            if self.pending.is_none() {
+                let (reply, result) = oneshot::channel();
+                self.sender
+                    .try_send((bytes.to_vec(), reply))
+                    .map_err(|_| io::Error::other("stdout writer unavailable"))?;
+                self.pending = Some(result);
+            }
+            let result = self.pending.as_mut().unwrap().await;
+            self.pending = None;
+            result.map_err(io::Error::other)?
+        }
+    }
+
+    #[cfg(test)]
+    #[tokio::test]
+    async fn interrupted_poll_does_not_duplicate_a_pipe_write() {
+        struct GatedWriter(mpsc::Receiver<usize>);
+        impl Write for GatedWriter {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                self.0.recv().map_err(io::Error::other)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (allow, gate) = mpsc::channel();
+        let mut output = Output::start(GatedWriter(gate)).unwrap();
+        tokio::select! {
+            biased;
+            _ = output.write(b"frame") => panic!("writer did not block"),
+            () = std::future::ready(()) => {}
+        }
+        allow.send(2).unwrap();
+        drop(allow);
+        assert_eq!(output.write(b"frame").await.unwrap(), 2);
+    }
+}
 
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
@@ -78,7 +187,7 @@ struct Stream {
 }
 
 pub struct Outbox {
-    stdout: AsyncFd<io::Stdout>,
+    stdout: Output,
     streams: VecDeque<Stream>,
     frame: Vec<u8>,
     sent: usize,
@@ -90,11 +199,8 @@ pub struct Outbox {
 
 impl Outbox {
     pub fn new() -> io::Result<Self> {
-        let stdout = io::stdout();
-        fcntl_setfl(&stdout, fcntl_getfl(&stdout)? | OFlags::NONBLOCK)?;
         Ok(Self {
-            // SAFETY: serve owns stdout for its lifetime and never replaces its fd.
-            stdout: unsafe { AsyncFd::register_with_interest(stdout, Interest::WRITABLE)? },
+            stdout: Output::new()?,
             streams: VecDeque::new(),
             frame: vec![],
             sent: 0,
@@ -202,9 +308,7 @@ impl Outbox {
         if self.frame.is_empty() {
             self.frame()?;
         }
-        let write = self.stdout.async_io(Interest::WRITABLE, |out| {
-            Ok(rustix::io::write(out, &self.frame[self.sent..])?)
-        });
+        let write = self.stdout.write(&self.frame[self.sent..]);
         let n = tokio::time::timeout_at(self.deadline.into(), write)
             .await
             .map_err(|_| io::Error::other("stdout stalled"))??;
