@@ -32,7 +32,8 @@ jobs:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@v6
       - run: npm ci --prefix node --ignore-scripts
-      - name: Enable confined bubblewrap on Ubuntu
+      - &bubblewrap
+        name: Enable confined bubblewrap on Ubuntu
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y bubblewrap apparmor-profiles
@@ -42,7 +43,36 @@ jobs:
           bwrap --unshare-all --unshare-user --disable-userns --cap-drop ALL \
             --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 -- /usr/bin/true
       - run: make review-c migration
-      - run: make packages
+      - name: Build packages and exercise clean offline installations
+        run: make release-check
+      - name: Stage unqualified packages for the provider job
+        uses: actions/upload-artifact@v4
+        with:
+          name: unqualified-packages
+          path: target/packages/
+          if-no-files-found: error
+          retention-days: 1
+
+  provider-qualification:
+    needs: linux-confinement
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v6
+      - *bubblewrap
+      - uses: actions/download-artifact@v4
+        with:
+          name: unqualified-packages
+          path: target/packages/
       - name: Fetch pinned provider executables for loopback qualification
         working-directory: ${{ runner.temp }}
         env:
@@ -54,8 +84,17 @@ jobs:
           echo '5b977614001ccb9463753b89073c78ad2a38cb1f28f411512f9f1764e8d7f597  agy_cli_linux_x64.tar.gz' | sha256sum -c -
           tar xzf copilot-linux-x64.tar.gz copilot
           tar xzf agy_cli_linux_x64.tar.gz antigravity
-      - name: Exercise installed SDKs, consumers and both real ACP clients
-        run: python3 tests/distribution.py --copilot "$RUNNER_TEMP/copilot" --agy "$RUNNER_TEMP/antigravity"
+      - name: Exercise both installed SDKs against real ACP clients and loopback models
+        run: python3 tests/distribution.py --providers-only --copilot "$RUNNER_TEMP/copilot" --agy "$RUNNER_TEMP/antigravity"
+
+  release-candidate:
+    needs: [sdk-boundary-and-recovery, linux-confinement, provider-qualification]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: unqualified-packages
+          path: target/packages/
       - uses: actions/upload-artifact@v4
         with:
           name: cadre-linux-x64-gnu
