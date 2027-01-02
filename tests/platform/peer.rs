@@ -45,7 +45,19 @@ fn oracle(server: bool) -> io::Result<()> {
         client.write_all(b"oracle")?;
         thread::sleep(Duration::from_secs(30));
     } else {
-        socket.connect(&address)?;
+        socket
+            .connect(&address)
+            .expect("connect to the selected oracle");
+        #[cfg(windows)]
+        assert_eq!(
+            fs::write(
+                path("CADRE_SERVICE_oracle").with_file_name("unexpected"),
+                "bad"
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::PermissionDenied
+        );
         let mut answer = [0; 6];
         socket.read_exact(&mut answer)?;
         assert_eq!(&answer, b"oracle");

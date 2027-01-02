@@ -126,11 +126,17 @@ impl Socket {
 
     #[cfg(windows)]
     pub(super) fn listening(&self, _: u32) -> io::Result<bool> {
+        use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+        Ok(self.open_endpoint(FILE_READ_ATTRIBUTES)?.is_some())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn open_endpoint(&self, access: u32) -> io::Result<Option<std::fs::File>> {
         use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
         use windows_sys::Win32::Storage::FileSystem::*;
         use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_AF_UNIX;
         let file = std::fs::OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES)
+            .access_mode(access)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(self.endpoint())?;
         let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
@@ -143,6 +149,6 @@ impl Socket {
                 size_of_val(&tag) as u32,
             )
         })?;
-        Ok(tag.ReparseTag == IO_REPARSE_TAG_AF_UNIX)
+        Ok((tag.ReparseTag == IO_REPARSE_TAG_AF_UNIX).then_some(file))
     }
 }

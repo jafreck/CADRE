@@ -222,8 +222,60 @@ impl Guard {
         }
         for socket in &plan.sockets {
             guard.grant(socket.directory.path(), plan.server)?;
+            if !plan.server {
+                // Winsock requires write access to connect. Grant it only on
+                // the verified AF_UNIX endpoint, never on its parent directory.
+                let endpoint = socket
+                    .open_endpoint(FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC)?
+                    .ok_or(io::ErrorKind::PermissionDenied)?;
+                guard.allow_connect(&endpoint)?;
+            }
         }
         Ok(guard)
+    }
+
+    fn allow_connect(&mut self, endpoint: &std::fs::File) -> io::Result<()> {
+        let mut descriptor = Local::default();
+        let mut updated = Local::default();
+        let mut acl = null_mut();
+        let mut entry = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            grfAccessMode: GRANT_ACCESS,
+            ..Default::default()
+        };
+        // SAFETY: use the same open, tag-checked handle throughout. The old
+        // descriptor, new ACL and profile SID live through SetSecurityInfo.
+        unsafe {
+            status(GetSecurityInfo(
+                endpoint.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                &mut acl,
+                null_mut(),
+                &mut descriptor.0,
+            ))?;
+            if acl.is_null() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            BuildTrusteeWithSidW(&mut entry.Trustee, self.sid.as_mut_ptr().cast());
+            status(SetEntriesInAclW(
+                1,
+                &entry,
+                acl,
+                (&raw mut updated.0).cast(),
+            ))?;
+            status(SetSecurityInfo(
+                endpoint.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                updated.0.cast(),
+                null_mut(),
+            ))
+        }
     }
 
     // ACLs and low integrity labels are applied only to disposable staging

@@ -189,7 +189,9 @@ command and selected services consume process capacity together, including
 startup and teardown. A missing readiness signal, service exit or cancellation
 must not be mistaken for a successful comparison.
 
-Windows services need Winsock `AF_UNIX` support. The runtime checks the
+Windows services need Winsock `AF_UNIX` support. The client receives the
+write permission Winsock needs to connect on the selected socket file,
+not permission to create files in the service directory. The runtime checks the
 endpoint type before dispatch; Linux also checks the listener in `/proc`.
 This integration does not
 expose arbitrary host ports or implement a host TCP forwarding service.
