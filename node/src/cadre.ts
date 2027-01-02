@@ -1,12 +1,13 @@
 import { resolveRuntime } from "./runtime.ts";
 import type { Agent, CheckFailure, Info, Launch, Operation, Policy, PolicyCheck, Report, Request, Verification } from "./wire.ts";
 import { portable } from "./portable.ts";
-import { Callbacks, AgentError, lower, schemaForWire, task, type Attempt, type Callback, type CompletedAttempt,
-  type Outputs, type SettledAttempt, type Task, type VerificationLoop } from "./run.ts";
+import { Callbacks, AgentError, type Attempt, type CompletedAttempt, type SettledAttempt } from "./run.ts";
+import { lower, schemaForWire, task, type Callback, type Outputs, type Task, type VerificationLoop } from "./tasks.ts";
 import { limit, Transport, validateLimits } from "./transport.ts";
 
-export { AgentError, expand, task, type Attempt, type CompletedAttempt, type Outputs, type SettledAttempt,
-  type Task, type VerificationLoop } from "./run.ts";
+export { AgentError, type Attempt, type CompletedAttempt, type SettledAttempt } from "./run.ts";
+export { branch, expand, task, type BranchResult,
+  type Outputs, type Task, type TaskOptions, type VerificationLoop } from "./tasks.ts";
 export { RuntimeError } from "./transport.ts";
 export type { Agent, Info, Launch, Policy, RetryPolicy, Verification } from "./wire.ts";
 
@@ -112,7 +113,8 @@ export class Session implements AsyncDisposable {
           lanes: lanes ?? null },
       });
       if (hello.protocolVersion !== protocolVersion || hello.maxFrameBytes !== limit ||
-          !hello.capabilities?.includes("tasks") || (lanes && !hello.capabilities.includes("lanes")) ||
+          !hello.capabilities?.includes("tasks") || !hello.capabilities.includes("controlFlow") ||
+          (lanes && !hello.capabilities.includes("lanes")) ||
           (session.#options.onAttemptCompleted && !hello.capabilities.includes("attemptHooks")) ||
           (session.#options.onAttemptSettled && !hello.capabilities.includes("attemptSettled")) ||
           (policy && !hello.capabilities.includes("sandbox")) ||

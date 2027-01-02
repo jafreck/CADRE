@@ -132,6 +132,7 @@ def exercise(app: Path, providers: dict[str, Path | None], *, providers_only: bo
     for command, binary in ((("node", parity / "sdk-parity.ts"), node_runtime),
                             ((python, parity / "sdk_parity.py"), py_runtime)):
         reject("Incompatible runtime", *command, python, CADRE_TEST_BAD_VERSION="1")
+        reject("Incompatible runtime", *command, python, CADRE_TEST_NO_CONTROLS="1")
         reject("absolute runtime path", *command, "cadre-runtime")
         moved = binary.rename(app / executable)
         try:

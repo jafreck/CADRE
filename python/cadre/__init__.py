@@ -7,18 +7,20 @@ from pathlib import Path
 
 from . import wire
 from .portable import portable
-from .run import (AgentError, AgentResult, Attempt, Checkout, CompletedAttempt, Context, Execution,
-                  ExecutionCancelled, Leased, LeasedContext, Outputs, Run, SettledAttempt, Task,
-                  VerificationError, VerificationLoop, Workspace, WorkspaceCancelled, _lower, expand)
+from .run import (AgentError, AgentResult, Attempt, BranchResult, Checkout, CompletedAttempt, Context,
+                  Execution, ExecutionCancelled, Leased, LeasedContext, Outputs,
+                  Run, SettledAttempt, Task, VerificationError, VerificationLoop, Workspace,
+                  WorkspaceCancelled, _lower, branch, expand, task)
 from .runtime import resolve_runtime
 from .transport import RuntimeFailure, Transport, _LIMIT, _shield
 from .wire import Agent, Launch, Policy, Verification
 
 __all__ = [
-    "Agent", "AgentError", "AgentResult", "Attempt", "Checkout", "CompletedAttempt", "Context",
+    "Agent", "AgentError", "AgentResult", "Attempt", "BranchResult", "Checkout", "CompletedAttempt", "Context",
     "Execution", "ExecutionCancelled", "Launch", "Leased", "LeasedContext", "Outputs",
     "Policy", "Run", "RuntimeFailure", "Session", "SettledAttempt", "Task",
-    "Verification", "VerificationError", "VerificationLoop", "Workspace", "WorkspaceCancelled", "expand",
+    "Verification", "VerificationError", "VerificationLoop", "Workspace", "WorkspaceCancelled",
+    "branch", "expand", "task",
 ]
 
 _PROTOCOL = 4
@@ -57,6 +59,7 @@ class Session(Transport):
                 })
             if (hello.get("protocolVersion") != _PROTOCOL or hello.get("maxFrameBytes") != _LIMIT
                     or "tasks" not in hello.get("capabilities", [])
+                    or "controlFlow" not in hello.get("capabilities", [])
                     or (self._completed is not None and "attemptHooks" not in hello.get("capabilities", []))
                     or (self._settled is not None and "attemptSettled" not in hello.get("capabilities", []))
                     or (self._lanes is not None and "lanes" not in hello.get("capabilities", []))

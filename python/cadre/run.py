@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import KW_ONLY, dataclass
-from typing import TYPE_CHECKING, cast
+from inspect import iscoroutine
+from typing import TYPE_CHECKING, TypedDict, Unpack, cast
 
 from . import wire
 from .portable import portable
@@ -64,6 +65,36 @@ class Task[T]:
     weight: int = 1
     retry: wire.RetryPolicy | None = None
     _build: Callable[[object], Sequence[Task[object]]] | None = None
+    _control: _Branch | None = None
+
+
+class _Options(TypedDict, total=False):
+    lane: str
+    weight: int
+    retry: wire.RetryPolicy | None
+
+
+def task[T](id: str, callback: Callable[[Context], Awaitable[T]], dependencies: Sequence[Task[object]] = (),
+            output_schema: dict[str, object] | None = None, **options: Unpack[_Options]) -> Task[T]:
+    return Task(id, callback, tuple(dependencies), output_schema, **options)
+
+
+@dataclass(frozen=True)
+class BranchResult:
+    selected: str | None
+    outputs: dict[str, object]
+
+
+@dataclass(frozen=True)
+class _Branch:
+    select: Callable[[Outputs], str | bool | None]
+    cases: Mapping[str, Sequence[Task[object]]]
+
+
+def branch(id: str, select: Callable[[Outputs], str | bool | None], cases: Mapping[str, Sequence[Task[object]]],
+           dependencies: Sequence[Task[object]] = ()) -> Task[BranchResult]:
+    """Choose one local DAG by name, True/False for then/else, or None to skip."""
+    return Task(id, None, tuple(dependencies), _control=_Branch(select, cases))
 
 
 @dataclass(frozen=True)
@@ -79,19 +110,24 @@ class VerificationLoop:
 
 
 def expand[S, T](id: str, source: Task[S], build: Callable[[S], Sequence[Task[T]]]) -> Task[dict[str, T]]:
-    """Build a child DAG from a manifest using run-unique IDs."""
+    """Build a child DAG from a manifest using IDs unique in the enclosing scope."""
     return Task(id, None, (source,), _build=lambda value: build(cast(S, value)))
 
 
 def _lower(tasks: Sequence[Task[object]]) -> list[wire.Task]:
     definitions: list[wire.Task] = []
     for task in tasks:
+        if task._build is None and task._control is None and not callable(task.callback):
+            raise TypeError("Expected a task callback")
         portable(task.output_schema)
         definition: wire.Task = {"id": task.id, "dependencies": [d.id for d in task.dependencies],
                                  "outputSchema": task.output_schema, "lane": task.lane, "weight": task.weight,
                                  "retry": task.retry}
         if task._build is not None:
             definition["expand"] = True
+        control = task._control
+        if isinstance(control, _Branch):
+            definition["control"] = {"kind": "branch"}
         definitions.append(definition)
     return definitions
 
@@ -103,6 +139,13 @@ class Outputs:
 
     def output[T](self, task: Task[T]) -> T:
         return cast(T, self._outputs[task])
+
+
+def _sync[T](value: T) -> T:
+    if iscoroutine(value):
+        value.close()
+        raise TypeError("Expected a synchronous graph builder or selector")
+    return value
 
 
 @dataclass(frozen=True)
@@ -213,6 +256,7 @@ class Attempt:
     iteration: int
     retry: wire.Retry | None
     _: KW_ONLY
+    scope: int = 0
     parent_expansion: str | None = None
     context: object = None
 
@@ -230,7 +274,7 @@ class SettledAttempt(Attempt):
 
 class Context(Outputs):
     def __init__(self, run: Run, attempt: Attempt, refs: dict[str, int], failures: list[wire.CheckFailure]):
-        super().__init__(run._tasks, refs, run._values)
+        super().__init__(run._tasks[attempt.scope], refs, run._values)
         self._session = run._session
         self.attempt = attempt
         self._invocation = attempt.invocation
@@ -260,7 +304,8 @@ class Run:
         self._attempts: dict[int, Attempt] = {}
         self._hooks: set[asyncio.Task[None]] = set()
         self._hook_errors: list[BaseException] = []
-        self._tasks = {task.id: task for task in tasks}
+        self._tasks = {0: {task.id: task for task in tasks}}
+        self._selected: dict[tuple[int, str], str | None] = {}
         self._repairs = {loop.repair_id: loop.repair_fn for loop in loops}
         self._values: dict[int, object] = {}
         self._finished = asyncio.Event()
@@ -321,10 +366,15 @@ class Run:
         self._seq += 1
         if self._seq != seq:
             raise RuntimeError("Unexpected event sequence")
-        if event["type"] == "build":
-            self._build(event["expansion"], event["source"])
+        if event["type"] == "build" or event["type"] == "decide":
+            self._build(event)
         elif event["type"] == "assemble":
-            self._values[event["reference"]] = {key: self._values[ref] for key, ref in event["entries"].items()}
+            self._values[event["reference"]] = self._entries(event["entries"])
+        elif event["type"] == "resolved":
+            key = (event["scope"], event["task"])
+            reason = event["reason"]
+            if reason in ("selected", "skip"):
+                self._values[event["reference"]] = BranchResult(self._selected.pop(key), self._entries(event["entries"]))
         elif event["type"] == "invoke":
             invocation = event["invocation"]
             if invocation in self._active:
@@ -332,22 +382,29 @@ class Run:
             name, completion = event["callback"], event["completion"]
             if completion not in ("native", "portable", "ignore"):
                 raise RuntimeError("Unknown completion mode")
-            task = self._tasks.get(name)
-            callback = task.callback if task else self._repairs.get(name)
+            scope = event.get("scope") or 0
+            task = self._tasks[scope].get(name)
+            callback = task.callback if task else self._repairs.get(name) if scope == 0 else None
             if callback is None:
                 raise RuntimeError("Unknown callback")
             attempt = Attempt(self._handle, invocation, event["task"], name,
                               event.get("iteration", 1), event.get("retry"),
-                              parent_expansion=event.get("parentExpansion"), context=self._context)
+                              scope=scope, parent_expansion=event.get("parentExpansion"), context=self._context)
             if self._session._settled is not None:
                 self._attempts[invocation] = attempt
             ctx = Context(self, attempt, event["bindings"], event.get("failures", []))
+            approval_failed = False
 
             async def invoke() -> object:
+                nonlocal approval_failed
                 if self._cancelling or self._session._closing:
                     raise asyncio.CancelledError()
                 if self._session._before is not None:
-                    await self._session._before(attempt)
+                    try:
+                        await self._session._before(attempt)
+                    except (Exception, asyncio.CancelledError):
+                        approval_failed = True
+                        raise
                     current = asyncio.current_task()
                     if self._cancelling or self._session._closing or (current and current.cancelling()):
                         raise asyncio.CancelledError()
@@ -355,7 +412,7 @@ class Run:
 
             active = self._active[invocation] = asyncio.create_task(invoke())
             # A task cancelled before its first poll never enters the coroutine.
-            active.add_done_callback(lambda done: self._respond(attempt, completion, done))
+            active.add_done_callback(lambda done: self._respond(attempt, completion, done, approval_failed))
         elif event["type"] == "attemptCompleted":
             completed = self._completions.pop(event["invocation"])
             hook = asyncio.create_task(self._complete(completed))
@@ -383,21 +440,24 @@ class Run:
             self._completions.clear()
             outcome = event["outcome"]
             if outcome["status"] == "completed":
-                self._result = Outputs(self._tasks, outcome["outputs"], self._values)
+                self._result = Outputs(self._tasks[0], outcome["outputs"], self._values)
             elif outcome["status"] == "failed":
                 self._error = RuntimeError(outcome["message"])
                 origin = outcome.get("invocation") or outcome.get("builder")
                 if origin is not None:
                     self._error.__cause__ = self._causes.get(origin)
             elif outcome["status"] == "cancelled":
-                if self._hooks:
-                    self._values.clear()
-                    self._session._draining.add(self)
-                    return
-                self._cancelled()
+                if not self._hooks:
+                    self._cancelled()
             else:
                 raise RuntimeError("Unknown outcome")
             self._values.clear()
+            self._tasks.clear()
+            self._causes.clear()
+            self._selected.clear()
+            if outcome["status"] == "cancelled" and self._hooks:
+                self._session._draining.add(self)
+                return
             self._finished.set()
         else:
             raise RuntimeError("Unknown runtime action")
@@ -415,26 +475,61 @@ class Run:
             self._error.__cause__ = (self._hook_errors[0] if len(self._hook_errors) == 1
                                      else BaseExceptionGroup("Completion hooks failed", self._hook_errors))
 
-    def _build(self, expansion: str, source: int) -> None:
-        build = self._tasks[expansion]._build
-        if build is None:
-            raise RuntimeError("Unknown expansion")
-        value = self._values[source]
+    def _entries(self, refs: dict[str, int]) -> dict[str, object]:
+        return {key: self._values[ref] for key, ref in refs.items()}
+
+    def _decide(self, event: wire.Action3, parent: Task[object]) -> tuple[wire.Decision, Sequence[Task[object]]]:
+        key = (event["scope"], event["task"])
+        tasks, bindings = self._tasks[event["scope"]], event["bindings"]
+        control = parent._control
+        if isinstance(control, _Branch):
+            choice = _sync(control.select(Outputs(tasks, bindings, self._values)))
+            if isinstance(choice, bool):
+                choice = "then" if choice else "else"
+            self._selected[key] = choice
+            if choice is None:
+                return "skip", ()
+            if not isinstance(choice, str) or choice not in control.cases:
+                raise ValueError("Unknown branch case")
+            return "run", control.cases[choice]
+        raise RuntimeError("Unknown control")
+
+    def _build(self, event: wire.Action1 | wire.Action3) -> None:
+        scope = event.get("scope") or 0
+        child_scope = event.get("childScope") or scope
+        expansion = event["expansion"] if event["type"] == "build" else event["task"]
+        tasks = self._tasks[scope]
+        parent = tasks[expansion]
+        decision = None
         try:
-            children = build(value)
-            tasks = _lower(children)
+            if self._cancelling or self._session._closing:
+                raise asyncio.CancelledError()
+            if event["type"] == "build":
+                if parent._build is None:
+                    raise RuntimeError("Unknown expansion")
+                children = parent._build(self._values[event["source"]])
+                dependencies = [parent.dependencies[0].id]
+            else:
+                decision, children = self._decide(event, parent)
+                dependencies = event["bindings"].keys()
+            children = tuple(_sync(children))
+            definitions = _lower(children)
+            if children and child_scope != scope:
+                self._tasks[child_scope] = {name: tasks[name] for name in dependencies}
             for child in children:
-                self._tasks.setdefault(child.id, child)
+                self._tasks[child_scope].setdefault(child.id, child)
             # Encoding and the logical budget check are part of building, before enqueue.
             self._session._send({
                 "kind": "request", "id": next(self._session._ids), "method": "graph.built",
-                "params": {"handleId": self._handle, "expansion": expansion, "tasks": tasks},
+                "params": {"handleId": self._handle, "expansion": expansion, "childScope": child_scope,
+                           "tasks": definitions, "decision": decision},
             }).add_done_callback(self._session._accepted)
         except (Exception, asyncio.CancelledError) as cause:
             self._causes[expansion] = cause
             self._session._control({
                 "kind": "request", "id": next(self._session._ids), "method": "graph.built",
-                "params": {"handleId": self._handle, "expansion": expansion, "tasks": [], "error": "build failed"},
+                "params": {"handleId": self._handle, "expansion": expansion, "childScope": child_scope,
+                           "tasks": [], "error": "build failed"},
             })
 
     async def _complete(self, event: CompletedAttempt) -> None:
@@ -453,7 +548,8 @@ class Run:
             "params": {"handleId": self._handle, "invocation": event.invocation, "success": success},
         })
 
-    def _respond(self, attempt: Attempt, completion: wire.CompletionMode, done: asyncio.Task[object]) -> None:
+    def _respond(self, attempt: Attempt, completion: wire.CompletionMode, done: asyncio.Task[object],
+                 approval_failed: bool) -> None:
         invocation = attempt.invocation
         error = None
         output = None
@@ -473,9 +569,15 @@ class Run:
             output = None
             error = f"Callback {attempt.callback} failed"
         # A cancellation can cross a response in flight.
-        cause = self._causes.get(invocation)
-        agent_failure = isinstance(cause, AgentError) and cause.execution.invocation == invocation
-        accepted = self._session._respond(self._handle, invocation, error, output, agent_failure)
+        if approval_failed:
+            accepted = self._session._control({
+                "kind": "request", "id": next(self._session._ids), "method": "graph.respond",
+                "params": {"handleId": self._handle, "invocation": invocation, "error": error, "approvalFailed": True},
+            })
+        else:
+            cause = self._causes.get(invocation)
+            agent_failure = isinstance(cause, AgentError) and cause.execution.invocation == invocation
+            accepted = self._session._respond(self._handle, invocation, error, output, agent_failure)
         if accepted:
             accepted.add_done_callback(lambda _: self._active.pop(invocation))
 

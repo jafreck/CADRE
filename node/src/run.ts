@@ -1,69 +1,25 @@
-import type { Action, Completion, Request, RetryPolicy, Task as TaskDefinition } from "./wire.ts";
+import type { Action, Completion, Decision, Request } from "./wire.ts";
 import type { Context, Execution, SessionOptions } from "./cadre.ts";
 import { limit, type Transport } from "./transport.ts";
-import { portable, portableCopy } from "./portable.ts";
+import { portableCopy } from "./portable.ts";
+import { lower, type Callback, type Outputs, type Task } from "./tasks.ts";
 
-export type Callback<T> = (ctx: Context) => T | Promise<T>;
+type Decide = Extract<Action, { type: "decide" }>;
+type Build = Extract<Action, { type: "build" }>;
+type Scope = Map<string, ScopedTask>;
 
-export function schemaForWire(schema: Record<string, unknown>) {
-  // Zod decorates the root with a non-enumerable Standard Schema adapter.
-  if (Object.getOwnPropertyDescriptor(schema, "~standard")?.enumerable === false) {
-    const fields = Object.getOwnPropertyDescriptors(schema);
-    delete fields["~standard"];
-    schema = Object.defineProperties({}, fields);
+interface ScopedTask {
+  definition: Task<unknown>;
+  selected?: string | null;
+}
+
+function synchronous<T>(value: T): T {
+  if (value instanceof Promise) {
+    // A rejected async builder must not become an unhandled rejection in the host.
+    value.catch(() => {});
+    throw new TypeError("Expected a synchronous graph builder or predicate");
   }
-  portable(schema);
-  return schema;
-}
-
-export interface Task<T> {
-  readonly id: string;
-  readonly callback: Callback<T> | null;
-  readonly build?: (source: unknown) => readonly Task<unknown>[];
-  readonly dependencies: readonly Task<unknown>[];
-  readonly outputSchema: Record<string, unknown> | null;
-  readonly lane: string;
-  readonly weight: number;
-  readonly retry?: RetryPolicy;
-}
-
-export function task<T>(
-  id: string,
-  callback: Callback<T>,
-  dependencies: readonly Task<unknown>[] = [],
-  options: { outputSchema?: Record<string, unknown>; lane?: string; weight?: number; retry?: RetryPolicy } = {},
-): Task<T> & { readonly callback: Callback<T> } {
-  const { lane = "default", weight = 1, retry } = options;
-  const outputSchema = options.outputSchema ? schemaForWire(options.outputSchema) : null;
-  if (retry) portable(retry);
-  return Object.freeze({ id, callback, dependencies, outputSchema, lane, weight, ...(retry && { retry }) });
-}
-
-/** Build a child DAG from a manifest using run-unique IDs. */
-export function expand<S, T>(
-  id: string, source: Task<S>, build: (value: S) => readonly Task<T>[],
-): Task<Record<string, T>> {
-  return Object.freeze({
-    id, callback: null, dependencies: [source], outputSchema: null, lane: "default", weight: 1,
-    build: (value: unknown) => build(value as S),
-  });
-}
-
-export function lower(tasks: readonly Task<unknown>[]): TaskDefinition[] {
-  return tasks.map(({ id, dependencies, outputSchema, lane, weight, build, retry }) => ({
-    id, dependencies: dependencies.map(d => d.id), outputSchema, lane, weight, ...(retry && { retry }),
-    ...(build && { expand: true }),
-  }));
-}
-
-export interface Outputs {
-  output<T>(task: Task<T>): T;
-}
-
-export interface VerificationLoop {
-  body: Task<unknown>;
-  repair: { id: string; run: Callback<unknown> };
-  maxIterations: number;
+  return value;
 }
 
 export interface Attempt {
@@ -71,6 +27,7 @@ export interface Attempt {
   readonly handleId: number;
   readonly invocation: number;
   readonly task: string;
+  readonly scope: number;
   readonly parentExpansion?: string;
   readonly callback: string;
   readonly iteration: number;
@@ -102,7 +59,7 @@ export class Callbacks {
   readonly #operations: (invocation: number, signal: AbortSignal) => Operations;
   readonly context: unknown;
   readonly signal: AbortSignal | undefined;
-  readonly tasks: Map<string, Task<unknown>>;
+  readonly #scopes = new Map<number, Scope>();
   readonly repairs = new Map<string, Callback<unknown>>();
   readonly values = new Map<number, unknown>();
   readonly done = Promise.withResolvers<Outputs>();
@@ -122,7 +79,7 @@ export class Callbacks {
     this.#operations = operations;
     this.context = context;
     this.signal = signal;
-    this.tasks = new Map(tasks.map(t => [t.id, t]));
+    this.#scopes.set(0, new Map(tasks.map(definition => [definition.id, { definition }])));
   }
 
   value(ref: number): unknown {
@@ -138,12 +95,22 @@ export class Callbacks {
     this.done.reject(error);
   }
 
-  view(refs: Record<string, number>): Outputs {
+  #scope(id: number): Scope {
+    const scope = this.#scopes.get(id);
+    if (!scope) throw new Error("Unknown task scope");
+    return scope;
+  }
+
+  #entries(refs: Record<string, number>): Record<string, unknown> {
+    return Object.fromEntries(Object.entries(refs).map(([key, ref]) => [key, this.value(ref)]));
+  }
+
+  #view(scope: Scope, refs: Record<string, number>): Outputs {
     const outputs = new Map<Task<unknown>, unknown>();
     for (const [name, ref] of Object.entries(refs)) {
-      const task = this.tasks.get(name);
+      const task = scope.get(name);
       if (!task) throw new Error("Unknown output task");
-      outputs.set(task, this.value(ref));
+      outputs.set(task.definition, this.value(ref));
     }
     return {
       output: <T>(task: Task<T>) => {
@@ -156,13 +123,21 @@ export class Callbacks {
   event(handleId: number, event: Action) {
     switch (event.type) {
       case "build":
+      case "decide":
         this.#build(handleId, event).catch(error => this.#transport.fail(error));
         break;
-      case "assemble":
-        this.values.set(event.reference, Object.fromEntries(
-          Object.entries(event.entries).map(([key, ref]) => [key, this.value(ref)]),
-        ));
+      case "assemble": {
+        const expansion = this.#scope(event.scope ?? 0).get(event.expansion);
+        if (!expansion?.definition.build) throw new Error("Unknown expansion");
+        this.values.set(event.reference, this.#entries(event.entries));
         break;
+      }
+      case "resolved": {
+        const control = this.#scope(event.scope).get(event.task);
+        if (!control?.definition.control) throw new Error("Unknown control task");
+        this.values.set(event.reference, { selected: control.selected, outputs: this.#entries(event.entries) });
+        break;
+      }
       case "invoke":
         this.#invoke(handleId, event).catch(error => this.#transport.fail(error));
         break;
@@ -200,7 +175,7 @@ export class Callbacks {
       case "finish": {
         const outcome = event.outcome;
         this.detach?.();
-        if (outcome.status === "completed") this.done.resolve(this.view(outcome.outputs));
+        if (outcome.status === "completed") this.done.resolve(this.#view(this.#scope(0), outcome.outputs));
         else if (outcome.status === "failed") {
           const source = outcome.invocation ?? outcome.builder;
           const cause = source != null ? this.causes.get(source) : undefined;
@@ -211,6 +186,7 @@ export class Callbacks {
         } else throw new Error("Unknown outcome");
         this.completions.clear();
         this.values.clear();
+        this.#scopes.clear();
         this.#transport.runs.delete(handleId);
         break;
       }
@@ -218,27 +194,61 @@ export class Callbacks {
     }
   }
 
-  async #build(handleId: number, { expansion, source }: Extract<Action, { type: "build" }>) {
-    const build = this.tasks.get(expansion)?.build;
-    if (!build) throw new Error("Unknown expansion");
-    const value = this.value(source);
+  #decide(node: ScopedTask, event: Decide, outputs: Outputs): { decision: Decision; children: readonly Task<unknown>[] } {
+    const { control } = node.definition;
+    if (!control) throw new Error("Expected a control task");
+    if (control.kind === "branch") {
+      const choice = synchronous(control.select(outputs));
+      const selected = typeof choice === "boolean" ? (choice ? "then" : "else") : choice;
+      node.selected = selected;
+      if (selected === null) return { decision: "skip", children: [] };
+      if (typeof selected !== "string" || !Object.hasOwn(control.cases, selected)) {
+        throw new Error("Unknown branch case");
+      }
+      return { decision: "run", children: control.cases[selected]! };
+    }
+    throw new Error("Unknown control task");
+  }
+
+  async #build(handleId: number, event: Build | Decide) {
+    if (this.signal?.aborted || this.#transport.closing) return;
+    const expansion = event.type === "build" ? event.expansion : event.task;
+    const scope = this.#scope(event.scope ?? 0);
+    const node = scope.get(expansion);
+    if (!node) throw new Error("Unknown builder");
     const request: Request = { ...this.#transport.header(), method: "graph.built",
-      params: { handleId, expansion, tasks: [], error: null } };
+      params: { handleId, expansion, childScope: event.childScope ?? event.scope ?? 0, tasks: [], error: null } };
     let data: Buffer;
     try {
-      const children = build(value);
-      request.params.tasks = lower(children);
-      data = this.#transport.encode(request);
-      for (const child of children) {
-        if (!this.tasks.has(child.id)) this.tasks.set(child.id, child);
+      let children: readonly Task<unknown>[];
+      if (event.type === "decide") {
+        const result = this.#decide(node, event, this.#view(scope, event.bindings));
+        request.params.decision = result.decision;
+        children = result.children;
+      } else {
+        if (!node.definition.build) throw new Error("Expected an expansion");
+        children = node.definition.build(this.value(event.source));
       }
+      request.params.tasks = lower(synchronous(children));
+      data = this.#transport.encode(request);
+      let target = scope;
+      if (children.length && event.childScope != null && event.childScope !== (event.scope ?? 0)) {
+        target = new Map();
+        const imports = event.type === "decide" ? Object.keys(event.bindings) : [node.definition.dependencies[0]!.id];
+        for (const name of imports) target.set(name, scope.get(name)!);
+        this.#scopes.set(event.childScope, target);
+      }
+      for (const definition of children) if (!target.has(definition.id)) target.set(definition.id, { definition });
     } catch (cause) {
       this.causes.set(expansion, cause);
       request.params.tasks = [];
-      request.params.error = "expansion builder failed";
+      delete request.params.decision;
+      request.params.error = event.type === "build" ? "expansion builder failed" : "control builder failed";
       data = this.#transport.encode(request);
     }
-    if (!this.#transport.closing && !this.#transport.failure) await this.#transport.enqueue(request, data);
+    if (!this.signal?.aborted && !this.#transport.closing && !this.#transport.failure) {
+      await this.#transport.enqueue(request, data);
+    }
   }
 
   async #complete(handleId: number, invocation: number) {
@@ -259,7 +269,8 @@ export class Callbacks {
   }
 
   async #invoke(handleId: number, event: Extract<Action, { type: "invoke" }>) {
-    const callback = this.tasks.get(event.callback)?.callback ?? this.repairs.get(event.callback);
+    const scope = this.#scope(event.scope ?? 0);
+    const callback = scope.get(event.callback)?.definition.callback ?? this.repairs.get(event.callback);
     if (!callback) throw new Error("Unknown callback");
     const controller = new AbortController();
     const { invocation, completion } = event;
@@ -268,21 +279,24 @@ export class Callbacks {
     this.active.set(invocation, controller);
     const attempt = Object.freeze({ context: this.context, handleId, invocation, task: event.task, callback: event.callback,
       ...(event.parentExpansion != null && { parentExpansion: event.parentExpansion }),
-      iteration: event.iteration ?? 1, retry: event.retry });
+      scope: event.scope ?? 0, iteration: event.iteration ?? 1, retry: event.retry });
     if (this.#options.onAttemptSettled) this.attempts.set(invocation, attempt);
-    const ctx: Context = { ...this.view(event.bindings), signal: controller.signal, attempt,
+    const ctx: Context = { ...this.#view(scope, event.bindings), signal: controller.signal, attempt,
       failures: event.failures ?? [],
       ...this.#operations(invocation, controller.signal),
     };
     let error: string | null = null;
     let output: Completion | null = null;
+    let approving = false;
     try {
       await Promise.resolve();
       if (this.#transport.closing) return;
       this.signal?.throwIfAborted();
       controller.signal.throwIfAborted();
       if (this.#options.onBeforeAttempt) {
+        approving = true;
         await this.#options.onBeforeAttempt(attempt);
+        approving = false;
         if (this.#transport.closing) return;
         this.signal?.throwIfAborted();
         controller.signal.throwIfAborted();
@@ -306,7 +320,8 @@ export class Callbacks {
     if (!this.#transport.closing && !this.#transport.failure) {
       const cause = this.causes.get(invocation);
       const agentFailure = cause instanceof AgentError && cause.execution.invocation === invocation;
-      await this.#transport.send({ ...this.#transport.header(), method: "graph.respond", params: { handleId, invocation, error, output, agentFailure } });
+      await this.#transport.send({ ...this.#transport.header(), method: "graph.respond",
+        params: { handleId, invocation, error, output, agentFailure, ...(approving && { approvalFailed: true }) } });
       this.active.delete(invocation);
     }
   }

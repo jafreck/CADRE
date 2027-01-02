@@ -75,7 +75,7 @@ files as `cadre-linux-x64-gnu`. It does not publish to a registry.
   dispatch callbacks and hooks, preserve local causes and keep native values by
   invocation ID. `ctx.output(task)` only reads bindings supplied by Rust.
 
-The protocol 4 handshake negotiates capabilities, stream limits, pending
+The protocol 4 handshake requires `controlFlow` and negotiates stream limits, pending
 request budgets and the methods that need admission or reserved reply capacity.
 Lease release uses control capacity even when new admissions are paused. The
 64 KiB limit applies to **individual encoded frames**

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { expand, RuntimeError, Session, task, type Context, type Task } from "./src/cadre.ts";
+import { branch, expand, RuntimeError, Session, task, type Context, type Task } from "./src/cadre.ts";
 
 const runtime = fileURLToPath(new URL("../target/debug/cadre-runtime", import.meta.url));
 const peer = fileURLToPath(new URL("../tests/fixtures/peer.py", import.meta.url));
@@ -21,6 +21,56 @@ test("native objects stay local; null is distinct from an absent dependency", as
   }, [a, b]);
   const run = await session.start([use, unrelated, b, a]);
   assert.equal((await run.result).output(use), native);
+});
+
+test("branch selects exactly once, hides child references and distinguishes skip from empty or null", async () => {
+  const invoked: string[] = [];
+  await using session = await Session.open({ runtime, onBeforeAttempt(e) { invoked.push(e.task); } });
+  const source = task("source", () => true);
+  const child = task("local", ctx => ctx.output(source) ? null : "bad", [source]);
+  const unused = task("unused", () => assert.fail("unselected"));
+  let calls = 0;
+  const choice = branch("choose", outputs => {
+    calls++;
+    return outputs.output(source);
+  }, { then: [child], else: [unused] }, [source]);
+  const consume = task("consume", ctx => ctx.output(choice), [choice]);
+  const skipped = branch("skip", () => null, { then: [unused] });
+  const empty = branch("empty", () => false, { else: [] });
+  const tasks = [source, choice, consume, skipped, empty];
+  await session.plan(tasks);
+  assert.equal(calls, 0);
+  const outputs = await (await session.start(tasks)).result;
+  assert.equal(calls, 1);
+  assert.deepEqual(invoked, ["source", "local", "consume"]);
+  assert.deepEqual(outputs.output(consume), { selected: "then", outputs: { local: null } });
+  assert.deepEqual(outputs.output(skipped), { selected: null, outputs: {} });
+  assert.deepEqual(outputs.output(empty), { selected: "else", outputs: {} });
+  assert.throws(() => outputs.output(child));
+});
+
+test("invalid control decisions fail locally without exposing private exceptions or breaking the session", async () => {
+  await using session = await Session.open({ runtime });
+  const cause = new Error("private");
+  const throws = branch("choose", () => { throw cause; }, {});
+  await assert.rejects((await session.start([throws])).result,
+    e => e instanceof Error && e.cause === cause && !e.message.includes("private"));
+  for (const bad of [
+    branch("unknown", () => "__proto__", {}),
+    branch("malformed", () => true, { then: [{ ...task("x", () => 1), callback: null }] }),
+    branch("duplicate", () => true, { then: [task("x", () => 1), task("x", () => 2)] }),
+  ]) await assert.rejects((await session.start([bad])).result);
+  assert.equal(await session.runSlot(() => "ok"), "ok");
+});
+
+test("aborting inside a selector prevents child grants", async () => {
+  const stop = new AbortController();
+  const calls: string[] = [];
+  await using session = await Session.open({ runtime, onBeforeAttempt(e) { calls.push(e.task); } });
+  const choice = branch("choose", () => { stop.abort(); return true; }, { then: [task("child", () => 1)] });
+  const run = await session.start([choice], { signal: stop.signal });
+  await assert.rejects(run.result, { name: "AbortError" });
+  assert.deepEqual(calls, []);
 });
 
 test("nested and empty expansions preserve native values by opaque key in either completion order", async () => {

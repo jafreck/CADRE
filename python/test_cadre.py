@@ -5,8 +5,9 @@ import weakref
 from pathlib import Path
 from unittest.mock import patch
 
-from cadre import (Attempt, Checkout, CompletedAttempt, Context, RuntimeFailure, Session, Task,
-                   VerificationLoop, WorkspaceCancelled, expand)
+from cadre import (Attempt, BranchResult, Checkout, CompletedAttempt, Context,
+                   Outputs, RuntimeFailure, Session, Task, VerificationLoop, WorkspaceCancelled,
+                   branch, expand, task)
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = str(ROOT / "target/debug/cadre-runtime")
@@ -14,6 +15,35 @@ PEER = str(ROOT / "tests/fixtures/peer.py")
 
 
 class SessionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_branch_planning_selection_skip_and_empty_case(self) -> None:
+        selections: list[object] = []
+        attempts: list[Attempt] = []
+
+        async def before(attempt: Attempt) -> None:
+            attempts.append(attempt)
+
+        async def nothing(_: Context) -> None:
+            pass
+
+        async with Session(runtime=BINARY, on_before_attempt=before) as session:
+            for choice, expected in [(True, BranchResult("then", {"local": None})),
+                                     (False, BranchResult("else", {})), (None, BranchResult(None, {}))]:
+                def select(_: Outputs) -> bool | None:
+                    selections.append(choice)
+                    return choice
+
+                local = task("local", nothing)
+                group = branch("group", select, {"then": [local], "else": []})
+                await session.plan([group])
+                run = await session.start([group])
+                outputs = await run.result()
+                self.assertEqual(outputs.output(group), expected)
+                with self.assertRaises(KeyError):
+                    outputs.output(local)
+        self.assertEqual(selections, [True, False, None])
+        self.assertEqual([a.task for a in attempts], ["local"])
+        self.assertGreater(attempts[0].scope, 0)
+
     async def test_native_identity_none_and_absent_output(self) -> None:
         native = object()
 

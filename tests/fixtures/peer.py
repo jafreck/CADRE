@@ -111,7 +111,7 @@ reply({
                                           "sandbox.exec", "sandbox.verify", "agent.run"],
                      "replyMethods": ["graph.respond", "graph.built", "graph.acknowledge"],
                      "maxGrants": 64, "admissionPending": 64, "maxPending": 512},
-    "capabilities": ["tasks"],
+    "capabilities": ["tasks"] if "CADRE_TEST_NO_CONTROLS" in os.environ else ["tasks", "controlFlow"],
 })
 reply({"handleId": 1})
 input()
