@@ -151,7 +151,10 @@ read-only. A repair has no output (`undefined` / `None`). A nonconverged
 verification, failed attempt or cancelled callback need not produce a
 completion. Builders, joins and direct session commands aren't callbacks.
 Cancellation drains completion hooks already in progress without dispatching
-dependents. Session loss can interrupt a hook.
+dependents. Completion failures remain available on `run.hookErrors` /
+`run.hook_errors` even when a sibling fails first. On cancellation they
+are also chained as the cancellation's cause; Python `run.cancel()` raises
+that cancellation rather than reporting a clean drain. Session loss can interrupt a hook.
 
 ## Restarting work
 

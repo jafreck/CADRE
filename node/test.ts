@@ -433,6 +433,22 @@ test("hook failures are local and invalid outputs never trigger completion", asy
   assert.equal(await session.runSlot(() => "ok"), "ok");
 });
 
+test("cancellation retains a completion write failure", async () => {
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const stop = new AbortController(), cause = new Error("write failed");
+  await using session = await Session.open({ runtime, async onAttemptCompleted() {
+    entered.resolve();
+    await release.promise;
+    throw cause;
+  } });
+  const run = await session.start([task("work", () => 1)], { signal: stop.signal });
+  await entered.promise;
+  stop.abort();
+  release.resolve();
+  await assert.rejects(run.result, e => e instanceof DOMException && e.name === "AbortError" && e.cause === cause);
+  assert.deepEqual(run.hookErrors, [cause]);
+});
+
 test("legacy durable options cannot silently start fresh work", async () => {
   await using session = await Session.open({ runtime });
   const work = task("publish", () => assert.fail("unexpected replay"));

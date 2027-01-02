@@ -158,6 +158,7 @@ class Callbacks {
   seq = 0;
   readonly active = new Map<number, AbortController>();
   readonly completions = new Map<number, CompletedAttempt>();
+  readonly hookErrors: unknown[] = [];
   readonly causes = new Map<number | string, unknown>();
   detach?: () => void;
 
@@ -461,7 +462,8 @@ export class Session implements AsyncDisposable {
     const control = async (method: "graph.pause" | "graph.resume") => {
       await this.#send({ ...this.#header(), method, params: { handleId } });
     };
-    return { result: run.done.promise, pause: () => control("graph.pause"), resume: () => control("graph.resume") };
+    return { result: run.done.promise, get hookErrors(): readonly unknown[] { return run.hookErrors; },
+      pause: () => control("graph.pause"), resume: () => control("graph.resume") };
   }
 
   #header() {
@@ -607,7 +609,13 @@ export class Session implements AsyncDisposable {
           const source = outcome.invocation ?? outcome.builder;
           const cause = source != null ? run.causes.get(source) : undefined;
           run.done.reject(new Error(outcome.message, { cause }));
-        } else if (outcome.status === "cancelled") run.done.reject(new DOMException("Cancelled", "AbortError"));
+        } else if (outcome.status === "cancelled") {
+          const error = new DOMException("Cancelled", "AbortError");
+          if (run.hookErrors.length) Object.defineProperty(error, "cause", {
+            value: run.hookErrors.length === 1 ? run.hookErrors[0] : new AggregateError(run.hookErrors),
+          });
+          run.done.reject(error);
+        }
         else throw new Error("Unknown outcome");
         this.#runs.delete(handleId);
         break;
@@ -648,6 +656,7 @@ export class Session implements AsyncDisposable {
       await this.#completed(event);
       success = true;
     } catch (cause) {
+      run.hookErrors.push(cause);
       run.causes.set(invocation, cause);
     }
     if (!this.#closing && !this.#failure) {

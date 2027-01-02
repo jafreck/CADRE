@@ -285,6 +285,7 @@ class Run:
         self._session = session
         self._completions: dict[int, CompletedAttempt] = {}
         self._hooks: set[asyncio.Task[None]] = set()
+        self._hook_errors: list[BaseException] = []
         self._tasks = {task.id: task for task in tasks}
         self._repairs = {loop.repair_id: loop.repair_fn for loop in loops}
         self._values: dict[int, object] = {}
@@ -296,6 +297,10 @@ class Run:
         self._result: Outputs | None = None
         self._seq = 0
         self._handle: int
+
+    @property
+    def hook_errors(self) -> tuple[BaseException, ...]:
+        return tuple(self._hook_errors)
 
     async def pause(self) -> None:
         await self._session._settle({
@@ -324,7 +329,7 @@ class Run:
             except asyncio.CancelledError as exc:
                 cancelled = exc
                 self._request_cancel()
-        if self._error and not (cancelling and isinstance(self._error, asyncio.CancelledError)):
+        if self._error and not (cancelling and isinstance(self._error, asyncio.CancelledError) and not self._hook_errors):
             raise self._error
         if cancelled:
             raise cancelled
@@ -398,6 +403,9 @@ class Run:
                     self._error.__cause__ = self._causes.get(origin)
             elif outcome["status"] == "cancelled":
                 self._error = asyncio.CancelledError()
+                if self._hook_errors:
+                    self._error.__cause__ = (self._hook_errors[0] if len(self._hook_errors) == 1
+                                             else BaseExceptionGroup("Completion hooks failed", self._hook_errors))
             else:
                 raise RuntimeError("Unknown outcome")
             self._finished.set()
@@ -435,6 +443,7 @@ class Run:
             await hook(event)
             success = True
         except (Exception, asyncio.CancelledError) as exc:
+            self._hook_errors.append(exc)
             self._causes[event.invocation] = exc
         self._session._control({
             "kind": "request", "id": next(self._session._ids), "method": "graph.acknowledge",

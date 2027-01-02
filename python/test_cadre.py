@@ -616,6 +616,27 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             await run.cancel()
             self.assertEqual(called, [])
 
+    async def test_cancellation_retains_completion_write_failure(self) -> None:
+        entered, release = asyncio.Event(), asyncio.Event()
+        cause = OSError("write failed")
+
+        async def work(_: Context) -> int:
+            return 1
+
+        async def completed(_: CompletedAttempt) -> None:
+            entered.set()
+            await release.wait()
+            raise cause
+
+        async with asyncio.timeout(5), Session(runtime=BINARY, on_attempt_completed=completed) as session:
+            run = await session.start([Task("work", work)])
+            await entered.wait()
+            asyncio.get_running_loop().call_soon(release.set)
+            with self.assertRaises(asyncio.CancelledError) as cancelled:
+                await run.cancel()
+            self.assertIs(cancelled.exception.__cause__, cause)
+            self.assertEqual(run.hook_errors, (cause,))
+
     async def test_cancellation_during_completion_drains_hook_without_running_consumer(self) -> None:
         entered, release = asyncio.Event(), asyncio.Event()
         calls = []
