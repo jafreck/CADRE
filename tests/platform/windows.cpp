@@ -28,6 +28,37 @@ static void check(bool ok, const char *operation) {
     if (!ok) throw Failure{operation, GetLastError()};
 }
 
+// Match the runtime's explicit Unicode environment without inheriting CI variables.
+static std::vector<wchar_t> environment() {
+    wchar_t system[MAX_PATH], windows[MAX_PATH], scratch[MAX_PATH];
+    UINT length = GetSystemDirectoryW(system, MAX_PATH);
+    check(length && length < MAX_PATH, "GetSystemDirectory");
+    length = GetSystemWindowsDirectoryW(windows, MAX_PATH);
+    check(length && length < MAX_PATH, "GetSystemWindowsDirectory");
+    length = GetFullPathNameW(L"out", MAX_PATH, scratch, nullptr);
+    check(length && length < MAX_PATH, "GetFullPathName(out)");
+
+    std::vector<wchar_t> block;
+    auto add = [&](const wchar_t *key, const std::wstring &value) {
+        std::wstring entry = std::wstring(key) + L"=" + value;
+        block.insert(block.end(), entry.begin(), entry.end());
+        block.push_back(L'\0');
+    };
+    add(L"APPDATA", scratch);
+    add(L"COMSPEC", std::wstring(system) + L"\\cmd.exe");
+    add(L"HOME", scratch);
+    add(L"LOCALAPPDATA", scratch);
+    add(L"PATH", system);
+    add(L"SYSTEMROOT", windows);
+    add(L"TEMP", scratch);
+    add(L"TMP", scratch);
+    add(L"TMPDIR", scratch);
+    add(L"USERPROFILE", scratch);
+    add(L"WINDIR", windows);
+    block.push_back(L'\0');
+    return block;
+}
+
 static void grant(PSID sid, const wchar_t *path, DWORD rights, DWORD inheritance = NO_INHERITANCE) {
     wchar_t full[MAX_PATH];
     DWORD length = GetFullPathNameW(path, MAX_PATH, full, nullptr);
@@ -67,6 +98,11 @@ static void confined(bool child) {
     DWORD isolated = 0, size = 0;
     check(GetTokenInformation(GetCurrentProcessToken(), TokenIsAppContainer,
                               &isolated, sizeof(isolated), &size) && isolated, "AppContainer token");
+    check(GetEnvironmentVariableW(L"SYSTEMROOT", nullptr, 0) &&
+          GetEnvironmentVariableW(L"LOCALAPPDATA", nullptr, 0) &&
+          GetEnvironmentVariableW(L"TEMP", nullptr, 0), "AppContainer environment");
+    check(!GetEnvironmentVariableW(L"CADRE_PROBE_PARENT_ONLY", nullptr, 0) &&
+          GetLastError() == ERROR_ENVVAR_NOT_FOUND, "parent environment leaked");
     char byte = 0;
     HANDLE input = CreateFileW(L"input", GENERIC_READ, FILE_SHARE_READ, nullptr,
                                OPEN_EXISTING, 0, nullptr);
@@ -109,7 +145,7 @@ static void run(PSID sid, HANDLE &job) {
     check(SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)),
           "SetInformationJobObject");
     SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
-    HANDLE request, reply, pipes[2];
+    HANDLE request = nullptr, reply = nullptr, pipes[2]{};
     check(CreatePipe(&pipes[0], &request, &inherit, 0) && CreatePipe(&reply, &pipes[1], &inherit, 0),
           "CreatePipe");
     SECURITY_CAPABILITIES caps{};
@@ -133,9 +169,10 @@ static void run(PSID sid, HANDLE &job) {
     startup.StartupInfo.hStdOutput = startup.StartupInfo.hStdError = pipes[1];
     startup.lpAttributeList = attrs;
     wchar_t command[] = L"probe.exe child";
-    wchar_t empty[] = L"\0";
+    check(SetEnvironmentVariableW(L"CADRE_PROBE_PARENT_ONLY", L"1"), "set parent marker");
+    auto env = environment();
     auto child = launch(&startup.StartupInfo, EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
-                        command, empty);
+                        command, env.data());
     DeleteProcThreadAttributeList(attrs);
     CloseHandle(pipes[0]);
     CloseHandle(pipes[1]);

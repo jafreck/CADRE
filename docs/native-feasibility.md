@@ -44,7 +44,10 @@ The host checks both outputs and the unchanged input. A timeout is a failure.
 - **Windows:** Following the earlier Windows Rust helper on `main`, a
   native SDK fixture creates a zero-capability AppContainer, grants its
   SID access only on the disposable fixtures and labels the output
-  directory low integrity. Both processes check `TokenIsAppContainer`.
+  directory low integrity. The launcher supplies an explicit Unicode
+  environment with system paths and disposable profile and temporary paths.
+  Both processes check `TokenIsAppContainer`, required environment variables
+  and the absence of a parent-only marker.
   The launcher restricts inheritance to two anonymous pipe ends for
   the local exchange and attaches a kill-on-close Job Object at creation.
   It verifies both live job members and waits on **both** process handles
