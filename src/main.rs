@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use transport::{Chunk, Outbox, RequestBuffer};
 
 const LIMIT: usize = 64 * 1024;
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -256,7 +256,7 @@ impl Session {
                 return vec![invalid(
                     id,
                     "VERSION_MISMATCH",
-                    "expected a single protocol v1 hello",
+                    "expected a single protocol v2 hello",
                 )];
             }
             let mut capabilities = vec!["tasks", "checkpoints", "lanes", "expansion"];

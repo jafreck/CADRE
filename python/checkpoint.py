@@ -13,13 +13,6 @@ if TYPE_CHECKING:
     from cadre import Task
 
 
-@dataclass(frozen=True)
-class VerificationLoop:
-    body: Task[object]
-    repair: Task[object]
-    max_iterations: int
-
-
 class CheckpointStore(Protocol):
     async def load(self, run_key: str) -> wire.Snapshot | None: ...
     async def save(self, run_key: str, expected_revision: int, snapshot: wire.Snapshot) -> int: ...
@@ -32,10 +25,6 @@ class Recovery:
     @staticmethod
     def invalidate(task: Task[object], revision: int) -> Recovery:
         return Recovery({"action": "invalidate", "task": task.id, "revision": revision})
-
-    @staticmethod
-    def reset(revision: int) -> Recovery:
-        return Recovery({"action": "reset", "revision": revision})
 
     @staticmethod
     def retry(error: UncertainAttempt) -> Recovery:

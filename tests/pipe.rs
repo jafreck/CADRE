@@ -31,7 +31,7 @@ fn request(id: u32, method: &str, params: Value) -> String {
 
 #[test]
 fn split_and_coalesced_requests_have_one_ordered_stream() {
-    let hello = request(1, "runtime.hello", json!({"protocolVersion":1}));
+    let hello = request(1, "runtime.hello", json!({"protocolVersion":2}));
     let start = request(
         2,
         "graph.start",
@@ -55,7 +55,7 @@ fn split_and_coalesced_requests_have_one_ordered_stream() {
     assert_eq!(frames[1]["result"]["handleId"], 1);
     assert_eq!(
         frames[2],
-        json!({"kind":"event","handleId":1,"seq":1,"event":{"type":"invoke","invocation":1,"bindings":{},"callback":"a\nλ"}})
+        json!({"kind":"event","handleId":1,"seq":1,"event":{"type":"invoke","invocation":1,"completion":"native","bindings":{},"callback":"a\nλ"}})
     );
     assert_eq!(frames[3], json!({"kind":"ok","id":3,"result":{}}));
     assert_eq!(frames[4]["seq"], 2);
@@ -75,7 +75,7 @@ fn preflight_and_dispatch_share_ranking_without_consuming_capacity() {
     let input = request(
         1,
         "runtime.hello",
-        json!({"protocolVersion":1,"lanes":{"work":1,"git":1}}),
+        json!({"protocolVersion":2,"lanes":{"work":1,"git":1}}),
     ) + &request(2, "graph.plan", json!({"tasks":tasks}))
         + &request(3, "graph.start", json!({"tasks":tasks,"priority":0}))
         + &request(4, "runtime.close", json!({}));
@@ -97,8 +97,8 @@ fn preflight_and_dispatch_share_ranking_without_consuming_capacity() {
 fn handshake_validation_and_close() {
     let start = json!({"priority":0,"tasks":[{"id":"a","dependencies":[]}]});
     let input = request(1, "graph.start", start.clone())
-        + &request(2, "runtime.hello", json!({"protocolVersion":9}))
-        + &request(3, "runtime.hello", json!({"protocolVersion":1}))
+        + &request(2, "runtime.hello", json!({"protocolVersion":1}))
+        + &request(3, "runtime.hello", json!({"protocolVersion":2}))
         + &request(3, "graph.start", start.clone())
         + &request(4, "graph.start", start)
         + &request(5, "runtime.close", json!({}));
@@ -116,7 +116,7 @@ fn handshake_validation_and_close() {
 
 #[test]
 fn exact_frame_limit_includes_newline_and_rejects_invalid_envelopes() {
-    let hello = request(1, "runtime.hello", json!({"protocolVersion":1}));
+    let hello = request(1, "runtime.hello", json!({"protocolVersion":2}));
     let exact = " ".repeat(65536 - hello.len()) + &hello;
     let frames = exchange(&[b"{\"kind\":\"event\",\"id\":2}\n", exact.as_bytes()]);
     assert_eq!(frames[0]["kind"], "err");
@@ -127,7 +127,7 @@ fn exact_frame_limit_includes_newline_and_rejects_invalid_envelopes() {
 
 #[test]
 fn interrupted_or_misidentified_bulk_input_cannot_dispatch() {
-    let hello = request(1, "runtime.hello", json!({"protocolVersion":1}));
+    let hello = request(1, "runtime.hello", json!({"protocolVersion":2}));
     let mut start = request(
         2,
         "graph.start",

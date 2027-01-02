@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub type Values = BTreeMap<String, Value>;
-const SCHEMA: u32 = 2;
+const SCHEMA: u32 = 3;
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -44,9 +44,6 @@ pub enum Recovery {
     },
     Invalidate {
         task: String,
-        revision: u32,
-    },
-    Reset {
         revision: u32,
     },
 }
@@ -89,15 +86,6 @@ impl Attempt {
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
-#[serde(tag = "status", rename_all = "camelCase", deny_unknown_fields)]
-pub enum State {
-    Ready,
-    Running { attempts: Vec<Attempt> },
-    Completed,
-    Failed { task: String, message: String },
-}
-
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Snapshot {
     pub schema_version: u32,
@@ -116,7 +104,9 @@ pub struct Snapshot {
     pub rounds: Rounds,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub retries: BTreeMap<String, RetryState>,
-    pub state: State,
+    pub attempts: Vec<Attempt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<Failure>,
 }
 
 pub(super) struct Journal {
@@ -152,10 +142,13 @@ impl Journal {
         {
             return Err("invalid workflow ID, version, run key or writer ID");
         }
-        if replay_safe
-            .iter()
-            .any(|id| !workflow.tails.contains_key(id))
-        {
+        if replay_safe.iter().any(|id| {
+            !workflow
+                .definition
+                .tasks
+                .iter()
+                .any(|task| task.id == *id && !task.expand)
+        }) {
             return Err("unknown replay-safe task");
         }
         workflow.definition.replay_safe = replay_safe.into_iter().collect();
@@ -189,22 +182,14 @@ impl Journal {
             return Err("workflow structure or policy mismatch");
         }
         for expansion in &saved.expansions {
-            let parent = workflow
-                .definition
-                .tasks
-                .iter()
-                .find(|t| t.id == expansion.id && t.expand)
-                .ok_or("unknown expansion in snapshot")?;
-            if !parent.ready(&saved.outputs) {
+            if !workflow.manifest_ready(&expansion.id, &saved.outputs) {
                 return Err("missing committed manifest");
             }
             workflow.install(expansion.clone(), lanes)?;
         }
         saved.validate(workflow, budget)?;
         journal.revision = saved.revision;
-        if !matches!(recovery, Some(Recovery::Reset { .. })) {
-            journal.metadata = saved.metadata;
-        }
+        journal.metadata = saved.metadata;
         workflow.rounds = saved.rounds;
         workflow.retries = saved.retries;
         workflow.outputs = saved
@@ -212,21 +197,9 @@ impl Journal {
             .into_iter()
             .map(|(id, value)| (id, Output::restored(value)))
             .collect();
-        match saved.state {
-            State::Failed { task, message } => {
-                workflow.failure = Some(Failure {
-                    task,
-                    message,
-                    invocation: None,
-                });
-            }
-            State::Running { attempts } => journal.attempts = attempts,
-            _ => {}
-        }
-        let pruning = matches!(
-            recovery,
-            Some(Recovery::Reset { .. } | Recovery::Invalidate { .. })
-        );
+        workflow.failure = saved.failure;
+        journal.attempts = saved.attempts;
+        let pruning = matches!(recovery, Some(Recovery::Invalidate { .. }));
         let action = workflow.resume(&mut journal.attempts, recovery, journal.revision)?;
         if pruning {
             workflow.prune_expansions(lanes)?;
@@ -238,38 +211,28 @@ impl Journal {
     }
 
     pub fn snapshot(&self, workflow: &Workflow) -> Snapshot {
-        let state = if !self.attempts.is_empty() {
-            State::Running {
-                attempts: self.attempts.clone(),
-            }
-        } else if let Some(failure) = &workflow.failure {
-            State::Failed {
-                task: failure.task.clone(),
-                message: failure.message.clone(),
-            }
-        } else if workflow.completed() {
-            State::Completed
-        } else {
-            State::Ready
-        };
         Snapshot {
             schema_version: SCHEMA,
             workflow_id: self.workflow_id.clone(),
             version: self.version.clone(),
             run_key: self.run_key.clone(),
             fingerprint: workflow.fingerprint(),
-            expansions: workflow.expansions.clone(),
+            expansions: workflow.expansions(),
             revision: self.revision,
             writer: self.writer.clone(),
             metadata: self.metadata.clone(),
             outputs: workflow
                 .outputs
                 .iter()
-                .map(|(id, output)| (id.clone(), output.value.clone().expect("durable output")))
+                .filter_map(|(id, output)| output.value.clone().map(|value| (id.clone(), value)))
                 .collect(),
             rounds: workflow.rounds.clone(),
             retries: workflow.retries.clone(),
-            state,
+            attempts: self.attempts.clone(),
+            failure: workflow.failure.as_ref().map(|failure| Failure {
+                invocation: None,
+                ..failure.clone()
+            }),
         }
     }
 }
@@ -280,24 +243,9 @@ impl Snapshot {
             return Err("invalid checkpoint revision or writer");
         }
         let tasks = &workflow.definition.tasks;
-        let ready = |id: &str| {
-            tasks
-                .iter()
-                .any(|t| t.id == id && !t.expand && t.ready(&self.outputs))
-        };
-        for expansion in &self.expansions {
-            if let Some(value) = self.outputs.get(&expansion.id) {
-                let object = value.as_object().ok_or("invalid joined output")?;
-                if object.len() != expansion.tasks.len()
-                    || expansion.tasks.iter().any(|child| {
-                        !object.contains_key(&child.id)
-                            || object.get(&child.id) != self.outputs.get(&child.id)
-                    })
-                {
-                    return Err("inconsistent joined output");
-                }
-            }
-        }
+        let done = workflow.completed_indices(&self.outputs);
+        let ready = |id: &str| workflow.ready_leaf(id, &done);
+        let failed = |id: &str| self.failure.as_ref().is_some_and(|f| f.task == id);
         for (id, value) in &self.outputs {
             if !ready(id) {
                 return Err("checkpoint contains unknown or unreachable outputs");
@@ -320,9 +268,7 @@ impl Snapshot {
                 return Err("invalid checkpoint retry history");
             }
             retry_revisions += spent(retry);
-            if self.outputs.contains_key(id)
-                || matches!(&self.state, State::Failed { task, .. } if task == id)
-            {
+            if self.outputs.contains_key(id) || failed(id) {
                 retry_revisions += 2;
             }
         }
@@ -345,67 +291,58 @@ impl Snapshot {
                     || (!round.repaired
                         && (index + 1 != rounds.len() || self.outputs.contains_key(body)))
                     || (index + 1 == policy.max_iterations as usize
-                        && (round.repaired
-                            || !matches!(&self.state, State::Failed { task, .. } if task == body)))
+                        && (round.repaired || !failed(body)))
                 {
                     return Err("inconsistent verification history");
                 }
             }
         }
-        if (self.outputs.len() == tasks.len()) != (self.state == State::Completed) {
-            return Err("inconsistent checkpoint completion");
+        if let Some(failure) = &self.failure
+            && (!ready(&failure.task) || self.outputs.contains_key(&failure.task))
+        {
+            return Err("invalid failed task");
         }
-        match &self.state {
-            State::Running { attempts } => {
-                if attempts.is_empty()
-                    || attempts.len() > tasks.len()
-                    || retry_revisions + attempts.len() as u32 > self.revision
-                {
-                    return Err("invalid outstanding attempts");
-                }
-                let mut seen = BTreeSet::new();
-                let mut previous = 0;
-                for attempt in attempts {
-                    // A later reconciliation can have a different writer from
-                    // the original launch. Launch revisions are unique and ordered.
-                    let (writer, revision) = attempt
-                        .attempt_id
-                        .rsplit_once(':')
-                        .ok_or("invalid outstanding attempt")?;
-                    let launch = revision
-                        .parse::<u32>()
-                        .map_err(|_| "invalid outstanding attempt")?;
-                    if !valid_id(writer)
-                        || launch <= previous
-                        || launch > self.revision
-                        || (launch == self.revision && writer != self.writer)
-                        || !seen.insert(&attempt.task)
-                        || !ready(&attempt.task)
-                        || self
-                            .retries
-                            .get(&attempt.task)
-                            .is_some_and(|r| launch <= spent(r))
-                        || self.expansions.iter().any(|e| e.id == attempt.task)
-                        || self.outputs.contains_key(&attempt.task)
-                        || *attempt
-                            != Attempt::new(
-                                &self.workflow_id,
-                                &self.run_key,
-                                &attempt.task,
-                                self.fingerprint.step(&attempt.task, &self.rounds),
-                                writer,
-                                launch,
-                            )
-                    {
-                        return Err("invalid outstanding attempt");
-                    }
-                    previous = launch;
-                }
+        let attempts = &self.attempts;
+        if attempts.len() > tasks.len() || retry_revisions + attempts.len() as u32 > self.revision {
+            return Err("invalid outstanding attempts");
+        }
+        let mut seen = BTreeSet::new();
+        let mut previous = 0;
+        for attempt in attempts {
+            // A later reconciliation can have a different writer from
+            // the original launch. Launch revisions are unique and ordered.
+            let (writer, revision) = attempt
+                .attempt_id
+                .rsplit_once(':')
+                .ok_or("invalid outstanding attempt")?;
+            let launch = revision
+                .parse::<u32>()
+                .map_err(|_| "invalid outstanding attempt")?;
+            if !valid_id(writer)
+                || launch <= previous
+                || launch > self.revision
+                || (launch == self.revision && writer != self.writer)
+                || !seen.insert(&attempt.task)
+                || !ready(&attempt.task)
+                || self
+                    .retries
+                    .get(&attempt.task)
+                    .is_some_and(|r| launch <= spent(r))
+                || failed(&attempt.task)
+                || self.outputs.contains_key(&attempt.task)
+                || *attempt
+                    != Attempt::new(
+                        &self.workflow_id,
+                        &self.run_key,
+                        &attempt.task,
+                        self.fingerprint.step(&attempt.task, &self.rounds),
+                        writer,
+                        launch,
+                    )
+            {
+                return Err("invalid outstanding attempt");
             }
-            State::Failed { task, .. } if !ready(task) || self.outputs.contains_key(task) => {
-                return Err("invalid failed task");
-            }
-            _ => {}
+            previous = launch;
         }
         Ok(())
     }

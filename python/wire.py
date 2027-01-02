@@ -77,6 +77,9 @@ class Completion(TypedDict):
     value: Any
 
 
+type CompletionMode = Literal['native', 'portable', 'metadata']
+
+
 class Context(TypedDict):
     attempt: Attempt
     metadata: dict[str, Any]
@@ -98,6 +101,11 @@ class Effective(TypedDict):
     timeoutMs: int
     toolchains: list[str]
     writable: bool
+
+
+class Failure(TypedDict):
+    message: str
+    task: str
 
 
 class GraphPlan(TypedDict):
@@ -256,12 +264,7 @@ class Recovery3(TypedDict):
     task: str
 
 
-class Recovery4(TypedDict):
-    action: Literal['reset']
-    revision: int
-
-
-type Recovery = Recovery1 | Recovery2 | Recovery3 | Recovery4
+type Recovery = Recovery1 | Recovery2 | Recovery3
 
 
 class Reply2(TypedDict):
@@ -439,28 +442,6 @@ class RetryState(TypedDict):
 class Service(TypedDict):
     args: NotRequired[list[str]]
     program: str
-
-
-class State1(TypedDict):
-    status: Literal['ready']
-
-
-class State2(TypedDict):
-    attempts: list[Attempt]
-    status: Literal['running']
-
-
-class State3(TypedDict):
-    status: Literal['completed']
-
-
-class State4(TypedDict):
-    message: str
-    status: Literal['failed']
-    task: str
-
-
-type State = State1 | State2 | State3 | State4
 
 
 type Status = Literal['completed', 'failed', 'cancelled', 'timedOut']
@@ -657,7 +638,9 @@ class Round(TypedDict):
 
 
 class Snapshot(TypedDict):
+    attempts: list[Attempt]
     expansions: NotRequired[list[Expansion]]
+    failure: NotRequired[Failure | None]
     fingerprint: Fingerprint
     metadata: dict[str, Any]
     outputs: dict[str, Any]
@@ -666,7 +649,6 @@ class Snapshot(TypedDict):
     rounds: NotRequired[dict[str, list[Round]]]
     runKey: str
     schemaVersion: int
-    state: State
     version: str
     workflowId: str
     writer: str
@@ -683,6 +665,7 @@ class Verification(TypedDict):
 class Action3(TypedDict):
     bindings: dict[str, int]
     callback: str
+    completion: CompletionMode
     durable: NotRequired[Context | None]
     failures: NotRequired[list[CheckFailure]]
     invocation: int

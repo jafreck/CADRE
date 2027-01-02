@@ -96,7 +96,7 @@ def reply(result: dict[str, object]) -> None:
 
 
 reply({
-    "protocolVersion": 2 if "CADRE_TEST_BAD_VERSION" in os.environ else 1,
+    "protocolVersion": 1 if "CADRE_TEST_BAD_VERSION" in os.environ else 2,
     "maxFrameBytes": 65536,
     "streamLimits": {"chunkBytes": 4096, "captureBytes": 16384, "logicalBytes": 2097152,
                      "resultBytes": 16384, "snapshotBytes": 32768, "inFlightBytes": 1500000},

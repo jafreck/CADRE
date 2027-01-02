@@ -31,6 +31,7 @@ def run(root: Path, host: str, case: str) -> dict:
         (root / "logs").mkdir(mode=0o700)
     boundaries = []
     snapshots = []
+    published = None
     for phase, code in steps:
         sdk = host if case != "recorded" or phase == "interrupt" else ("python" if host == "node" else "node")
         result = subprocess.run([*commands[sdk], root, base, case, phase], cwd=ROOT, text=True,
@@ -40,22 +41,34 @@ def run(root: Path, host: str, case: str) -> dict:
         live = git(root / "branches/fix", "rev-parse", "HEAD")
         assert live == snapshot["metadata"]["lastGoodCommitSha"]
         assert not git(root / "branches/fix", "status", "--porcelain")
-        state = snapshot["state"]
+        attempts = snapshot["attempts"]
         assert snapshot["outputs"]["plan"] == {"edit": "implement", "details": "x" * 100000}
         if phase == "interrupt":
-            assert [a["task"] for a in state["attempts"]] == ["verify"] and not snapshot["outputs"].get("verify")
+            assert [a["task"] for a in attempts] == ["verify"] and not snapshot["outputs"].get("verify")
             if case == "recorded":
                 log = root / "logs/planner.transcript"
                 assert log.stat().st_size > 100000
                 log.unlink()
                 log.parent.rmdir()
         if phase == "publish":
-            assert [a["task"] for a in state["attempts"]] == ["publish"]
+            assert [a["task"] for a in attempts] == ["publish"]
             assert db.execute("SELECT head FROM publications").fetchone()[0] == live
+            if case == "recorded":
+                # The local sink squashes the accepted change, not the live checkout.
+                repo = root / "repo"
+                tree = git(repo, "merge-tree", "--write-tree", base, live)
+                verified = snapshot["outputs"]["verify"]
+                assert tree == git(repo, "rev-parse", f"{verified}^{{tree}}")
+                published = git(repo, "commit-tree", tree, "-p", base, "-m", "Squashed fix")
+                git(repo, "update-ref", "refs/heads/published", published, "")
         if phase == "resume":
             assert result.stdout.strip() == live
+            if published:
+                assert git(root / "repo", "rev-list", "main..published") == published
+                assert git(root / "repo", "rev-parse", "published^{tree}") == git(
+                    root / "repo", "rev-parse", f"{live}^{{tree}}")
         snapshots.append(snapshot)
-        boundaries.append({"phase": phase, "sdk": sdk, "revision": snapshot["revision"], "head": live, "state": state})
+        boundaries.append({"phase": phase, "sdk": sdk, "revision": snapshot["revision"], "head": live, "attempts": attempts})
 
     def rows(table: str) -> list[dict]:
         return [dict(row) for row in db.execute(f"SELECT * FROM {table} ORDER BY rowid")]
@@ -96,19 +109,20 @@ def run(root: Path, host: str, case: str) -> dict:
                 assert (log / "stderr").read_bytes() == b"x" * 70000 + side.encode()
     terminal = snapshots[-1]
     if success:
-        assert terminal["state"]["status"] == "completed"
+        assert not terminal.get("failure") and not terminal["attempts"]
         assert terminal["outputs"]["publish"] == commits[-1]["head"]
-        assert publications == [{"operation": boundaries[1]["state"]["attempts"][0]["operationKey"],
+        assert publications == [{"operation": boundaries[1]["attempts"][0]["operationKey"],
                                   "head": commits[-1]["head"]}]
         revision = boundaries[0]["revision"]
         invalidated = json.loads(db.execute("SELECT snapshot FROM saves WHERE revision=?", (revision+1,)).fetchone()[0])
-        assert invalidated["state"]["status"] == "ready" and set(invalidated["outputs"]) == {"plan", "implement"}
+        assert not invalidated["attempts"] and set(invalidated["outputs"]) == {"plan", "implement"}
     else:
-        assert not publications and terminal["state"]["status"] == "failed"
+        assert not publications and terminal["failure"]
     db.close()
     print(f"{host} {case}: settled={len(invocations)} commits={len(commits)} publications={len(publications)}")
     return {"base": base, "boundaries": boundaries, "openings": openings, "invocations": rows_budget,
-            "commits": commits, "checks": checks, "publications": publications, "terminal": terminal}
+            "commits": commits, "checks": checks, "publications": publications, "squash": published,
+            "terminal": terminal}
 
 
 if __name__ == "__main__":

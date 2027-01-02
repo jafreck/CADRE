@@ -752,6 +752,7 @@ fn equal_priority_prefers_longer_tails_then_enqueue_order_not_run_age() {
                 next,
                 Action::Invoke {
                     callback: callback.into(),
+                    completion: cadre_runtime::CompletionMode::Native,
                     invocation: tick + 1,
                     bindings,
                     iteration: 1,

@@ -25,7 +25,7 @@ def history(db: sqlite3.Connection) -> list[dict]:
 
 
 def revisions(snapshots: list[dict]) -> str:
-    return "[" + ",".join(f"{s['revision']}:{s['state']['status']}" for s in snapshots) + "]"
+    return "[" + ",".join(f"{s['revision']}:{'running' if s['attempts'] else 'completed'}" for s in snapshots) + "]"
 
 
 def scenario(first: str, second: str, fault: str, directory: Path) -> tuple[str, dict]:
@@ -47,9 +47,9 @@ def scenario(first: str, second: str, fault: str, directory: Path) -> tuple[str,
     messages = execute(second, path, "resume", 0)
     assert messages.pop() == {"result": 42}
     text = f"{fault}: {revisions(before)} -> "
-    if before and before[-1]["state"]["status"] == "running":
+    if before and before[-1]["attempts"]:
         saved = before[-1]
-        attempt, = saved["state"]["attempts"]
+        attempt, = saved["attempts"]
         decision = "complete" if initial_effects else "retry"
         assert messages == [{"uncertain": attempt, "metadata": saved["metadata"],
                              "revision": saved["revision"], "decision": decision}]
@@ -59,7 +59,7 @@ def scenario(first: str, second: str, fault: str, directory: Path) -> tuple[str,
     after = history(db)
     assert after[:len(before)] == before
     assert after[-1]["outputs"] == {"publish": 42}
-    assert after[-1]["state"] == {"status": "completed"}
+    assert not after[-1]["attempts"] and not after[-1].get("failure")
     launches = db.execute("SELECT * FROM launches ORDER BY rowid").fetchall()
     effects = db.execute("SELECT * FROM effects").fetchall()
     assert len(launches) == 1 + int(fault in ("after-flush", "lost-flush-ack", "fail-2")), launches
@@ -70,7 +70,7 @@ def scenario(first: str, second: str, fault: str, directory: Path) -> tuple[str,
         assert launches[-1][2] == "abc"
     for op, attempt, _ in launches:
         assert any({"operationKey": op, "task": "publish", "attemptId": attempt}
-                   in s["state"].get("attempts", []) for s in after)
+                   in s["attempts"] for s in after)
     text += revisions(after[len(before):]) if after != before else "restored"
     # An identical write is safe, a competing write cannot replace even the head.
     row = db.execute("SELECT * FROM saves ORDER BY revision DESC LIMIT 1").fetchone()
@@ -97,7 +97,7 @@ def concurrent(first: str, second: str, directory: Path) -> dict:
     db.executescript((ROOT / "tests/store.sql").read_text())
     assert not execute(first, path, "four-crash", 75)
     initial = history(db)[-1]
-    attempts = initial["state"]["attempts"]
+    attempts = initial["attempts"]
     assert len({a["attemptId"] for a in attempts}) == len(attempts) == 4
     expected = {f"job-{n}": n for n in range(1, 5)}
     assert initial["metadata"] == expected and not initial["outputs"]
@@ -120,7 +120,7 @@ def concurrent(first: str, second: str, directory: Path) -> dict:
         assert (op, attempt) in launches
         assert sum(key == op for key, _ in launches) == (1 if op in receipts else 2)
     final = history(db)[-1]
-    assert final["state"]["status"] == "completed" and final["outputs"] == expected
+    assert not final["attempts"] and not final.get("failure") and final["outputs"] == expected
     db.close()
     print("four-crash: 4 outstanding -> 2 reconciled + 2 retried -> 4 effects")
     return {"initial": initial, "recovery": messages, "effects": effects, "final": final}

@@ -5,7 +5,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import wire
-from cadre import Context, Durability, PersistenceError, Recovery, RuntimeFailure, Session, Task, expand
+from cadre import (Context, Durability, PersistenceError, Recovery, RuntimeFailure, Session, Task, UncertainAttempt,
+                   VerificationLoop, expand)
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = str(ROOT / "target/debug/cadre-runtime")
@@ -392,6 +393,86 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             async with Session(PEER):
                 pass
 
+    async def test_typed_verification_ignores_repair_returns_and_preserves_causes(self) -> None:
+        calls: list[str] = []
+
+        async def verify(ctx: Context) -> str:
+            calls.append(f"verify:{ctx.iteration}")
+            await ctx.check([], policies=[{"name": "guard", "failure": "missing" if ctx.iteration == 1 else None}])
+            return f"head-{ctx.iteration}"
+
+        async def repair(ctx: Context) -> object:
+            calls.append(f"repair:{ctx.iteration}")
+            self.assertEqual(ctx.failures[0]["reason"], "missing")
+            if cp := ctx.checkpoint:
+                self.assertEqual(cp.attempt["task"], "verify")
+                self.assertEqual(cp.attempt.get("callback"), "repair")
+                self.assertEqual(cp.attempt.get("iteration"), ctx.iteration)
+                cp.set_metadata("started", True)
+                await cp.flush()
+                cp.set_metadata("repaired", True)
+            return object()
+
+        body = Task("verify", verify, output_schema={"type": "string"})
+
+        async def publish(ctx: Context) -> str:
+            return ctx.output(body)
+
+        consumer = Task("publish", publish, (body,))
+        store = Store()
+        cause = ValueError("cannot repair")
+
+        async def broken(_: Context) -> None:
+            raise cause
+
+        async def reusable(_: Context) -> str:
+            return "ok"
+
+        async with asyncio.timeout(5), Session(BINARY, {"root": str(ROOT / "tests")}) as session:
+            legacy = Task("repair", reusable, output_schema={"type": "string"})
+            with self.assertRaises(TypeError):
+                loop = VerificationLoop(body, "repair", legacy, 2)  # pyright: ignore[reportArgumentType]
+                await session.start([body], loops=[loop])
+            self.assertEqual(calls, [])
+            loop = VerificationLoop(body, "repair", repair, 2)
+            for durable in (None, Durability("demo", "1", "key", store)):
+                calls.clear()
+                run = await session.start([body, consumer], loops=[loop], durable=durable)
+                self.assertEqual((await run.result()).output(consumer), "head-2")
+                self.assertEqual(calls, ["verify:1", "repair:1", "verify:2"])
+            assert store.current
+            self.assertEqual(store.current["metadata"], {"started": True, "repaired": True})
+            self.assertEqual(store.current["outputs"], {"verify": "head-2", "publish": "head-2"})
+            failed = await session.start([body], loops=[VerificationLoop(body, "broken", broken, 2)])
+            with self.assertRaises(RuntimeError) as error:
+                await failed.result()
+            self.assertIs(error.exception.__cause__, cause)
+            self.assertEqual(await session.run_slot(reusable), "ok")
+
+    async def test_durable_expansion_joins_restore_from_leaf_outputs_without_replay(self) -> None:
+        calls = 0
+        payload = "x" * 2048
+
+        async def discover(_: Context) -> list[str]:
+            return ["child"]
+
+        async def work(_: Context) -> str:
+            nonlocal calls
+            calls += 1
+            return payload
+
+        source = Task("source", discover)
+        group = expand("group", source, lambda keys: [Task(key, work) for key in keys])
+        store = Store()
+        durable = Durability("demo", "1", "key", store)
+        async with Session(BINARY, snapshot_bytes=4096) as session:
+            for _ in range(2):
+                run = await session.start([source, group], durable=durable)
+                self.assertEqual((await run.result()).output(group), {"child": payload})
+                assert store.current
+                self.assertEqual(store.current["outputs"], {"source": ["child"], "child": payload})
+        self.assertEqual(calls, 1)
+
     async def test_bad_values_fail_before_consumers(self) -> None:
         cycle: list[object] = []
         cycle.append(cycle)
@@ -413,7 +494,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(RuntimeError, "Callback first failed"):
                     await run.result()
                 assert store.current
-                self.assertEqual(store.current["state"]["status"], "failed")
+                self.assertEqual(store.current.get("failure"), {"task": "first", "message": "Callback first failed"})
         self.assertFalse(consumed)
 
     async def test_restore_null_invalidate_consumer_and_reject_schema_drift(self) -> None:
@@ -490,11 +571,16 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
                 raise ValueError("cleanup failed")
 
         async with asyncio.timeout(5), Session(BINARY, lanes={"default": 2}) as session:
-            run = await session.start([Task("fail", fail), Task("sibling", sibling)],
-                                      durable=Durability("demo", "1", "key", Store()))
+            tasks = [Task("fail", fail), Task("sibling", sibling)]
+            durable = Durability("demo", "1", "key", Store())
+            run = await session.start(tasks, durable=durable)
             with self.assertRaises(RuntimeError) as failure:
                 await run.result()
             self.assertIs(failure.exception.__cause__, cause)
+            resumed = await session.start(tasks, durable=durable)
+            with self.assertRaises(UncertainAttempt) as uncertain:
+                await resumed.result()
+            self.assertEqual(uncertain.exception.attempt["task"], "sibling")
 
     async def test_overlapping_flushes_observe_serialized_commits_without_replaying_old_writes(self) -> None:
         entered, saving, requested, committed = (asyncio.Event() for _ in range(4))
@@ -506,8 +592,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
                 assert not self.writing
                 self.writing = True
                 if snapshot["metadata"].get("shared") == "a":
-                    state = snapshot["state"]
-                    assert state["status"] == "running" and len(state["attempts"]) == 2
+                    assert not snapshot.get("failure") and len(snapshot["attempts"]) == 2
                     saving.set()
                     await requested.wait()
                 revision = await super().save(run_key, expected_revision, snapshot)

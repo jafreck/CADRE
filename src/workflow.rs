@@ -1,6 +1,6 @@
 //! The graph and its transitions, independent of how progress is committed.
 use crate::schema::{self, Schema};
-use crate::{Attempt, PROCESS_LIMIT, Recovery};
+use crate::{Action, Attempt, PROCESS_LIMIT, Recovery, Values};
 use jsonschema::Validator;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -35,12 +35,6 @@ pub struct Task {
     pub output_schema: Option<Schema>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry: Option<RetryPolicy>,
-}
-
-impl Task {
-    pub(super) fn ready<T>(&self, outputs: &BTreeMap<String, T>) -> bool {
-        self.dependencies.iter().all(|id| outputs.contains_key(id))
-    }
 }
 
 /// Authorizes fresh callback grants, not implicit agent launches. Each budget
@@ -246,10 +240,21 @@ impl Output {
     }
 }
 
-pub(super) struct Failure {
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Failure {
     pub task: String,
     pub message: String,
+    #[serde(skip)]
     pub invocation: Option<u32>,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum CompletionMode {
+    Native,
+    Portable,
+    Metadata,
 }
 
 pub(super) enum Resume {
@@ -259,14 +264,32 @@ pub(super) enum Resume {
 
 pub(super) struct Workflow {
     pub definition: Fingerprint,
-    pub original: Option<Vec<Task>>,
-    pub expansions: Vec<Expansion>,
-    validators: BTreeMap<String, Validator>,
-    pub tails: BTreeMap<String, u32>,
+    roots: usize,
+    ids: BTreeMap<String, usize>,
+    nodes: Vec<Node>,
+    order: Vec<usize>,
+    expansions: Vec<usize>,
+    // Nodes to reconsider after the next commit barrier, not another grant queue.
+    changed: BTreeSet<usize>,
     pub outputs: BTreeMap<String, Output>,
     pub rounds: Rounds,
     pub retries: BTreeMap<String, RetryState>,
     pub failure: Option<Failure>,
+}
+
+enum Kind {
+    Leaf,
+    Builder,
+    Join(std::ops::Range<usize>),
+}
+
+struct Node {
+    kind: Kind,
+    deps: Vec<usize>,
+    next: Vec<usize>,
+    depth: u8,
+    tail: u32,
+    validator: Option<Validator>,
 }
 
 impl Workflow {
@@ -279,10 +302,70 @@ impl Workflow {
         if !(1..=MAX_TASKS).contains(&tasks.len()) {
             return Err("expected 1 to 1024 tasks");
         }
-        let mut ids = BTreeSet::new();
-        let mut validators = BTreeMap::new();
-        for task in &tasks {
-            if !(1..=64).contains(&task.id.len()) || !ids.insert(&task.id) {
+        let mut workflow = Self {
+            roots: tasks.len(),
+            definition: Fingerprint {
+                tasks: vec![],
+                priority,
+                loops,
+                replay_safe: BTreeSet::new(),
+            },
+            nodes: vec![],
+            ids: BTreeMap::new(),
+            order: vec![],
+            expansions: vec![],
+            changed: BTreeSet::new(),
+            outputs: BTreeMap::new(),
+            rounds: Rounds::new(),
+            retries: BTreeMap::new(),
+            failure: None,
+        };
+        workflow.append(tasks, None, lanes)?;
+        let mut bodies = BTreeSet::new();
+        let mut repairs = BTreeSet::new();
+        for policy in &workflow.definition.loops {
+            if !(1..=MAX_ITERATIONS).contains(&policy.max_iterations)
+                || !workflow.ids.contains_key(&policy.body)
+                || !bodies.insert(&policy.body)
+                || workflow.ids.contains_key(&policy.repair)
+                || !repairs.insert(&policy.repair)
+                || !valid_id(&policy.repair)
+            {
+                return Err("invalid verification loop, bound or callback identity");
+            }
+        }
+        let order = workflow
+            .order
+            .iter()
+            .map(|&i| workflow.definition.tasks[i].id.clone())
+            .collect();
+        Ok((workflow, order))
+    }
+
+    // A child segment may depend only on its manifest and its own members.
+    // Validate it in isolation before changing the existing graph or grants.
+    fn append(
+        &mut self,
+        tasks: Vec<Task>,
+        parent: Option<usize>,
+        lanes: &BTreeMap<String, u32>,
+    ) -> Result<(), &'static str> {
+        let start = self.nodes.len();
+        let end = start + tasks.len();
+        let depth = parent.map_or(0, |p| self.nodes[p].depth + 1);
+        if end > MAX_TASKS || depth > 16 {
+            return Err("expansion limit exceeded");
+        }
+        let source = parent.map(|p| self.nodes[p].deps[0]);
+        let loops = &self.definition.loops;
+        let mut ids = BTreeMap::new();
+        let mut nodes = Vec::with_capacity(tasks.len());
+        for (pos, task) in tasks.iter().enumerate() {
+            if !(1..=64).contains(&task.id.len())
+                || self.ids.contains_key(&task.id)
+                || ids.insert(task.id.clone(), start + pos).is_some()
+                || loops.iter().any(|l| l.repair == task.id)
+            {
                 return Err("task IDs must be unique and 1 to 64 bytes");
             }
             if task.lane != "default" && !lanes.contains_key(&task.lane) {
@@ -304,87 +387,152 @@ impl Workflow {
             {
                 return Err("an expansion requires exactly one manifest task");
             }
-            if let Some(schema) = &task.output_schema {
-                validators.insert(task.id.clone(), schema.compile()?);
-            }
+            nodes.push(Node {
+                kind: if task.expand {
+                    Kind::Builder
+                } else {
+                    Kind::Leaf
+                },
+                deps: vec![],
+                next: vec![],
+                depth,
+                tail: 0,
+                validator: task
+                    .output_schema
+                    .as_ref()
+                    .map(Schema::compile)
+                    .transpose()?,
+            });
         }
-        for task in &tasks {
-            let mut seen = BTreeSet::new();
-            for dep in &task.dependencies {
-                if !ids.contains(dep) || !seen.insert(dep) {
+        let mut counts = vec![0usize; tasks.len()];
+        let mut roots = BTreeSet::new();
+        for (i, task) in tasks.iter().enumerate() {
+            let mut deps = BTreeSet::new();
+            for dependency in &task.dependencies {
+                let index = ids
+                    .get(dependency)
+                    .copied()
+                    .or_else(|| source.filter(|&s| self.definition.tasks[s].id == *dependency))
+                    .ok_or("unknown or duplicate dependency")?;
+                if !deps.insert(index) {
                     return Err("unknown or duplicate dependency");
+                }
+                if index >= start {
+                    counts[i] += 1;
+                    nodes[index - start].next.push(start + i);
+                }
+            }
+            if counts[i] == 0 {
+                roots.insert(i);
+                deps.extend(source);
+            }
+            nodes[i].deps = deps.into_iter().collect();
+        }
+        let mut order = Vec::new();
+        while let Some(i) = roots.pop_first() {
+            order.push(start + i);
+            for &child in &nodes[i].next {
+                counts[child - start] -= 1;
+                if counts[child - start] == 0 {
+                    roots.insert(child - start);
                 }
             }
         }
-        let mut bodies = BTreeSet::new();
-        let mut repairs = BTreeSet::new();
-        for policy in &loops {
-            if !(1..=MAX_ITERATIONS).contains(&policy.max_iterations)
-                || !ids.contains(&policy.body)
-                || !bodies.insert(&policy.body)
-                || ids.contains(&policy.repair)
-                || !repairs.insert(&policy.repair)
-                || !valid_id(&policy.repair)
-            {
-                return Err("invalid verification loop, bound or callback identity");
-            }
+        if order.len() != tasks.len() {
+            return Err("dependency cycle");
         }
-
-        // Break topological ties by declaration order. In reverse, each task
-        // contributes its full tail to the maximum of each predecessor.
-        let mut order = Vec::with_capacity(tasks.len());
-        let mut tails = BTreeMap::new();
-        while order.len() < tasks.len() {
-            let task = tasks
+        let downstream = parent.map_or(0, |p| self.nodes[p].tail - self.definition.tasks[p].weight);
+        for &index in order.iter().rev() {
+            let i = index - start;
+            let tail = nodes[i]
+                .next
                 .iter()
-                .find(|t| !tails.contains_key(&t.id) && t.ready(&tails))
-                .ok_or("dependency cycle")?;
-            order.push(task);
-            tails.insert(task.id.clone(), 0);
-        }
-        for task in order.iter().rev() {
-            let tail = task
+                .map(|&child| nodes[child - start].tail)
+                .max()
+                .unwrap_or(downstream);
+            nodes[i].tail = tasks[i]
                 .weight
-                .checked_add(tails[&task.id])
+                .checked_add(tail)
                 .ok_or("critical path weight overflow")?;
-            tails.insert(task.id.clone(), tail);
-            for dep in &task.dependencies {
-                let longest = tails.get_mut(dep).unwrap();
-                *longest = (*longest).max(tail);
-            }
         }
-        let order = order.into_iter().map(|t| t.id.clone()).collect();
-        Ok((
-            Self {
-                definition: Fingerprint {
-                    tasks,
-                    priority,
-                    loops,
-                    replay_safe: BTreeSet::new(),
-                },
-                validators,
-                original: None,
-                expansions: Vec::new(),
-                tails,
-                outputs: BTreeMap::new(),
-                rounds: Rounds::new(),
-                retries: BTreeMap::new(),
-                failure: None,
-            },
-            order,
-        ))
+        if let (Some(parent), Some(source)) = (parent, source) {
+            // The former estimate is now a zero-cost join. Only ancestors
+            // of its manifest can have changed critical paths.
+            let mut updates = BTreeMap::from([(parent, downstream)]);
+            let mut affected = BTreeSet::from([source]);
+            for &index in self.order.iter().rev() {
+                if !affected.remove(&index) {
+                    continue;
+                }
+                let node = &self.nodes[index];
+                let mut next = node
+                    .next
+                    .iter()
+                    .map(|&child| {
+                        updates
+                            .get(&child)
+                            .copied()
+                            .unwrap_or(self.nodes[child].tail)
+                    })
+                    .max()
+                    .unwrap_or(0);
+                if index == source {
+                    next = next.max(nodes.iter().map(|n| n.tail).max().unwrap_or(0));
+                }
+                let weight = if matches!(node.kind, Kind::Join(_)) {
+                    0
+                } else {
+                    self.definition.tasks[index].weight
+                };
+                updates.insert(
+                    index,
+                    weight
+                        .checked_add(next)
+                        .ok_or("critical path weight overflow")?,
+                );
+                affected.extend(&node.deps);
+            }
+            for (i, tail) in updates {
+                self.nodes[i].tail = tail;
+            }
+            for (i, node) in nodes.iter_mut().enumerate() {
+                if node.deps.contains(&source) {
+                    self.nodes[source].next.push(start + i);
+                }
+                node.next.push(parent);
+            }
+            self.nodes[parent].kind = Kind::Join(start..end);
+            self.nodes[parent].deps.extend(start..end);
+            self.expansions.push(parent);
+            self.changed.insert(parent);
+            let at = self.order.iter().position(|&i| i == parent).unwrap();
+            self.order.splice(at..at, order);
+        } else {
+            self.order = order;
+        }
+        self.changed.extend(start..end);
+        self.ids.append(&mut ids);
+        self.definition.tasks.extend(tasks);
+        self.nodes.extend(nodes);
+        Ok(())
     }
 
     pub fn validate_output(&self, task: &str, value: &Value) -> Result<(), &'static str> {
-        schema::validate(value, self.validators.get(task))
+        schema::validate(value, self.nodes[self.ids[task]].validator.as_ref())
     }
 
-    pub fn expects_portable_output(&self, task: &Task) -> bool {
-        task.output_schema.is_some()
-            && !matches!(
-                self.definition.step(&task.id, &self.rounds).role,
-                Role::Repair(_)
-            )
+    pub fn mode(&self, index: usize, durable: bool) -> CompletionMode {
+        let task = &self.definition.tasks[index];
+        if matches!(
+            self.definition.step(&task.id, &self.rounds).role,
+            Role::Repair(_)
+        ) {
+            CompletionMode::Metadata
+        } else if durable || task.output_schema.is_some() {
+            CompletionMode::Portable
+        } else {
+            CompletionMode::Native
+        }
     }
 
     pub fn retry(&mut self, index: usize, code: &str, retry_after_ms: Option<u32>) -> Option<u32> {
@@ -412,6 +560,7 @@ impl Workflow {
         };
         self.retries
             .insert(task.id.clone(), RetryState { feedback, delay_ms });
+        self.changed.insert(index);
         Some(delay_ms)
     }
 
@@ -430,6 +579,7 @@ impl Workflow {
                     .and_then(|history| history.last_mut())
                     .expect("a repair follows a failed round")
                     .repaired = true;
+                self.changed.insert(self.ids[task]);
                 return Ok(());
             }
             Role::Verify(bound) => {
@@ -454,6 +604,7 @@ impl Workflow {
                     if history.len() >= usize::from(bound) {
                         return Err("verification exhausted");
                     }
+                    self.changed.insert(self.ids[task]);
                     return Ok(());
                 }
             }
@@ -465,6 +616,7 @@ impl Workflow {
             output.value = None;
         }
         self.outputs.insert(task.to_owned(), output);
+        self.changed.extend(&self.nodes[self.ids[task]].next);
         Ok(())
     }
 
@@ -495,8 +647,7 @@ impl Workflow {
         let revision = match &decision {
             Recovery::Retry { revision, .. }
             | Recovery::Complete { revision, .. }
-            | Recovery::Invalidate { revision, .. }
-            | Recovery::Reset { revision } => *revision,
+            | Recovery::Invalidate { revision, .. } => *revision,
         };
         if revision != committed {
             return Err("stale recovery revision");
@@ -516,7 +667,7 @@ impl Workflow {
                 }
                 if let Recovery::Complete { value, .. } = decision {
                     self.complete(&attempt.task, Output::restored(value), None, true)?;
-                } else if interrupted.is_empty() {
+                } else if interrupted.is_empty() && self.failure.is_none() {
                     return Ok(Resume::Continue);
                 }
             }
@@ -529,40 +680,24 @@ impl Workflow {
                 self.invalidate(task, !interrupted.is_empty())?;
                 interrupted.clear();
             }
-            Recovery::Reset { .. } => {
-                if !interrupted.is_empty() {
-                    return Err("reconcile outstanding attempt before reset");
-                }
-                self.outputs.clear();
-                self.rounds.clear();
-                self.retries.clear();
-                self.failure = None;
-            }
         }
         Ok(Resume::Commit)
     }
 
     fn invalidate(&mut self, task: String, interrupted: bool) -> Result<(), &'static str> {
-        if !self.tails.contains_key(&task) {
-            return Err("unknown invalidation target");
-        }
-        let mut removed = BTreeSet::from([task.clone()]);
+        let root = *self.ids.get(&task).ok_or("unknown invalidation target")?;
+        let mut removed = BTreeSet::new();
+        let mut work = vec![root];
         // Explicitly invalidating a composite drops its subtree. Recomputing
         // a join because one child changed must preserve the other children.
-        for expansion in &self.expansions {
-            if removed.contains(&expansion.id) {
-                removed.extend(expansion.tasks.iter().map(|t| t.id.clone()));
+        for &parent in &self.expansions {
+            if work.contains(&parent) {
+                work.extend(self.children(parent));
             }
         }
-        loop {
-            let before = removed.len();
-            for t in &self.definition.tasks {
-                if t.dependencies.iter().any(|id| removed.contains(id)) {
-                    removed.insert(t.id.clone());
-                }
-            }
-            if before == removed.len() {
-                break;
+        while let Some(i) = work.pop() {
+            if removed.insert(self.definition.tasks[i].id.clone()) {
+                work.extend(&self.nodes[i].next);
             }
         }
         self.outputs.retain(|id, _| !removed.contains(id));
@@ -589,73 +724,50 @@ pub struct Expansion {
 }
 
 impl Workflow {
+    fn children(&self, index: usize) -> std::ops::Range<usize> {
+        let Kind::Join(children) = &self.nodes[index].kind else {
+            unreachable!("not a join")
+        };
+        children.clone()
+    }
+
+    pub fn expansion_count(&self) -> usize {
+        self.expansions.len()
+    }
+
+    pub fn matches_expansion(&self, index: usize, expansion: &Expansion) -> bool {
+        let parent = self.expansions[index];
+        self.definition.tasks[parent].id == expansion.id
+            && self.definition.tasks[self.children(parent)] == expansion.tasks
+    }
+
+    pub fn expansions(&self) -> Vec<Expansion> {
+        self.expansions
+            .iter()
+            .map(|&i| Expansion {
+                id: self.definition.tasks[i].id.clone(),
+                tasks: self.definition.tasks[self.children(i)].to_vec(),
+            })
+            .collect()
+    }
+
     pub fn install(
         &mut self,
         expansion: Expansion,
         lanes: &BTreeMap<String, u32>,
     ) -> Result<(), &'static str> {
-        let mut graph = self.definition.tasks.clone();
-        let count = graph.len();
-        let parent = graph
-            .iter_mut()
-            .find(|t| t.id == expansion.id && t.expand)
+        let parent = self
+            .ids
+            .get(&expansion.id)
+            .copied()
+            .filter(|&i| matches!(self.nodes[i].kind, Kind::Builder))
             .ok_or("unknown or duplicate expansion")?;
-        let source = parent.dependencies[0].clone();
-        let keys: BTreeSet<_> = expansion.tasks.iter().map(|t| &t.id).collect();
-        if count + expansion.tasks.len() > MAX_TASKS
-            || expansion.tasks.iter().any(|t| {
-                t.dependencies
-                    .iter()
-                    .any(|dep| dep != &source && !keys.contains(dep))
-            })
-        {
-            return Err("invalid expansion size or dependency scope");
-        }
-        let mut depth = 1;
-        let mut ancestor = &expansion.id;
-        for prior in self.expansions.iter().rev() {
-            if prior.tasks.iter().any(|t| &t.id == ancestor) {
-                ancestor = &prior.id;
-                depth += 1;
-            }
-        }
-        if depth > 16 {
-            return Err("expansion nesting limit");
-        }
-        // Preserve existing indices (including active grants) and replace the
-        // estimate with a zero-cost join. The manifest precedes every child.
-        parent.expand = false;
-        parent.weight = 0;
-        parent
-            .dependencies
-            .extend(expansion.tasks.iter().map(|t| t.id.clone()));
-        for mut task in expansion.tasks.clone() {
-            if task.dependencies.is_empty() && !task.expand {
-                task.dependencies.push(source.clone());
-            }
-            graph.push(task);
-        }
-        let (rebuilt, _) = Self::analyze(
-            self.definition.priority,
-            graph,
-            self.definition.loops.clone(),
-            lanes,
-        )?;
-        let old = std::mem::replace(&mut self.definition.tasks, rebuilt.definition.tasks);
-        self.original.get_or_insert(old);
-        self.validators = rebuilt.validators;
-        self.tails = rebuilt.tails;
-        self.expansions.push(expansion);
-        Ok(())
+        self.append(expansion.tasks, Some(parent), lanes)
     }
 
     pub fn fingerprint(&self) -> Fingerprint {
         Fingerprint {
-            tasks: self
-                .original
-                .as_ref()
-                .unwrap_or(&self.definition.tasks)
-                .clone(),
+            tasks: self.definition.tasks[..self.roots].to_vec(),
             priority: self.definition.priority,
             loops: self.definition.loops.clone(),
             replay_safe: self.definition.replay_safe.clone(),
@@ -663,31 +775,144 @@ impl Workflow {
     }
 
     pub fn prune_expansions(&mut self, lanes: &BTreeMap<String, u32>) -> Result<(), &'static str> {
-        let Some(original) = self.original.take() else {
+        let done = self.completed_indices_from(|key| self.outputs.contains_key(key));
+        if self
+            .expansions
+            .iter()
+            .all(|&p| done.contains(&self.nodes[p].deps[0]))
+        {
             return Ok(());
-        };
-        let (mut rebuilt, _) = Self::analyze(
-            self.definition.priority,
-            original,
-            self.definition.loops.clone(),
-            lanes,
-        )?;
-        for expansion in std::mem::take(&mut self.expansions) {
-            if rebuilt
-                .definition
-                .tasks
-                .iter()
-                .any(|t| t.id == expansion.id && t.ready(&self.outputs))
-            {
-                rebuilt.install(expansion, lanes)?;
+        }
+        let retained: Vec<_> = self
+            .expansions()
+            .into_iter()
+            .zip(&self.expansions)
+            .filter_map(|(e, &i)| done.contains(&self.nodes[i].deps[0]).then_some(e))
+            .collect();
+        let mut root = std::mem::take(&mut self.definition.tasks);
+        root.truncate(self.roots);
+        self.nodes.clear();
+        self.order.clear();
+        self.expansions.clear();
+        self.changed.clear();
+        self.ids.clear();
+        self.append(root, None, lanes)?;
+        for expansion in retained {
+            self.install(expansion, lanes)?;
+        }
+        Ok(())
+    }
+
+    pub fn tail(&self, index: usize) -> u32 {
+        self.nodes[index].tail
+    }
+
+    fn completed_indices_from(&self, has: impl Fn(&str) -> bool) -> BTreeSet<usize> {
+        let mut done = BTreeSet::new();
+        for &index in &self.order {
+            let node = &self.nodes[index];
+            if match node.kind {
+                Kind::Leaf => has(&self.definition.tasks[index].id),
+                Kind::Join(_) => node.deps.iter().all(|i| done.contains(i)),
+                Kind::Builder => false,
+            } {
+                done.insert(index);
             }
         }
-        rebuilt.definition.replay_safe = std::mem::take(&mut self.definition.replay_safe);
-        rebuilt.outputs = std::mem::take(&mut self.outputs);
-        rebuilt.failure = self.failure.take();
-        rebuilt.rounds = std::mem::take(&mut self.rounds);
-        rebuilt.retries = std::mem::take(&mut self.retries);
-        *self = rebuilt;
-        Ok(())
+        done
+    }
+
+    pub fn completed_indices(&self, outputs: &Values) -> BTreeSet<usize> {
+        self.completed_indices_from(|key| outputs.contains_key(key))
+    }
+
+    pub fn ready_leaf(&self, id: &str, done: &BTreeSet<usize>) -> bool {
+        self.ids.get(id).is_some_and(|&i| {
+            matches!(self.nodes[i].kind, Kind::Leaf)
+                && self.nodes[i].deps.iter().all(|dep| done.contains(dep))
+        })
+    }
+
+    pub fn manifest_ready(&self, id: &str, outputs: &Values) -> bool {
+        self.ids.get(id).is_some_and(|&i| {
+            matches!(self.nodes[i].kind, Kind::Builder)
+                && self
+                    .completed_indices(outputs)
+                    .contains(&self.nodes[i].deps[0])
+        })
+    }
+
+    fn ready(&self, i: usize) -> bool {
+        !self.outputs.contains_key(&self.definition.tasks[i].id)
+            && self.nodes[i]
+                .deps
+                .iter()
+                .all(|&dep| self.outputs.contains_key(&self.definition.tasks[dep].id))
+    }
+
+    pub fn advance_controls(
+        &mut self,
+        registered: usize,
+        last_ref: &mut u32,
+        run: u32,
+        actions: &mut Vec<(u32, Action)>,
+    ) -> Option<String> {
+        // Joins never acquire a grant or duplicate a portable value. On
+        // restore they use the same reference assembly as a live completion.
+        while let Some(i) = self
+            .changed
+            .iter()
+            .copied()
+            .find(|&i| matches!(self.nodes[i].kind, Kind::Join(_)) && self.ready(i))
+        {
+            let entries = self
+                .children(i)
+                .map(|child| {
+                    let key = &self.definition.tasks[child].id;
+                    (key.clone(), self.outputs[key].reference.unwrap())
+                })
+                .collect();
+            *last_ref += 1;
+            self.outputs.insert(
+                self.definition.tasks[i].id.clone(),
+                Output {
+                    reference: Some(*last_ref),
+                    value: None,
+                },
+            );
+            self.changed.remove(&i);
+            self.changed.extend(&self.nodes[i].next);
+            actions.push((
+                run,
+                Action::Assemble {
+                    reference: *last_ref,
+                    entries,
+                },
+            ));
+        }
+        let i = self.expansions.get(registered).copied().or_else(|| {
+            self.changed
+                .iter()
+                .copied()
+                .find(|&i| matches!(self.nodes[i].kind, Kind::Builder) && self.ready(i))
+        })?;
+        let expansion = self.definition.tasks[i].id.clone();
+        let source = &self.definition.tasks[self.nodes[i].deps[0]].id;
+        actions.push((
+            run,
+            Action::Build {
+                expansion: expansion.clone(),
+                source: self.outputs[source].reference.unwrap(),
+            },
+        ));
+        Some(expansion)
+    }
+
+    pub fn enqueue(&mut self, run: u32, ready: &mut Vec<(u32, usize)>) {
+        for index in std::mem::take(&mut self.changed) {
+            if matches!(self.nodes[index].kind, Kind::Leaf) && self.ready(index) {
+                ready.push((run, index));
+            }
+        }
     }
 }

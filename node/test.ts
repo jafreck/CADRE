@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { expand, PersistenceError, RuntimeError, Session, task, type CheckpointStore, type Snapshot, type Task } from "./src/cadre.ts";
+import { expand, PersistenceError, RuntimeError, Session, task, UncertainAttempt,
+  type CheckpointStore, type Context, type Snapshot, type Task } from "./src/cadre.ts";
 
 const binary = fileURLToPath(new URL("../target/debug/cadre-runtime", import.meta.url));
 const peer = fileURLToPath(new URL("../tests/peer.py", import.meta.url));
@@ -294,6 +295,71 @@ function memoryStore(): CheckpointStore {
 
 const identity = { workflowId: "example", version: "1", runKey: "key" };
 
+test("verification exposes only the converged typed value and ignores repair returns", async () => {
+  await using session = await Session.open(binary, { root: fileURLToPath(new URL("../tests", import.meta.url)) });
+  const calls: string[] = [];
+  const body = task("verify", async ctx => {
+    calls.push(`verify:${ctx.iteration}`);
+    await ctx.check([], { policies: [{ name: "guard", failure: ctx.iteration === 1 ? "missing" : null }] });
+    return `head-${ctx.iteration}`;
+  }, [], { outputSchema: { type: "string" } });
+  const publish = task("publish", ctx => ctx.output(body), [body]);
+  const repair = { id: "repair", async run(ctx: Context) {
+    calls.push(`repair:${ctx.iteration}`);
+    assert.equal(ctx.failures[0]?.reason, "missing");
+    if (ctx.checkpoint) {
+      const cp = ctx.checkpoint;
+      assert.equal(cp.attempt.task, body.id);
+      assert.equal(cp.attempt.callback, "repair");
+      assert.equal(cp.attempt.iteration, ctx.iteration);
+      cp.setMetadata("started", true);
+      await cp.flush();
+      cp.setMetadata("repaired", true);
+    }
+    return Symbol("not portable");
+  } };
+  const legacy = task("repair", () => "fix", [], { outputSchema: { type: "string" } });
+  // @ts-expect-error A full task is not a repair callback, including for untyped callers.
+  await assert.rejects(session.start([body], { loops: [{ body, repair: legacy, maxIterations: 2 }] }), TypeError);
+  assert.deepEqual(calls, []);
+  const loops = [{ body, repair, maxIterations: 2 }];
+  const store = memoryStore();
+  for (const options of [{ loops }, { loops, durable: { ...identity, store } }]) {
+    calls.length = 0;
+    const run = await session.start([body, publish], options);
+    assert.equal((await run.result).output(publish), "head-2");
+    assert.deepEqual(calls, ["verify:1", "repair:1", "verify:2"]);
+  }
+  const saved = await store.load("key");
+  assert.deepEqual(saved?.metadata, { started: true, repaired: true });
+  assert.deepEqual(saved?.outputs, { verify: "head-2", publish: "head-2" });
+  const cause = new Error("cannot repair");
+  const failed = await session.start([body], { loops: [{
+    body, repair: { id: "broken", run() { throw cause; } }, maxIterations: 2,
+  }] });
+  await assert.rejects(failed.result, e => e instanceof Error && e.cause === cause);
+  assert.equal(await session.runSlot(() => "ok"), "ok");
+});
+
+test("durable expansion joins restore from leaf outputs without replay", async () => {
+  await using session = await Session.open(binary, undefined, undefined, { snapshotBytes: 4096 });
+  const payload = "x".repeat(2048);
+  const store = memoryStore();
+  const durable = { ...identity, store };
+  let calls = 0;
+  const source = task("source", () => ["child"]);
+  const group = expand("group", source, keys => keys.map(key => task(key, () => {
+    calls++;
+    return payload;
+  })));
+  for (let pass = 0; pass < 2; pass++) {
+    const run = await session.start([source, group], { durable });
+    assert.deepEqual((await run.result).output(group), { child: payload });
+    assert.deepEqual((await store.load("key"))?.outputs, { source: ["child"], child: payload });
+  }
+  assert.equal(calls, 1);
+});
+
 test("a cancelled sibling's cleanup cannot replace the failing durable callback's cause", async () => {
   await using session = await Session.open(binary, undefined, undefined, { lanes: { default: 2 } });
   const entered = Promise.withResolvers<void>();
@@ -306,8 +372,11 @@ test("a cancelled sibling's cleanup cannot replace the failing durable callback'
     await aborted.promise;
     throw new Error("cleanup failed");
   });
-  const run = await session.start([fail, sibling], { durable: { ...identity, store: memoryStore() } });
+  const durable = { ...identity, store: memoryStore() };
+  const run = await session.start([fail, sibling], { durable });
   await assert.rejects(run.result, (error: unknown) => error instanceof Error && error.cause === cause);
+  const resumed = await session.start([fail, sibling], { durable });
+  await assert.rejects(resumed.result, error => error instanceof UncertainAttempt && error.attempt.task === sibling.id);
 });
 
 test("overlapping sibling flushes observe their own serialized commits and never replay old writes", async () => {
@@ -323,7 +392,7 @@ test("overlapping sibling flushes observe their own serialized commits and never
     assert(!writing);
     writing = true;
     if (snapshot.metadata.shared === "a") {
-      assert(snapshot.state.status === "running" && snapshot.state.attempts.length === 2);
+      assert(!snapshot.failure && snapshot.attempts.length === 2);
       saving.resolve();
       await requested.promise;
     }
@@ -403,7 +472,7 @@ test("durable mode rejects lossy values and never dispatches their consumers", a
     const use = task("use", () => { consumed = true; }, [produce]);
     const run = await session.start([produce, use], { durable: { ...identity, store } });
     await assert.rejects(run.result, /Callback produce failed/);
-    assert.equal((await store.load("key"))?.state.status, "failed");
+    assert.deepEqual((await store.load("key"))?.failure, { task: "produce", message: "Callback produce failed" });
   }
   assert.equal(consumed, false);
 });

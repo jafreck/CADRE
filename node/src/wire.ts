@@ -233,26 +233,6 @@ export type Recovery =
       action: "invalidate";
       revision: number;
       task: string;
-    }
-  | {
-      action: "reset";
-      revision: number;
-    };
-export type State =
-  | {
-      status: "ready";
-    }
-  | {
-      attempts: Attempt[];
-      status: "running";
-    }
-  | {
-      status: "completed";
-    }
-  | {
-      message: string;
-      status: "failed";
-      task: string;
     };
 export type Reply =
   | {
@@ -358,6 +338,7 @@ export type Action =
         [k: string]: number;
       };
       callback: string;
+      completion: CompletionMode;
       durable?: Context | null;
       failures?: CheckFailure[];
       invocation: number;
@@ -394,6 +375,7 @@ export type Action =
       outcome: Outcome;
       type: "finish";
     };
+export type CompletionMode = "native" | "portable" | "metadata";
 export type Outcome =
   | {
       outputs: {
@@ -578,7 +560,9 @@ export interface Durable {
   writer: string;
 }
 export interface Snapshot {
+  attempts: Attempt[];
   expansions?: Expansion[];
+  failure?: Failure | null;
   fingerprint: Fingerprint;
   metadata: {
     [k: string]: unknown;
@@ -595,14 +579,24 @@ export interface Snapshot {
   };
   runKey: string;
   schemaVersion: number;
-  state: State;
   version: string;
   workflowId: string;
   writer: string;
 }
+export interface Attempt {
+  attemptId: string;
+  callback?: string | null;
+  iteration?: number | null;
+  operationKey: string;
+  task: string;
+}
 export interface Expansion {
   id: string;
   tasks: Task[];
+}
+export interface Failure {
+  message: string;
+  task: string;
 }
 export interface Fingerprint {
   loops?: VerificationLoop[];
@@ -640,13 +634,6 @@ export interface CheckFailure {
 export interface CommandLog {
   complete: boolean;
   id: string;
-}
-export interface Attempt {
-  attemptId: string;
-  callback?: string | null;
-  iteration?: number | null;
-  operationKey: string;
-  task: string;
 }
 export interface Completion {
   changes: {

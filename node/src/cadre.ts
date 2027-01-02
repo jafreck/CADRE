@@ -69,7 +69,7 @@ export interface Outputs {
 
 export interface VerificationLoop {
   body: Task<unknown>;
-  repair: Task<unknown>;
+  repair: { id: string; run: Callback<unknown> };
   maxIterations: number;
 }
 
@@ -143,6 +143,7 @@ interface Invocation {
 
 class Callbacks {
   readonly tasks: Map<string, Task<unknown>>;
+  readonly repairs = new Map<string, Callback<unknown>>();
   readonly values = new Map<number, unknown>();
   readonly done = Promise.withResolvers<Outputs>();
   seq = 0;
@@ -253,10 +254,10 @@ export class Session implements AsyncDisposable {
     try {
       const hello = await session.#send({
         ...session.#header(), method: "runtime.hello",
-        params: { protocolVersion: 1, policy: policy ?? null, repository: repository ?? null,
+        params: { protocolVersion: 2, policy: policy ?? null, repository: repository ?? null,
           snapshotBytes: snapshotBytes ?? null, lanes: lanes ?? null },
       });
-      if (hello.protocolVersion !== 1 || hello.maxFrameBytes !== limit ||
+      if (hello.protocolVersion !== 2 || hello.maxFrameBytes !== limit ||
           !hello.capabilities?.includes("tasks") || (lanes && !hello.capabilities.includes("lanes")) ||
           (policy && !hello.capabilities.includes("sandbox")) ||
           (repository && !hello.capabilities.includes("workspace"))) {
@@ -406,14 +407,16 @@ export class Session implements AsyncDisposable {
     const { priority = 0, signal } = options;
     signal?.throwIfAborted();
     if (options.durable && !this.#checkpoints) throw new Error("Runtime lacks checkpoint support");
-    const durable = options.durable ? await load(options.durable) : null;
-    signal?.throwIfAborted();
-    const definitions = options.loops ?? [];
-    const loops = definitions.map(({ body, repair, maxIterations }) => {
-      if (repair.dependencies.length) throw new Error("Repair callbacks inherit the body's dependencies");
+    const run = new Callbacks(tasks, options.durable?.store);
+    const loops = (options.loops ?? []).map(({ body, repair, maxIterations }) => {
+      if (typeof repair?.id !== "string" || typeof repair.run !== "function" || "callback" in repair) {
+        throw new TypeError("Expected a named repair callback { id, run }, not a task");
+      }
+      run.repairs.set(repair.id, repair.run);
       return { body: body.id, repair: repair.id, maxIterations };
     });
-    const run = new Callbacks([...tasks, ...definitions.map(loop => loop.repair)], options.durable?.store);
+    const durable = options.durable ? await load(options.durable) : null;
+    signal?.throwIfAborted();
     const { handleId } = await this.#send({
       ...this.#header(), method: "graph.start",
       params: { priority, durable, loops, tasks: lower(tasks) },
@@ -635,11 +638,11 @@ export class Session implements AsyncDisposable {
   }
 
   async #invoke(handleId: number, run: Callbacks, event: Extract<Action, { type: "invoke" }>) {
-    const task = run.tasks.get(event.callback);
-    if (!task?.callback) throw new Error("Unknown callback");
-    const { callback } = task;
+    const callback = run.tasks.get(event.callback)?.callback ?? run.repairs.get(event.callback);
+    if (!callback) throw new Error("Unknown callback");
     const controller = new AbortController();
-    const { invocation } = event;
+    const { invocation, completion } = event;
+    if (!["native", "portable", "metadata"].includes(completion)) throw new Error("Unknown completion mode");
     if (run.active.has(invocation)) throw new Error("Duplicate invocation");
     const active: Invocation = { controller };
     run.active.set(invocation, active);
@@ -671,16 +674,20 @@ export class Session implements AsyncDisposable {
     let output: Completion | null = null;
     try {
       const value = await Promise.resolve().then(() => callback(ctx));
-      if (checkpoint || task.outputSchema) {
+      if (completion === "portable") {
         portable(value);
         output = { value: structuredClone(value), changes: checkpoint?.changes ?? {} };
-        if (Buffer.byteLength(JSON.stringify(output)) > this.#limits.logicalBytes - limit) throw new Error("Output exceeds negotiated budget");
+      } else if (completion === "metadata" && checkpoint) {
+        output = { value: null, changes: checkpoint.changes };
       }
-      run.values.set(invocation, output ? output.value : value);
+      if (output && Buffer.byteLength(JSON.stringify(output)) > this.#limits.logicalBytes - limit) {
+        throw new Error("Output exceeds negotiated budget");
+      }
+      if (completion !== "metadata") run.values.set(invocation, output ? output.value : value);
     } catch (cause) {
       run.causes.set(invocation, cause);
       output = null;
-      error = `Callback ${task.id} failed`;
+      error = `Callback ${event.callback} failed`;
     }
     if (active.flush) await Promise.allSettled([active.flush.promise]);
     if (!this.#closing && !this.#failure) {

@@ -138,10 +138,10 @@ async def execute(session: Session) -> None:
 
     planned = Task("plan", plan, output_schema=schema)
     implemented = Task("implement", lambda ctx: edit(ctx, lease, "implement", ctx.output(planned)["edit"]), (planned,))
-    verified = Task("verify", lambda ctx: check(ctx, lease), (implemented,))
+    verified = Task("verify", lambda ctx: check(ctx, lease), (implemented,), output_schema={"type": "string"})
     published = Task("publish", lambda ctx: publish(ctx, lease, ctx.output(verified)), (verified,))
     tasks = [planned, implemented, verified, published]
-    loop = VerificationLoop(verified, Task("repair", lambda ctx: repair(ctx, lease)), 1 if scenario == "no-repair" else 2)
+    loop = VerificationLoop(verified, "repair", lambda ctx: repair(ctx, lease), 1 if scenario == "no-repair" else 2)
     durable = Durability("factory", "1", "fix", store, replay_safe=(verified,))
     if phase == "publish" and saved:
         durable = replace(durable, recovery=Recovery.invalidate(verified, saved["revision"]))

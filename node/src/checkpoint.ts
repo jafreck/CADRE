@@ -27,10 +27,6 @@ export class Recovery {
     return new Recovery({ action: "invalidate", task: task.id, revision });
   }
 
-  static reset(revision: number) {
-    return new Recovery({ action: "reset", revision });
-  }
-
   static retry(error: UncertainAttempt) {
     return new Recovery({ action: "retry", attemptId: error.attempt.attemptId, revision: error.revision });
   }

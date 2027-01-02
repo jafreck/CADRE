@@ -174,10 +174,10 @@ try {
     await ctx.check(repaired ? [pass] : [fail, pass, fail]);
     return new Map([["iteration", ctx.iteration]]);
   });
-  const repair = task("repair", ctx => {
+  const repair = { id: "repair", run(ctx: Context) {
     assert.deepEqual(ctx.failures.map(f => f.index), [0, 2]);
     repaired = true;
-  });
+  } };
   const loop = await session.start([verify], { loops: [{ body: verify, repair, maxIterations: 2 }] });
   assert.equal((await loop.result).output(verify).get("iteration"), 2);
   console.log("three checks; repair; one check; native output");

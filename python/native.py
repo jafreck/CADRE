@@ -273,7 +273,7 @@ async def main(root: str, logs: str, commands: str) -> None:
             repaired = True
 
         body = Task("verify", verify)
-        loop = await session.start([body], loops=[VerificationLoop(body, Task("repair", repair), 2)])
+        loop = await session.start([body], loops=[VerificationLoop(body, "repair", repair, 2)])
         assert (await loop.result()).output(body) == (2, native)
         print("three checks; repair; one check; native output")
 

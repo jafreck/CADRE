@@ -97,11 +97,11 @@ const verify = task("verify", async ctx => {
   assert.equal(checks.revision, info.head);
   db.prepare("INSERT INTO checks VALUES (?, ?, ?)").run(ctx.iteration, info.head, JSON.stringify(checks));
   return info.head;
-}, [implement]);
-const repair = task("repair", ctx => {
+}, [implement], { outputSchema: { type: "string" } });
+const repair = { id: "repair", run(ctx: Context) {
   assert.equal(ctx.failures.length, 2);
   return edit(ctx, "repair", scenario === "exhausted" ? "bad-repair" : "repair");
-});
+} };
 const publish = task("publish", async ctx => {
   const cp = ctx.checkpoint;
   assert(cp);
