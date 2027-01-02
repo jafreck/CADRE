@@ -21,7 +21,7 @@ jobs:
       - run: make check
   linux-confinement:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -30,6 +30,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - uses: astral-sh/setup-uv@v6
+      - run: npm ci --prefix node --ignore-scripts
       - name: Enable confined bubblewrap on Ubuntu
         run: |
           sudo apt-get update -qq
@@ -40,3 +42,22 @@ jobs:
           bwrap --unshare-all --unshare-user --disable-userns --cap-drop ALL \
             --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 -- /usr/bin/true
       - run: make review-c migration
+      - run: make packages
+      - name: Fetch pinned provider executables for loopback qualification
+        working-directory: ${{ runner.temp }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v1.0.129 -R github/copilot-cli -p copilot-linux-x64.tar.gz
+          gh release download 1.6.7 -R google-antigravity/antigravity-cli -p agy_cli_linux_x64.tar.gz
+          echo 'b505a3226876543e5f24a20fe00916b80ece8d349a78e7ab6d37dcb368bddf87  copilot-linux-x64.tar.gz' | sha256sum -c -
+          echo '5b977614001ccb9463753b89073c78ad2a38cb1f28f411512f9f1764e8d7f597  agy_cli_linux_x64.tar.gz' | sha256sum -c -
+          tar xzf copilot-linux-x64.tar.gz copilot
+          tar xzf agy_cli_linux_x64.tar.gz antigravity
+      - name: Exercise installed SDKs, consumers and both real ACP clients
+        run: python3 tests/distribution.py --copilot "$RUNNER_TEMP/copilot" --agy "$RUNNER_TEMP/antigravity"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cadre-linux-x64-gnu
+          path: target/packages/
+          if-no-files-found: error

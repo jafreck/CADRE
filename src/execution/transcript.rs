@@ -382,15 +382,16 @@ mod tests {
 
     #[tokio::test]
     async fn stalled_writer_fails_even_if_peer_stops_sending() {
-        let (sink, _blocked) = Sink::channel();
+        let (sink, mut blocked) = Sink::channel();
         let (_reply, done) = oneshot::channel();
         let mut recorder = Recorder {
             sink: sink.clone(),
             done,
         };
         for _ in 0..SLOTS {
-            sink.reserve().await.unwrap().record(3, b"x");
+            sink.reserve().await.unwrap().record(3, &[0; CHUNK]);
         }
+        assert!(sink.queue.try_reserve().is_err());
         sink.deadline
             .send_replace(Some(Instant::now() + Duration::from_millis(10)));
         timeout(Duration::from_secs(1), recorder.failed())
@@ -398,6 +399,12 @@ mod tests {
             .unwrap();
         assert!(sink.reserve().await.is_err());
         assert!(recorder.finish(false).await.is_err());
+        let mut bytes = 0;
+        while let Ok(Work::Record(_, data)) = blocked.try_recv() {
+            bytes += data.len();
+        }
+        assert_eq!(bytes, SLOTS * CHUNK);
+        println!("stalled transcript writer: {bytes} queued payload bytes");
     }
 
     #[tokio::test]

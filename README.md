@@ -1,8 +1,69 @@
-# Cadre: simplified workflow runtime
+# Cadre: one Rust workflow runtime for Node.js and Python
 
-One Rust scheduler per session, two host SDKs. This is the
-consumer integration phase of the [implementation plan](docs/greenfield-rust-plan.md),
-not a published package.
+Rust schedules work, validates agent responses and decides what can resume.
+Applications supply callbacks, storage and policy. This branch builds **0.1.0
+release candidates**, not a registry publication. See the
+[implementation plan](docs/greenfield-rust-plan.md).
+
+## Install the candidates
+
+The qualified target is **Ubuntu 24.04, Linux x86-64, glibc 2.39**, with
+`libgcc_s.so.1`, Node.js 26 or Python 3.12. Git workspaces need Git; commands
+and agents need the [Linux confinement prerequisites](#linux-native-execution).
+Other Linux distributions, musl, arm64, macOS and Windows are not qualified.
+
+Download `cadre-linux-x64-gnu` from a passing Cadre Actions run, or build
+with stable Rust, Node.js 26, Python 3.12, binutils and uv:
+
+```sh
+npm ci --prefix node --ignore-scripts
+make release-check
+```
+
+Set `DIST` to the absolute path of the unpacked artifact or `target/packages`.
+In a new application directory, install either SDK:
+
+```sh
+# Node: install the SDK and its exact-version platform dependency together.
+npm install --offline --ignore-scripts "$DIST"/cadre-dev-*.tgz
+node --input-type=module <<'JS'
+import { Session } from "@cadre-dev/sdk";
+await using session = await Session.open();
+console.log(await session.runSlot(() => 42));
+JS
+
+# Python: the wheel already includes the same executable.
+uv venv --python 3.12
+uv pip install --offline "$DIST"/cadre_dev-*.whl
+.venv/bin/python <<'PY'
+import asyncio
+from cadre import Session
+
+async def answer(ctx):
+    return 42
+
+async def main():
+    async with Session() as session:
+        print(await session.run_slot(answer))
+
+asyncio.run(main())
+PY
+```
+
+`@cadre-dev/sdk` is ESM with TypeScript declarations. `cadre-dev` provides
+the typed `cadre` package, not a native extension. Neither SDK downloads a
+binary at startup or searches `PATH` or a build directory. Pass an absolute
+path as the first argument for a development override. The examples use
+`CADRE_RUNTIME` when set by Make; the SDKs themselves do not consult it.
+Every session checks protocol compatibility before admitting work.
+
+[Packaging](tools/package.py) builds one executable for both artifacts.
+`protocol.json` is the matching generated wire schema, not an application
+result schema. [Clean installation](tests/distribution.py) compares the
+installed binaries byte for byte, checks the schema and executable modes,
+rejects an incompatible peer, type-checks the applications and runs them
+outside the checkout without SDK sources. No test peer or provider ships
+in the packages.
 
 ## Review D: two consumers, one runtime
 
@@ -289,26 +350,39 @@ queues up to 32 records of 8 KiB each. Storage failure or a two-second
 writer stall fails that invocation, never silently drops records or retries.
 A cancelled agent can still produce a complete log.
 
-### Separate provider qualification
+### Provider qualification
 
 ```sh
-PYTHONPATH=python python3 tests/qualify_copilot.py /absolute/path/to/copilot
+make packages
+python3 tests/distribution.py --copilot /absolute/path/to/copilot --agy /absolute/path/to/antigravity
 ```
 
-On Linux x86-64, GitHub Copilot CLI 1.0.129 ran as `/tool --acp` in a fresh
-read-only work directory. The opt-in check uses `COPILOT_OFFLINE=true`, an
-explicit network grant and a controlled loopback OpenAI-compatible endpoint;
-no GitHub credentials or live model subscription. Verified: ACP initialization,
-session creation, model ID `cadre-local` requested at the endpoint,
-misleading assistant JSON, a file-view tool call, a fragmented final
-`{"edit":"CADRE_OK"}`, identical results and reported usage (20 input /
-4 output) with recording off and on, cancellation and teardown.
-For this version or a peer explicitly advertising
-`cadreFinalMessage`, Rust requires a single identified assistant text
-message after the last tool activity and `end_turn`. Other peers can
-run without output but cannot request this convention.
-Live inference, vendor authentication, real-provider tool approval and billing
-are unverified. The fake ACP peer independently exercises permission enforcement.
+Use the actual executables, not installers or shell wrappers. The
+[Linux job](.github/workflows/cadre.yml) checks the archive hashes before
+running both. [Qualification](tests/qualify.py) uses real ACP clients and
+controlled loopback model responses with no account credentials. The
+network grant shares the host network, not a loopback-only allowlist.
+
+| Linux x86-64 client | Qualified invocation and grants |
+| --- | --- |
+| GitHub Copilot CLI 1.0.129 | `/tool --acp` in a read-only workspace. `COPILOT_OFFLINE=true`, `COPILOT_MODEL=cadre-local`, `COPILOT_PROVIDER_BASE_URL` pointing to the local OpenAI-compatible endpoint. |
+| Google Antigravity CLI (`agy`) 1.6.7 | `/tool acp --stdio --disable-telemetry --gemini-dir /work --app-data-dir agy` with a disposable writable profile at `/work/agy/settings.json` containing `{"modelProvider":"gemini"}`. Auto-update disabled, synthetic `GEMINI_API_KEY`, local `GOOGLE_GEMINI_BASE_URL`. The primary requests selected `gemini-4-neon`; title generation is separate. Never put this profile in a deliverable checkout. |
+
+Both installed SDKs validate the same fragmented JSON answer with a 70,000-byte
+field after misleading assistant JSON and a real file read. Recording off and
+on produces the same result and reported turn usage (20 input, 4 output).
+Cancellation between calls sends `session/cancel` and reaps the process.
+Antigravity's cumulative `turnUsage` preserves the first 12 tokens; Copilot
+did not report partial usage in that case, so it stays unknown, not zero.
+
+For these exact versions or peers advertising `cadreFinalMessage`, Rust
+requires a single identified assistant text message after the last tool
+activity and `end_turn`. The same boundary supplies complete text or JSON
+for validation, subject to the declared logical byte budget. Unqualified
+versions cannot request this result convention. Provider login, live
+inference, interactive approvals, billing and vendor-side model identity
+are unverified. The shared test peer separately proves permission denials,
+launch counts and byte-for-byte transcript fidelity including binary stderr.
 
 ## Review A: run the same workflow twice
 
@@ -320,7 +394,7 @@ node node/review-a.ts "$PWD/target/debug/cadre-runtime"
 python3 python/review_a.py "$PWD/target/debug/cadre-runtime"
 ```
 
-No runtime npm or Python dependencies. `make review-a` builds once, runs
+No third-party SDK runtime dependencies. `make review-a` builds once, runs
 [Node](node/review-a.ts) and [Python](python/review_a.py), and compares
 `target/node.trace` and `target/python.trace` with the same
 [expected trace](tests/review-a.txt) as the Rust virtual-clock test.
@@ -446,7 +520,7 @@ IDs containing `/` are opaque.
 - [`cadre-runtime serve`](src/main.rs) owns one scheduler and sequences its
   effects. A successful start yields a handle before any events. A response
   acknowledges an invocation; only the event stream dispatches or finishes work.
-- [Node](node/src/cadre.ts) and [asyncio](python/cadre.py) launch one explicit
+- [Node](node/src/cadre.ts) and [asyncio](python/cadre/__init__.py) launch one
   binary per session, register callbacks by task ID and keep native values by
   invocation ID. `ctx.output(task)` only reads bindings supplied by Rust.
   IDs are opaque, not paths. Use the original typed task reference. Callback
@@ -484,7 +558,8 @@ make check
 make review-c  # separate mandatory Linux gate; includes make native-check
 make review-d  # all of the above plus application-led migration recovery
 make wire  # also requires uv; regenerates both checked-in wire modules
-git diff --exit-code -- node/src/wire.ts python/wire.py
+git diff --exit-code -- node/src/wire.ts python/cadre/wire.py
+make release-check  # pack and exercise both offline installations
 ```
 
 `make check` includes Reviews A and B, Rust formatting, Clippy, Rust and
@@ -498,3 +573,17 @@ receive `BUSY`; accepted results are not dropped. Five seconds without
 write progress triggers session teardown, not a transparent restart.
 Review all changes relative to the clean starting commit `38769d0`, or
 milestone 5 relative to its design baseline `42d5c58`.
+
+### Release baseline
+
+One local Ubuntu 24.04 x86-64 run of [the installed Python SDK](tests/baseline.py)
+measured 1.55 ms median process start through handshake (10 fresh sessions),
+183 microseconds per one-task run (100 runs) and 253 ms from cancellation to
+settlement of an uncooperative agent (3 runs, including 250 ms grace).
+Factory's final compact checkpoint was 101,345 bytes. Five alternating trials
+per mode on the audit peer took 26.7 ms without recording and 32.5 ms with a
+631,980-byte transcript. A deliberately blocked storage worker filled its
+queue at 262,144 payload bytes, not a limit on total log length. This measures
+queued data, not process RSS. Repeat with `make release-check` and
+`cargo test --lib stalled_writer_fails -- --nocapture`; timings are descriptive,
+not portable pass thresholds.

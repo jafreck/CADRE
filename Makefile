@@ -2,7 +2,7 @@ runtime := $(CURDIR)/target/debug/cadre-runtime
 export CADRE_RUNTIME := $(runtime)
 tools := node/node_modules/.bin
 
-.PHONY: review-a review-b review-c review-d migration scheduling build check native-check wire
+.PHONY: review-a review-b review-c review-d migration scheduling build check native-check wire packages release-check
 review-a: build
 	node node/review-a.ts "$(runtime)" > target/node.trace
 	python3 python/review_a.py "$(runtime)" > target/python.trace
@@ -17,6 +17,14 @@ review-c: native-check
 	PYTHONPATH=python python3 tests/factory.py
 
 review-d: check review-c migration
+
+packages:
+	cargo build --locked --release
+	npm --prefix node run build
+	python3 tools/package.py
+
+release-check: packages
+	python3 tests/distribution.py
 
 migration: build
 	timeout 90s env PYTHONPATH=python python3 tests/migration.py
@@ -36,7 +44,7 @@ check: review-a review-b scheduling
 	cargo test --locked --lib --bins --test scheduler --test recovery --test pipe
 	npm --prefix node run build
 	npm --prefix node test
-	PYTHONPATH=python $(tools)/pyright --pythonversion 3.12 python tests/*.py
+	PYTHONPATH=python $(tools)/pyright --pythonversion 3.12 python tests/*.py tools/*.py
 	python3 -X dev -W error -m unittest discover -s python
 
 native-check: build
