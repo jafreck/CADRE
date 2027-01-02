@@ -4,6 +4,35 @@ One Rust scheduler per session, two host SDKs. This is the
 consumer integration phase of the [implementation plan](docs/greenfield-rust-plan.md),
 not a published package.
 
+## Review D: two consumers, one runtime
+
+From a clean Linux checkout with the [native prerequisites](#linux-native-execution),
+stable Rust, Node.js 26 and Python 3.12:
+
+```sh
+npm ci --prefix node --ignore-scripts
+make review-d
+```
+
+This repeats Reviews A, B and C, compares [Node](node/review-d.ts) and
+[Python](python/review_d.py) grant and join traces, and exercises two ways
+of recovering work. [Factory](tests/factory.py) uses Cadre checkpoints.
+The [migration example](tests/migration.py) uses an application ledger and
+Git revisions to construct fresh ephemeral graphs. Both use the public SDKs;
+neither needs a private repository, live model or publication target.
+
+The [Node migration](node/migration.ts) and [Python migration](python/migration.py)
+alternate hosts after a replan and again for selective undo. A retained header
+and tokenizer survive replacing the word counter. `target/migration.json`
+contains the normalized grants and receipts; `target/scheduling-*.trace`
+records the width, weighted tails and joins. The harness compares both
+directions before writing the normalized record.
+
+These examples demonstrate consumer contracts, not ports of the applications.
+Factory still owns budgets, tracker rules and publication. RewriteAlmostAnything
+still owns indexing, file ownership, semantic validation, merge order and
+selective undo. The examples do not migrate either application's existing state.
+
 ## Review C: plan, implement, verify, repair, publish
 
 From the checkout root on Linux with stable Rust, Git, Node.js 26, Python 3.12
@@ -164,6 +193,22 @@ deadlines but hold no process slots. A running process retains its slot through
 teardown. A check group must fit as a whole. This is separate from the
 graph callback lanes.
 
+### Local verification services
+
+Declare a service by name under `policy.services` with its `program` and
+`args`. Select it on an offline command with `services: ["oracle"]`. Each
+service must listen on `/services/<name>/socket` and write `READY` followed
+by a newline to stdout. See [the example oracle](tests/oracle.py). The
+command and selected services consume process capacity together, including
+startup and teardown. A missing readiness signal, service exit or cancellation
+must not be mistaken for a successful comparison.
+
+This Linux integration uses private filesystem Unix sockets. It does not
+expose arbitrary host ports or implement a host TCP forwarding service.
+Use `scratch: true` to test build products without editing the candidate.
+The native examples recover the final marker from a failed comparison after
+70,000 bytes and exercise a service that exits during a check.
+
 ### Agent results and recording
 
 Omit `output` for edit-only calls. Request complete text with
@@ -239,8 +284,9 @@ explicit network grant and a controlled loopback OpenAI-compatible endpoint;
 no GitHub credentials or live model subscription. Verified: ACP initialization,
 session creation, model ID `cadre-local` requested at the endpoint,
 misleading assistant JSON, a file-view tool call, a fragmented final
-`{"edit":"CADRE_OK"}`, reported usage 20 input / 4 output, cancellation
-and teardown. For this version or a peer explicitly advertising
+`{"edit":"CADRE_OK"}`, identical results and reported usage (20 input /
+4 output) with recording off and on, cancellation and teardown.
+For this version or a peer explicitly advertising
 `cadreFinalMessage`, Rust requires a single identified assistant text
 message after the last tool activity and `end_turn`. Other peers can
 run without output but cannot request this convention.
@@ -409,6 +455,7 @@ enforces the wire bounds. `cadre-runtime schema` prints the source schema.
 npm ci --prefix node --ignore-scripts
 make check
 make review-c  # separate mandatory Linux gate; includes make native-check
+make review-d  # all of the above plus application-led migration recovery
 make wire  # also requires uv; regenerates both checked-in wire modules
 git diff --exit-code -- node/src/wire.ts python/wire.py
 ```
@@ -423,4 +470,4 @@ bulk transfers one frame at a time. Under pressure new admissions can
 receive `BUSY`; accepted results are not dropped. Five seconds without
 write progress triggers session teardown, not a transparent restart.
 Review all changes relative to the clean starting commit `38769d0`, or
-milestone 4.5 relative to Review C at `4e97c33`.
+milestone 5 relative to its design baseline `42d5c58`.

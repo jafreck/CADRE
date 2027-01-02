@@ -94,6 +94,7 @@ class Effective(TypedDict):
     inputs: list[str]
     network: bool
     scratch: bool
+    services: list[str]
     timeoutMs: int
     toolchains: list[str]
     writable: bool
@@ -122,6 +123,7 @@ class Launch(TypedDict):
     network: NotRequired[bool | None]
     program: str
     scratch: NotRequired[bool]
+    services: NotRequired[list[str]]
     timeoutMs: NotRequired[int | None]
     toolchains: NotRequired[list[str]]
     writable: NotRequired[bool | None]
@@ -218,19 +220,6 @@ class OutputRequest2(TypedDict):
 type OutputRequest = OutputRequest1 | OutputRequest2
 
 
-class Policy(TypedDict):
-    commandDirectory: NotRequired[str | None]
-    environment: NotRequired[dict[str, str]]
-    inputs: NotRequired[dict[str, str]]
-    maxResultBytes: NotRequired[int | None]
-    network: NotRequired[bool]
-    root: str
-    tool: NotRequired[str | None]
-    toolchains: NotRequired[dict[str, str]]
-    transcriptDirectory: NotRequired[str | None]
-    writable: NotRequired[bool]
-
-
 class PolicyCheck(TypedDict):
     failure: NotRequired[str | None]
     name: str
@@ -279,21 +268,6 @@ class Reply2(TypedDict):
     error: Problem
     id: int
     kind: Literal['err']
-
-
-class Params(TypedDict):
-    lanes: NotRequired[dict[str, Any] | None]
-    policy: NotRequired[Policy | None]
-    protocolVersion: int
-    repository: NotRequired[str | None]
-    snapshotBytes: NotRequired[int | None]
-
-
-class Request1(TypedDict):
-    id: int
-    kind: Literal['request']
-    method: Literal['runtime.hello']
-    params: Params
 
 
 class Params1(TypedDict):
@@ -462,6 +436,11 @@ class RetryState(TypedDict):
     feedback: Retry
 
 
+class Service(TypedDict):
+    args: NotRequired[list[str]]
+    program: str
+
+
 class State1(TypedDict):
     status: Literal['ready']
 
@@ -571,15 +550,45 @@ class Fingerprint(TypedDict):
     tasks: list[Task]
 
 
+class Policy(TypedDict):
+    commandDirectory: NotRequired[str | None]
+    environment: NotRequired[dict[str, str]]
+    inputs: NotRequired[dict[str, str]]
+    maxResultBytes: NotRequired[int | None]
+    network: NotRequired[bool]
+    root: str
+    services: NotRequired[dict[str, Service]]
+    tool: NotRequired[str | None]
+    toolchains: NotRequired[dict[str, str]]
+    transcriptDirectory: NotRequired[str | None]
+    writable: NotRequired[bool]
+
+
 class Report(TypedDict):
     agent: NotRequired[AgentOutcome | None]
     effective: Effective
     exitCode: NotRequired[int | None]
     log: NotRequired[CommandLog | None]
     proof: NotRequired[Proof | None]
+    serviceError: NotRequired[str | None]
     status: Status
     stderrTruncated: bool
     stdoutTruncated: bool
+
+
+class Params(TypedDict):
+    lanes: NotRequired[dict[str, Any] | None]
+    policy: NotRequired[Policy | None]
+    protocolVersion: int
+    repository: NotRequired[str | None]
+    snapshotBytes: NotRequired[int | None]
+
+
+class Request1(TypedDict):
+    id: int
+    kind: Literal['request']
+    method: Literal['runtime.hello']
+    params: Params
 
 
 class Params6(TypedDict):

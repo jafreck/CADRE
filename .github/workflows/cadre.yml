@@ -39,4 +39,4 @@ jobs:
           fi
           bwrap --unshare-all --unshare-user --disable-userns --cap-drop ALL \
             --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 -- /usr/bin/true
-      - run: make review-c
+      - run: make review-c migration

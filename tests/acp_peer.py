@@ -22,7 +22,7 @@ def update(kind, **fields):
 
 
 def record(line):
-    if mode not in ("read-only", "implement", "repair", "bad-repair", "scan", "plan"):
+    if mode not in ("read-only", "implement", "repair", "bad-repair", "scan", "plan", "role"):
         with open("log", "a") as log:
             print(line, file=log)
 

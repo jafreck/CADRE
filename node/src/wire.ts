@@ -449,6 +449,9 @@ export interface Policy {
    */
   network?: boolean;
   root: string;
+  services?: {
+    [k: string]: Service;
+  };
   tool?: string | null;
   /**
    * @default {}
@@ -461,6 +464,13 @@ export interface Policy {
    * @default false
    */
   writable?: boolean;
+}
+export interface Service {
+  /**
+   * @default []
+   */
+  args?: string[];
+  program: string;
 }
 export interface Launch {
   /**
@@ -483,6 +493,10 @@ export interface Launch {
    * @default false
    */
   scratch?: boolean;
+  /**
+   * @default []
+   */
+  services?: string[];
   timeoutMs?: number | null;
   /**
    * @default []
@@ -654,6 +668,7 @@ export interface Report {
   exitCode?: number | null;
   log?: CommandLog | null;
   proof?: Proof | null;
+  serviceError?: string | null;
   status: Status;
   stderrTruncated: boolean;
   stdoutTruncated: boolean;
@@ -690,6 +705,7 @@ export interface Effective {
   inputs: string[];
   network: boolean;
   scratch: boolean;
+  services: string[];
   timeoutMs: number;
   toolchains: string[];
   writable: boolean;

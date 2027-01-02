@@ -510,7 +510,7 @@ impl Sandbox {
                 Some(result),
             ));
         }
-        let Ok((mut child, init)) = self.spawn(&launch, &effective, true).await else {
+        let Ok(gated) = self.spawn(&launch, &effective, Role::Agent).await else {
             result.error_code = Some("LAUNCH_FAILED");
             return Ok(Execution::unlaunched(
                 effective,
@@ -518,6 +518,7 @@ impl Sandbox {
                 Some(result),
             ));
         };
+        let (mut child, init) = gated.start();
         result.launched = true;
         let recording = recorder.as_ref().map(Recorder::sink);
         let stderr = tokio::spawn(drain(child.stderr.take().unwrap(), recording.clone(), 3));
@@ -593,6 +594,7 @@ impl Sandbox {
                 proof: None,
                 agent: Some(result),
                 log: None,
+                service_error: None,
             },
             stdout: vec![],
             stderr: vec![],

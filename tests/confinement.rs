@@ -1,6 +1,6 @@
 #![cfg(target_os = "linux")]
 use cadre_runtime::execution::{
-    Agent, AgentOutput, Launch, OutputRequest, Policy, Sandbox, Status,
+    Agent, AgentOutput, Launch, OutputRequest, Policy, Sandbox, Service, Status,
 };
 use serde_json::json;
 use std::fs;
@@ -548,4 +548,267 @@ if (echo bad >> /evidence/build_1/stderr) 2>/dev/null; then exit 1; fi
     assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
     assert!(!pinned.join("agent.partial").exists());
     assert!(!pinned.join("denied.partial").exists());
+}
+
+#[tokio::test]
+async fn services_require_explicit_offline_command_grants() {
+    let dir = tempfile::tempdir_in("target").unwrap();
+    let program = "/usr/bin/true";
+    let grant = json!({"program":program});
+    let policy = |services| json!({"root":dir.path(),"services":services});
+    for name in ["../bad", "/root", "host:123", "."] {
+        assert!(
+            Sandbox::new(serde_json::from_value(policy(json!({name:&grant}))).unwrap()).is_err()
+        );
+    }
+    assert!(
+        serde_json::from_value::<Policy>(policy(json!({
+            "a":{"program":program,"loopback":123}
+        })))
+        .is_err()
+    );
+    let mut grants: Policy = serde_json::from_value(policy(json!({
+        "a":grant, "b":grant, "c":grant, "d":grant,
+        "bad":{"program":"/work/untrusted"}
+    })))
+    .unwrap();
+    grants.writable = true;
+    grants.network = true;
+    let sandbox = Sandbox::new(grants).unwrap();
+    let mut check = Launch::new(program, [] as [&str; 0]);
+    check.services.push("a".into());
+    assert!(sandbox.resolve(&check).is_err());
+    check.network = Some(false);
+    assert!(sandbox.resolve(&check).is_err());
+    check.writable = Some(false);
+    check.network = Some(true);
+    assert!(sandbox.resolve(&check).is_err());
+    check.network = Some(false);
+    let agent = sandbox
+        .agent(check.clone(), Agent::default(), None)
+        .await
+        .unwrap();
+    assert!(!agent.report.agent.unwrap().launched);
+    for names in [
+        vec!["a", "missing"],
+        vec!["a", "bad"],
+        vec!["a", "a"],
+        vec!["a", "b", "c", "d"],
+    ] {
+        check.services = names.into_iter().map(String::from).collect();
+        assert!(sandbox.resolve(&check).is_err());
+    }
+}
+
+const SERVER: &str = r#"
+import fcntl, os, signal, socket, stat, sys
+from pathlib import Path
+name, mode = sys.argv[1:]
+directory = Path('/services', name)
+address = str(directory / 'socket')
+assert os.listdir('/services') == [name]
+assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+assert os.statvfs('/work').f_flag & os.ST_RDONLY
+assert not Path('/inputs').exists()
+assert not Path('/candidate').exists()
+assert not Path('/proc/net/route').read_text().splitlines()[1:]
+lock = open(name, 'rb')
+fcntl.flock(lock, fcntl.LOCK_EX)
+if os.fork() == 0:
+    os.setsid()
+    signal.pause()
+lock.close()
+if mode == 'stall':
+    signal.pause()
+if mode == 'exit':
+    sys.exit(1)
+server = socket.socket(socket.AF_UNIX)
+if mode == 'file':
+    Path(address).touch()
+else:
+    server.bind(address)
+    if mode != 'bound':
+        server.listen()
+sys.stderr.buffer.write(b'e' * 200000)
+print('READY!' if mode == 'wrong' else 'READY', flush=True)
+sys.stdout.buffer.write(b'o' * 200000)
+sys.stdout.flush()
+if mode != 'serve':
+    signal.pause()
+client, _ = server.accept()
+if client.recv(16) == b'exit':
+    sys.exit(0)
+client.sendall(' '.join(os.readlink('/proc/self/ns/' + ns) for ns in ('net','pid','mnt')).encode())
+signal.pause()
+"#;
+
+fn services_fixture(dir: &tempfile::TempDir, mode: &str) -> std::sync::Arc<Sandbox> {
+    let root = dir.path().join("work");
+    let logs = dir.path().join("logs");
+    fs::create_dir(&root).unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&logs).unwrap();
+    for lock in ["a", "b", "c", "check"] {
+        fs::File::create(root.join(lock)).unwrap();
+    }
+    let services = [("a", "serve"), ("b", mode), ("c", "serve")]
+        .into_iter()
+        .map(|(name, mode)| {
+            (
+                name.into(),
+                Service {
+                    program: "/usr/bin/python3".into(),
+                    args: ["-I", "-c", SERVER, name, mode]
+                        .into_iter()
+                        .map(String::from)
+                        .collect(),
+                },
+            )
+        })
+        .collect();
+    Sandbox::new(Policy {
+        root,
+        command_directory: Some(logs),
+        services,
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+fn service_check(code: &str) -> Launch {
+    let mut check = Launch::new("/usr/bin/python3", ["-I", "-c", code]);
+    check.services = vec!["a".into(), "b".into()];
+    check.timeout_ms = Some(5_000);
+    check
+}
+
+fn assert_released(dir: &tempfile::TempDir) {
+    for name in ["a", "b", "c", "check"] {
+        fs::File::open(dir.path().join("work").join(name))
+            .unwrap()
+            .try_lock()
+            .unwrap_or_else(|_| panic!("live {name} descendant"));
+    }
+}
+
+#[tokio::test]
+async fn selected_services_are_private_offline_and_separate_from_check_logs() {
+    let dir = tempfile::tempdir_in("target").unwrap();
+    let sandbox = services_fixture(&dir, "serve");
+    let mut check = service_check(
+        r#"
+import os, socket
+from pathlib import Path
+assert sorted(os.listdir('/services')) == ['a', 'b']
+seen = set(os.readlink('/proc/self/ns/' + ns) for ns in ('net', 'pid', 'mnt'))
+for name in ('a', 'b'):
+    directory = Path('/services', name)
+    assert os.statvfs(directory).f_flag & os.ST_RDONLY
+    with socket.socket(socket.AF_UNIX) as client:
+        client.connect(str(directory / 'socket'))
+        client.sendall(b'ping')
+        seen.update(client.recv(256).decode().split())
+assert len(seen) == 9
+Path('build').touch()
+print('verified')
+"#,
+    );
+    check.scratch = true;
+    check.log = Some("verify".into());
+    let result = sandbox.exec(check, None).await.unwrap();
+    assert_eq!(result.report.status, Status::Completed, "{result:?}");
+    assert_eq!(result.report.effective.services, ["a", "b"]);
+    assert_eq!(result.report.service_error, None);
+    assert!(result.report.log.unwrap().complete);
+    assert_eq!(result.stdout, b"verified\n");
+    assert!(result.stderr.is_empty());
+    let log = dir.path().join("logs/verify.command");
+    assert_eq!(fs::read(log.join("stdout")).unwrap(), result.stdout);
+    assert_eq!(fs::read(log.join("stderr")).unwrap(), result.stderr);
+    assert!(!dir.path().join("work/build").exists());
+    assert_released(&dir);
+}
+
+#[tokio::test]
+async fn services_must_listen_and_send_the_exact_marker_before_the_check_starts() {
+    for mode in ["file", "bound", "wrong", "exit", "stall"] {
+        let dir = tempfile::tempdir_in("target").unwrap();
+        let sandbox = services_fixture(&dir, mode);
+        let mut check = service_check("print('unexpected')");
+        if mode == "stall" {
+            check.timeout_ms = Some(500);
+        }
+        let result = sandbox.exec(check, None).await.unwrap();
+        let status = if mode == "stall" {
+            Status::TimedOut
+        } else {
+            Status::Failed
+        };
+        assert_eq!(result.report.status, status, "{mode}: {result:?}");
+        assert_eq!(result.report.service_error, Some("SERVICE_START_FAILED"));
+        assert_eq!(result.report.exit_code, None);
+        assert!(result.stdout.is_empty() && result.stderr.is_empty());
+        assert_released(&dir);
+    }
+}
+
+#[tokio::test]
+async fn service_exit_timeout_and_cancellation_reap_all_groups_including_during_readiness() {
+    for mode in ["exit", "cancel", "stall", "timeout"] {
+        let dir = tempfile::tempdir_in("target").unwrap();
+        let sandbox = services_fixture(&dir, if mode == "stall" { mode } else { "serve" });
+        let mut check = service_check(
+            r#"
+import fcntl, os, signal, socket, sys
+lock = open('check', 'rb')
+fcntl.flock(lock, fcntl.LOCK_EX)
+if os.fork() == 0:
+    os.setsid()
+    signal.pause()
+lock.close()
+client = socket.socket(socket.AF_UNIX)
+client.connect('/services/b/socket')
+print('running', flush=True)
+client.sendall(sys.argv[1].encode())
+signal.pause()
+"#,
+        );
+        check.args.push(mode.into());
+        check.services.push("c".into());
+        if mode == "timeout" {
+            check.timeout_ms = Some(2_000);
+        }
+        check.log = Some("check".into());
+        let (stop, signal) = oneshot::channel();
+        let task = tokio::spawn(async move { sandbox.exec(check, Some(signal)).await });
+        if matches!(mode, "cancel" | "stall") {
+            let name = if mode == "stall" { "b" } else { "check" };
+            let lock = fs::File::open(dir.path().join("work").join(name)).unwrap();
+            timeout(Duration::from_secs(4), async {
+                while lock.try_lock().is_ok() {
+                    lock.unlock().unwrap();
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            stop.send(()).unwrap();
+        }
+        let result = timeout(Duration::from_secs(4), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let (status, error) = match mode {
+            "exit" => (Status::Failed, Some("SERVICE_EXITED")),
+            "timeout" => (Status::TimedOut, None),
+            _ => (Status::Cancelled, None),
+        };
+        assert_eq!(result.report.status, status, "{result:?}");
+        assert_eq!(result.report.service_error, error);
+        if status != Status::Cancelled {
+            assert!(result.report.log.unwrap().complete);
+            assert_eq!(result.stdout, b"running\n");
+        }
+        assert_released(&dir);
+    }
 }

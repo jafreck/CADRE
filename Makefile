@@ -1,7 +1,7 @@
 runtime := $(CURDIR)/target/debug/cadre-runtime
 tools := node/node_modules/.bin
 
-.PHONY: review-a review-b review-c scheduling build check native-check wire
+.PHONY: review-a review-b review-c review-d migration scheduling build check native-check wire
 review-a: build
 	node node/review-a.ts "$(runtime)" > target/node.trace
 	python3 python/review_a.py "$(runtime)" > target/python.trace
@@ -14,6 +14,11 @@ review-b: build
 
 review-c: native-check
 	PYTHONPATH=python python3 tests/factory.py
+
+review-d: check review-c migration
+
+migration: build
+	timeout 90s env PYTHONPATH=python python3 tests/migration.py
 
 scheduling: build
 	timeout 30s node node/review-d.ts > target/scheduling-node.trace

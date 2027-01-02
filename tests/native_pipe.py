@@ -40,7 +40,8 @@ def channels(path: Path) -> dict[int, bytearray]:
 
 def check(root: Path, logs: Path, mode: str) -> dict:
     with ExitStack() as files, subprocess.Popen(["target/debug/cadre-runtime", "serve"], stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE, text=True) as child:
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE if mode == "stall" else None,
+                          text=True) as child:
         assert child.stdin and child.stdout
         fcntl.fcntl(child.stdout, fcntl.F_SETPIPE_SZ, 4096)
         request(child, 1, "runtime.hello", protocolVersion=1, policy=policy(root, logs))
@@ -82,6 +83,7 @@ def check(root: Path, logs: Path, mode: str) -> dict:
                     child.stdin.close()
                 else:
                     assert child.wait(timeout=9) == 1
+                    assert child.stderr and "stdout stalled" in child.stderr.read()
             elif mode == "runtime-death":
                 child.kill()
             elif mode == "cancel":
@@ -159,6 +161,48 @@ def overlapping_checks(root: Path, logs: Path) -> None:
         assert child.wait(timeout=5) == 0
 
 
+def service_group(root: Path) -> None:
+    code = Path("tests/oracle.py").read_text()
+
+    def launch(mode: str) -> dict:
+        return {"program": "/usr/bin/python3", "args": ["-I", "-c", code, mode]}
+
+    with ExitStack() as files, subprocess.Popen(["target/debug/cadre-runtime", "serve"], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, text=True) as child:
+        assert child.stdin and child.stdout
+        stdout = child.stdout
+        locks = [files.enter_context((root / name).open("w")) for name in ("service.lock", "client.lock")]
+        request(child, 1, "runtime.hello", protocolVersion=1, policy={
+            "root": str(root), "services": {"oracle": launch("serve")}})
+        assert json.loads(stdout.readline())["kind"] == "ok"
+        request(child, 2, "sandbox.exec", launch={**launch("hold"), "services": ["oracle"]})
+        deadline = time.monotonic() + 8
+        for lock in locks:
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    break
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                assert time.monotonic() < deadline, "service group did not become ready"
+                time.sleep(.005)
+        request(child, 3, "graph.start", priority=0, tasks=[{"id": "verify", "dependencies": []}])
+        assert json.loads(stdout.readline())["kind"] == "ok"
+        invocation = json.loads(stdout.readline())["event"]["invocation"]
+        commands = [{"program": "/usr/bin/true"}] * 3
+        request(child, 4, "sandbox.check", invocation=invocation, commands=commands)
+        assert json.loads(stdout.readline())["error"]["code"] == "BUSY"
+        request(child, 5, "runtime.stop", requestId=2)
+        assert json.loads(stdout.readline())["id"] == 5
+        assert json.loads(stdout.readline())["result"]["execution"]["status"] == "cancelled"
+        for lock in locks:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        request(child, 6, "sandbox.check", invocation=invocation, commands=commands)
+        assert not json.loads(stdout.readline())["result"]["verification"]["failures"]
+        child.stdin.close()
+        assert child.wait(timeout=5) == 0
+
+
 def storage_limit() -> None:
     signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
     resource.setrlimit(resource.RLIMIT_FSIZE, (65536, 65536))
@@ -217,6 +261,8 @@ def recording(root: Path, logs: Path, disk_full: bool) -> None:
 
 
 records = []
+with tempfile.TemporaryDirectory() as directory:
+    service_group(Path(directory))
 with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as logs:
     overlapping_checks(Path(directory), Path(logs))
 for scenario in ("cancel", "stdin-eof", "runtime-death", "pressure", "stall"):

@@ -8,9 +8,13 @@ import { AgentError, Session, task, type Agent, type Verification } from "./src/
 
 const root = await mkdtemp(`${tmpdir()}/cadre-`);
 const logs = await mkdtemp(`${tmpdir()}/cadre-logs-`);
+const commands = await mkdtemp(`${tmpdir()}/cadre-commands-`);
+const oracle = await readFile("tests/oracle.py", "utf8");
+const compare = (mode: string) => ({ program: "/usr/bin/python3", args: ["-I", "-c", oracle, mode] });
 try {
   await using session = await Session.open(resolve("target/debug/cadre-runtime"), {
     root, writable: true, tool: resolve("tests/acp_peer.py"), transcriptDirectory: logs, maxResultBytes: 9 * 1024 ** 2,
+    commandDirectory: commands, services: { oracle: compare("serve") },
   });
   const { proof } = await session.verify();
   assert(proof?.networkDenied && proof.protectedWriteDenied && proof.workspaceWritable);
@@ -19,6 +23,17 @@ try {
   assert(command.report.stdoutTruncated && command.report.stderrTruncated);
   assert.deepEqual(command.stdout, Buffer.alloc(65536, "x"));
   assert.deepEqual(command.stderr, Buffer.alloc(65536));
+  const checkOracle = task("oracle", async ctx => {
+    const report = await ctx.check([{ ...compare("verify"), scratch: true, services: ["oracle"], log: "comparison" }]);
+    assert.deepEqual(report.failures, [{ index: 0, reason: "exit 7", log: { id: "comparison", complete: true } }]);
+    const broken = await ctx.exec({ ...compare("fail"), scratch: true, services: ["oracle"], timeoutMs: 5000 });
+    assert.equal(broken.report.serviceError, "SERVICE_EXITED");
+  });
+  await (await session.start([checkOracle])).result;
+  const tail = await session.exec({ program: "/usr/bin/tail", args: ["-c", "14", "/evidence/comparison/stdout"],
+    evidence: ["comparison"], writable: false });
+  assert.equal(tail.stdout.toString(), "REFERENCE_END\n");
+  console.log("oracle offline; tail preserved; service failure detected");
   await assert.rejects(session.exec({ program: "/usr/bin/true", network: true }), /EXECUTION_FAILED/);
   const prompt = { prompt: "test" };
   const text: Agent = { ...prompt, output: { mode: "text", maxBytes: 8 } };
@@ -150,4 +165,5 @@ try {
 } finally {
   await rm(root, { recursive: true });
   await rm(logs, { recursive: true });
+  await rm(commands, { recursive: true });
 }

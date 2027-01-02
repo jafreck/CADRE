@@ -248,9 +248,15 @@ impl Jobs {
                         "expected a nonempty group of named checks",
                     )];
                 }
-                (group.commands.len(), None, None)
+                let slots = group
+                    .commands
+                    .iter()
+                    .map(|command| 1 + command.services.len())
+                    .sum();
+                (slots, None, None)
             }
-            _ => (1, None, None),
+            Work::Exec(launch) => (1 + launch.services.len(), None, None),
+            Work::Verify => (1, None, None),
         };
         let mut job = Job {
             invocation,
@@ -474,9 +480,10 @@ async fn check(
                 index: index as u8,
                 log: report.log,
                 policy: None,
-                reason: match (report.status, report.exit_code) {
-                    (Status::Failed, Some(code)) => format!("exit {code}"),
-                    (status, _) => format!("{status:?}"),
+                reason: match (report.service_error, report.status, report.exit_code) {
+                    (Some(error), _, _) => error.to_string(),
+                    (_, Status::Failed, Some(code)) => format!("exit {code}"),
+                    (_, status, _) => format!("{status:?}"),
                 },
             }))
         });

@@ -8,7 +8,7 @@ from pathlib import Path
 from cadre import ExecutionCancelled, Session
 
 
-async def qualify(tool: Path, root: str) -> None:
+async def qualify(tool: Path, root: str, logs: str) -> None:
     requests: list[str] = []
     waiting = asyncio.Event()
     release = asyncio.Event()
@@ -21,12 +21,12 @@ async def qualify(tool: Path, root: str) -> None:
             assert length < 2_000_000
             body = json.loads(await reader.readexactly(length))
             requests.append(body["model"])
-            if len(requests) > 2:
+            if len(requests) > 4:
                 waiting.set()
                 await release.wait()
                 return
             writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
-            if len(requests) == 1:
+            if len(requests) % 2 == 1:
                 deltas = [{"role": "assistant", "content": '{"edit":"early"}'},
                           {"tool_calls": [{"index": 0, "id": "call_1", "type": "function",
                            "function": {"name": "view", "arguments": '{"path":"/work/info"}'}}]}]
@@ -51,6 +51,7 @@ async def qualify(tool: Path, root: str) -> None:
         port = server.sockets[0].getsockname()[1]
         async with Session(str(Path("target/debug/cadre-runtime").resolve()), {
             "root": root, "tool": str(tool), "network": True,
+            "transcriptDirectory": logs,
             "environment": {"COPILOT_OFFLINE": "true", "COPILOT_MODEL": "cadre-local",
                             "COPILOT_PROVIDER_BASE_URL": f"http://127.0.0.1:{port}/v1"},
         }) as session:
@@ -58,16 +59,22 @@ async def qualify(tool: Path, root: str) -> None:
             assert version.report["status"] == "completed", (version.report, version.stderr[:160])
             print((version.stdout or version.stderr).decode().splitlines()[0])
             Path(root, "info").write_text('{"edit":"misleading"}')
-            result = await session.agent({"program": "/tool", "args": ["--acp"]},
-                                         {"prompt": "Read info, then return an edit in JSON.",
-                                          "output": {"mode": "json", "maxBytes": 1024,
-                                          "schema": {"type": "object", "required": ["edit"],
-                                                     "properties": {"edit": {"type": "string"}}}}})
-            agent = result.report.get("agent")
-            assert agent and agent.get("stopReason") == "end_turn", result.report
-            assert result.output == {"edit": "CADRE_OK"} and requests == ["cadre-local"] * 2
-            assert agent["usage"].get("inputTokens") == 20 and agent["usage"].get("outputTokens") == 4
-            print("turn:", result.output, "model requested:", requests[0], "reported:", agent["usage"])
+            for recording in (None, "turn"):
+                result = await session.agent({"program": "/tool", "args": ["--acp"]}, {
+                    "prompt": "Read info, then return an edit in JSON.", "transcript": recording,
+                    "output": {"mode": "json", "maxBytes": 1024, "schema": {
+                        "type": "object", "required": ["edit"], "properties": {"edit": {"type": "string"}}}}})
+                agent = result.report.get("agent")
+                assert agent and agent.get("stopReason") == "end_turn", result.report
+                assert result.output == {"edit": "CADRE_OK"}
+                assert agent["usage"].get("inputTokens") == 20 and agent["usage"].get("outputTokens") == 4
+                if recording:
+                    assert agent.get("transcript") == {"id": recording, "complete": True}
+                    assert Path(logs, "turn.transcript").is_file()
+                else:
+                    assert not agent.get("transcript") and not list(Path(logs).iterdir())
+                print("recorded:", bool(recording), "output:", result.output, "usage:", agent["usage"])
+            assert requests == ["cadre-local"] * 4
             pending = asyncio.create_task(session.agent({"program": "/tool", "args": ["--acp"]},
                                                         {"prompt": "Wait for the reply."}))
             await asyncio.wait_for(waiting.wait(), timeout=15)
@@ -84,5 +91,5 @@ async def qualify(tool: Path, root: str) -> None:
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as work:
-        asyncio.run(qualify(Path(sys.argv[1]).resolve(strict=True), work))
+    with tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory() as logs:
+        asyncio.run(qualify(Path(sys.argv[1]).resolve(strict=True), work, logs))

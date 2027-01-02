@@ -10,8 +10,14 @@ def launch(mode: str) -> Launch:
     return {"program": "/tool", "args": [mode]}
 
 
-async def main(root: str, logs: str) -> None:
+async def main(root: str, logs: str, commands: str) -> None:
+    oracle = Path("tests/oracle.py").read_text()
+
+    def args(mode: str) -> list[str]:
+        return ["-I", "-c", oracle, mode]
+
     policy: Policy = {"root": root, "writable": True, "tool": str(Path("tests/acp_peer.py").resolve()),
+                      "commandDirectory": commands, "services": {"oracle": {"program": "/usr/bin/python3", "args": args("serve")}},
                       "transcriptDirectory": logs, "maxResultBytes": 9 * 1024**2}
     async with Session(str(Path("target/debug/cadre-runtime").resolve()), policy) as session:
         proof = (await session.verify()).get("proof")
@@ -20,6 +26,20 @@ async def main(root: str, logs: str) -> None:
             "args": ["-I", "-c", "import os; os.write(1,b'x'*100000); os.write(2,b'\\0'*100000)"]})
         assert command.report["stdoutTruncated"] and command.report["stderrTruncated"]
         assert command.stdout == b"x" * 65536 and command.stderr == b"\0" * 65536
+
+        async def check_oracle(ctx: Context) -> None:
+            report = await ctx.check([{"program": "/usr/bin/python3", "args": args("verify"), "scratch": True,
+                                       "services": ["oracle"], "log": "comparison"}])
+            assert report["failures"] == [{"index": 0, "reason": "exit 7", "log": {"id": "comparison", "complete": True}}]
+            broken = await ctx.exec({"program": "/usr/bin/python3", "args": args("fail"), "scratch": True,
+                                     "services": ["oracle"], "timeoutMs": 5000})
+            assert broken.report.get("serviceError") == "SERVICE_EXITED"
+
+        await (await session.start([Task("oracle", check_oracle)])).result()
+        tail = await session.exec({"program": "/usr/bin/tail", "args": ["-c", "14", "/evidence/comparison/stdout"],
+                                   "evidence": ["comparison"], "writable": False})
+        assert tail.stdout == b"REFERENCE_END\n"
+        print("oracle offline; tail preserved; service failure detected")
         text: Agent = {"prompt": "test", "output": {"mode": "text", "maxBytes": 8}}
         large = await session.agent(launch("large-text"), {
             "prompt": "test", "output": {"mode": "text", "maxBytes": 8 * 1024**2 + 1}})
@@ -231,5 +251,5 @@ async def main(root: str, logs: str) -> None:
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as logs:
-        asyncio.run(main(directory, logs))
+    with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as logs, tempfile.TemporaryDirectory() as commands:
+        asyncio.run(main(directory, logs, commands))

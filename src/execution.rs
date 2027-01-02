@@ -1,6 +1,7 @@
 //! Linux execution boundary. Both commands and ACP use the same pinned mounts.
 mod acp;
 mod command_log;
+mod services;
 mod transcript;
 pub use acp::{Agent, AgentOutcome, AgentOutput, OutputRequest, Transcript, Usage};
 use rustix::fs::{AtFlags, Mode, OFlags, ResolveFlags, StatxFlags, openat2, statx};
@@ -8,6 +9,7 @@ use rustix::io::{Errno, FdFlags, fcntl_setfd};
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+pub use services::Service;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, Metadata};
 use std::io::{self, Seek, Write};
@@ -49,6 +51,8 @@ pub struct Policy {
     pub toolchains: BTreeMap<String, PathBuf>,
     #[serde(default)]
     pub environment: BTreeMap<String, String>,
+    #[serde(default)]
+    pub services: BTreeMap<String, Service>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -68,6 +72,8 @@ pub struct Launch {
     #[serde(default)]
     pub evidence: Vec<String>,
     #[serde(default)]
+    pub services: Vec<String>,
+    #[serde(default)]
     pub scratch: bool,
     pub log: Option<String>,
 }
@@ -84,6 +90,7 @@ impl Launch {
             inputs: Vec::new(),
             toolchains: Vec::new(),
             evidence: Vec::new(),
+            services: Vec::new(),
             scratch: false,
             log: None,
         }
@@ -100,6 +107,7 @@ pub struct Effective {
     pub inputs: Vec<String>,
     pub toolchains: Vec<String>,
     pub evidence: Vec<String>,
+    pub services: Vec<String>,
     pub scratch: bool,
 }
 
@@ -132,6 +140,8 @@ pub struct Report {
     pub agent: Option<AgentOutcome>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log: Option<CommandLog>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_error: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -156,6 +166,31 @@ pub struct Sandbox {
     logs: Option<File>,
     command_logs: Option<File>,
     policy: Policy,
+}
+
+enum Role<'a> {
+    Agent,
+    Command(&'a [services::Socket]),
+    Service(&'a services::Socket),
+}
+
+struct Gated {
+    child: Child,
+    init: OwnedFd,
+    pid: Pid,
+    release: io::PipeWriter,
+}
+
+impl Gated {
+    fn start(self) -> (Child, OwnedFd) {
+        drop(self.release);
+        (self.child, self.init)
+    }
+
+    async fn abort(mut self) -> io::Result<()> {
+        reap(&mut self.child, self.init).await?;
+        Ok(())
+    }
 }
 
 fn denied(reason: &'static str) -> io::Error {
@@ -280,6 +315,9 @@ impl Sandbox {
             return Err(denied("invalid result budget"));
         }
         validate_mounts(&policy)?;
+        for (name, service) in &policy.services {
+            service.validate(name)?;
+        }
         let root = pin(&policy.root, Metadata::is_dir)?;
         let tool = policy
             .tool
@@ -372,7 +410,9 @@ impl Sandbox {
         let directory = launch.directory.clone().unwrap_or_else(|| ".".into());
         if (network && !allow_network)
             || (writable && !allow_write)
+            || (!launch.services.is_empty() && (writable || network || launch.services.len() > 3))
             || !(1..=3_600_000).contains(&timeout_ms)
+            || launch.args.iter().any(|arg| arg.contains('\0'))
             || launch
                 .log
                 .as_ref()
@@ -391,16 +431,35 @@ impl Sandbox {
         })?;
         // Resolve before opening any recorder; pin again at spawn for the actual bind.
         let evidence = select(&launch.evidence, |id| self.evidence(id).is_ok())?;
-        let program = Path::new(&launch.program);
-        let meta = if launch.program == "/tool" {
+        let services = select(&launch.services, |name| {
+            self.policy.services.contains_key(name)
+        })?;
+        for name in &services {
+            self.check_program(&self.policy.services[name].program, &[])?;
+        }
+        self.check_program(&launch.program, &toolchains)?;
+        Ok(Effective {
+            directory,
+            writable,
+            network,
+            timeout_ms,
+            inputs,
+            toolchains,
+            evidence,
+            services,
+            scratch: launch.scratch,
+        })
+    }
+
+    fn check_program(&self, program: &str, toolchains: &[String]) -> io::Result<()> {
+        let meta = if program == "/tool" {
             self.tool
                 .as_ref()
                 .ok_or_else(|| denied("missing tool grant"))?
                 .metadata()?
-        } else if program.parent() == Some(Path::new("/usr/bin")) {
-            program.metadata()?
-        } else if let Some((name, file)) = launch
-            .program
+        } else if Path::new(program).parent() == Some(Path::new("/usr/bin")) {
+            Path::new(program).metadata()?
+        } else if let Some((name, file)) = program
             .strip_prefix("/tools/")
             .and_then(|path| path.split_once("/bin/"))
         {
@@ -414,26 +473,22 @@ impl Sandbox {
         if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
             return Err(denied("not an executable file"));
         }
-        Ok(Effective {
-            directory,
-            writable,
-            network,
-            timeout_ms,
-            inputs,
-            toolchains,
-            evidence,
-            scratch: launch.scratch,
-        })
+        Ok(())
     }
 
     async fn spawn(
         &self,
         launch: &Launch,
         effective: &Effective,
-        interactive: bool,
-    ) -> io::Result<(Child, OwnedFd)> {
-        if interactive && (effective.scratch || launch.log.is_some()) {
-            return Err(denied("scratch and command logs are command-only"));
+        role: Role<'_>,
+    ) -> io::Result<Gated> {
+        let interactive = matches!(role, Role::Agent);
+        if interactive
+            && (effective.scratch || launch.log.is_some() || !effective.services.is_empty())
+        {
+            return Err(denied(
+                "scratch, command logs and services are command-only",
+            ));
         }
         let work = below(&self.root, &effective.directory)?;
         if !work.metadata()?.is_dir() {
@@ -531,6 +586,15 @@ impl Sandbox {
                 mounts.push((file, format!("/evidence/{id}/{stream}"), false));
             }
         }
+        match role {
+            Role::Agent => {}
+            Role::Command(sockets) => {
+                for socket in sockets {
+                    mounts.push(socket.mount(false)?);
+                }
+            }
+            Role::Service(socket) => mounts.push(socket.mount(true)?),
+        }
         let mut environment = None;
         if launch.program == "/tool" {
             mounts.push((
@@ -595,7 +659,7 @@ impl Sandbox {
         }
         let mut child = cmd.spawn()?;
         drop(cmd);
-        let init = tokio::task::spawn_blocking(move || -> io::Result<OwnedFd> {
+        let init = tokio::task::spawn_blocking(move || -> io::Result<_> {
             #[derive(Deserialize)]
             #[serde(rename_all = "kebab-case")]
             struct Info {
@@ -604,14 +668,23 @@ impl Sandbox {
             let info: Info = serde_json::from_reader(io::Read::take(info, 4096))?;
             let pid =
                 Pid::from_raw(info.child_pid).ok_or_else(|| denied("invalid namespace PID"))?;
-            Ok(pidfd_open(pid, PidfdFlags::empty())?)
+            Ok((pid, pidfd_open(pid, PidfdFlags::empty())?))
         })
-        .await?;
-        if init.is_err() {
-            child.kill().await?;
+        .await
+        .map_err(io::Error::other)
+        .and_then(|result| result);
+        match init {
+            Ok((pid, init)) => Ok(Gated {
+                child,
+                init,
+                pid,
+                release,
+            }),
+            Err(error) => {
+                child.kill().await?;
+                Err(error)
+            }
         }
-        drop(release);
-        Ok((child, init?))
     }
 
     pub async fn verify(&self) -> io::Result<Report> {
@@ -638,15 +711,31 @@ impl Sandbox {
     pub async fn exec(
         &self,
         launch: Launch,
-        mut cancel: Option<oneshot::Receiver<()>>,
+        cancel: Option<oneshot::Receiver<()>>,
     ) -> io::Result<Execution> {
         let effective = self.resolve(&launch)?;
-        if cancel.as_mut().is_some_and(|signal| {
-            !matches!(signal.try_recv(), Err(oneshot::error::TryRecvError::Empty))
-        }) {
-            return Ok(Execution::unlaunched(effective, Status::Cancelled, None));
-        }
         let deadline = Instant::now() + Duration::from_millis(effective.timeout_ms.into());
+        let mut group = services::Group::new(deadline, cancel);
+        if let Some(status) = group.pending() {
+            return Ok(Execution::unlaunched(effective, status, None));
+        }
+        let result = self.run_command(launch, effective, &mut group).await;
+        // A launch or recording error must not drop a sibling's reaping future.
+        let service_error = group.finish().await;
+        let mut execution = result?;
+        execution.report.service_error = service_error;
+        if service_error.is_some() && execution.report.status == Status::Completed {
+            execution.report.status = Status::Failed;
+        }
+        Ok(execution)
+    }
+
+    async fn run_command(
+        &self,
+        launch: Launch,
+        effective: Effective,
+        group: &mut services::Group,
+    ) -> io::Result<Execution> {
         let mut recorder = match launch.log.as_deref() {
             Some(id) => {
                 let directory = self
@@ -657,16 +746,17 @@ impl Sandbox {
             }
             None => None,
         };
-        if cancel
-            .as_mut()
-            .is_some_and(|c| !matches!(c.try_recv(), Err(oneshot::error::TryRecvError::Empty)))
-        {
-            return Ok(Execution::unlaunched(effective, Status::Cancelled, None));
+        if let Err(status) = group.start(self, &effective).await {
+            return Ok(Execution::unlaunched(effective, status, None));
         }
-        if Instant::now() >= deadline {
-            return Ok(Execution::unlaunched(effective, Status::TimedOut, None));
+        let gated = self
+            .spawn(&launch, &effective, Role::Command(&group.sockets))
+            .await?;
+        if let Some(status) = group.pending() {
+            gated.abort().await?;
+            return Ok(Execution::unlaunched(effective, status, None));
         }
-        let (mut child, init) = self.spawn(&launch, &effective, false).await?;
+        let (mut child, init) = gated.start();
         let sink = recorder.as_ref().map(command_log::Recorder::sink);
         let stdout = tokio::spawn(capture_logged(
             child.stdout.take().unwrap(),
@@ -676,17 +766,16 @@ impl Sandbox {
         let stderr = tokio::spawn(capture_logged(child.stderr.take().unwrap(), sink, 3));
         let mut status = tokio::select! {
             biased;
-            () = cancelled(cancel) => Status::Cancelled,
-            () = sleep_until(deadline) => Status::TimedOut,
+            status = group.interrupted() => status,
             () = async { recorder.as_mut().unwrap().failed().await }, if recorder.is_some() => Status::Failed,
-            exit = child.wait() => if exit?.success() {Status::Completed} else {Status::Failed},
+            exit = child.wait() => if exit.is_ok_and(|code| code.success()) {Status::Completed} else {Status::Failed},
         };
-        let exit_code = reap(&mut child, init).await?;
-        let ((stdout, stdout_truncated, out_saved), (stderr, stderr_truncated, err_saved)) =
-            timeout(DRAIN, async {
-                Ok::<_, io::Error>((stdout.await??, stderr.await??))
-            })
-            .await??;
+        group.stop();
+        let reaped = reap(&mut child, init).await;
+        let (stdout, stderr) = timeout(DRAIN, async { tokio::join!(stdout, stderr) }).await?;
+        let exit_code = reaped?;
+        let (stdout, stdout_truncated, out_saved) = stdout??;
+        let (stderr, stderr_truncated, err_saved) = stderr??;
         let log = if let Some(writer) = recorder {
             let complete = writer.finish(out_saved && err_saved).await.is_ok();
             if !complete && status == Status::Completed {
@@ -711,6 +800,7 @@ impl Sandbox {
                 proof: None,
                 agent: None,
                 log,
+                service_error: None,
             },
         })
     }
@@ -782,6 +872,7 @@ impl Execution {
                 stdout_truncated: false,
                 stderr_truncated: false,
                 log: None,
+                service_error: None,
             },
         }
     }
