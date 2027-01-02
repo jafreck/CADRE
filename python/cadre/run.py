@@ -81,6 +81,18 @@ def task[T](id: str, callback: Callable[[Context], Awaitable[T]], dependencies: 
     return Task(id, callback, tuple(dependencies), output_schema, **options)
 
 
+def agent_task(id: str, launch: Launch, agent: Agent, dependencies: Sequence[Task[object]] = (),
+               **options: Unpack[_Options]) -> Task[AgentResult]:
+    """Run an agent under this attempt's invocation, with retries only when requested."""
+    return task(id, lambda ctx: ctx.agent(launch, agent), dependencies, **options)
+
+
+def command_task(id: str, launch: Launch, dependencies: Sequence[Task[object]] = (),
+                 **options: Unpack[_Options]) -> Task[Execution]:
+    """Return the full execution even on nonzero exit; inspect its report to enforce success."""
+    return task(id, lambda ctx: ctx.exec(launch), dependencies, **options)
+
+
 def chain[*Tasks](*tasks: *Tasks) -> tuple[*Tasks]:
     """Add sequential dependencies without changing definitions or their output references."""
     result: list[Task[object]] = []

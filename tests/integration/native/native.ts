@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { existsSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
-import { AgentError, Session, task, VerificationError, type Agent, type Context, type Verification } from "@cadre-dev/sdk";
+import { AgentError, Session, agentTask, commandTask, task, VerificationError, type Agent, type Context, type Verification } from "@cadre-dev/sdk";
 
 const root = await mkdtemp(`${tmpdir()}/cadre-`);
 const logs = await mkdtemp(`${tmpdir()}/cadre-logs-`);
@@ -65,18 +65,19 @@ try {
   assert.equal(direct.output, "beginend");
   assert.equal(direct.report.agent?.usage.inputTokens, 150);
   assert.equal(direct.invocation, null);
-  const work = task("work", async ctx => {
-    const result = await ctx.agent(launch("totals"), { ...text, transcript: "totals" });
-    assert.equal(result.output, direct.output);
-    assert(result.report.agent?.transcript?.complete);
-    assert(result.invocation);
-    return result.report.agent?.usage.inputTokens;
-  });
-  const run = await session.start([work]);
-  assert.equal((await run.result).output(work), 150);
-  const invalid = task("invalid", ctx => ctx.agent(launch("invalid"), { ...prompt,
+  const work = agentTask("work", launch("totals"), { ...text, transcript: "totals" });
+  const nonzero = commandTask("nonzero", { program: "/usr/bin/false", log: "nonzero" }, [work]);
+  const outputs = await (await session.start([work, nonzero])).result;
+  const result = outputs.output(work);
+  assert.equal(result.output, direct.output);
+  assert(result.report.agent?.transcript?.complete && result.invocation);
+  assert.equal(result.report.agent.usage.inputTokens, 150);
+  const failed = outputs.output(nonzero);
+  assert(failed.invocation && failed.report.log?.complete);
+  assert.equal(failed.report.exitCode, 1);
+  const invalid = agentTask("invalid", launch("invalid"), { ...prompt,
     output: { mode: "json", maxBytes: 1024, schema: { type: "object", properties: { edit: { type: "string" } } } },
-  }));
+  });
   let consumed = false;
   const blocked = await session.start([invalid, task("consumer", () => { consumed = true; }, [invalid])]);
   await assert.rejects(blocked.result, e => e instanceof Error && e.cause instanceof AgentError &&

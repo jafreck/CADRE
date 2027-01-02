@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from cadre import (Attempt, BranchResult, Checkout, CompletedAttempt, Context, LoopResult, LoopState,
                    Outputs, RuntimeFailure, Session, Task, VerificationLoop, WorkspaceCancelled,
-                   branch, chain, expand, loop, map, task)
+                   agent_task, branch, chain, command_task, expand, loop, map, task)
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = str(ROOT / "target/debug/cadre-runtime")
@@ -246,6 +246,16 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             items.clear()
             run = await session.start([source, mapped])
             self.assertEqual((await run.result()).output(mapped), [])
+
+    async def test_launch_helpers_preserve_local_runtime_failure(self) -> None:
+        command = command_task("command", {"program": "not-authorized"})
+        agent = agent_task("agent", {"program": "not-authorized"}, {"prompt": "hello"})
+        async with Session(runtime=BINARY) as session:
+            for child in (command, agent):
+                run = await session.start([branch("scoped", lambda _: True, {"then": [child]})])
+                with self.assertRaises(RuntimeError) as failed:
+                    await run.result()
+                self.assertIsInstance(failed.exception.__cause__, RuntimeFailure)
 
     async def test_native_identity_none_and_absent_output(self) -> None:
         native = object()

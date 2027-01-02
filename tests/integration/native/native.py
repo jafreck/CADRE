@@ -5,7 +5,7 @@ import tempfile
 from pathlib import Path
 
 from cadre import (Agent, AgentError, Context, Execution, ExecutionCancelled, Launch, Policy, Session, Task,
-                   VerificationError, VerificationLoop)
+                   VerificationError, VerificationLoop, agent_task, command_task)
 
 
 def launch(mode: str) -> Launch:
@@ -78,20 +78,19 @@ async def main(root: str, logs: str, commands: str) -> None:
         agent = direct.report.get("agent")
         assert agent and agent["usage"].get("inputTokens") == 150 and direct.invocation is None
 
-        async def work(ctx: Context) -> int | None:
-            result = await ctx.agent(launch("totals"), {**text, "transcript": "totals"})
-            outcome = result.report.get("agent")
-            assert result.invocation and outcome
-            log = outcome.get("transcript")
-            assert result.output == direct.output and log and log["complete"]
-            return outcome["usage"].get("inputTokens")
-
-        task = Task("work", work)
-        run = await session.start([task])
-        assert (await run.result()).output(task) == 150
-        async def invalid(ctx: Context) -> Execution:
-            return await ctx.agent(launch("invalid"), {"prompt": "test", "output": {"mode": "json", "maxBytes": 1024,
-                "schema": {"type": "object", "properties": {"edit": {"type": "string"}}}}})
+        work = agent_task("work", launch("totals"), {**text, "transcript": "totals"})
+        nonzero = command_task("nonzero", {"program": "/usr/bin/false", "log": "nonzero"}, [work])
+        outputs = await (await session.start([work, nonzero])).result()
+        result = outputs.output(work)
+        outcome = result.report.get("agent")
+        assert result.invocation and outcome
+        log = outcome.get("transcript")
+        assert result.output == direct.output and log and log["complete"]
+        assert outcome["usage"].get("inputTokens") == 150
+        command_result = outputs.output(nonzero)
+        command_log = command_result.report.get("log")
+        assert command_result.invocation and command_log and command_log["complete"]
+        assert command_result.report.get("exitCode") == 1
 
         consumed = False
 
@@ -99,7 +98,8 @@ async def main(root: str, logs: str, commands: str) -> None:
             nonlocal consumed
             consumed = True
 
-        bad = Task("invalid", invalid)
+        bad = agent_task("invalid", launch("invalid"), {"prompt": "test", "output": {"mode": "json", "maxBytes": 1024,
+                         "schema": {"type": "object", "properties": {"edit": {"type": "string"}}}}})
         blocked = await session.start([bad, Task("consumer", consume, (bad,))])
         try:
             await blocked.result()

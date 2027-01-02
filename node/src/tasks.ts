@@ -1,5 +1,5 @@
-import type { Control, RetryPolicy, Task as TaskDefinition } from "./wire.ts";
-import type { Context } from "./cadre.ts";
+import type { Agent, Control, Launch, RetryPolicy, Task as TaskDefinition } from "./wire.ts";
+import type { AgentResult, Context, Execution } from "./cadre.ts";
 import { portable } from "./portable.ts";
 
 export type Callback<T> = (ctx: Context) => T | Promise<T>;
@@ -83,6 +83,19 @@ export function task<T>(
   const outputSchema = options.outputSchema ? schemaForWire(options.outputSchema) : null;
   if (retry) portable(retry);
   return Object.freeze({ id, callback, dependencies, outputSchema, lane, weight, ...(retry && { retry }) });
+}
+
+export function agentTask(
+  id: string, launch: Launch, agent: Agent, dependencies: Tasks = [], options: Omit<TaskOptions, "outputSchema"> = {},
+): Task<AgentResult> {
+  return task(id, ctx => ctx.agent(launch, agent), dependencies, options);
+}
+
+/** Like ctx.exec, nonzero exits return an execution report rather than throwing. */
+export function commandTask(
+  id: string, launch: Launch, dependencies: Tasks = [], options: Omit<TaskOptions, "outputSchema"> = {},
+): Task<Execution> {
+  return task(id, ctx => ctx.exec(launch), dependencies, options);
 }
 
 // A chained copy and the references captured before chaining denote the same output.
