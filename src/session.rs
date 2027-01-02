@@ -37,6 +37,12 @@ enum Request {
     },
 }
 
+// Keep duplicate-key checks at the wire boundary, but decode generated tasks
+// only after routing the reply so a bad child fails its builder, not the session.
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct GeneratedTask(#[serde(deserialize_with = "crate::schema::read_value")] serde_json::Value);
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(
     tag = "method",
@@ -98,7 +104,8 @@ enum Call {
     Built {
         handle_id: u32,
         expansion: String,
-        tasks: Vec<Task>,
+        #[schemars(with = "Vec<Task>")]
+        tasks: Vec<GeneratedTask>,
         error: Option<String>,
     },
     #[serde(rename = "graph.pause")]
@@ -468,12 +475,22 @@ impl Session {
                 expansion,
                 tasks,
                 error,
-            } => Input::Built {
-                run: handle_id,
-                expansion,
-                tasks,
-                error,
-            },
+            } => {
+                let children = tasks
+                    .into_iter()
+                    .map(|task| serde_json::from_value(task.0))
+                    .collect::<Result<_, _>>();
+                let (tasks, error) = match children {
+                    Ok(tasks) => (tasks, error),
+                    Err(_) => (vec![], Some("invalid generated task".into())),
+                };
+                Input::Built {
+                    run: handle_id,
+                    expansion,
+                    tasks,
+                    error,
+                }
+            }
             Call::Respond {
                 handle_id,
                 invocation,

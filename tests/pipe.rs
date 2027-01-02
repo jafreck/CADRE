@@ -64,6 +64,88 @@ fn split_and_coalesced_requests_have_one_ordered_stream() {
     assert_eq!(frames[6]["id"], 5);
 }
 
+fn building() -> String {
+    request(1, "runtime.hello", json!({"protocolVersion":4}))
+        + &request(
+            2,
+            "graph.start",
+            json!({"priority":0,"tasks":[
+                {"id":"source","dependencies":[]},
+                {"id":"group","dependencies":["source"],"expand":true}
+            ]}),
+        )
+        + &request(3, "graph.respond", json!({"handleId":1,"invocation":1}))
+}
+
+#[test]
+fn malformed_generated_tasks_fail_only_the_building_run() {
+    let other = json!({"priority":0,"tasks":[{"id":"other","dependencies":[]}]});
+    for mut child in [
+        json!({"weight":-1}),
+        json!({"weight":1.5}),
+        json!({"weight":4294967296_u64}),
+        json!({"retry":{"infrastructure":256,"corrections":0,"delayMs":0}}),
+        json!({"retry":{"infrastructure":0,"corrections":-1,"delayMs":0}}),
+        json!({"retry":{"infrastructure":0,"corrections":0,"delayMs":0.5}}),
+    ] {
+        child["id"] = json!("bad");
+        child["dependencies"] = json!([]);
+        let input = building()
+            + &request(4, "graph.start", other.clone())
+            + &request(
+                5,
+                "graph.built",
+                json!({"handleId":1,"expansion":"group","tasks":[
+                    {"id":"good","dependencies":[]}, child
+                ]}),
+            )
+            + &request(6, "graph.respond", json!({"handleId":2,"invocation":2}))
+            + &request(7, "graph.start", other.clone())
+            + &request(8, "graph.respond", json!({"handleId":3,"invocation":3}))
+            + &request(9, "runtime.close", json!({}));
+        let frames = exchange(&[input.as_bytes()]);
+        assert_eq!(
+            frames[7],
+            json!({"kind":"ok","id":5,"result":{}}),
+            "{child}"
+        );
+        assert_eq!(frames[8]["handleId"], 1);
+        assert_eq!(frames[8]["event"]["outcome"]["status"], "failed");
+        assert_eq!(frames[8]["event"]["outcome"]["builder"], "group");
+        for (index, run) in [(10, 2), (14, 3)] {
+            assert_eq!(frames[index]["handleId"], run);
+            assert_eq!(frames[index]["event"]["outcome"]["status"], "completed");
+        }
+        assert_eq!(frames.len(), 16);
+    }
+}
+
+#[test]
+fn malformed_or_misrouted_build_replies_do_not_consume_the_expansion() {
+    let input = building()
+        + &request(
+            4,
+            "graph.built",
+            json!({"handleId":1,"expansion":"group","tasks":null}),
+        )
+        + &request(
+            5,
+            "graph.built",
+            json!({"handleId":1,"expansion":"wrong","tasks":[{"weight":-1}]}),
+        )
+        + &request(
+            6,
+            "graph.built",
+            json!({"handleId":1,"expansion":"group","tasks":[{"id":"child","dependencies":[]}]}),
+        )
+        + &request(7, "runtime.close", json!({}));
+    let frames = exchange(&[input.as_bytes()]);
+    assert_eq!(frames[5]["error"]["code"], "INVALID_REQUEST");
+    assert_eq!(frames[6]["error"]["code"], "REJECTED");
+    assert_eq!(frames[7]["kind"], "ok");
+    assert_eq!(frames[8]["event"]["callback"], "child");
+}
+
 #[test]
 fn preflight_and_dispatch_share_ranking_without_consuming_capacity() {
     let tasks = json!([
