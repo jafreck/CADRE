@@ -55,7 +55,8 @@ SDK, confinement and installed-package checks separate from real provider
 qualification. The Linux job stages `unqualified-packages` for one day.
 The provider job reinstalls those packages without rebuilding the runtime.
 Only after all three jobs pass does the release job publish those same
-files as `cadre-linux-x64-gnu`. It does not publish to a registry.
+files as `cadre-linux-x64-gnu`. Branch and PR runs never publish to a registry.
+See [native feasibility](native-feasibility.md) for the other targets.
 
 ## Runtime and SDK boundary
 

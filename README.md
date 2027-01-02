@@ -12,6 +12,9 @@ The qualified target is **Ubuntu 24.04, Linux x86-64, glibc 2.39**, with
 `libgcc_s.so.1` and Node.js 26 or Python 3.12. Git workspaces need Git; commands
 and agents need the [Linux confinement prerequisites](docs/execution.md#prerequisites).
 Other Linux distributions, musl, arm64, macOS and Windows are not qualified.
+The [macOS and Windows builds](docs/native-feasibility.md) are for host
+callback testing only. They reject confinement and Git workspace grants
+rather than starting unrestricted processes.
 
 Download `cadre-linux-x64-gnu` from a passing Cadre Actions run, or
 [build the packages locally](docs/development.md#development-checks).

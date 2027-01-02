@@ -1,0 +1,103 @@
+name: Native feasibility
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+
+jobs:
+  confinement-probe:
+    strategy: &targets
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-26
+            arch: ARM64
+            target: darwin-arm64
+          - runner: macos-26-intel
+            arch: X64
+            target: darwin-x64
+          - runner: windows-2025
+            arch: X64
+            target: win32-x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Verify runner architecture
+        run: python -c "assert '${{ runner.arch }}' == '${{ matrix.arch }}'"
+      - name: Seatbelt and process group
+        if: runner.os == 'macOS'
+        run: python tests/platform/probe.py
+      - name: AppContainer and Job Object
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          python tests/platform/probe.py
+
+  host-callbacks:
+    strategy: *targets
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 26
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Verify runner and SDK architectures
+        run: |
+          node -e "require('node:assert/strict').equal(process.arch.toUpperCase(), '${{ matrix.arch }}')"
+          python -c "import platform; print(platform.platform(), platform.machine()); assert '${{ runner.arch }}' == '${{ matrix.arch }}'"
+      - run: rustc -vV
+      - run: cargo build --locked
+      - run: cargo test --locked --lib --bins --test scheduler --test pipe
+      - name: Link the source SDK (junction on Windows)
+        run: |
+          node -e "const fs = require('node:fs'); fs.mkdirSync('tests/node_modules/@cadre-dev', {recursive:true}); fs.symlinkSync(require('node:path').resolve('node'), 'tests/node_modules/@cadre-dev/sdk', 'junction')"
+      - name: Compare source SDK scheduling and control-flow callbacks
+        shell: python {0}
+        run: |
+          import os, subprocess, sys
+          from pathlib import Path
+          runtime = Path("target/debug") / ("cadre-runtime.exe" if os.name == "nt" else "cadre-runtime")
+          env = dict(os.environ, CADRE_RUNTIME=str(runtime.resolve(strict=True)), PYTHONPATH=str(Path("python").resolve()))
+          for scenario in ("scheduling", "control-flow"):
+              folder = Path("tests/integration") / scenario
+              node = subprocess.check_output(["node", folder / f"{scenario}.ts"], env=env, text=True, timeout=60)
+              python = subprocess.check_output([sys.executable, folder / (scenario.replace("-", "_") + ".py")], env=env, text=True, timeout=60)
+              assert node == python, (node, python)
+              print(node, end="")
+      - uses: astral-sh/setup-uv@v6
+      - run: npm ci --prefix node --ignore-scripts
+      - run: npm --prefix node run build
+      - run: cargo build --locked --release
+      - run: python tools/package.py
+      - name: Smoke-test installed callbacks (not platform qualification)
+        if: github.ref_type != 'tag'
+        run: python tests/distribution.py --callbacks-only
+      - name: Require full installed qualification for release tags
+        if: github.ref_type == 'tag'
+        run: python tests/distribution.py
+      - uses: actions/upload-artifact@v4
+        if: github.ref_type == 'tag'
+        with:
+          name: cadre-${{ matrix.target }}
+          path: target/packages/
+          if-no-files-found: error
