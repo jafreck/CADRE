@@ -10,6 +10,7 @@ from .portable import portable
 from .run import (AgentError, AgentResult, Attempt, Checkout, CompletedAttempt, Context, Execution,
                   ExecutionCancelled, Leased, LeasedContext, Outputs, Run, SettledAttempt, Task,
                   VerificationError, VerificationLoop, Workspace, WorkspaceCancelled, _lower, expand)
+from .runtime import resolve_runtime
 from .transport import RuntimeFailure, Transport, _LIMIT, _shield
 from .wire import Agent, Launch, Policy, Verification
 
@@ -31,7 +32,7 @@ class Session(Transport):
                  on_attempt_settled: Callable[[SettledAttempt], None] | None = None) -> None:
         super().__init__()
         if runtime is None:
-            runtime = str(Path(__file__).with_name("cadre-runtime"))
+            runtime = resolve_runtime()
         if not Path(runtime).is_absolute():
             raise ValueError("Expected an absolute runtime path")
         self._runtime = runtime

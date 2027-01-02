@@ -1,4 +1,4 @@
-import { fileURLToPath } from "node:url";
+import { resolveRuntime } from "./runtime.ts";
 import type { Agent, CheckFailure, Info, Launch, Operation, Policy, PolicyCheck, Report, Request, Verification } from "./wire.ts";
 import { portable } from "./portable.ts";
 import { Callbacks, AgentError, lower, schemaForWire, task, type Attempt, type Callback, type CompletedAttempt,
@@ -103,7 +103,7 @@ export class Session implements AsyncDisposable {
     }
     const { runtime, policy, repository, lanes } = options;
     if (lanes) portable(lanes);
-    const session = new Session(runtime ?? fileURLToPath(import.meta.resolve("@cadre-dev/runtime-linux-x64-gnu")), options);
+    const session = new Session(runtime ?? resolveRuntime(), options);
     const timer = setTimeout(() => session.#transport.fail(new Error("Runtime hello timed out")), 5000);
     try {
       const hello = await session.#transport.send({
