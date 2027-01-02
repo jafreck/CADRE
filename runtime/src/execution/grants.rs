@@ -3,7 +3,7 @@
 #[path = "grants/linux.rs"]
 mod linux;
 use super::policy::valid_name;
-use super::{Policy, Sandbox, Tool, denied};
+use super::{Policy, Program, Sandbox, denied};
 #[cfg(windows)]
 pub(super) use crate::windows::path;
 #[cfg(windows)]
@@ -206,7 +206,7 @@ pub(super) fn check_mount_aliases<'a>(files: impl Iterator<Item = &'a File>) -> 
 // GetSystemDirectoryW and callers can spell System32 with different casing.
 // Rebuild the path from the trusted directory for both validation and launch.
 #[cfg(any(windows, test))]
-pub(super) fn windows_program(system: &Path, exe: &Path) -> io::Result<PathBuf> {
+fn windows_program(system: &Path, exe: &Path) -> io::Result<PathBuf> {
     let matches = |candidate: &Path| {
         exe.iter()
             .map(|part| part.to_ascii_lowercase())
@@ -228,24 +228,6 @@ pub(super) fn windows_program(system: &Path, exe: &Path) -> io::Result<PathBuf> 
 }
 
 impl Sandbox {
-    pub(super) fn tool(&self, program: &str) -> io::Result<Option<&Tool>> {
-        let name = if program == "/tool" {
-            ""
-        } else if let Some(name) = program.strip_prefix("/tool/") {
-            if name.is_empty() {
-                return Err(denied("missing tool name"));
-            }
-            name
-        } else {
-            return Ok(None);
-        };
-        self.policy
-            .tools
-            .get(name)
-            .map(Some)
-            .ok_or_else(|| denied("missing tool grant"))
-    }
-
     pub(super) fn evidence(&self, id: &str) -> io::Result<[(File, &'static str); 2]> {
         let logs = self
             .command_logs
@@ -265,11 +247,23 @@ impl Sandbox {
         Ok([stream("stdout")?, stream("stderr")?])
     }
 
-    pub(super) fn check_program(&self, program: &str, toolchains: &[String]) -> io::Result<()> {
-        let exe = Path::new(program);
-        let tool = self.tool(program)?;
-        let metadata = if let Some(tool) = tool {
-            selected(&self.tools[&tool.executable], &tool.executable)?.metadata()?
+    pub(super) fn resolve_program(
+        &self,
+        program: &str,
+        toolchains: &[String],
+    ) -> io::Result<Program> {
+        let selector = match program {
+            "/tool" => Some(""),
+            _ => program.strip_prefix("/tool/").filter(|s| !s.is_empty()),
+        };
+        let (resolved, metadata) = if let Some(name) = selector {
+            let tool = self
+                .policy
+                .tools
+                .get(name)
+                .ok_or_else(|| denied("missing tool grant"))?;
+            let file = selected(&self.tools[&tool.executable], &tool.executable)?;
+            (Program::Tool(name.into()), file.metadata()?)
         } else if let Some((name, file)) = program
             .strip_prefix("/tools/")
             .and_then(|s| s.split_once("/bin/"))
@@ -278,8 +272,13 @@ impl Sandbox {
                 return Err(denied("expected selected toolchain executable"));
             }
             let dir = selected(&self.toolchains[name], &self.policy.toolchains[name])?;
-            below(&dir, &Path::new("bin").join(file))?.metadata()?
+            let metadata = below(&dir, &Path::new("bin").join(file))?.metadata()?;
+            (
+                Program::Path(format!("tools/{name}/bin/{file}").into()),
+                metadata,
+            )
         } else {
+            let exe = PathBuf::from(program);
             #[cfg(target_os = "linux")]
             let allowed = exe.parent() == Some(Path::new("/usr/bin"));
             #[cfg(target_os = "macos")]
@@ -298,20 +297,23 @@ impl Sandbox {
                 return Err(denied("expected OS executable or authorized tool"));
             }
             #[cfg(windows)]
-            let exe = windows_program(&crate::windows::system()?, exe)?;
-            exe.metadata()?
+            let exe = windows_program(&crate::windows::system()?, &exe)?;
+            let metadata = exe.metadata()?;
+            (Program::Path(exe), metadata)
         };
         #[cfg(unix)]
         let executable = metadata.mode() & 0o111 != 0;
         #[cfg(windows)]
-        let executable = tool
-            .map_or(exe, |tool| tool.executable.as_path())
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+        let executable = match &resolved {
+            Program::Tool(name) => &self.policy.tools[name].executable,
+            Program::Path(path) => path,
+        }
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
         if !metadata.is_file() || !executable {
             return Err(denied("not an executable file"));
         }
-        Ok(())
+        Ok(resolved)
     }
 }
 

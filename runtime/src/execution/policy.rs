@@ -200,10 +200,10 @@ impl Sandbox {
             self.policy.services.contains_key(name)
         })?;
         for name in &services {
-            self.check_program(&self.policy.services[name].program, &[])?;
+            self.resolve_program(&self.policy.services[name].program, &[])?;
         }
-        self.check_program(&launch.program, &toolchains)?;
         Ok(Effective {
+            program: self.resolve_program(&launch.program, &toolchains)?,
             directory,
             writable,
             network,

@@ -94,9 +94,17 @@ impl Launch {
     }
 }
 
+#[derive(Debug)]
+pub(super) enum Program {
+    Tool(String),
+    Path(PathBuf),
+}
+
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Effective {
+    #[serde(skip)]
+    pub(super) program: Program,
     pub directory: PathBuf,
     pub writable: bool,
     pub network: bool,

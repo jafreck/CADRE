@@ -2,7 +2,7 @@
 use super::grants::{below, selected};
 use super::services::Group;
 use super::socket::Socket;
-use super::{DRAIN, Effective, Launch, Sandbox, Status, denied, platform};
+use super::{DRAIN, Effective, Launch, Program, Sandbox, Status, denied, platform};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
@@ -138,30 +138,23 @@ impl Sandbox {
             }
         }
         let mut environment = BTreeMap::new();
-        let program = if let Some(grant) = self.tool(&launch.program)? {
-            environment.clone_from(&grant.environment);
-            let tool = selected(&self.tools[&grant.executable], &grant.executable)?;
-            #[cfg(target_os = "macos")]
-            {
-                super::grants::path(&tool)?
+        let program = match &effective.program {
+            Program::Path(path) => path.clone(),
+            Program::Tool(name) => {
+                let grant = &self.policy.tools[name];
+                environment.clone_from(&grant.environment);
+                let tool = selected(&self.tools[&grant.executable], &grant.executable)?;
+                #[cfg(target_os = "macos")]
+                {
+                    super::grants::path(&tool)?
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let dest = PathBuf::from(format!("tool{}", std::env::consts::EXE_SUFFIX));
+                    files.push((tool, dest.clone()));
+                    dest
+                }
             }
-            #[cfg(not(target_os = "macos"))]
-            {
-                let dest = PathBuf::from(format!("tool{}", std::env::consts::EXE_SUFFIX));
-                files.push((tool, dest.clone()));
-                dest
-            }
-        } else if let Some(relative) = launch.program.strip_prefix("/tools/") {
-            Path::new("tools").join(relative)
-        } else {
-            #[cfg(windows)]
-            let program = super::grants::windows_program(
-                &crate::windows::system()?,
-                Path::new(&launch.program),
-            )?;
-            #[cfg(unix)]
-            let program = launch.program.into();
-            program
         };
         Ok(Plan {
             work,
