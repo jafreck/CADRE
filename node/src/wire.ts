@@ -90,6 +90,14 @@ export type Request = (
   | {
       method: "graph.built";
       params: {
+        /**
+         * @default 0
+         */
+        childScope?: number;
+        /**
+         * @default null
+         */
+        decision?: Decision | null;
         error?: string | null;
         expansion: string;
         handleId: number;
@@ -134,6 +142,10 @@ export type Request = (
          * @default false
          */
         agentFailure?: boolean;
+        /**
+         * @default false
+         */
+        approvalFailed?: boolean;
         error?: string | null;
         handleId: number;
         invocation: number;
@@ -213,6 +225,17 @@ export type OutputRequest =
         [k: string]: unknown;
       };
     };
+export type Control =
+  | {
+      kind: "branch";
+    }
+  | {
+      kind: "loop";
+      maxIterations: number;
+      recover: boolean;
+      requireConvergence: boolean;
+    };
+export type Decision = "run" | "recover" | "skip" | "while" | "until" | "exhausted";
 export type Reply =
   | {
       id: number;
@@ -301,7 +324,9 @@ export type AgentOutput =
 export type Status = "completed" | "failed" | "cancelled" | "timedOut";
 export type Action =
   | {
+      childScope?: number | null;
       expansion: string;
+      scope?: number | null;
       source: number;
       type: "build";
     }
@@ -309,8 +334,35 @@ export type Action =
       entries: {
         [k: string]: number;
       };
+      expansion: string;
       reference: number;
+      scope?: number | null;
       type: "assemble";
+    }
+  | {
+      atLimit: boolean;
+      bindings: {
+        [k: string]: number;
+      };
+      childScope: number;
+      failure?: number | null;
+      iteration: number;
+      previous?: {
+        [k: string]: number;
+      } | null;
+      scope: number;
+      task: string;
+      type: "decide";
+    }
+  | {
+      entries: {
+        [k: string]: number;
+      };
+      reason: Reason;
+      reference: number;
+      scope: number;
+      task: string;
+      type: "resolved";
     }
   | {
       bindings: {
@@ -323,6 +375,7 @@ export type Action =
       iteration?: number;
       parentExpansion?: string | null;
       retry?: Retry | null;
+      scope?: number | null;
       task: string;
       type: "invoke";
     }
@@ -347,6 +400,7 @@ export type Action =
       outcome: Outcome;
       type: "finish";
     };
+export type Reason = "selected" | "skip" | "while" | "until" | "exhausted";
 export type CompletionMode = "native" | "portable" | "ignore";
 export type AttemptStatus = "success" | "failed" | "cancelled" | "retrying" | "repairing";
 export type Outcome =
@@ -471,6 +525,7 @@ export interface Agent {
   transcript?: string | null;
 }
 export interface Task {
+  control?: Control | null;
   dependencies: string[];
   /**
    * @default false
@@ -497,6 +552,10 @@ export interface Task {
     [k: string]: unknown;
   } | null;
   retry?: RetryPolicy | null;
+  /**
+   * @default false
+   */
+  scoped?: boolean;
   /**
    * @default 1
    */

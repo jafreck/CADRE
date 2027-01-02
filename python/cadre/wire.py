@@ -7,23 +7,39 @@ from typing import Any, Literal, NotRequired, TypedDict
 
 
 class Action1(TypedDict):
+    childScope: NotRequired[int | None]
     expansion: str
+    scope: NotRequired[int | None]
     source: int
     type: Literal['build']
 
 
 class Action2(TypedDict):
     entries: dict[str, int]
+    expansion: str
     reference: int
+    scope: NotRequired[int | None]
     type: Literal['assemble']
 
 
-class Action4(TypedDict):
+class Action3(TypedDict):
+    atLimit: bool
+    bindings: dict[str, int]
+    childScope: int
+    failure: NotRequired[int | None]
+    iteration: int
+    previous: NotRequired[dict[str, Any] | None]
+    scope: int
+    task: str
+    type: Literal['decide']
+
+
+class Action6(TypedDict):
     invocation: int
     type: Literal['attemptCompleted']
 
 
-class Action6(TypedDict):
+class Action8(TypedDict):
     invocation: int
     type: Literal['cancel']
 
@@ -67,9 +83,26 @@ class Completion(TypedDict):
 type CompletionMode = Literal['native', 'portable', 'ignore']
 
 
+class Control1(TypedDict):
+    kind: Literal['branch']
+
+
+class Control2(TypedDict):
+    kind: Literal['loop']
+    maxIterations: int
+    recover: bool
+    requireConvergence: bool
+
+
+type Control = Control1 | Control2
+
+
 class Cost(TypedDict):
     amount: float
     currency: str
+
+
+type Decision = Literal['run', 'recover', 'skip', 'while', 'until', 'exhausted']
 
 
 class Effective(TypedDict):
@@ -210,6 +243,9 @@ class Proof(TypedDict):
     workspaceWritable: bool
 
 
+type Reason = Literal['selected', 'skip', 'while', 'until', 'exhausted']
+
+
 class Reply2(TypedDict):
     error: Problem
     id: int
@@ -314,6 +350,7 @@ class Request13(TypedDict):
 
 class Params13(TypedDict):
     agentFailure: NotRequired[bool]
+    approvalFailed: NotRequired[bool]
     error: NotRequired[str | None]
     handleId: int
     invocation: int
@@ -386,12 +423,14 @@ class StreamLimits(TypedDict):
 
 
 class Task(TypedDict):
+    control: NotRequired[Control | None]
     dependencies: list[str]
     expand: NotRequired[bool]
     id: str
     lane: NotRequired[str]
     outputSchema: NotRequired[dict[str, Any] | None]
     retry: NotRequired[RetryPolicy | None]
+    scoped: NotRequired[bool]
     weight: NotRequired[int]
 
 
@@ -413,14 +452,23 @@ class VerificationLoop(TypedDict):
     repair: str
 
 
-class Action5(TypedDict):
+class Action4(TypedDict):
+    entries: dict[str, int]
+    reason: Reason
+    reference: int
+    scope: int
+    task: str
+    type: Literal['resolved']
+
+
+class Action7(TypedDict):
     invocation: int
     message: NotRequired[str | None]
     status: AttemptStatus
     type: Literal['attemptSettled']
 
 
-class Action7(TypedDict):
+class Action9(TypedDict):
     outcome: Outcome
     type: Literal['finish']
 
@@ -528,6 +576,8 @@ class Request10(TypedDict):
 
 
 class Params9(TypedDict):
+    childScope: NotRequired[int]
+    decision: NotRequired[Decision | None]
     error: NotRequired[str | None]
     expansion: str
     handleId: int
@@ -581,7 +631,7 @@ class Verification(TypedDict):
     revision: NotRequired[str | None]
 
 
-class Action3(TypedDict):
+class Action5(TypedDict):
     bindings: dict[str, int]
     callback: str
     completion: CompletionMode
@@ -590,11 +640,12 @@ class Action3(TypedDict):
     iteration: NotRequired[int]
     parentExpansion: NotRequired[str | None]
     retry: NotRequired[Retry | None]
+    scope: NotRequired[int | None]
     task: str
     type: Literal['invoke']
 
 
-type Action = Action1 | Action2 | Action3 | Action4 | Action5 | Action6 | Action7
+type Action = Action1 | Action2 | Action3 | Action4 | Action5 | Action6 | Action7 | Action8 | Action9
 
 
 class Reply3(TypedDict):

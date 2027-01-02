@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 pub use workflow::{
-    CheckFailure, CommandSettlement, CompletionMode, Retry, RetryPolicy, Task, Verification,
-    VerificationLoop,
+    CheckFailure, CommandSettlement, CompletionMode, Control, Decision, Reason, Retry, RetryPolicy,
+    Task, Verification, VerificationLoop,
 };
 use workflow::{MAX_ITERATIONS, MAX_RETRIES, MAX_TASKS, Workflow};
 
@@ -44,6 +44,11 @@ pub enum Input {
         output: Option<Completion>,
         verification: Option<Verification>,
     },
+    ApprovalFailed {
+        run: u32,
+        invocation: u32,
+        message: String,
+    },
     /// A settled scoped agent failure, never an arbitrary host callback error.
     AgentFailed {
         run: u32,
@@ -59,6 +64,7 @@ pub enum Input {
     Built {
         run: u32,
         expansion: String,
+        decision: Option<Decision>,
         tasks: Vec<Task>,
         error: Option<String>,
     },
@@ -110,13 +116,41 @@ pub enum Action {
     Build {
         expansion: String,
         source: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        scope: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        child_scope: Option<u32>,
     },
     Assemble {
+        expansion: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        scope: Option<u32>,
         reference: u32,
         entries: Bindings,
     },
+    Decide {
+        task: String,
+        scope: u32,
+        child_scope: u32,
+        iteration: u8,
+        bindings: Bindings,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        previous: Option<Bindings>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        failure: Option<u32>,
+        at_limit: bool,
+    },
+    Resolved {
+        task: String,
+        scope: u32,
+        reference: u32,
+        entries: Bindings,
+        reason: Reason,
+    },
     Invoke {
         task: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        scope: Option<u32>,
         #[serde(skip_serializing_if = "Option::is_none")]
         parent_expansion: Option<String>,
         callback: String,
@@ -163,6 +197,7 @@ enum Phase {
 struct Grant {
     task: usize,
     awaiting_ack: bool,
+    cancelled: bool,
 }
 
 struct Run {
@@ -170,14 +205,18 @@ struct Run {
     phase: Phase,
     deadlines: BTreeMap<usize, u64>,
     grants: BTreeMap<u32, Grant>,
-    building: Option<String>,
     await_completion: bool,
     observe_attempts: bool,
 }
 
 impl Run {
     fn can_grant(&self) -> bool {
-        matches!(self.phase, Phase::Running) && self.building.is_none()
+        matches!(self.phase, Phase::Running)
+            && self.workflow.pending_build().is_none()
+            && !self
+                .grants
+                .values()
+                .any(|grant| self.workflow.retired(grant.task))
     }
 
     fn stopping(&self) -> bool {
@@ -194,7 +233,11 @@ impl Run {
         if !self.stopping() {
             self.phase = Phase::Draining(outcome);
             // Let already started completion hooks settle. No new work can use their results.
-            for &invocation in self.grants.keys().filter(|&&i| self.invoked(i)) {
+            for &invocation in self
+                .grants
+                .keys()
+                .filter(|&&i| self.invoked(i) && !self.workflow.retired(self.grants[&i].task))
+            {
                 actions.push((run, Action::Cancel { invocation }));
             }
         }
@@ -204,22 +247,18 @@ impl Run {
         let workflow = &self.workflow;
         let index = self.grants[&invocation].task;
         let task = &workflow.definition.tasks[index];
-        let step = workflow.definition.step(&task.id, &workflow.rounds);
-        let bindings = task
-            .dependencies
-            .iter()
-            .map(|id| (id.clone(), workflow.outputs[id]))
-            .collect();
+        let step = workflow.step(index);
         Action::Invoke {
+            scope: workflow.scope(index),
             task: task.id.clone(),
             parent_expansion: workflow.parent_expansion(index).map(str::to_owned),
             callback: step.callback.to_owned(),
             invocation,
             completion: workflow.mode(index),
-            bindings,
-            iteration: step.iteration.unwrap_or_else(initial_iteration),
+            bindings: workflow.bindings(index),
+            iteration: step.iteration,
             failures: step.failures(),
-            retry: workflow.retries.get(&task.id).cloned(),
+            retry: workflow.feedback(index),
         }
     }
 }
@@ -269,9 +308,11 @@ impl Scheduler {
     }
 
     pub fn is_active(&self, invocation: u32) -> bool {
-        self.runs
-            .values()
-            .any(|s| s.invoked(invocation) && !s.stopping())
+        self.runs.values().any(|s| {
+            s.invoked(invocation)
+                && !s.stopping()
+                && !s.workflow.retired(s.grants[&invocation].task)
+        })
     }
 
     /// Next graph backoff in monotonic milliseconds. An expired task waiting
@@ -289,7 +330,9 @@ impl Scheduler {
         let mut actions = Vec::new();
         for (&run, state) in &self.runs {
             if !state.stopping() {
-                for &invocation in state.grants.keys().filter(|&&i| state.invoked(i)) {
+                for &invocation in state.grants.keys().filter(|&&i| {
+                    state.invoked(i) && !state.workflow.retired(state.grants[&i].task)
+                }) {
                     actions.push((run, Action::Cancel { invocation }));
                 }
             }
@@ -332,6 +375,8 @@ impl Scheduler {
                 await_completion,
                 observe_attempts,
             } => {
+                // Each repeated body and recovery consumes fresh nodes from
+                // the same run-wide budget. Joins consume one reference each.
                 let max_invocations = MAX_TASKS as u32
                     * (2 * u32::from(MAX_ITERATIONS)).max(1 + 2 * u32::from(MAX_RETRIES));
                 if self.runs.len() >= 64 || self.last_run >= u32::MAX / max_invocations {
@@ -347,7 +392,6 @@ impl Scheduler {
                         phase: Phase::Running,
                         deadlines: BTreeMap::new(),
                         grants: BTreeMap::new(),
-                        building: None,
                         await_completion,
                         observe_attempts,
                     },
@@ -376,20 +420,19 @@ impl Scheduler {
             Input::Built {
                 run,
                 expansion,
+                decision,
                 tasks,
                 error,
             } => {
                 let state = self.runs.get_mut(&run).ok_or("unknown run")?;
-                if state.building.as_ref() != Some(&expansion) {
+                if state.workflow.pending_build().map(|(id, _)| id) != Some(&expansion) {
                     return Err("unexpected expansion");
                 }
-                state.building = None;
                 if !state.stopping() {
-                    let result = if error.is_some() {
-                        Err("expansion builder failed")
-                    } else {
-                        state.workflow.install(&expansion, tasks, &self.lanes)
-                    };
+                    let result =
+                        state
+                            .workflow
+                            .install(decision, tasks, error.is_some(), &self.lanes);
                     if let Err(message) = result {
                         state.stop(
                             run,
@@ -415,6 +458,22 @@ impl Scheduler {
                 }
                 run
             }
+            Input::ApprovalFailed {
+                run,
+                invocation,
+                message,
+            } => {
+                self.check_active(run, invocation)?;
+                self.settle(
+                    run,
+                    invocation,
+                    AttemptStatus::Failed,
+                    Some(message),
+                    false,
+                    &mut actions,
+                );
+                run
+            }
             Input::Respond {
                 run,
                 invocation,
@@ -427,7 +486,7 @@ impl Scheduler {
                 let index = state.grants[&invocation].task;
                 let mut failure = error;
                 let mut status = AttemptStatus::Success;
-                if failure.is_none() && !state.stopping() {
+                if failure.is_none() && !state.stopping() && !state.workflow.retired(index) {
                     let mode = state.workflow.mode(index);
                     if (mode == CompletionMode::Portable) != output.is_some() {
                         return Err("INVALID_OUTPUT_MODE");
@@ -446,7 +505,7 @@ impl Scheduler {
                     }
                 }
                 if state.invoked(invocation) {
-                    self.settle(run, invocation, status, failure, &mut actions);
+                    self.settle(run, invocation, status, failure, true, &mut actions);
                 }
                 run
             }
@@ -461,7 +520,7 @@ impl Scheduler {
                     .get(&invocation)
                     .filter(|g| g.awaiting_ack)
                     .ok_or("no pending completion for invocation")?;
-                if success && !state.stopping() {
+                if success && !state.stopping() && !state.workflow.retired(grant.task) {
                     state.workflow.publish(grant.task, invocation);
                 }
                 self.settle(
@@ -469,6 +528,7 @@ impl Scheduler {
                     invocation,
                     AttemptStatus::Success,
                     (!success).then(|| "Completion hook failed".into()),
+                    false,
                     &mut actions,
                 );
                 run
@@ -483,6 +543,7 @@ impl Scheduler {
                 let state = self.runs.get_mut(&run).unwrap();
                 let index = state.grants[&invocation].task;
                 let status = if !state.stopping()
+                    && !state.workflow.retired(index)
                     && let Some(delay) = state.workflow.retry(index, &code, retry_after_ms)
                 {
                     state
@@ -492,7 +553,7 @@ impl Scheduler {
                 } else {
                     AttemptStatus::Failed
                 };
-                self.settle(run, invocation, status, Some(code), &mut actions);
+                self.settle(run, invocation, status, Some(code), true, &mut actions);
                 run
             }
         };
@@ -511,21 +572,35 @@ impl Scheduler {
             .ok_or("unknown or settled invocation")
     }
 
+    fn pending_scope(&self, run: u32) -> Option<u32> {
+        self.runs
+            .get(&run)?
+            .workflow
+            .pending_build()
+            .map(|(_, scope)| scope)
+    }
+
     fn settle(
         &mut self,
         run: u32,
         invocation: u32,
         status: AttemptStatus,
         error: Option<String>,
+        recoverable: bool,
         actions: &mut Vec<(u32, Action)>,
     ) {
         let state = self.runs.get_mut(&run).unwrap();
-        let index = state.grants.remove(&invocation).unwrap().task;
+        let grant = state.grants.remove(&invocation).unwrap();
+        let index = grant.task;
         *self
             .lanes
             .get_mut(&state.workflow.definition.tasks[index].lane)
             .unwrap() += 1;
-        let status = if state.stopping() {
+        // A failed ledger acknowledgement must still stop a recovering loop,
+        // even when another child has already failed and retired this scope.
+        let status = if state.stopping()
+            || (state.workflow.retired(index) && !(grant.awaiting_ack && error.is_some()))
+        {
             AttemptStatus::Cancelled
         } else if error.is_some() && status != AttemptStatus::Retrying {
             AttemptStatus::Failed
@@ -545,15 +620,28 @@ impl Scheduler {
         if status == AttemptStatus::Failed
             && let Some(message) = error
         {
-            state.stop(
-                run,
-                Outcome::Failed {
-                    invocation: Some(invocation),
-                    builder: None,
-                    message,
-                },
-                actions,
-            );
+            if recoverable && state.workflow.recover(index, invocation) {
+                self.ready
+                    .retain(|&(id, i)| id != run || !state.workflow.retired(i));
+                state.deadlines.retain(|&i, _| !state.workflow.retired(i));
+                for (&invocation, grant) in &mut state.grants {
+                    if state.workflow.retired(grant.task) && !grant.awaiting_ack && !grant.cancelled
+                    {
+                        grant.cancelled = true;
+                        actions.push((run, Action::Cancel { invocation }));
+                    }
+                }
+            } else {
+                state.stop(
+                    run,
+                    Outcome::Failed {
+                        invocation: Some(invocation),
+                        builder: None,
+                        message,
+                    },
+                    actions,
+                );
+            }
         }
         self.progress(run, actions);
     }
@@ -566,11 +654,10 @@ impl Scheduler {
             }
         } else {
             if state.can_grant() {
-                state.building =
-                    state
-                        .workflow
-                        .advance_controls(&mut self.last_invocation, run, actions);
-                if state.building.is_none() {
+                state
+                    .workflow
+                    .advance_controls(&mut self.last_invocation, run, actions);
+                if state.workflow.pending_build().is_none() {
                     state.workflow.enqueue(run, &mut self.ready);
                 }
             }
@@ -583,7 +670,7 @@ impl Scheduler {
         let outcome = match state.phase {
             Phase::Draining(outcome) => outcome,
             _ => Outcome::Completed {
-                outputs: state.workflow.outputs,
+                outputs: state.workflow.outputs(),
             },
         };
         actions.push((run, Action::Finish { outcome }));
@@ -628,6 +715,7 @@ impl Scheduler {
             Grant {
                 task,
                 awaiting_ack: false,
+                cancelled: false,
             },
         );
         actions.push((run, state.invoke(invocation)));

@@ -1,6 +1,6 @@
 use cadre_runtime::{
-    Action, CheckFailure, Completion, Input, Outcome, PROCESS_LIMIT, RetryPolicy, Scheduler, Task,
-    Verification, VerificationLoop,
+    Action, CheckFailure, Completion, Control, Decision, Input, Outcome, PROCESS_LIMIT, Reason,
+    RetryPolicy, Scheduler, Task, Verification, VerificationLoop,
     schema::{Schema, decode},
 };
 use serde_json::json;
@@ -10,6 +10,8 @@ fn task(id: &str, dependencies: &[&str]) -> Task {
     Task {
         id: id.into(),
         expand: false,
+        scoped: false,
+        control: None,
         dependencies: dependencies.iter().map(|s| s.to_string()).collect(),
         lane: "default".into(),
         weight: 1,
@@ -23,6 +25,208 @@ fn weighted(id: &str, dependencies: &[&str], weight: u32) -> Task {
         weight,
         ..task(id, dependencies)
     }
+}
+
+fn repeat(recover: bool) -> Task {
+    Task {
+        control: Some(Control::Loop {
+            max_iterations: 2,
+            require_convergence: true,
+            recover,
+        }),
+        ..task("repeat", &[])
+    }
+}
+
+fn decide(decision: Decision, tasks: Vec<Task>) -> Input {
+    Input::Built {
+        run: 1,
+        expansion: "repeat".into(),
+        decision: Some(decision),
+        tasks,
+        error: None,
+    }
+}
+
+#[test]
+fn loop_scopes_keep_retries_local_and_pause_between_bodies() {
+    let mut s = Scheduler::default();
+    s.advance(0, start(0, vec![repeat(false), task("plan", &["repeat"])]))
+        .unwrap();
+    let body = || decide(Decision::Run, vec![planner()]);
+    let actions = s.advance(1, body()).unwrap().actions;
+    assert!(matches!(
+        &actions[..],
+        [(
+            1,
+            Action::Invoke {
+                scope: Some(1),
+                iteration: 1,
+                ..
+            }
+        )]
+    ));
+    s.advance(2, agent_failed(1, "RATE_LIMITED", None)).unwrap();
+    assert!(matches!(
+        &s.advance(12, Input::Tick).unwrap().actions[..],
+        [(
+            1,
+            Action::Invoke {
+                scope: Some(1),
+                iteration: 1,
+                retry: Some(_),
+                ..
+            }
+        )]
+    ));
+    s.advance(13, Input::Pause(1)).unwrap();
+    assert!(s.advance(14, done(1, 2)).unwrap().actions.is_empty());
+    assert!(
+        matches!(&s.advance(15, Input::Resume(1)).unwrap().actions[..],
+            [(1, Action::Decide { iteration: 2, previous: Some(entries), at_limit: false, .. })] if entries["plan"] == 2)
+    );
+    assert!(matches!(
+        &s.advance(16, body()).unwrap().actions[..],
+        [(
+            1,
+            Action::Invoke {
+                scope: Some(2),
+                iteration: 2,
+                retry: None,
+                ..
+            }
+        )]
+    ));
+    assert!(matches!(&s.advance(17, done(1, 3)).unwrap().actions[..],
+            [(1, Action::Decide { previous: Some(entries), at_limit: true, .. })] if entries["plan"] == 3));
+    assert!(
+        matches!(&s.advance(18, decide(Decision::Until, vec![])).unwrap().actions[..],
+            [(1, Action::Resolved { reference: 4, reason: Reason::Until, .. }),
+             (1, Action::Invoke { scope: None, bindings, .. })] if bindings["repeat"] == 4)
+    );
+    assert!(matches!(&s.advance(19, done(1, 5)).unwrap().actions[..],
+            [(1, Action::Finish { outcome: Outcome::Completed { outputs } })] if outputs.len() == 2 && outputs["plan"] == 5));
+}
+
+#[test]
+fn recovery_drains_only_failed_scope_before_granting_and_honors_cancel() {
+    let mut s = Scheduler::default();
+    s.set_lanes(BTreeMap::from([("default".into(), 2)]))
+        .unwrap();
+    s.advance(0, start(0, vec![repeat(true)])).unwrap();
+    s.advance(
+        1,
+        decide(
+            Decision::Run,
+            vec![task("bad", &[]), task("busy", &[]), task("never", &["bad"])],
+        ),
+    )
+    .unwrap();
+    let mut failed = done(1, 1);
+    if let Input::Respond { error, .. } = &mut failed {
+        *error = Some("callback failed".into());
+    }
+    assert_eq!(
+        s.advance(2, failed).unwrap().actions,
+        [(1, Action::Cancel { invocation: 2 })]
+    );
+    assert!(!s.is_active(2));
+    let other = s.advance(3, start(0, vec![task("other", &[])])).unwrap();
+    assert!(matches!(
+        &other.actions[..],
+        [(2, Action::Invoke { invocation: 3, .. })]
+    ));
+    assert!(matches!(
+        &s.advance(4, done(1, 2)).unwrap().actions[..],
+        [(
+            1,
+            Action::Decide {
+                iteration: 1,
+                failure: Some(1),
+                previous: None,
+                ..
+            }
+        )]
+    ));
+    let recovery = decide(Decision::Recover, vec![task("repair", &[])]);
+    assert!(matches!(
+        &s.advance(5, recovery).unwrap().actions[..],
+        [(
+            1,
+            Action::Invoke {
+                invocation: 4,
+                iteration: 1,
+                ..
+            }
+        )]
+    ));
+    assert_eq!(
+        s.advance(6, Input::Cancel(1)).unwrap().actions,
+        [(1, Action::Cancel { invocation: 4 })]
+    );
+    assert!(matches!(
+        &s.advance(7, done(1, 4)).unwrap().actions[..],
+        [(
+            1,
+            Action::Finish {
+                outcome: Outcome::Cancelled
+            }
+        )]
+    ));
+    assert!(s.is_active(3));
+}
+
+#[test]
+fn failed_completion_acknowledgement_prevents_sibling_recovery() {
+    let mut s = Scheduler::default();
+    s.set_lanes(BTreeMap::from([("default".into(), 2)]))
+        .unwrap();
+    let mut graph = start(0, vec![repeat(true)]);
+    if let Input::Start {
+        await_completion, ..
+    } = &mut graph
+    {
+        *await_completion = true;
+    }
+    s.advance(0, graph).unwrap();
+    s.advance(
+        1,
+        decide(Decision::Run, vec![task("record", &[]), task("bad", &[])]),
+    )
+    .unwrap();
+    assert_eq!(
+        s.advance(2, done(1, 1)).unwrap().actions,
+        [(1, Action::AttemptCompleted { invocation: 1 })]
+    );
+    let mut failed = done(1, 2);
+    if let Input::Respond { error, .. } = &mut failed {
+        *error = Some("callback failed".into());
+    }
+    assert!(s.advance(3, failed).unwrap().actions.is_empty());
+    let ack = Input::Acknowledged {
+        run: 1,
+        invocation: 1,
+        success: false,
+    };
+    assert!(
+        matches!(&s.advance(4, ack).unwrap().actions[..], [(1, Action::Finish {
+        outcome: Outcome::Failed { invocation: Some(1), message, .. }
+    })] if message == "Completion hook failed")
+    );
+}
+
+#[test]
+fn repeated_segments_share_the_same_node_budget_even_after_completion() {
+    let mut s = Scheduler::default();
+    s.advance(0, start(0, vec![repeat(false)])).unwrap();
+    s.advance(1, decide(Decision::Run, vec![task("first", &[])]))
+        .unwrap();
+    s.advance(2, done(1, 1)).unwrap();
+    let tasks = (0..1023).map(|i| task(&i.to_string(), &[])).collect();
+    let result = s.advance(3, decide(Decision::Run, tasks)).unwrap();
+    assert!(matches!(&result.actions[..], [(1, Action::Finish {
+            outcome: Outcome::Failed { message, .. }
+        })] if message == "expansion limit exceeded"));
 }
 
 #[test]
@@ -39,9 +243,10 @@ fn expansion_replaces_its_estimate_and_joins_by_key_after_pause() {
     scheduler.advance(0, start(0, graph)).unwrap();
     let next = scheduler.advance(1, done(1, 1)).unwrap();
     assert!(
-        matches!(&next.actions[..], [(1, Action::Build { expansion, source: 1 })] if expansion == "group")
+        matches!(&next.actions[..], [(1, Action::Build { expansion, source: 1, .. })] if expansion == "group")
     );
     let built = Input::Built {
+        decision: None,
         run: 1,
         expansion: "group".into(),
         error: None,
@@ -63,7 +268,7 @@ fn expansion_replaces_its_estimate_and_joins_by_key_after_pause() {
     assert!(matches!(&resume.actions[..], [(1, Action::Invoke {callback, ..})] if callback == "b"));
     let joined = scheduler.advance(6, done(1, 3)).unwrap();
     assert!(matches!(&joined.actions[..], [
-        (1, Action::Assemble {reference:4,entries}),
+        (1, Action::Assemble {reference:4,entries,..}),
         (1, Action::Invoke {callback,bindings,..})
     ] if entries["a"] == 2 && entries["b"] == 3 && callback == "consumer" && bindings["group"] == 4));
 }
@@ -85,6 +290,7 @@ fn expansion_path_limit_counts_prior_children_but_not_join_estimates_or_unrelate
         s.advance(0, start(0, graph)).unwrap();
         s.advance(0, done(1, 1)).unwrap();
         let build = |id: &str, key: &str, weight| Input::Built {
+            decision: None,
             run: 1,
             expansion: id.into(),
             error: None,
@@ -127,6 +333,7 @@ fn invalid_dynamic_graphs_fail_before_dispatch_or_partial_admission() {
             .advance(
                 2,
                 Input::Built {
+                    decision: None,
                     run: 1,
                     expansion: "group".into(),
                     tasks,
@@ -228,6 +435,7 @@ fn expanded_task_keeps_its_parent_across_retry_grants() {
         .unwrap();
     s.advance(0, done(1, 1)).unwrap();
     let built = Input::Built {
+        decision: None,
         run: 1,
         expansion: "group/λ".into(),
         tasks: vec![planner()],
@@ -904,6 +1112,7 @@ fn equal_priority_prefers_longer_tails_then_enqueue_order_not_run_age() {
             Some(&(
                 next,
                 Action::Invoke {
+                    scope: None,
                     callback: callback.into(),
                     completion: cadre_runtime::CompletionMode::Native,
                     invocation: tick + 1,

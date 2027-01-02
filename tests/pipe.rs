@@ -139,6 +139,48 @@ fn building() -> String {
 }
 
 #[test]
+fn runtime_enforces_loop_bound_even_when_host_requests_another_segment() {
+    let input = request(1, "runtime.hello", json!({"protocolVersion":4}))
+        + &request(
+            2,
+            "graph.start",
+            json!({"priority":0,"tasks":[
+                {"id":"repeat","dependencies":[],"control":{"kind":"loop","maxIterations":1,
+                 "requireConvergence":false,"recover":false}}
+            ]}),
+        )
+        + &request(
+            3,
+            "graph.built",
+            json!({"handleId":1,"expansion":"repeat","childScope":1,"decision":"run","tasks":[]}),
+        )
+        + &request(
+            4,
+            "graph.built",
+            json!({"handleId":1,"expansion":"repeat","childScope":1,"decision":"exhausted","tasks":[]}),
+        )
+        + &request(
+            5,
+            "graph.built",
+            json!({"handleId":1,"expansion":"repeat","childScope":2,"decision":"run",
+            "tasks":[{"id":"never","dependencies":[]}]}),
+        )
+        + &request(
+            6,
+            "graph.start",
+            json!({"priority":0,"tasks":[{"id":"other","dependencies":[]}]}),
+        )
+        + &request(7, "runtime.close", json!({}));
+    let frames = exchange(&[input.as_bytes()]);
+    assert_eq!(frames[2]["event"]["type"], "decide");
+    assert_eq!(frames[4]["event"]["previous"], json!({}));
+    assert_eq!(frames[4]["event"]["atLimit"], true);
+    assert_eq!(frames[5]["error"]["message"], "unexpected child scope");
+    assert_eq!(frames[7]["event"]["outcome"]["status"], "failed");
+    assert_eq!(frames[9]["event"]["callback"], "other");
+}
+
+#[test]
 fn malformed_generated_tasks_fail_only_the_building_run() {
     let other = json!({"priority":0,"tasks":[{"id":"other","dependencies":[]}]});
     for mut child in [

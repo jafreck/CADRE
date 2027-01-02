@@ -104,6 +104,10 @@ enum Call {
     Built {
         handle_id: u32,
         expansion: String,
+        #[serde(default)]
+        child_scope: u32,
+        #[serde(default)]
+        decision: Option<crate::Decision>,
         #[schemars(with = "Vec<Task>")]
         tasks: Vec<GeneratedTask>,
         error: Option<String>,
@@ -129,6 +133,8 @@ enum Call {
         invocation: u32,
         #[serde(default)]
         agent_failure: bool,
+        #[serde(default)]
+        approval_failed: bool,
         error: Option<String>,
         output: Option<Completion>,
     },
@@ -290,6 +296,7 @@ impl Session {
                 "attemptSettled",
                 "lanes",
                 "expansion",
+                "controlFlow",
             ];
             let result_bytes = policy
                 .as_ref()
@@ -492,9 +499,18 @@ impl Session {
             Call::Built {
                 handle_id,
                 expansion,
+                child_scope,
+                decision,
                 tasks,
                 error,
             } => {
+                if self
+                    .scheduler
+                    .pending_scope(handle_id)
+                    .is_some_and(|expected| child_scope != expected)
+                {
+                    return vec![invalid(id, "REJECTED", "unexpected child scope")];
+                }
                 let children = tasks
                     .into_iter()
                     .map(|task| serde_json::from_value(task.0))
@@ -506,6 +522,7 @@ impl Session {
                 Input::Built {
                     run: handle_id,
                     expansion,
+                    decision,
                     tasks,
                     error,
                 }
@@ -514,6 +531,7 @@ impl Session {
                 handle_id,
                 invocation,
                 agent_failure,
+                approval_failed,
                 error,
                 output,
             } => {
@@ -536,8 +554,16 @@ impl Session {
                         result: ResultBody::Accepted {},
                     }];
                 }
-                self.jobs
-                    .response(handle_id, invocation, agent_failure, error, output)
+                if approval_failed {
+                    Input::ApprovalFailed {
+                        run: handle_id,
+                        invocation,
+                        message: error.unwrap_or_else(|| "Attempt approval failed".into()),
+                    }
+                } else {
+                    self.jobs
+                        .response(handle_id, invocation, agent_failure, error, output)
+                }
             }
             Call::Close {} => {
                 self.closed = true;
