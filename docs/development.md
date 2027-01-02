@@ -1,8 +1,6 @@
 # Developing Cadre
 
-See the [application guide](../README.md) for supported usage. The
-[implementation plan](greenfield-rust-plan.md) records the design and
-review criteria; the checks below exercise the implementation.
+See the [application guide](../README.md) for supported usage.
 
 ## Development checks
 
@@ -15,7 +13,7 @@ For native and installed-package checks, also set up
 npm ci --prefix node --ignore-scripts
 make wire  # regenerate both checked-in wire modules
 git diff --exit-code -- node/src/wire.ts python/cadre/wire.py
-make review-d  # make check, review-c and migration
+make integration  # make check, factory and migration
 make release-check  # build target/packages and exercise both offline installations
 ```
 
@@ -28,7 +26,7 @@ the development executable; neither SDK reads that variable itself.
 pipe tests, TypeScript compilation, Pyright, and both SDK suites. The SDK tests
 also use a [deliberately broken peer](../tests/peer.py) for lifecycle faults.
 
-`make review-c` includes the mandatory `make native-check`, which fails
+`make factory` includes the mandatory `make native-check`, which fails
 if confinement is unavailable. It exercises [one test peer](../tests/acp_peer.py)
 through the Rust library, raw pipe, [Node](../node/native.ts) and
 [Python](../python/native.py). Both SDKs cover early callback return,
@@ -97,12 +95,12 @@ ability to launch work but holds its slot. `graph.acknowledge` either
 publishes the reference or fails the run. An unhooked run has no additional
 round trip. The SDK awaits the before hook locally when handling `invoke`.
 
-## Review A: run the same workflow twice
+## SDK parity: run the same workflow twice
 
-`make review-a` builds once, runs
-[Node](../node/review-a.ts) and [Python](../python/review_a.py), and compares
+`make sdk-parity` builds once, runs
+[Node](../node/sdk-parity.ts) and [Python](../python/sdk_parity.py), and compares
 `target/node.trace` and `target/python.trace` with the same
-[expected trace](../tests/review-a.txt) as the Rust virtual-clock test.
+[expected trace](../tests/sdk-parity.txt) as the Rust virtual-clock test.
 
 `build` holds the slot behind an explicit barrier. A background run (-1),
 an urgent run (+1) and a waiter (+2) enter that same session. The waiter is
@@ -111,10 +109,10 @@ urgent wins the next grant, `verify` (0) reads `build`'s 21 and returns 42,
 then background runs. The trace logs actual callback entry and terminal results,
 not submission order or a sorted event list.
 
-## Review C: plan, implement, verify, repair, publish
+## Factory: plan, implement, verify, repair, publish
 
 ```sh
-make review-c
+make factory
 ```
 
 The [harness](../tests/factory.py) runs [Node](../node/factory.ts) and
@@ -176,14 +174,14 @@ checks on explicit cancellation, stdin EOF and forced runtime exit. Child PIDs
 are relative to the private PID namespace. The temporary Git repositories are
 removed after validation; their commit IDs in these reports are not Cadre commits.
 
-## Review D: two consumers, one runtime
+## Integration: two consumers, one runtime
 
 ```sh
-make review-d
+make integration
 ```
 
-This repeats Reviews A and C, compares [Node](../node/review-d.ts) and
-[Python](../python/review_d.py) grant and join traces, and exercises two ways
+This runs the SDK parity and Factory checks, compares [Node](../node/scheduling.ts) and
+[Python](../python/scheduling.py) grant and join traces, and exercises two ways
 of recovering work. [Factory](../tests/factory.py) records selected results
 through hooks. The [migration example](../tests/migration.py) records Git
 receipts directly. Both construct fresh graphs through the public SDKs;

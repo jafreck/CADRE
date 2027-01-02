@@ -7,7 +7,7 @@ import { AgentError, expand, Session, task, RuntimeError,
   type Agent, type Attempt, type Context, type Execution } from "@cadre-dev/sdk";
 
 const [, , root, base, scenario, phase] = process.argv;
-if (!root || !base || !scenario || !phase) throw new Error("Run make review-c");
+if (!root || !base || !scenario || !phase) throw new Error("Run make factory");
 const db = new DatabaseSync(resolve(root, "ledger.db"));
 const reopened = db.prepare("SELECT 1 FROM openings LIMIT 1").get();
 const saved = db.prepare("SELECT result FROM work WHERE name='plan' AND result IS NOT NULL").get();

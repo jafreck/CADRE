@@ -818,7 +818,7 @@ fn schema_contracts_validate_values_but_bind_only_the_host_reference() {
 }
 
 #[test]
-fn review_a() {
+fn sdk_parity() {
     use Action::*;
     let mut scheduler = Scheduler::default();
     let mut values = BTreeMap::new();
@@ -877,7 +877,7 @@ fn review_a() {
     step(done(urgent, 2));
     step(done(pipeline, 3));
     step(done(background, 4));
-    assert_eq!(trace.join("\n"), include_str!("review-a.txt").trim());
+    assert_eq!(trace.join("\n"), include_str!("sdk-parity.txt").trim());
 }
 
 #[test]

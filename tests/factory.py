@@ -1,4 +1,4 @@
-"""Review C: real commits, synthetic ACP calls and an idempotent local publication."""
+"""Factory: real commits, synthetic ACP calls and an idempotent local publication."""
 import json
 import sqlite3
 import subprocess

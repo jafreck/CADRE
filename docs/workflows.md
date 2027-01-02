@@ -32,8 +32,8 @@ child ID. `source` is a scheduled manifest task. Its synchronous, pure
 builder returns a list of tasks with unique IDs across the run and
 dependencies on the source or one another. Nest expansions up to 16 levels.
 Rust validates the whole graph before granting any child. See
-[Node](../node/review-d.ts) and
-[Python](../python/review_d.py) examples of weighted graphs and keyed results.
+[Node](../node/scheduling.ts) and
+[Python](../python/scheduling.py) examples of weighted graphs and keyed results.
 
 ## Git workspaces
 

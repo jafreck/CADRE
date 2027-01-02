@@ -61,8 +61,8 @@ def exercise(app: Path, providers: dict[str, Path | None], *, providers_only: bo
     if providers_only:
         return
 
-    copy("node", "review-a.ts review-d.ts native.ts factory.ts migration.ts")
-    copy("python", "review_a.py review_d.py native.py factory.py migration.py")
+    copy("node", "sdk-parity.ts scheduling.ts native.ts factory.ts migration.ts")
+    copy("python", "sdk_parity.py scheduling.py native.py factory.py migration.py")
     copy("tests", "factory.py migration.py workspace.py offline_check.py oracle.py acp_peer.py "
                   "work-plan.json role-schemas.json peer.py baseline.py")
     (app / "target").mkdir()
@@ -71,13 +71,13 @@ def exercise(app: Path, providers: dict[str, Path | None], *, providers_only: bo
         *sorted((app / "node").glob("*.ts")))
     run(TOOLS / ".bin/pyright", "--pythonpath", python, "python")
 
-    for name in ("review-a", "review-d", "native"):
+    for name in ("sdk-parity", "scheduling", "native"):
         node = run("node", f"node/{name}.ts")
         assert node == run(python, "python/" + name.replace("-", "_") + ".py")
-        if name == "review-a":
-            assert node == (ROOT / "tests/review-a.txt").read_text()
+        if name == "sdk-parity":
+            assert node == (ROOT / "tests/sdk-parity.txt").read_text()
         print(node, end="")
-    for command in (("node", "node/review-a.ts"), (python, "python/review_a.py")):
+    for command in (("node", "node/sdk-parity.ts"), (python, "python/sdk_parity.py")):
         bad = subprocess.run([*command, app / "tests/peer.py"], cwd=app, env={**env, "CADRE_TEST_BAD_VERSION": "1"},
                              timeout=10, text=True, capture_output=True)
         assert bad.returncode != 0 and not bad.stdout and "Incompatible runtime" in bad.stderr, bad

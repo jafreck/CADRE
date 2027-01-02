@@ -42,7 +42,7 @@ jobs:
           fi
           bwrap --unshare-all --unshare-user --disable-userns --cap-drop ALL \
             --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 -- /usr/bin/true
-      - run: make review-c migration
+      - run: make factory migration
       - name: Build packages and exercise clean offline installations
         run: make release-check
       - name: Stage unqualified packages for the provider job

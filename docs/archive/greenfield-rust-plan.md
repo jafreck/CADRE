@@ -2,8 +2,8 @@
 
 > **Historical plan.** Protocol 4 supersedes the persistence and recovery
 > design below. Cadre now schedules in-memory runs and awaits [attempt
-> hooks](workflows.md#attempt-hooks). Applications retain their own records,
-> reconcile effects and construct new runs. See the [current guide](../README.md).
+> hooks](../workflows.md#attempt-hooks). Applications retain their own records,
+> reconcile effects and construct new runs. See the [current guide](../../README.md).
 
 Build one Rust workflow engine with Node.js and Python SDKs. This document specifies the intended behavior, implementation boundaries and acceptance gates, not a description of a particular checkout. Prove scheduling and recovery before adding agents, Git or platform-specific code.
 
