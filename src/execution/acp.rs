@@ -1,4 +1,5 @@
 //! One ACP v1 conversation. No process creation, retries, provider credentials or pricing.
+mod qualification;
 use super::linux::{Role, Startup};
 use super::services::Group;
 use super::settlement::drain;
@@ -257,13 +258,7 @@ impl Conversation {
                 }
             }
             "usage_update" => {
-                // `used` is context occupancy, not billable usage.
-                // agy reports cumulative turn usage here before the terminal
-                // reply. A cancellation can arrive between model calls.
-                if let Some(total) = update
-                    .get("cumulativeUsage")
-                    .or_else(|| update.pointer("/_meta/antigravity/turnUsage"))
-                {
+                if let Some(total) = qualification::cumulative_usage(update) {
                     self.result.usage = Usage {
                         cost: self.result.usage.cost.take(),
                         ..Usage::default()
@@ -396,13 +391,7 @@ impl Conversation {
         {
             return Err("MISSING_CAPABILITY");
         }
-        let info = &init["agentInfo"];
-        let identified_answers = matches!(
-            (info["name"].as_str(), info["version"].as_str()),
-            (Some("Copilot"), Some("1.0.129")) | (Some("Antigravity ACP Server"), Some("1.6.7"))
-        ) || caps.get("cadreFinalMessage").and_then(Value::as_bool)
-            == Some(true);
-        if self.answer.is_some() && !identified_answers {
+        if self.answer.is_some() && !qualification::identifies_final_message(&init) {
             return Err("UNSUPPORTED_RESULT");
         }
         let new = self
