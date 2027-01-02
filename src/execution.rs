@@ -142,7 +142,7 @@ impl Sandbox {
                     .command_logs
                     .as_ref()
                     .ok_or_else(|| denied("no command log grant"))?;
-                Some(command_log::Recorder::open(directory, id).await?)
+                Some(command_log::open(directory, id).await?)
             }
             None => None,
         };
@@ -158,7 +158,7 @@ impl Sandbox {
             }
             Startup::Running(process) => process,
         };
-        let sink = recorder.as_ref().map(command_log::Recorder::sink);
+        let sink = recorder.as_ref().map(transcript::Recorder::sink);
         let stdout = tokio::spawn(drain(
             process.child.stdout.take().unwrap(),
             sink.clone(),
