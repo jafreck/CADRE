@@ -3,50 +3,66 @@ use crate::execution::{Agent, Execution, Launch, Policy, Sandbox};
 use crate::workspace::{Info, Operation, Workspace};
 use crate::{Action, Completion, Input, Scheduler, Task, Verification, VerificationLoop};
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+#[derive(Deserialize, JsonSchema)]
+#[schemars(inline)]
+#[serde(
+    tag = "method",
+    content = "params",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
 pub enum Command {
+    #[serde(rename = "workspace.apply")]
     Workspace {
         operation: Operation,
         invocation: Option<u32>,
         lease_id: Option<String>,
     },
+    #[serde(rename = "sandbox.check")]
     Check {
         commands: Vec<Launch>,
+        #[serde(default)]
         policies: Vec<PolicyCheck>,
+        #[serde(default)]
         advisory: Vec<u8>,
         invocation: u32,
         lease_id: Option<String>,
     },
-    Stop {
-        request_id: u32,
-    },
+    #[serde(rename = "runtime.stop")]
+    Stop { request_id: u32 },
+    #[serde(rename = "sandbox.verify")]
     Verify {
         invocation: Option<u32>,
         lease_id: Option<String>,
     },
+    #[serde(rename = "sandbox.exec")]
     Exec {
         launch: Launch,
         invocation: Option<u32>,
         lease_id: Option<String>,
     },
+    #[serde(rename = "agent.run")]
     Agent {
         launch: Launch,
         agent: Agent,
         invocation: Option<u32>,
         lease_id: Option<String>,
     },
-    Cancel {
-        handle_id: u32,
-    },
+    #[serde(rename = "runtime.cancel")]
+    Cancel { handle_id: u32 },
+    #[serde(rename = "graph.plan")]
     Plan {
         tasks: Vec<Task>,
+        #[serde(default)]
         loops: Vec<VerificationLoop>,
     },
+    #[serde(skip)]
     Built {
         handle_id: u32,
         expansion: String,
@@ -55,27 +71,33 @@ pub enum Command {
         tasks: Vec<Task>,
         error: Option<String>,
     },
-    Pause {
-        handle_id: u32,
-    },
-    Resume {
-        handle_id: u32,
-    },
+    #[serde(rename = "graph.pause")]
+    Pause { handle_id: u32 },
+    #[serde(rename = "graph.resume")]
+    Resume { handle_id: u32 },
+    #[serde(rename = "graph.start")]
     Start {
         priority: i32,
         tasks: Vec<Task>,
+        #[serde(default)]
         loops: Vec<VerificationLoop>,
+        #[serde(default)]
         await_completion: bool,
+        #[serde(default)]
         observe_attempts: bool,
     },
+    #[serde(rename = "graph.respond")]
     Respond {
         handle_id: u32,
         invocation: u32,
+        #[serde(default)]
         agent_failure: bool,
+        #[serde(default)]
         approval_failed: bool,
         error: Option<String>,
         output: Option<Completion>,
     },
+    #[serde(rename = "graph.acknowledge")]
     Acknowledge {
         handle_id: u32,
         invocation: u32,

@@ -2,9 +2,9 @@
 mod engine;
 mod jobs;
 mod transport;
-use crate::execution::{Agent, CAPTURE, DEFAULT_RESULT_BYTES, Launch, Policy, Report};
-use crate::workspace::{Info, Operation};
-use crate::{Action, Completion, Task, Verification, VerificationLoop};
+use crate::execution::{CAPTURE, DEFAULT_RESULT_BYTES, Policy, Report};
+use crate::workspace::Info;
+use crate::{Action, Task, Verification};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 pub use engine::{Command, Engine, Event, GraphPlan, Problem, Response};
 pub use jobs::PolicyCheck;
@@ -61,52 +61,8 @@ enum Call {
         policy: Option<Policy>,
         repository: Option<std::path::PathBuf>,
     },
-    #[serde(rename = "workspace.apply")]
-    Workspace {
-        operation: Operation,
-        invocation: Option<u32>,
-        lease_id: Option<String>,
-    },
-    #[serde(rename = "sandbox.check")]
-    Check {
-        commands: Vec<Launch>,
-        #[serde(default)]
-        policies: Vec<PolicyCheck>,
-        #[serde(default)]
-        advisory: Vec<u8>,
-        invocation: u32,
-        lease_id: Option<String>,
-    },
-    #[serde(rename = "runtime.stop")]
-    Stop { request_id: u32 },
-    #[serde(rename = "sandbox.verify")]
-    Verify {
-        invocation: Option<u32>,
-        lease_id: Option<String>,
-    },
-    #[serde(rename = "sandbox.exec")]
-    Exec {
-        launch: Launch,
-        invocation: Option<u32>,
-        lease_id: Option<String>,
-    },
-    #[serde(rename = "agent.run")]
-    Agent {
-        launch: Launch,
-        agent: Agent,
-        invocation: Option<u32>,
-        lease_id: Option<String>,
-    },
     #[serde(rename = "runtime.close")]
     Close {},
-    #[serde(rename = "runtime.cancel")]
-    Cancel { handle_id: u32 },
-    #[serde(rename = "graph.plan")]
-    Plan {
-        tasks: Vec<Task>,
-        #[serde(default)]
-        loops: Vec<VerificationLoop>,
-    },
     #[serde(rename = "graph.built")]
     Built {
         handle_id: u32,
@@ -119,38 +75,8 @@ enum Call {
         tasks: Vec<GeneratedTask>,
         error: Option<String>,
     },
-    #[serde(rename = "graph.pause")]
-    Pause { handle_id: u32 },
-    #[serde(rename = "graph.resume")]
-    Resume { handle_id: u32 },
-    #[serde(rename = "graph.start")]
-    Start {
-        priority: i32,
-        tasks: Vec<Task>,
-        #[serde(default)]
-        loops: Vec<VerificationLoop>,
-        #[serde(default)]
-        await_completion: bool,
-        #[serde(default)]
-        observe_attempts: bool,
-    },
-    #[serde(rename = "graph.respond")]
-    Respond {
-        handle_id: u32,
-        invocation: u32,
-        #[serde(default)]
-        agent_failure: bool,
-        #[serde(default)]
-        approval_failed: bool,
-        error: Option<String>,
-        output: Option<Completion>,
-    },
-    #[serde(rename = "graph.acknowledge")]
-    Acknowledge {
-        handle_id: u32,
-        invocation: u32,
-        success: bool,
-    },
+    #[serde(untagged)]
+    Command(Command),
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -348,82 +274,7 @@ impl Session {
             return vec![invalid(id, "HELLO_REQUIRED", "send runtime.hello first")];
         };
         let command = match call {
-            Call::Plan { tasks, loops } => Command::Plan { tasks, loops },
-            Call::Stop { request_id } => Command::Stop { request_id },
-            Call::Workspace {
-                operation,
-                invocation,
-                lease_id,
-            } => Command::Workspace {
-                operation,
-                invocation,
-                lease_id,
-            },
-            Call::Verify {
-                invocation,
-                lease_id,
-            } => Command::Verify {
-                invocation,
-                lease_id,
-            },
-            Call::Check {
-                commands,
-                policies,
-                advisory,
-                invocation,
-                lease_id,
-            } => Command::Check {
-                commands,
-                policies,
-                advisory,
-                invocation,
-                lease_id,
-            },
-            Call::Exec {
-                launch,
-                invocation,
-                lease_id,
-            } => Command::Exec {
-                launch,
-                invocation,
-                lease_id,
-            },
-            Call::Agent {
-                launch,
-                agent,
-                invocation,
-                lease_id,
-            } => Command::Agent {
-                launch,
-                agent,
-                invocation,
-                lease_id,
-            },
-            Call::Start {
-                priority,
-                tasks,
-                loops,
-                await_completion,
-                observe_attempts,
-            } => Command::Start {
-                priority,
-                tasks,
-                loops,
-                await_completion,
-                observe_attempts,
-            },
-            Call::Acknowledge {
-                handle_id,
-                invocation,
-                success,
-            } => Command::Acknowledge {
-                handle_id,
-                invocation,
-                success,
-            },
-            Call::Cancel { handle_id } => Command::Cancel { handle_id },
-            Call::Pause { handle_id } => Command::Pause { handle_id },
-            Call::Resume { handle_id } => Command::Resume { handle_id },
+            Call::Command(command) => command,
             Call::Built {
                 handle_id,
                 expansion,
@@ -449,21 +300,6 @@ impl Session {
                     error,
                 }
             }
-            Call::Respond {
-                handle_id,
-                invocation,
-                agent_failure,
-                approval_failed,
-                error,
-                output,
-            } => Command::Respond {
-                handle_id,
-                invocation,
-                agent_failure,
-                approval_failed,
-                error,
-                output,
-            },
             Call::Close {} => {
                 self.closed = true;
                 return vec![Reply::Ok {

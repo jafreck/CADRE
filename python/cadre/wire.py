@@ -282,20 +282,27 @@ class Reply2(TypedDict):
     kind: Literal['err']
 
 
-class Params1(TypedDict):
+class Request2(TypedDict):
+    id: int
+    kind: Literal['request']
+    method: Literal['runtime.close']
+    params: dict[str, Any]
+
+
+class Params2(TypedDict):
     invocation: NotRequired[int | None]
     leaseId: NotRequired[str | None]
     operation: Operation
 
 
-class Request2(TypedDict):
+class Request4(TypedDict):
     id: int
     kind: Literal['request']
     method: Literal['workspace.apply']
-    params: Params1
+    params: Params2
 
 
-class Params2(TypedDict):
+class Params3(TypedDict):
     advisory: NotRequired[list[int]]
     commands: list[Launch]
     invocation: int
@@ -303,79 +310,72 @@ class Params2(TypedDict):
     policies: NotRequired[list[PolicyCheck]]
 
 
-class Request3(TypedDict):
+class Request5(TypedDict):
     id: int
     kind: Literal['request']
     method: Literal['sandbox.check']
-    params: Params2
-
-
-class Params3(TypedDict):
-    requestId: int
-
-
-class Request4(TypedDict):
-    id: int
-    kind: Literal['request']
-    method: Literal['runtime.stop']
     params: Params3
 
 
 class Params4(TypedDict):
-    invocation: NotRequired[int | None]
-    leaseId: NotRequired[str | None]
-
-
-class Request5(TypedDict):
-    id: int
-    kind: Literal['request']
-    method: Literal['sandbox.verify']
-    params: Params4
-
-
-class Params5(TypedDict):
-    invocation: NotRequired[int | None]
-    launch: Launch
-    leaseId: NotRequired[str | None]
+    requestId: int
 
 
 class Request6(TypedDict):
     id: int
     kind: Literal['request']
-    method: Literal['sandbox.exec']
+    method: Literal['runtime.stop']
+    params: Params4
+
+
+class Params5(TypedDict):
+    invocation: NotRequired[int | None]
+    leaseId: NotRequired[str | None]
+
+
+class Request7(TypedDict):
+    id: int
+    kind: Literal['request']
+    method: Literal['sandbox.verify']
     params: Params5
+
+
+class Params6(TypedDict):
+    invocation: NotRequired[int | None]
+    launch: Launch
+    leaseId: NotRequired[str | None]
 
 
 class Request8(TypedDict):
     id: int
     kind: Literal['request']
-    method: Literal['runtime.close']
-    params: dict[str, Any]
+    method: Literal['sandbox.exec']
+    params: Params6
 
 
-class Params7(TypedDict):
+class Params8(TypedDict):
     handleId: int
 
 
-class Request9(TypedDict):
+class Request10(TypedDict):
     id: int
     kind: Literal['request']
     method: Literal['runtime.cancel']
-    params: Params7
+    params: Params8
 
 
 class Request12(TypedDict):
     id: int
     kind: Literal['request']
     method: Literal['graph.pause']
-    params: Params7
+    params: Params8
 
 
 class Request13(TypedDict):
     id: int
     kind: Literal['request']
     method: Literal['graph.resume']
-    params: Params7
+    params: Params8
 
 
 class Params13(TypedDict):
@@ -591,33 +591,7 @@ class Request1(TypedDict):
     params: Params
 
 
-class Params6(TypedDict):
-    agent: Agent
-    invocation: NotRequired[int | None]
-    launch: Launch
-    leaseId: NotRequired[str | None]
-
-
-class Request7(TypedDict):
-    id: int
-    kind: Literal['request']
-    method: Literal['agent.run']
-    params: Params6
-
-
-class Params8(TypedDict):
-    loops: NotRequired[list[VerificationLoop]]
-    tasks: list[Task]
-
-
-class Request10(TypedDict):
-    id: int
-    kind: Literal['request']
-    method: Literal['graph.plan']
-    params: Params8
-
-
-class Params9(TypedDict):
+class Params1(TypedDict):
     childScope: NotRequired[int]
     decision: NotRequired[Decision | None]
     error: NotRequired[str | None]
@@ -626,10 +600,36 @@ class Params9(TypedDict):
     tasks: list[Task]
 
 
-class Request11(TypedDict):
+class Request3(TypedDict):
     id: int
     kind: Literal['request']
     method: Literal['graph.built']
+    params: Params1
+
+
+class Params7(TypedDict):
+    agent: Agent
+    invocation: NotRequired[int | None]
+    launch: Launch
+    leaseId: NotRequired[str | None]
+
+
+class Request9(TypedDict):
+    id: int
+    kind: Literal['request']
+    method: Literal['agent.run']
+    params: Params7
+
+
+class Params9(TypedDict):
+    loops: NotRequired[list[VerificationLoop]]
+    tasks: list[Task]
+
+
+class Request11(TypedDict):
+    id: int
+    kind: Literal['request']
+    method: Literal['graph.plan']
     params: Params9
 
 
