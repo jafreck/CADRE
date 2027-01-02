@@ -718,8 +718,28 @@ async fn services_require_explicit_offline_command_grants() {
     }
 }
 
+const DETACH: &str = r#"
+import fcntl, os, signal
+
+def detach(name):
+    # The test observes the lock; the parent waits for the pipe before READY.
+    reader, writer = os.pipe()
+    if os.fork() == 0:
+        os.close(reader)
+        os.setsid()
+        lock = open(name, 'rb')
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        os.write(writer, b'1')
+        os.close(writer)
+        signal.pause()
+        os._exit(0)
+    os.close(writer)
+    assert os.read(reader, 1) == b'1'
+    os.close(reader)
+"#;
+
 const SERVER: &str = r#"
-import fcntl, os, signal, socket, stat, sys
+import socket, stat, sys
 from pathlib import Path
 name, mode = sys.argv[1:]
 directory = Path('/services', name)
@@ -730,12 +750,7 @@ assert os.statvfs('/work').f_flag & os.ST_RDONLY
 assert not Path('/inputs').exists()
 assert not Path('/candidate').exists()
 assert not Path('/proc/net/route').read_text().splitlines()[1:]
-lock = open(name, 'rb')
-fcntl.flock(lock, fcntl.LOCK_EX)
-if os.fork() == 0:
-    os.setsid()
-    signal.pause()
-lock.close()
+detach(name)
 if mode == 'stall':
     signal.pause()
 if mode == 'exit':
@@ -768,6 +783,7 @@ fn services_fixture(dir: &tempfile::TempDir, mode: &str) -> std::sync::Arc<Sandb
     for lock in ["a", "b", "c", "check"] {
         fs::File::create(root.join(lock)).unwrap();
     }
+    let server = format!("{DETACH}{SERVER}");
     let services = [("a", "serve"), ("b", mode), ("c", "serve")]
         .into_iter()
         .map(|(name, mode)| {
@@ -775,7 +791,7 @@ fn services_fixture(dir: &tempfile::TempDir, mode: &str) -> std::sync::Arc<Sandb
                 name.into(),
                 Service {
                     program: "/usr/bin/python3".into(),
-                    args: ["-I", "-c", SERVER, name, mode]
+                    args: ["-I", "-c", server.as_str(), name, mode]
                         .into_iter()
                         .map(String::from)
                         .collect(),
@@ -874,22 +890,17 @@ async fn service_exit_timeout_and_cancellation_reap_all_groups_including_during_
     for mode in ["exit", "cancel", "stall", "timeout"] {
         let dir = tempfile::tempdir_in("target").unwrap();
         let sandbox = services_fixture(&dir, if mode == "stall" { mode } else { "serve" });
-        let mut check = service_check(
-            r#"
-import fcntl, os, signal, socket, sys
-lock = open('check', 'rb')
-fcntl.flock(lock, fcntl.LOCK_EX)
-if os.fork() == 0:
-    os.setsid()
-    signal.pause()
-lock.close()
+        let mut check = service_check(&format!(
+            r#"{DETACH}
+import socket, sys
+detach('check')
 client = socket.socket(socket.AF_UNIX)
 client.connect('/services/b/socket')
 print('running', flush=True)
 client.sendall(sys.argv[1].encode())
 signal.pause()
 "#,
-        );
+        ));
         check.args.push(mode.into());
         check.services.push("c".into());
         if mode == "timeout" {

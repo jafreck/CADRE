@@ -108,9 +108,10 @@ for raw in sys.stdin:
             if not child:
                 os.close(reader)
                 os.setsid()
+                sys.stderr.buffer.write(b"x" * 200000)
+                sys.stderr.buffer.flush()
                 os.write(writer, b"1")
                 os.close(writer)
-                os.write(sys.stderr.fileno(), b"x" * 200000)
                 import signal
                 signal.pause()
                 os._exit(0)
