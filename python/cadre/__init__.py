@@ -368,12 +368,12 @@ class Run:
             ctx = Context(self, attempt, event["bindings"], event.get("failures", []))
 
             async def invoke() -> object:
-                if self._cancelling:
+                if self._cancelling or self._session._closing:
                     raise asyncio.CancelledError()
                 if self._session._before is not None:
                     await self._session._before(attempt)
                     current = asyncio.current_task()
-                    if self._cancelling or (current and current.cancelling()):
+                    if self._cancelling or self._session._closing or (current and current.cancelling()):
                         raise asyncio.CancelledError()
                 return await callback(ctx)
 
@@ -384,15 +384,13 @@ class Run:
             completed = self._completions.pop(event["invocation"])
             hook = asyncio.create_task(self._complete(completed))
             self._hooks.add(hook)
-            hook.add_done_callback(self._hooks.discard)
+            hook.add_done_callback(self._hook_done)
         elif event["type"] == "cancel":
             active = self._active.get(event["invocation"])
             if not active:
                 raise RuntimeError("Unknown invocation")
             asyncio.get_running_loop().call_soon(active.cancel)
         elif event["type"] == "finish":
-            for hook in self._hooks:
-                hook.cancel()
             outcome = event["outcome"]
             if outcome["status"] == "completed":
                 self._result = Outputs(self._tasks, outcome["outputs"], self._values)
@@ -402,15 +400,28 @@ class Run:
                 if origin is not None:
                     self._error.__cause__ = self._causes.get(origin)
             elif outcome["status"] == "cancelled":
-                self._error = asyncio.CancelledError()
-                if self._hook_errors:
-                    self._error.__cause__ = (self._hook_errors[0] if len(self._hook_errors) == 1
-                                             else BaseExceptionGroup("Completion hooks failed", self._hook_errors))
+                if self._hooks:
+                    self._session._draining.add(self)
+                    return
+                self._cancelled()
             else:
                 raise RuntimeError("Unknown outcome")
             self._finished.set()
         else:
             raise RuntimeError("Unknown runtime action")
+
+    def _hook_done(self, hook: asyncio.Task[None]) -> None:
+        self._hooks.discard(hook)
+        if not self._hooks and self in self._session._draining:
+            self._session._draining.remove(self)
+            self._cancelled()
+            self._finished.set()
+
+    def _cancelled(self) -> None:
+        self._error = asyncio.CancelledError()
+        if self._hook_errors:
+            self._error.__cause__ = (self._hook_errors[0] if len(self._hook_errors) == 1
+                                     else BaseExceptionGroup("Completion hooks failed", self._hook_errors))
 
     def _build(self, expansion: str, source: int) -> None:
         build = self._tasks[expansion]._build
@@ -516,6 +527,7 @@ class Session:
         self._writer: asyncio.Task[None] | None = None
         self._transfers: dict[int, tuple[int, bytearray]] = {}
         self._runs: dict[int, Run] = {}
+        self._draining: set[Run] = set()
         self._child: asyncio.subprocess.Process | None = None
         self._failure: Exception | None = None
         self._closing = False
@@ -794,7 +806,7 @@ class Session:
             handle = reply["handleId"]
             run = self._runs[handle]
             run._event(reply["seq"], reply["event"])
-            if run._finished.is_set():
+            if run._finished.is_set() or run in self._draining:
                 del self._runs[handle]
             return
         future, starting = self._pending[reply["id"]]
@@ -841,8 +853,9 @@ class Session:
         for future, _ in self._pending.values():
             if not future.done():
                 future.set_exception(error)
-        for run in self._runs.values():
+        for run in (*self._runs.values(), *self._draining):
             run._fail(error)
+        self._draining.clear()
         self._pending.clear()
         self._runs.clear()
         self._kill()
@@ -883,10 +896,15 @@ class Session:
                     })
                 code = await self._child.wait()
                 await self._reader
+                if self._draining:
+                    await asyncio.gather(*(run._finished.wait() for run in self._draining))
                 if self._failure:
                     raise self._failure
                 if code:
                     raise RuntimeError(f"Runtime exited ({code}): {self._tail.decode(errors='replace')}")
+        except TimeoutError as exc:
+            self._fail(exc)
+            raise
         finally:
             await self._stop()
 

@@ -154,7 +154,10 @@ Cancellation drains completion hooks already in progress without dispatching
 dependents. Completion failures remain available on `run.hookErrors` /
 `run.hook_errors` even when a sibling fails first. On cancellation they
 are also chained as the cancellation's cause; Python `run.cancel()` raises
-that cancellation rather than reporting a clean drain. Session loss can interrupt a hook.
+that cancellation rather than reporting a clean drain. Graceful session close
+also waits for started completion hooks, within the five-second shutdown
+deadline. A timeout fails close; session loss can interrupt a hook. Node
+cannot forcibly stop an arbitrary promise, so bound external writes too.
 
 ## Restarting work
 

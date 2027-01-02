@@ -371,6 +371,25 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError, "closing"):
                 await session.start([])
 
+    async def test_close_drains_started_completion(self) -> None:
+        entered, release, saved = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def completed(_: CompletedAttempt) -> None:
+            entered.set()
+            await release.wait()
+            saved.set()
+
+        async def work(_: Context) -> int:
+            return 1
+
+        async with asyncio.timeout(5), Session(runtime=BINARY, on_attempt_completed=completed) as session:
+            run = await session.start([Task("work", work)])
+            await entered.wait()
+            asyncio.get_running_loop().call_later(0.05, release.set)
+        self.assertTrue(saved.is_set())
+        with self.assertRaises(asyncio.CancelledError):
+            await run.result()
+
     async def test_incompatible_hello(self) -> None:
         with patch.dict(os.environ, CADRE_TEST_BAD_VERSION="1"):
             with self.assertRaisesRegex(RuntimeError, "Incompatible"):

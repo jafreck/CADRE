@@ -159,6 +159,7 @@ class Callbacks {
   readonly active = new Map<number, AbortController>();
   readonly completions = new Map<number, CompletedAttempt>();
   readonly hookErrors: unknown[] = [];
+  readonly hooks = new Set<Promise<void>>();
   readonly causes = new Map<number | string, unknown>();
   detach?: () => void;
 
@@ -170,6 +171,14 @@ class Callbacks {
   value(ref: number): unknown {
     if (!this.values.has(ref)) throw new Error("Unknown output reference");
     return this.values.get(ref);
+  }
+
+  cancelled() {
+    const error = new DOMException("Cancelled", "AbortError");
+    if (this.hookErrors.length) Object.defineProperty(error, "cause", {
+      value: this.hookErrors.length === 1 ? this.hookErrors[0] : new AggregateError(this.hookErrors),
+    });
+    this.done.reject(error);
   }
 
   view(refs: Record<string, number>): Outputs {
@@ -221,6 +230,7 @@ export class Session implements AsyncDisposable {
   #replyBytes = 0;
   #stall?: NodeJS.Timeout;
   readonly #runs = new Map<number, Callbacks>();
+  readonly #draining = new Set<Callbacks>();
   readonly #transfers = new Map<number, { total: number; used: number; parts: Buffer[] }>();
   readonly #exited = Promise.withResolvers<void>();
   #id = 0;
@@ -592,9 +602,15 @@ export class Session implements AsyncDisposable {
       case "invoke":
         this.#invoke(handleId, run, event).catch(error => this.#fail(error));
         break;
-      case "attemptCompleted":
-        this.#complete(handleId, run, event.invocation).catch(error => this.#fail(error));
+      case "attemptCompleted": {
+        const hook = this.#complete(handleId, run, event.invocation);
+        run.hooks.add(hook);
+        hook.catch(error => this.#fail(error)).finally(() => {
+          run.hooks.delete(hook);
+          if (!run.hooks.size && this.#draining.delete(run)) run.cancelled();
+        });
         break;
+      }
       case "cancel": {
         const active = run.active.get(event.invocation);
         if (!active) throw new Error("Unknown invocation");
@@ -610,13 +626,9 @@ export class Session implements AsyncDisposable {
           const cause = source != null ? run.causes.get(source) : undefined;
           run.done.reject(new Error(outcome.message, { cause }));
         } else if (outcome.status === "cancelled") {
-          const error = new DOMException("Cancelled", "AbortError");
-          if (run.hookErrors.length) Object.defineProperty(error, "cause", {
-            value: run.hookErrors.length === 1 ? run.hookErrors[0] : new AggregateError(run.hookErrors),
-          });
-          run.done.reject(error);
-        }
-        else throw new Error("Unknown outcome");
+          if (run.hooks.size) this.#draining.add(run);
+          else run.cancelled();
+        } else throw new Error("Unknown outcome");
         this.#runs.delete(handleId);
         break;
       }
@@ -690,10 +702,12 @@ export class Session implements AsyncDisposable {
     let output: Completion | null = null;
     try {
       await Promise.resolve();
+      if (this.#closing) return;
       run.signal?.throwIfAborted();
       controller.signal.throwIfAborted();
       if (this.#before) {
         await this.#before(attempt);
+        if (this.#closing) return;
         run.signal?.throwIfAborted();
         controller.signal.throwIfAborted();
       }
@@ -737,6 +751,8 @@ export class Session implements AsyncDisposable {
     }
     this.#pending.clear();
     this.#runs.clear();
+    for (const run of this.#draining) run.done.reject(error);
+    this.#draining.clear();
     this.#child.kill("SIGKILL");
   }
 
@@ -750,6 +766,7 @@ export class Session implements AsyncDisposable {
     try {
       await this.#send({ ...this.#header(), method: "runtime.close", params: {} });
       await this.#exited.promise;
+      await Promise.allSettled(Array.from(this.#draining, run => run.done.promise));
       if (this.#failure) throw this.#failure;
     } catch (error) {
       this.#child.kill("SIGKILL");

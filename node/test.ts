@@ -251,6 +251,23 @@ test("close signals running work, cancels waiters and stops admission", async ()
   await assert.rejects(session.start([]), /closing/);
 });
 
+test("close drains an in-progress completion before settling cancellation", async () => {
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const calls: string[] = [];
+  const session = await Session.open({ runtime, async onAttemptCompleted() {
+    entered.resolve();
+    await release.promise;
+    calls.push("saved");
+  } });
+  const run = await session.start([task("work", () => 1)]);
+  await entered.promise;
+  const cancelled = assert.rejects(run.result, { name: "AbortError" }).then(() => assert.deepEqual(calls, ["saved"]));
+  const close = session.close().then(() => assert.deepEqual(calls, ["saved"]));
+  await assert.rejects(session.runSlot(() => 2), /closing/);
+  setTimeout(release.resolve, 50);
+  await Promise.all([close, cancelled]);
+});
+
 test("an incompatible hello fails before use", async () => {
   const previous = process.env.CADRE_TEST_BAD_VERSION;
   process.env.CADRE_TEST_BAD_VERSION = "1";
