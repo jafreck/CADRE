@@ -342,7 +342,12 @@ impl Engine {
             return self.jobs.manage(id, Operation::Release {}, None, lease_id);
         }
         let owner = command.owner();
-        if owner.is_some_and(|i| !self.scheduler.is_active(i) || self.jobs.draining(i)) {
+        if owner.is_some_and(|i| {
+            !self
+                .jobs
+                .owner(i)
+                .is_some_and(|run| self.scheduler.active_in(run, i))
+        }) {
             return vec![invalid(id, "STALE_INVOCATION", "invocation is not active")];
         }
         let mut start_job = |work, lease: Option<String>| {
