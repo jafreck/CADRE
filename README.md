@@ -28,6 +28,10 @@ contains the normalized grants and receipts; `target/scheduling-*.trace`
 records the width, weighted tails and joins. The harness compares both
 directions before writing the normalized record.
 
+**Breaking changes:** use the matching runtime and SDKs (Cadre protocol 2,
+checkpoint schema 3). Earlier snapshots are not migrated. Resolve any
+outstanding effects against the old ledger before starting a new execution.
+
 These examples demonstrate consumer contracts, not ports of the applications.
 Factory still owns budgets, tracker rules and publication. RewriteAlmostAnything
 still owns indexing, file ownership, semantic validation, merge order and
@@ -68,7 +72,9 @@ The `success` case runs in one language without recording. In `recorded`
 the harness deletes the planner's private transcript after the first crash
 and switches SDKs. The planner is unavailable on restart. Both directions
 must restore the full plan and reach the same outcome: five settled calls,
-two commits and one publication. No credentials or actual PR are involved.
+two candidate commits and one publication. In `recorded` the local sink
+also squashes the change and checks the published Git tree against the
+verified revision after recovery. No credentials or actual PR are involved.
 
 Inspect `target/factory-node.json` and `target/factory-python.json` for
 revisions, confinement proofs, branch heads, invocation charges, both check
@@ -108,21 +114,32 @@ After abrupt loss, reconcile the actual checkout before resuming.
 
 Pass `loops` to `session.start` independently of durability. A verification
 body calls `await ctx.check(commands)` once per iteration, or uses
-`ctx.use(lease).check` to bind the report to a clean Git revision. Supply
+`ctx.use(lease).check` to bind the report to a clean Git revision. Rust
+creates a private read-only checkout of that commit for the group. Ignored
+files and concurrent edits to the original checkout cannot change the
+inputs, even for scratch builds. This costs one extra checkout per group.
+An unleased `ctx.check` has no Git revision guarantee. Supply
 up to four parallel offline commands and optional application policy checks
 (`policies`, each with `name` and an optional failure string). A group has
 one to sixteen checks in all; policies alone are valid. `advisory` lists
 zero-based indices (commands first, then policies) whose failures do not
 block convergence. Pass these options in a second argument in Node and
 as keywords in Python. Rust joins results in definition order and returns
-`failures` separately from `advisories`. This typed result determines convergence,
+`failures` separately from `advisories`. `commands` retains each status,
+known exit code, service error and log reference in declaration order.
+`VerificationError.verification` exposes the report on recording failure;
+catching the exception cannot make that invocation succeed.
+This typed result determines convergence,
 not the body's return value. Factory returns the verified Git head and reads
 it via `ctx.output(verify)`; an ordinary value like `{"failures":[]}` cannot
 stand in for execution. A missing check fails the body.
 
 Rust selects the next callback and exposes `ctx.iteration` and `ctx.failures`
-in both modes. A loop has one repair callback and 1 to 8 iterations. A repair
-does not inherit replay safety from the check. Factory owns budget policy and the
+in both modes. A loop has one repair callback and 1 to 8 iterations. Pass
+`{ body: verify, repair: { id: "repair", run: fix }, maxIterations: 2 }` in Node
+or `VerificationLoop(verify, "repair", fix, 2)` in Python. A repair is not a
+task. It can flush metadata, but its return value is ignored and it does
+not inherit replay safety from the check. Factory owns budget policy and the
 idempotent sink. Unconfirmed transport outcomes must be reconciled, not
 refunded or retried automatically.
 
@@ -386,7 +403,12 @@ for other runs. A callback's `ctx.checkpoint` provides the attempt, metadata
 and `flush()`. Metadata changes are visible locally at once and sent together
 at flush or successful return. Await one flush at a time inside each callback.
 Concurrent callbacks may have outstanding flushes, but only one save per
-run can be in flight. A snapshot records every outstanding launch intent.
+run can be in flight. Snapshots store leaf outputs once. Rust rebuilds
+keyed joins from references on restore, without replaying completed work.
+`attempts` and `failure` are independent. While draining after failure
+or cancellation, Rust keeps valid sibling receipts and removes unlaunched
+reservations. An unconfirmed effect remains uncertain even on a failed run.
+Reconcile it first; the original failure still requires a separate decision.
 Storage failure stops dispatch; reopen against the store rather than retrying
 from memory.
 
@@ -403,9 +425,11 @@ system or use idempotency keys.
 
 `Recovery.invalidate(task, revision)` takes a task reference. Rust clears that result and
 its transitive consumers, retaining unrelated outputs and run-level metadata.
-`Recovery.reset(revision)` clears all progress and metadata. Both commit before dispatch.
-An unresolved attempt blocks reset and invalidation except for invalidating
-the exact replay-safe interrupted task. IDs containing `/` are opaque.
+The change commits before dispatch. An uncertain effect blocks invalidation.
+An interrupted replay-safe check can be invalidated without refunding spent
+repairs. Use a **new run key** for a new execution, not a reset of an existing
+run: this creates new operation keys and does not reconcile old effects.
+IDs containing `/` are opaque.
 
 ## Boundary
 
@@ -431,12 +455,15 @@ the exact replay-safe interrupted task. IDs containing `/` are opaque.
   not arbitrary user code. Runtime loss fails outstanding work without replay
   in that session.
 
-The v1 `tasks` and `checkpoints` capabilities cover fail-fast task graphs
+The `tasks` and `checkpoints` capabilities cover fail-fast task graphs
 and bounded verification recovery.
 There are at most 64 concurrent runs, 1 to 1024 tasks per expanded graph and 1 to 64 UTF-8 bytes
 per task ID. The 64 KiB limit applies to **individual encoded frames**
 including the newline. Larger logical messages use identified 32 KiB
-chunks in both directions. Ordinary native outputs stay in the host;
+chunks in both directions. Both SDKs wait for pipe capacity, reserve space
+for replies and control requests, and reject new admissions under pressure.
+A writer stalled for five seconds fails the session. A run's terminal event
+cannot overtake a scoped bulk reply. Ordinary native outputs stay in the host;
 explicitly schema-constrained values also cross the pipe for validation.
 Durable values are plain JSON, up to 48 nested containers, with finite numbers,
 safe integers, no negative zero, and no lossy conversions. Budget for
