@@ -642,10 +642,15 @@ export interface Completion {
   value: unknown;
 }
 export interface StreamLimits {
+  admissionMethods: string[];
+  admissionPending: number;
   captureBytes: number;
   chunkBytes: number;
   inFlightBytes: number;
   logicalBytes: number;
+  maxGrants: number;
+  maxPending: number;
+  replyMethods: string[];
   resultBytes: number;
   snapshotBytes: number;
 }

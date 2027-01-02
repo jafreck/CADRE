@@ -23,6 +23,7 @@ __all__ = [
 ]
 
 _LIMIT = 64 * 1024
+_PROTOCOL = 3
 _BUILD_ERROR = "expansion builder failed"
 
 
@@ -500,10 +501,10 @@ class Session:
                 portable(self._lanes)
                 hello = await self._send({
                     "kind": "request", "id": next(self._ids), "method": "runtime.hello",
-                    "params": {"protocolVersion": 2, "policy": self._policy, "repository": self._repository,
+                    "params": {"protocolVersion": _PROTOCOL, "policy": self._policy, "repository": self._repository,
                                "snapshotBytes": self._snapshot_bytes, "lanes": self._lanes},
                 })
-            if (hello.get("protocolVersion") != 2 or hello.get("maxFrameBytes") != _LIMIT
+            if (hello.get("protocolVersion") != _PROTOCOL or hello.get("maxFrameBytes") != _LIMIT
                     or "tasks" not in hello.get("capabilities", [])
                     or (self._lanes is not None and "lanes" not in hello.get("capabilities", []))
                     or (self._policy and "sandbox" not in hello.get("capabilities", []))
@@ -512,7 +513,11 @@ class Session:
             bounds = hello.get("streamLimits")
             if not bounds or not (0 < bounds["chunkBytes"] <= _LIMIT // 2 and 0 < bounds["captureBytes"] <= _LIMIT
                                   and _LIMIT <= bounds["logicalBytes"] <= 0xffffffff and 0 < bounds["inFlightBytes"] <= 0xffffffff
-                                  and bounds["snapshotBytes"] > 0 and bounds["resultBytes"] > 0):
+                                  and bounds["snapshotBytes"] > 0 and bounds["resultBytes"] > 0
+                                  and 0 < bounds["admissionPending"] < bounds["maxPending"]
+                                  and 0 < bounds["maxGrants"] <= bounds["maxPending"]
+                                  and isinstance(bounds["admissionMethods"], list)
+                                  and isinstance(bounds["replyMethods"], list)):
                 raise RuntimeError("Incompatible stream limits")
             self._limits = bounds
             self._checkpoints = "checkpoints" in hello.get("capabilities", [])
@@ -673,22 +678,24 @@ class Session:
         if not self._child or not self._child.stdin:
             raise RuntimeError("Session not open")
         data = _encode(request)
-        logical, window = (_LIMIT - 1, _LIMIT) if request["method"] == "runtime.hello" else (
-            self._limits["logicalBytes"], self._limits["inFlightBytes"])
+        stdin = self._child.stdin
+        limits = None if request["method"] == "runtime.hello" else self._limits
+        logical = limits["logicalBytes"] if limits else _LIMIT - 1
         if len(data) > logical:
             raise ValueError("Request exceeds logical budget")
-        stdin = self._child.stdin
-        admission = (request["method"] in ("graph.start", "graph.plan", "sandbox.exec", "agent.run",
-                                           "sandbox.verify", "sandbox.check")
-                     or (request["method"] == "workspace.apply" and request["params"]["operation"]["action"] != "release"))
-        reply = request["method"] in ("graph.respond", "graph.built", "graph.flush")
-        # Allow one oversized admission on an idle pipe. Reserve a control window and one reply per grant.
-        total = self._queued_bytes + self._reply_bytes + stdin.transport.get_write_buffer_size()
-        pressured = len(self._pending) >= 64 or (total > 0 and total + len(data) > window)
-        full = (self._reply_bytes + len(data) > 64 * logical if reply
-                else self._queued_bytes + len(data) > max(logical, window) + max(_LIMIT, window))
-        if full or len(self._pending) >= 512 or (admission and pressured):
-            raise RuntimeError("Runtime request queue full")
+        reply = limits is not None and request["method"] in limits["replyMethods"]
+        if limits:
+            window = limits["inFlightBytes"]
+            admission = request["method"] in limits["admissionMethods"]
+            if request["method"] == "workspace.apply" and request["params"]["operation"]["action"] == "release":
+                admission = False
+            # Allow one oversized admission on an idle pipe. Reserve a control window and one reply per grant.
+            total = self._queued_bytes + self._reply_bytes + stdin.transport.get_write_buffer_size()
+            pressured = len(self._pending) >= limits["admissionPending"] or (total > 0 and total + len(data) > window)
+            full = (self._reply_bytes + len(data) > limits["maxGrants"] * logical if reply
+                    else self._queued_bytes + len(data) > max(logical, window) + max(_LIMIT, window))
+            if full or len(self._pending) >= limits["maxPending"] or (admission and pressured):
+                raise RuntimeError("Runtime request queue full")
         response = asyncio.get_running_loop().create_future()
         self._pending[request["id"]] = (response, run)
         if reply:

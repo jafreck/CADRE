@@ -96,10 +96,14 @@ def reply(result: dict[str, object]) -> None:
 
 
 reply({
-    "protocolVersion": 1 if "CADRE_TEST_BAD_VERSION" in os.environ else 2,
+    "protocolVersion": 2 if "CADRE_TEST_BAD_VERSION" in os.environ else 3,
     "maxFrameBytes": 65536,
     "streamLimits": {"chunkBytes": 4096, "captureBytes": 16384, "logicalBytes": 2097152,
-                     "resultBytes": 16384, "snapshotBytes": 32768, "inFlightBytes": 1500000},
+                     "resultBytes": 16384, "snapshotBytes": 32768, "inFlightBytes": 1500000,
+                     "admissionMethods": ["graph.start", "graph.plan", "workspace.apply", "sandbox.check",
+                                          "sandbox.exec", "sandbox.verify", "agent.run"],
+                     "replyMethods": ["graph.respond", "graph.built", "graph.flush"],
+                     "maxGrants": 64, "admissionPending": 64, "maxPending": 512},
     "capabilities": ["tasks"],
 })
 reply({"handleId": 1})

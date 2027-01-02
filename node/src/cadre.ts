@@ -9,6 +9,7 @@ import { checkpointView, load, PersistenceError, portable, UncertainAttempt,
 export { PersistenceError, Recovery, UncertainAttempt, type CheckpointStore, type Durability } from "./checkpoint.ts";
 
 const limit = 64 * 1024;
+const protocolVersion = 3;
 const buildError = "expansion builder failed";
 
 type Callback<T> = (ctx: Context) => T | Promise<T>;
@@ -193,6 +194,19 @@ export interface SessionOptions {
   snapshotBytes?: number;
 }
 
+function validateLimits(bounds: StreamLimits) {
+  if (!bounds || ![bounds.chunkBytes, bounds.captureBytes, bounds.logicalBytes, bounds.inFlightBytes,
+      bounds.snapshotBytes, bounds.resultBytes, bounds.maxGrants, bounds.maxPending, bounds.admissionPending]
+      .every(n => Number.isSafeInteger(n) && n > 0 && n <= 0xffffffff) ||
+      bounds.chunkBytes > limit / 2 || bounds.logicalBytes < limit || bounds.captureBytes > limit ||
+      bounds.admissionPending >= bounds.maxPending ||
+      ![bounds.admissionMethods, bounds.replyMethods].every(methods =>
+        Array.isArray(methods) && methods.length && methods.every(method => typeof method === "string"))) {
+    throw new Error("Incompatible stream limits");
+  }
+  return bounds;
+}
+
 export class Session implements AsyncDisposable {
   readonly workspace = workspace(operation => this.#workspace(operation, null));
   readonly #child: ChildProcessWithoutNullStreams;
@@ -262,22 +276,16 @@ export class Session implements AsyncDisposable {
     try {
       const hello = await session.#send({
         ...session.#header(), method: "runtime.hello",
-        params: { protocolVersion: 2, policy: policy ?? null, repository: repository ?? null,
+        params: { protocolVersion, policy: policy ?? null, repository: repository ?? null,
           snapshotBytes: snapshotBytes ?? null, lanes: lanes ?? null },
       });
-      if (hello.protocolVersion !== 2 || hello.maxFrameBytes !== limit ||
+      if (hello.protocolVersion !== protocolVersion || hello.maxFrameBytes !== limit ||
           !hello.capabilities?.includes("tasks") || (lanes && !hello.capabilities.includes("lanes")) ||
           (policy && !hello.capabilities.includes("sandbox")) ||
           (repository && !hello.capabilities.includes("workspace"))) {
         throw new Error("Incompatible runtime");
       }
-      const bounds = hello.streamLimits;
-      if (!bounds || ![bounds.chunkBytes, bounds.captureBytes, bounds.logicalBytes, bounds.inFlightBytes,
-        bounds.snapshotBytes, bounds.resultBytes].every(n => Number.isSafeInteger(n) && n > 0 && n <= 0xffffffff) ||
-        bounds.chunkBytes > limit / 2 || bounds.logicalBytes < limit || bounds.captureBytes > limit) {
-        throw new Error("Incompatible stream limits");
-      }
-      session.#limits = bounds;
+      session.#limits = validateLimits(hello.streamLimits);
       session.#checkpoints = hello.capabilities.includes("checkpoints");
       return session;
     } catch (error) {
@@ -451,23 +459,20 @@ export class Session implements AsyncDisposable {
     return { kind: "request" as const, id: ++this.#id };
   }
 
+  #encode(request: Request) {
+    const json = JSON.stringify(request);
+    if (Buffer.byteLength(json) > (this.#limits?.logicalBytes ?? limit - 1)) throw new Error("Request exceeds logical budget");
+    return Buffer.from(json);
+  }
+
   async #send(request: Request, run?: Callbacks): Promise<ResultBody> {
     if (this.#failure) throw this.#failure;
     if (this.#closing && request.method !== "runtime.close") throw new Error("Session is closing");
-    const data = Buffer.from(JSON.stringify(request));
-    const { logicalBytes = limit - 1, inFlightBytes = limit } = this.#limits ?? {};
-    if (data.length > logicalBytes) throw new Error("Request exceeds logical budget");
-    const admission = ["graph.start", "graph.plan", "sandbox.exec", "agent.run", "sandbox.verify", "sandbox.check"]
-      .includes(request.method) || (request.method === "workspace.apply" && request.params.operation.action !== "release");
-    const reply = ["graph.respond", "graph.built", "graph.flush"].includes(request.method);
-    // Allow one oversized admission on an idle pipe. Reserve a control window and one reply per grant.
-    const total = this.#queuedBytes + this.#replyBytes + this.#child.stdin.writableLength;
-    const pressured = this.#pending.size >= 64 || (total > 0 && total + data.length > inFlightBytes);
-    const full = reply ? this.#replyBytes + data.length > 64 * logicalBytes
-      : this.#queuedBytes + data.length > Math.max(logicalBytes, inFlightBytes) + Math.max(limit, inFlightBytes);
-    if (full || this.#pending.size >= 512 || (admission && pressured)) {
-      throw new Error("Runtime request queue full");
-    }
+    return this.#enqueue(request, this.#encode(request), run);
+  }
+
+  #enqueue(request: Request, data: Buffer, run?: Callbacks): Promise<ResultBody> {
+    const reply = request.method === "runtime.hello" ? false : this.#checkQueue(request, data.length);
     const pending: Pending = Promise.withResolvers<ResultBody>();
     if (run) pending.run = run;
     this.#pending.set(request.id, pending);
@@ -476,6 +481,22 @@ export class Session implements AsyncDisposable {
     this.#outbox.push({ id: request.id, data, offset: 0, reply });
     if (!this.#child.stdin.writableNeedDrain) this.#write();
     return pending.promise;
+  }
+
+  #checkQueue(request: Request, bytes: number) {
+    const { admissionMethods, replyMethods, admissionPending, maxPending, maxGrants, logicalBytes, inFlightBytes } = this.#limits;
+    const release = request.method === "workspace.apply" && request.params.operation.action === "release";
+    const admission = admissionMethods.includes(request.method) && !release;
+    const reply = replyMethods.includes(request.method);
+    // Allow one oversized admission on an idle pipe. Reserve a control window and one reply per grant.
+    const total = this.#queuedBytes + this.#replyBytes + this.#child.stdin.writableLength;
+    const pressured = this.#pending.size >= admissionPending || (total > 0 && total + bytes > inFlightBytes);
+    const full = reply ? this.#replyBytes + bytes > maxGrants * logicalBytes
+      : this.#queuedBytes + bytes > Math.max(logicalBytes, inFlightBytes) + Math.max(limit, inFlightBytes);
+    if (full || this.#pending.size >= maxPending || (admission && pressured)) {
+      throw new Error("Runtime request queue full");
+    }
+    return reply;
   }
 
   #write() {

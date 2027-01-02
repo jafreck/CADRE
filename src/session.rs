@@ -15,7 +15,19 @@ use std::time::{Duration, Instant};
 use transport::{Chunk, Outbox, RequestBuffer};
 
 const LIMIT: usize = 64 * 1024;
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
+const ADMISSION_PENDING: usize = 64;
+const MAX_PENDING: usize = 512;
+const ADMISSION_METHODS: &[&str] = &[
+    "graph.start",
+    "graph.plan",
+    "workspace.apply",
+    "sandbox.check",
+    "sandbox.exec",
+    "sandbox.verify",
+    "agent.run",
+];
+const REPLY_METHODS: &[&str] = &["graph.respond", "graph.built", "graph.flush"];
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -136,6 +148,11 @@ struct StreamLimits {
     snapshot_bytes: usize,
     logical_bytes: usize,
     in_flight_bytes: usize,
+    admission_methods: &'static [&'static str],
+    reply_methods: &'static [&'static str],
+    max_grants: u32,
+    admission_pending: usize,
+    max_pending: usize,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -256,7 +273,7 @@ impl Session {
                 return vec![invalid(
                     id,
                     "VERSION_MISMATCH",
-                    "expected a single protocol v2 hello",
+                    "expected a single protocol v3 hello",
                 )];
             }
             let mut capabilities = vec!["tasks", "checkpoints", "lanes", "expansion"];
@@ -315,6 +332,11 @@ impl Session {
                         snapshot_bytes,
                         logical_bytes: out.limit,
                         in_flight_bytes: transport::ADMISSION_BYTES,
+                        admission_methods: ADMISSION_METHODS,
+                        reply_methods: REPLY_METHODS,
+                        max_grants: crate::MAX_GRANTS,
+                        admission_pending: ADMISSION_PENDING,
+                        max_pending: MAX_PENDING,
                     },
                     capabilities,
                 },

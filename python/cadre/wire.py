@@ -448,10 +448,15 @@ type Status = Literal['completed', 'failed', 'cancelled', 'timedOut']
 
 
 class StreamLimits(TypedDict):
+    admissionMethods: list[str]
+    admissionPending: int
     captureBytes: int
     chunkBytes: int
     inFlightBytes: int
     logicalBytes: int
+    maxGrants: int
+    maxPending: int
+    replyMethods: list[str]
     resultBytes: int
     snapshotBytes: int
 
