@@ -58,6 +58,41 @@ Only after all three jobs pass does the release job publish those same
 files as `cadre-linux-x64-gnu`. Branch and PR runs never publish to a registry.
 See [native feasibility](native-feasibility.md) for the other targets.
 
+## Release gates
+
+`Cargo.toml` supplies the version for the executable, exact npm platform
+dependencies and wheels (`0.1.0-rc.1` becomes `0.1.0rc1`). Native builds
+produce `SHA256SUMS` and `provenance.json` in addition to the archives and
+protocol. A build manifest is not qualification. `--callbacks-only` checks
+installation without confinement and cannot promote an artifact.
+
+Only a protected `v<version>` tag can promote. The native workflow requires
+the full installed suite for tags, not its callback smoke test. This
+**blocks publication** until macOS and Windows confinement, Git and native
+integration work. Confirm minimum systems, signing and notarization before
+signing and testing the final binaries. Never sign or rebuild after testing.
+
+Before enabling publishing, configure protected tags, required reviewers
+on the `cadre-release` environment, and trusted publishing for `cadre.yml`
+in that environment on npm (SDK and all four runtimes) and PyPI (`cadre-dev`).
+Do not store registry tokens. Rehearse a prerelease first. Approvers must
+review the full matrix, an authorized cost-bounded live provider run and
+a downstream port with real ledger reconciliation. Loopback qualification,
+Factory and Migration are not that evidence. Set environment variable
+`CADRE_QUALIFIED_SHA` to the exact approved commit only after this review.
+
+For a local, read-only rehearsal, download the four `cadre-<target>`
+artifact directories into `target/promotion/` on the release revision and
+run `python3 -m tools.promote`. The job checks commit, cleanliness, version,
+checksums and identical SDK and protocol bytes. It promotes runtime packages
+before the SDK (`next` for prereleases, `latest` otherwise), then wheels.
+Rerun only failed jobs with the original artifacts: existing registry files
+must match their digest. New registry installs exercise both SDKs on every
+target. Only then attach the tested archives, checksums, provenance, schema
+and release notes to the GitHub release. Roll back by moving the npm dist-tag
+to a known good version and yanking affected PyPI files. Never overwrite a
+version or move a release Git tag.
+
 ## Runtime and SDK boundary
 
 - [Workflow state](../src/workflow.rs) owns tasks, output references,

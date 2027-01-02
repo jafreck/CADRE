@@ -1,9 +1,17 @@
 name: Cadre
-on: [push, pull_request]
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
 permissions:
   contents: read
 
 jobs:
+  native-release:
+    if: github.ref_type == 'tag'
+    uses: ./.github/workflows/native-feasibility.yml
+
   sdk-boundary-and-scheduling:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -100,3 +108,54 @@ jobs:
           name: cadre-linux-x64-gnu
           path: target/packages/
           if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [release-candidate, native-release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: cadre-release
+    concurrency: cadre-registry-promotion
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Require a protected tag and explicit approval of this revision
+        env:
+          PROTECTED: ${{ github.ref_protected }}
+          APPROVED: ${{ vars.CADRE_QUALIFIED_SHA }}
+        run: test "$PROTECTED" = true && test "$APPROVED" = "$GITHUB_SHA"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cadre-*
+          path: target/promotion
+      - name: Promote the tested archives with trusted publishing
+        run: python3 -m tools.promote --publish
+
+  registry-install:
+    needs: publish
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-26, macos-26-intel, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v6
+      - run: python -m tests.registry
