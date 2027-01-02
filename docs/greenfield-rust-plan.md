@@ -2,7 +2,7 @@
 
 Build one Rust workflow engine with Node.js and Python SDKs. This document specifies the intended behavior, implementation boundaries and acceptance gates, not a description of a particular checkout. Prove scheduling and recovery before adding agents, Git or platform-specific code.
 
-**Stop for human review three times:** after both SDKs run the same workflow, after crash recovery works, and after the first end-to-end Factory workflow. [Section 8](#mandatory-design-reviews) defines the evidence, decisions, and conditions for stopping early.
+**Stop for human review four times:** after SDK parity (A), crash recovery (B), the first end-to-end Factory workflow (C), and both consumer scenarios before release work (D). [Section 8](#mandatory-design-reviews) defines the evidence, decisions, and conditions for stopping early.
 
 ## 1. Outcome and scope
 
@@ -11,6 +11,17 @@ Cadre lets an application run ordinary code, confined commands, and coding agent
 Ship one Rust runtime executable per supported platform, usable from both Node.js and Python without a language-specific native extension. A workflow expressed in either SDK must have the same scheduling, recovery, cancellation and result-validation behavior. Rust callers must be able to drive the same core in process without a server.
 
 **Workflow results are not logs.** A planner can return a validated work plan to a downstream task without recording a transcript. An editing agent can change a checkout and report only its execution outcome. Either call can independently request a complete private transcript. No workflow needs to subscribe to progress events or read logs to obtain its result.
+
+### Two reference consumers
+
+Design against both applications. Neither application's current API or storage format is a compatibility requirement.
+
+| Consumer | What Cadre must make possible | What the application owns |
+| --- | --- | --- |
+| Factory, an issue-to-PR service | Prioritize competing jobs, isolate concurrent checkouts, resume edits, verify and repair before publication | Queue, tracker policy, pricing, reservations, diff rules, checkpoint store and idempotent publication |
+| [RewriteAlmostAnything (RAA)](https://github.com/jafreck/RewriteAlmostAnything), a code migration tool | Schedule weighted unit and task graphs, plan children just in time, run isolated workers against specific revisions, check and review their results | Source indexing, file ownership and locks, role prompts, semantic validation, merge order, Git history, SQLite ledger, replanning and selective undo |
+
+The same public primitives must serve both. Do not require a durable Cadre graph to obtain scheduling, workspaces, confinement or validated agent results. Do not embed either product's workflow in Rust or its SDKs.
 
 ### Starting branch
 
@@ -43,13 +54,13 @@ Application (Node.js or Python): graph, callbacks, schemas, store, log directory
              cadre-runtime serve
                     +-- scheduler -> workflow state per run -> checkpoint projection
                     +-- runtime -> timers, jobs, I/O, cancellation and teardown
-                    +-- workspace -> exclusive Git checkout
+                    +-- workspace -> independent branch and private revision leases
                     +-- execution -> confined command or ACP agent
                                          +-- typed result and execution report -> caller
                                          +-- optional raw transcript -> private file
 ```
 
-Each client session is independent. Sharing a binary artifact does not imply sharing capacity across processes. Factory, the reference issue-to-PR application, runs its competing jobs on one scheduler in one session. Cross-process admission control remains an application responsibility.
+Each client session is independent. Within a session all graphs, nested work and directly scheduled operations compete on one scheduler, even when they use different checkouts. Do not create a session per checkout to obtain concurrency. Across processes, admission control remains an application responsibility; checkout exclusion still applies.
 
 Start with **one Cargo package, a library target, and a thin binary**. The first slice needs only graph state, scheduling, and a transport loop. Add execution and workspace modules when a workflow uses them. The rows below are responsibilities, not mandatory crates, traits, services, or separate release units.
 
@@ -60,7 +71,7 @@ Start with **one Cargo package, a library target, and a thin binary**. The first
 | Checkpoint projection | Portable snapshots, revisions, structural validation and restoration into workflow state | A second graph, callback selection, retry or convergence decisions |
 | Runtime | Protocol, session resources, timers, jobs, asynchronous I/O and invocation settlement | A second admission queue or copy of workflow rules |
 | Process execution | Effective policy, scratch, confinement, pipe draining, termination and reaping | Vendor authentication, application-specific environment lists |
-| Workspace | Checkout integrity, exclusion, commit, release, pruning | Workflow progress, retry policy, publication |
+| Workspace | Revision identity, checkout exclusion, safe Git mutations, release and pruning | File ownership, merge or conflict policy, selective undo, publication |
 | Agent invocation | ACP negotiation, permissions, result extraction and validation, optional transcript capture, usage and errors | Defining application schemas, log retention, pricing, budgets, hidden relaunches |
 | Node and Python SDKs | Builders, callback registry, native value lookup, schema lowering, typed decoding, transport, persistence calls and local errors | Scheduling, child lifetime, retry timers, scope traversal, loop reconstruction, checkpoint synthesis or transcript parsing |
 
@@ -75,15 +86,19 @@ The SDK lowers a typed definition to a serializable graph plus a local callback 
 | Primitive | Contract |
 | --- | --- |
 | `task` | Invoke a host callback under a lane grant. A command or agent task is a normal task with an SDK helper. |
-| `branch` | Evaluate one selector, record its chosen case or explicit skip, execute only that case, then join. An unknown case is an error. |
+| `branch` (deferred) | If justified by a separate scenario, evaluate one selector, record its chosen case or explicit skip, execute only that case, then join. An unknown case is an error. |
 | `expand` | Discover a manifest once, build children with stable keys, and join them. Durable runs persist the manifest before starting children. Rebuilding from it must be deterministic. |
 | `loop` | Execute a bounded body, evaluate convergence, and optionally run a recovery subgraph after a failed iteration. Never schedule a repair if no verification attempt remains. |
 
 `chain`, `forEach`/`for_each`, and `agentTask`/`agent_task` lower to these primitives. Composite nodes never hold a lane while waiting for children. Selectors and builders are control functions, not a way to run unbounded work outside lane accounting. Put expensive or effectful discovery in a scheduled task.
 
+An expansion can produce a dependency graph, not just independent leaves. Validate the complete proposed subgraph before dispatch. Carry downstream dependencies through the join and collect outputs by stable child key, independent of completion order. An empty manifest joins immediately. Bound graph size and nesting explicitly; reject an over-budget manifest as a whole, never silently omit children. A parent waiting for children must not deadlock a width-one lane.
+
 Support fail-fast and continue-and-aggregate scopes. A failed dependency skips ordinary downstream work. Explicit all-settled and any-failed observers can inspect results without clearing failures. A successful `catch` can recover its owner; a failed recovery retains both original and recovery causes. External cancellation stops new normal and recovery work. SDK resource cleanup must not depend on a graph cleanup node being scheduled.
 
-**Keep control decisions separate from task values.** Declare loops on the graph, not on the checkpoint store. For verification, Rust admits a bounded, nonempty group of read-only offline commands, runs them concurrently and joins all outcomes in definition order. Two commands are an example, not an API invariant. Bind the typed check report to its invocation. A verification body must produce that report; returning `{"failures":[]}` is not evidence that checks ran. The body can return an unrelated value such as the verified commit ID. Only a converged iteration exposes that value to dependents.
+**Keep control decisions separate from task values.** Declare loops on the graph, not on the checkpoint store. For verification, Rust schedules a bounded, nonempty group of declared checks and joins outcomes in definition order. A check can be a confined command or a scheduled application policy check, such as a diff guard. A policy-only group is valid; an empty group is not. Only Rust can attest that a command ran. Bind each outcome to its check, invocation and candidate revision. Aggregate blocking failures for repair, including diagnostic references. Report advisory findings without treating them as blockers.
+
+A verification body must produce the runtime's typed check report; returning `{"failures":[]}` is not evidence that checks ran. The body can return an unrelated value such as the verified commit ID. Only a converged iteration exposes that value to dependents.
 
 Rust selects the body or repair callback and supplies the iteration and aggregated failures in its read view. Carry both the logical node ID and the specific callback and iteration through a restart. A replay-safe check does not make its repair replay-safe. Repair success authorizes another check, not publication.
 
@@ -102,15 +117,17 @@ effects:  invoke, cancel invocation, save checkpoint, grant slot,
 
 The scheduler takes ready work from each run, allocates capacity and routes completions by invocation ID. Rust unit tests can replay the same inputs with a virtual clock and no sleeps.
 
-- Named lanes have positive integer capacities. Leaf work requests one or more slots in one lane. Do not expose zero-slot work as a general escape hatch.
+- Named lanes have positive integer capacities. Start with one slot per leaf in one lane. A weight estimates work for ranking; it does not reserve more slots. Do not expose zero-slot work as a general escape hatch.
 - A callback grant and a process permit are distinct. An active callback can await several commands. Direct calls and callback-scoped calls use the same process budget. Admit a parallel group as a unit or reject it before launch. Bound queued requests separately; a request waiting on a provider cooldown holds no process permit and must not starve an unrelated key.
 - Supply time explicitly. Keep one cooldown deadline per quota key, extend it on later hints and recheck the latest deadline, cancellation, remaining time and capacity before dispatch. A wait does not restart the caller's timeout. The runtime arms timers and starts only admitted jobs.
-- Rank eligible work by descending **run priority**, descending critical-path tail, descending node weight, then stable enqueue order. Use bounded nonnegative integer weights and checked accumulation. Recompute affected metrics after dynamic expansion. Do not call into a host comparator.
-- Reserve capacity for the highest-ranked waiting multi-slot request instead of continually backfilling smaller requests ahead of it. Priority affects the next grant, not running tasks. Strict priority can delay background work; document this rather than promising fairness across priorities.
-- Cancelled waiters cannot consume capacity. Release a grant exactly once. If standalone `acquire`/`release` or `runSlot` operations are exposed, use the same queue as graph tasks. Return an opaque grant ID, not an editable slot count.
+- Rank eligible work by descending **run priority**, descending critical-path tail, descending node weight, then stable enqueue order. Use bounded nonnegative integer weights and checked accumulation. Rust computes each tail as the node's weight plus the longest successor tail. On expansion, replace the parent's estimate with the child graph and count work beyond the join exactly once. Applications supply estimates, not precomputed scheduling bonuses or comparators.
+- Use the same Rust graph analysis for preflight and execution. Applications can validate a proposed DAG and inspect dependency order and weighted tails without launching work. Recompute affected metrics when the graph changes.
+- Direct scheduled work, such as Git setup or an agent call outside a graph, uses the same ranking, grants, cancellation and settlement as a graph leaf. Prefer a scoped operation over exposing raw permit management. Cancelled waiters consume no capacity. Release a grant exactly once.
+- Priority affects the next grant, not running tasks. Strict priority can delay background work. Defer arbitrary multi-slot requests until a consumer requires them; if added, reserve capacity for the highest-ranked waiting request instead of continually backfilling smaller requests.
 - Distinguish logical attempts from transient infrastructure retries. Bound both. Release capacity during backoff; apply provider retry hints within configured limits. Use a new invocation ID for every attempt and ignore late completions for retired attempts.
 - On timeout or cancellation, signal the active callback and its associated runtime requests. Do not reuse capacity for still-running work. Release after settlement or confirmed teardown. Host code is cooperative: arbitrary Python or JavaScript cannot be forcibly stopped by Rust. A non-cooperative callback keeps its grant until it settles or the session is torn down; do not overlap a replacement attempt.
 - A callback return is not proof of settlement. Rust tracks all scoped commands, checks, agents and workspace operations by invocation. On an early return, stop accepting work for that invocation, cancel or safely finish its operations, drain and reap, then fail the owning task. Do not poison the session, dispatch a dependent or release the grant early. The SDK must not maintain a competing child registry.
+- A pause stops new grants in the affected scope and lets active siblings settle. Cancellation instead signals active work and drains it before returning. A replacement graph must not overlap retiring attempts or accept their late responses.
 
 ### 3.3 Callback contract
 
@@ -153,6 +170,8 @@ Portable JSON means finite numbers, interoperable integer range, string keys, ar
 
 An application-requested [agent result schema](#structured-agent-results) applies in **both** modes. Ephemeral mode permits native task values; it does not permit silently accepting an invalid agent response.
 
+Factory can use Cadre snapshots with a transactional adapter. RAA can instead reconstruct the remaining graph from its Git refs and ledger and submit a fresh ephemeral run. RAA decides which completed units survive an undo or replan and which require re-verification. Rust validates and schedules the resulting graph. A new graph is not a way to resume an incompatible snapshot. Neither mode silently replays uncertain effects.
+
 ### 4.2 Checkpoint contract
 
 Rust projects a snapshot from the same workflow state used for ephemeral execution. The application chooses storage. Start with full snapshots and one outstanding save per run; add deltas only if measured costs justify them. On restore, validate before dispatch, rebuild ready work and assign fresh host references to portable outputs. Never run transitions on a second, independently advancing checkpoint graph.
@@ -166,7 +185,7 @@ store.load(runKey) -> snapshot | absent
 store.save(runKey, expectedRevision, snapshot) -> committedRevision | conflict | error
 ```
 
-1. Rust emits `saveCheckpoint(revision, expectedRevision, snapshot)` for a durable boundary. The SDK calls the store asynchronously.
+1. Rust emits `saveCheckpoint(revision, expectedRevision, snapshot)` for a durable boundary. The SDK calls the store asynchronously. With concurrent grants, include every outstanding attempt. Serialize writes per run and associate each waiting launch, flush or result with the revision that actually covers it.
 2. The store atomically compares the previous revision and writes the new snapshot. Repeating the identical write at the current head is safe. A stale or competing write is a conflict. Give each start a distinct writer identity so two launches from the same revision cannot masquerade as one replay.
 3. The SDK acknowledges success only after commit. Rust can then release dependent work waiting on that boundary. Independent running callbacks may finish while the save is pending.
 4. `setMetadata` updates the caller's view and queues an ordered mutation. `await flushCheckpoint()` waits for a committed revision containing all preceding mutations by that caller, even inside an unfinished task. Never wait for that task to return before processing its flush.
@@ -220,7 +239,7 @@ Only children, workspace leases, schedulers, and graph runs need resource handle
 
 - The writer preserves per-stream order. A creation response precedes handle events. The SDK installs routing while processing that response, before resolving user code. Terminal results cannot overtake preceding data, including child stdout/stderr EOF. Different streams may interleave.
 - **Separate limits by purpose.** Start with a 64 KiB maximum encoded Cadre frame including the newline and 32 KiB raw binary chunks encoded as base64. These are transport choices, not result, transcript or lifetime limits. Negotiate frame, chunk, capture, logical payload and in-flight byte limits explicitly. Enforce encoded bytes, not character counts. Use identified, ordered chunks for larger permitted messages or a declared artifact contract. Reject oversize or incomplete values explicitly before unbounded allocation.
-- **Drain continuously; deliver only what the caller needs.** Drain command stdout and stderr concurrently even after reaching their independent capture limits. Return bounded bytes and truncation flags. Splitting a result into frames does not require a public live stream. Agent results, checkpoint writes and control messages are never subject to preview truncation. Transcript bytes go directly to the authorized file, not through the SDK connection.
+- **Drain continuously; deliver only what the caller needs.** Drain command stdout and stderr concurrently even after reaching their independent preview limits. Label truncated previews explicitly. Never use a preview in place of a required result, command log, checkpoint or control message. Complete logs go directly to authorized files, not through the SDK connection. Splitting a result into frames does not require a public live stream.
 - **Apply pressure at admission.** Bound queues by bytes on both sides. Reserve room for control traffic and mandatory replies before accepting work. When capacity runs low, pause or reject new admissions explicitly, not already accepted terminal results. Schedule bulk transfers fairly using bounded per-stream credit; drain or cancel abandoned transfers. Do not add a general credit protocol just for logs. A slow reader must not stall the scheduler, cancellation or unrelated work.
 - **Isolate stalls.** No priority scheme can bypass a write already blocked in an OS pipe. Keep input and teardown independent of output progress. Recover from temporary pressure without losing accepted messages. If the peer stops draining, enforce a bounded write-progress deadline, fail outstanding work explicitly and tear down the session. A full queue alone is not proof that the peer is dead. Bound and drain runtime diagnostics separately.
 - Make cancellation idempotent. A cancel response acknowledges receipt; the target's terminal event confirms settlement. Completion and cancellation have a single winner. Reject stale responses, duplicate grants, and unknown handles without starting work.
@@ -241,17 +260,28 @@ Prove Linux first with bubblewrap. Evaluate Seatbelt on macOS and AppContainer w
 
 Acquire stable references to authorized paths and the process tree **before user code runs**. On Linux, bind pinned descriptors, protect Git metadata and hold execution behind a startup gate until Rust owns a pidfd for the namespace init. Killing an outer launcher alone can race startup and leave descendants holding pipes. Require equivalent lifetime guarantees on other platforms. Cancellation during setup, after launch and during output flooding must all terminate and reap the tree before reusing capacity.
 
-Make the effective policy visible. Per-invocation overrides may narrow an application-authorized policy, not silently widen it. Workspace setup, agent execution and verification may need different grants. Verification is read-only and offline, even when the editing agent has wider grants. `verify()` probes actual enforcement and reports unavailable drivers, capabilities or probe tools.
+Make the effective policy visible. Per-invocation overrides may narrow an application-authorized policy, not silently widen it. Grant toolchains, environment entries, read-only source trees, prompt attachments and private writable caches explicitly. A planner or reviewer need not inherit a worker's write or shell grants. Support application-selected total deadlines, including ten- and fifteen-minute agent calls. `verify()` probes actual enforcement and reports unavailable drivers, capabilities or probe tools.
+
+Ordinary verification is offline and cannot modify the candidate under review. A build that writes files runs in disposable writable scratch populated from the exact candidate revision. A check sequence may share that scratch when a later command consumes an earlier build. Discard it after settlement. Formatting or reconciliation that changes deliverables is a separate authorized edit; verify the resulting revision again.
+
+An integration test may explicitly require a local service. Grant only the requested loopback endpoints or Unix socket directory, never general host networking as a substitute. Require bounded startup and readiness, propagate early service exit, and stop and reap the group on completion, timeout, cancellation or session loss. Reject unsupported isolation before launch. Applications own service configuration, tool protocols and progress UIs.
 
 Use one policy resolution path for commands and agents. Resolve omitted settings against the authorized policy before spawning. Reject out-of-policy roots and network requests. Test direct construction, deserialized requests, and any launch templates against the same restrictive policy. ACP permission decisions supplement OS confinement; they cannot replace it.
 
 ### Workspace
 
-Start with a persistent branch checkout for resumable edits. Use Git's own operations for checkout and commit. Acquire a cross-process OS lease before mutation, keep it through settlement and release it on session loss. Repository-wide exclusion among cooperating runtimes is sufficient until a consumer needs more concurrency. An advisory lock does not exclude other Git users. Recheck repository identity, branch, base, ancestry, expected head and cleanliness where required before reuse, commit, publication or removal. Never silently recreate a missing resumed checkout.
+One session can hold multiple independent leases for the same repository. Bind operations on a leased checkout, including commands and agents, to its explicit handle. Reject stale or foreign handles. Direct sandbox calls against a separately authorized directory need no Git lease. Keep exclusive cross-process ownership of a checkout and its mutable branch through settlement. Serialize conflicting operations on shared Git metadata, not the entire lifetime of unrelated leases. An advisory lock does not exclude other Git users.
 
-Add private single-commit repositories when supporting isolated scans. Do not introduce a third checkout mode, a bespoke lock protocol, or a copy-on-write cache merely for feature parity.
+- **Persistent branch:** support resumable Factory edits. Validate Git refs independently of filesystem locations, including names such as `cadre/issue-42`. Recheck repository, branch, recorded base, ancestry, expected head and cleanliness where required before reuse, commit, publication or removal. Never silently recreate a missing resumed checkout.
+- **Private revision:** materialize an exact authorized commit for a read-only scan or isolated writable RAA task. Concurrent leases from the same commit must not see one another's edits. Let the application retain a candidate revision before release without moving a shared branch or changing the user's checkout. Publishing to a shared ref requires an expected-head check; a stale result must be reconciled, not overwritten.
 
-Define release, cancellation, EOF, and pruning behavior for each supported mode. Explicit release reports cleanup errors. Preserve branch worktrees unless removal was requested. Validate Git metadata before commit or removal. Pruning must respect active leases across runtime processes. Test interrupted checkout and concurrent processes using the same repository. Consider caching only after measuring setup cost on representative runs.
+Use Git's own operations. Drain users before release, including on cancellation, EOF and session loss. Preserve branch worktrees unless removal was requested. Remove disposable checkouts without deleting retained commits. Explicit release reports cleanup errors. Validate Git metadata before removal; pruning must respect active leases across processes. Test interrupted checkout and competing sessions. Do not add a third checkout mode or a copy-on-write cache without evidence.
+
+### Command diagnostics and complete logs
+
+Keep the exit status, optional bounded preview and optional complete stdout/stderr files distinct. A repair can use the last diagnostic from a long build; an oracle (a program comparing the migration with the original) can require the entire output. The application chooses excerpts for prompts. A preview is not proof of output completeness.
+
+When complete logs are requested, apply the [transcript storage guarantees](#complete-agent-transcripts) to both byte streams: pre-open private destinations, bound memory rather than cumulative length, drain independently of readers, and publish only after successful finalization. On storage failure retain known exit information, mark the files incomplete and fail the requesting operation. Never turn missing evidence into a passing check. A later repair may receive an explicit read-only grant to selected finalized command logs, not to the log directory or private agent transcripts.
 
 ### Agent integration: one authorized invocation
 
@@ -281,10 +311,16 @@ The arrows describe separate responsibilities on one invocation, not three launc
 1. **Declare the contract.** The application chooses a result mode, a logical size limit within the authorized budget and, for structured output, a portable JSON Schema. Use an established Rust validator and a documented common dialect. Reject invalid schemas, unsupported constraints, remote reference resolution and lossy conversions before launch. Check known provider limitations then; verify negotiated capabilities during ACP initialization before `session/new`. A prompt asking for JSON or a static type assertion is not validation.
 2. **Identify one authoritative response.** Qualify a deterministic extraction rule for the chosen provider and mode. Prefer a provider-native structured result. Otherwise use an explicitly designated result artifact or a documented, unambiguous final-response convention. Implement only the mechanisms a qualified provider needs. If no safe rule exists, reject the requested mode; do not guess which message contains the answer.
 3. **Extract during the exchange.** ACP can deliver assistant content as many updates and return only a stop reason at turn completion. Assemble the designated response across fragments before any display filtering. Exclude intermediate prose, tool traffic, diagnostics and unrelated turns. Never scrape a transcript, concatenate the whole conversation, search for the last JSON-looking substring or validate a truncated preview.
-4. **Validate before delivery.** Require an acceptable terminal state and exactly one complete result when requested. A refusal, cancellation or token-limit stop cannot be rescued by a parseable fragment. For structured output, decode one portable JSON value and validate it in Rust without coercion, default insertion or dropping fields. Distinguish valid `null` from missing output. Missing, ambiguous, malformed, schema-invalid or oversized required results fail the producing task before dependents run. Report a stable error code and safe location, not the raw payload. Do not relaunch to repair formatting.
+4. **Validate before delivery.** Require an acceptable terminal state and exactly one complete result when requested. A refusal, cancellation or token-limit stop cannot be rescued by a parseable fragment. For structured output, decode one portable JSON value and validate it in Rust without coercion, default insertion or dropping fields. Distinguish valid `null` from missing output. Missing, ambiguous, malformed, schema-invalid or oversized required results fail the attempt. Without an explicit recovery policy, fail the producing task. No invalid result reaches dependents. Report a stable error code and safe location, not the raw payload. The agent driver never relaunches to repair formatting.
 5. **Deliver without truncation.** A result can span many transport frames. Enforce its own byte and nesting bounds during extraction. For larger outputs use an explicitly declared durable artifact reference with stable identity and validated content, not an arbitrary agent-supplied path. The application must authorize the artifact location separately from the private transcript. Do not silently switch modes on overflow.
 
 The SDK decodes the validated value into the requested host type. A callback may return it unchanged or map it to another task output. Rust applies the ordinary graph and durability rules to that output. A result-validation failure does not undo tool calls, commits or charges; preserve settlement evidence and require reconciliation for uncertain effects.
+
+#### Correction and retry
+
+Keep three decisions distinct. A transient transport or quota failure can consume an infrastructure retry. Invalid structured output can consume a separately authorized correction attempt using safe validation feedback and an application-supplied replacement prompt. A schema-valid response such as `status: failed` is an application decision, not a transport failure. RAA decides whether a plan is semantically valid or needs replanning.
+
+Rust enforces the declared attempt budgets, backoff, cooldown, deadline and cancellation across these transitions. A retry requires a new grant, launch authorization, accounting record, attempt identity and, if recording, log ID. Never automatically repeat an uncertain edit, charge or publication. A recording failure is not authorization to repeat work. Persist consumed budgets in durable mode.
 
 #### Complete agent transcripts
 
@@ -304,7 +340,7 @@ Use this same contract for direct and scheduled invocations in Rust, Node.js and
 | Capability negotiation | Check protocol and required capabilities before starting work. A peer with an incompatible version receives no `session/new`. A model hint is not confirmation of the model used. |
 | Permissions | An explicit denial wins over a matching allow rule. Read-only work cannot authorize a mutating tool. An unsupported peer request receives a protocol error without interrupting the next valid exchange. |
 | Cancellation | Run both a cooperative peer and a peer that ignores cancellation. Repeat during startup, with flooded pipes and with a stalled transcript writer. Enforce a grace period, verify child and descendant exit, then grant the slot to the next waiter. A timely error response alone does not prove cleanup. |
-| Usage | Independent deltas of 100 and 50 input tokens yield 150. A streamed cumulative count of 100 followed by a final total of 150 also yields 150. A repeated final total changes nothing. Interpret the source's documented semantics, not the relative sizes of samples. Unknown usage is not zero. Pricing and estimates belong to Factory. |
+| Usage | Independent deltas of 100 and 50 input tokens yield 150. A streamed cumulative count of 100 followed by a final total of 150 also yields 150. A repeated final total changes nothing. Interpret the source's documented semantics, not the relative sizes of samples. Unknown usage is not zero. Pricing and estimates belong to the application. |
 | Settlement | Reserve before the call, release unlaunched reservations, and settle launched attempts once. Reconcile unknown outcomes after transport loss before retrying. |
 | Structured result | Interleave tool calls and misleading JSON with a fragmented final result larger than one frame. With recording off and on, obtain the same validated value, usage and downstream behavior. Cover nullable, absent, duplicate, malformed, invalid, oversized and unsupported results. No invalid result reaches a consumer or triggers a hidden second launch. |
 | Required transcript | Reconstruct both ACP directions and binary stderr byte-for-byte beyond preview and queue limits, with no reader and with a stalled reader. Exercise unsafe paths, disk exhaustion, cancellation, runtime death and failed finalization. Distinguish an incomplete recording from a failed agent. Never leak the transcript into diagnostics, report false success, lose known usage or relaunch. Unrelated runs must remain usable. |
@@ -367,13 +403,15 @@ On failure, raise a typed error carrying the available execution report, transcr
 
 Generate **protocol** types from Rust `serde`/`schemars` definitions. Evaluate existing generators against tagged unions, nullable fields, optional fields, maps and integer bounds before writing custom code. Keep generated wire types internal to the SDKs. CI checks generated output and replays shared wire fixtures. These types describe Cadre requests and replies, not the application's `WorkPlan`. Lower supported application schemas to the same portable contract and exercise identical valid and invalid result fixtures in Rust and both SDKs.
 
+For application schemas, exercise the JSON Schema 2020-12 shapes emitted by RAA's Zod input schemas and equivalent Python definitions. Cover discriminated unions (`oneOf`, `anyOf`, `const`), local `$defs` and `$ref`, patterns, exclusive bounds and `default` as an annotation only. Keep schema-library metadata out of portable JSON. Do not silently strip constraints, fetch external references or infer defaults. Bound reference evaluation and reject unsupported constructs before launch. Application-only rules such as file ownership and source coverage stay in application validators.
+
 Resolve the executable from an explicit development override or the matching bundled platform package. Make development build paths and `PATH` lookup opt-in. Always handshake. Build once per target and reuse the same executable for npm platform packages and platform-tagged Python wheels. Do not promise fully static linkage on platforms that require system libraries.
 
 Initial target matrix: macOS arm64/x64, Linux arm64/x64, Windows x64. Specify supported Linux libc and minimum OS versions from actual build and clean-install results. Build Python wheels with a pure-Python frontend and a bundled executable, not a Python extension. Test executable permissions, platform tags, package resolution, and shutdown outside the checkout. Publish only targets that pass.
 
 ## 8. Implementation sequence and acceptance gates
 
-Each milestone ends in a runnable demonstration. Do not start dependent work until the exit criteria pass. Fix local defects and rerun the demonstration without waiting for review. Only the three marked milestones require scheduled approval.
+Each milestone ends in a runnable demonstration. Do not start dependent work until the exit criteria pass. Fix local defects and rerun the demonstration without waiting for review. Only the four marked review gates require scheduled approval.
 
 | Milestone | Work | Exit gate |
 | --- | --- | --- |
@@ -383,8 +421,15 @@ Each milestone ends in a runnable demonstration. Do not start dependent work unt
 | **3. Prove confined execution and agent contracts** | Implement one process backend. Drive one test-only ACP peer directly and in a scheduled task. Prove [structured results](#structured-agent-results), accounting and [private transcripts](#complete-agent-transcripts) independently. Qualify a real provider separately. | Both SDKs agree on validation, cancellation, usage and transcript contents. A separate mandatory native-driver job proves allowed and denied writes, offline execution and descendant cleanup during startup and under stalled output. |
 | **4. Prove the Factory workflow** | Add leased branch checkout and commit, bounded recovery, aggregated verification errors and an application-owned test budget ledger. | Complete the reference workflow in both SDKs across two interruptions. No SDK-specific scheduler, transcript parser, path parser or checkpoint builder is needed. **Stop for review C.** |
 | **4.5. Simplify ownership** | Review the [ownership and pressure invariants](#post-review-c-simplification) before expanding scope. | Rerun Reviews A, B and C from a clean checkout, including the isolation and pressure cases below. Do not start milestone 5 without an approved consumer scenario. |
-| **5. Expand from concrete scenarios** | Exercise dynamic fan-out and private checkouts in an isolated scan. Add branch selection, retry/backoff, multi-slot grants, direct scheduling or public streaming handles only against approved use cases. A need for logs alone does not justify a streaming API. | Each exposed feature has an independent consumer scenario and cross-language acceptance case. Omit unused surface. |
-| **6. Release** | Document the supported subset, finalize the schema and packaging, and exercise candidate artifacts in clean environments. | Every advertised platform passes confinement, packaging, and lifecycle gates. Both installed SDKs run the quickstart and at least one documented agent integration is qualified. |
+| **5.1. Shared scheduling** | Add weighted DAG analysis, named lanes, concurrent grants and direct scheduled work. | Factory jobs compete by priority. RAA's weighted dependency chains compete on the same lane as direct calls. Replay both at widths one and four. Crash with multiple outstanding attempts and reconcile each independently. |
+| **5.2. Nested composition** | Expand stable manifests into child DAGs, join by key, and distinguish pause, failure and cancellation. | Join 32 and 320 independent leaves at widths one and four. Reach each configured width without exceeding it or holding a parent slot. Resume a committed expansion without rediscovery. Drain cancelled siblings without running the join. |
+| **5.3. Independent workspace leases** | Support concurrent persistent branches and private checkouts from arbitrary authorized revisions. | Three jobs can provision distinct branches safely. Two workers can edit separate copies of one commit. Reject conflicting leases, stale publication and pruning of live checkouts. |
+| **5.4. Structured agent contracts** | Support both consumers' schemas, explicit correction, infrastructure retry and per-launch accounting. | Exercise Factory's work plan and RAA's eight job contracts. Prove equivalent validation, independent retry exhaustion, cancellation during backoff and no unaccounted launches. |
+| **5.5. Real verification** | Grant toolchains and inputs, isolate writable builds, join policy and command checks, and retain required logs. | Run a policy-only check and a build/test sequence without modifying the candidate. Preserve the final diagnostic beyond a preview and expose it to an authorized repair. Fail explicitly on storage loss. |
+| **5.6. Consumer integration** | Qualify the required provider capabilities and manage local verification services. Exercise both reference applications through the public SDKs. | Prove readiness, service failure, cancellation, teardown and restricted connectivity. Rerun A through C and the two [consumer scenarios](#review-d-consumer-scenarios) from clean checkouts. **Stop for review D.** |
+| **6. Release** | After Review D approval, document the supported subset, finalize the schema and packaging, and exercise candidate artifacts in clean environments. | Every advertised platform passes confinement, packaging, and lifecycle gates. Both installed SDKs run the quickstart and consumer examples. At least one documented agent integration is qualified. |
+
+For each milestone 5 slice, prove the behavior in Rust and through both SDKs before adding more surface. Use the same inputs and normalized outcomes, not language-specific scheduling implementations. These are scenarios, not requirements to copy either consumer's APIs. Defer general branch selection, arbitrary multi-slot requests and public streaming handles until a separate approved scenario requires them. Complete logs alone do not justify a streaming API.
 
 ### Post-Review C simplification
 
@@ -404,7 +449,8 @@ At each stop, present a runnable example, the evidence below, and the smallest u
 | --- | --- | --- |
 | **A. SDK boundary** after 1, before persistence | Show both user programs and their normalized event traces for two dependent callbacks, competing runs, and cancellation on one slot. Identify where every scheduling decision is made. | Can both SDKs stay thin with this protocol? If either reconstructs graph state, interprets paths, or makes scheduling decisions, change the boundary before persisting it. |
 | **B. Recovery** after 2, before real processes or Git | Show stored revisions and an effect ledger for crashes before commit, after commit but before acknowledgement, and after an effect but before its result was saved. Demonstrate how an uncertain attempt is surfaced. | Is it unambiguous what can replay and what needs reconciliation? Reject silent data loss, automatic replay of uncertain effects, or a flush that succeeds before commit. |
-| **C. End-to-end viability** after 4, before expanding scope | Show the Factory example in both SDKs, native confinement and cancelled-tree evidence, the commit, invocation and publication records across restart, and a dependent task consuming a validated agent result with recording off and on. List the capabilities actually used. | Can the public API drive both workflows without private hooks, duplicate orchestration or log parsing? Approve a specific release scope, cut unnecessary features, or revise the design before adding platforms and providers. |
+| **C. End-to-end viability** after 4, before expanding scope | Show the Factory example in both SDKs, native confinement and cancelled-tree evidence, the commit, invocation and publication records across restart, and a dependent task consuming a validated agent result with recording off and on. | Can this workflow run without private hooks, duplicate orchestration or log parsing? Select consumer scenarios for expansion or revise the design. |
+| **D. Consumer fit** after 5.6, before 6 | Show runnable Factory and RAA examples in both SDKs, normalized grant and settlement traces, retained artifacts and recovery evidence. Distinguish fixture coverage from actual application and provider qualification. List remaining adoption gaps. | Can both applications use the same public primitives while retaining their own policies and state? Approve a specific release scope, narrow it or require a redesign. |
 
 **Stop early if a design assumption fails.** Do not wait for a scheduled review if the only apparent solution changes an approved boundary, weakens isolation or durability, requires unbounded buffering, or creates a second source of truth. Pause dependent work, show the smallest reproducer and the violated guarantee, and propose the simplest alternative. Resume only after the owner decides. An ordinary bug with a local fix is not a design escalation.
 
@@ -421,18 +467,35 @@ Use a temporary Git repository, a deterministic fake agent, and a transactional 
 
 Factory owns its queue, tracker logic, pricing policy, and storage schema. Cadre must support this scenario without embedding those application decisions.
 
+### Review D consumer scenarios
+
+Use small, deterministic repositories, the shared ACP test peer and local effect ledgers. Keep these examples runnable without access to either consumer repository, live accounts or public side effects. Compare each example with the corresponding consumer's actual contracts before claiming adoption readiness.
+
+**Factory: concurrent issue work and a background scan**
+
+1. Start a private read-only scan, expand its manifest and join by stable key. Queue higher-priority fixes on the same scheduler. Serialize conflicting Git operations while unrelated checkouts and agents overlap. Prove cancellation or release of one lease does not invalidate another.
+2. Extend the [Factory workflow](#reference-workflow-implement-verify-repair-publish) with a validated plan, authorized setup, an application diff guard and offline build/test checks. Exercise both a guard-only configuration and combined failures. Repair receives ordered diagnoses, not just exit codes. Confirm the published tree is the verified tree, including when the application squashes commits.
+3. Repeat the interruption and publication reconciliation cases using a revision-checked store. Restore the complete plan in the other SDK without the planner or transcript. Never waive a stale-head check or repeat publication to complete recovery.
+
+**RAA: weighted migration with application-owned recovery**
+
+1. Validate a unit DAG before dispatch. Plan one unit's tasks just in time. At equal run priority on a single contested task lane, a chain weighted 10 then 5 leading to a downstream unit of weight 100 must outrank an independent task of weight 50, even if the latter queued first. Check tails of 115 and 105; do not count the downstream unit twice.
+2. Schedule independent workers on private copies of a pinned revision. Keep source and attachments read-only. RAA locks overlapping target paths, serializes merges and chooses conflict resolution. Reject a stale merge, then verify the reconciled revision. Exercise `plan`, `plan-unit`, `replan`, `scaffold`, `task`, `repair`, `conflict` and `review` responses, including a valid failure requesting replanning.
+3. Pause without aborting active siblings. On a replan, cancel and drain the superseded work before admitting replacements. Restart from application-owned Git and ledger state **without** a Cadre checkpoint. Preserve completed independent units and spent repair budgets. After selective undo, revalidate affected dependents without repeating unrelated completed work.
+4. Run an isolated build followed by a comparison against the original program. Require a diagnostic marker after 70,000 bytes, recover it from a complete file with no live reader, and give the repair access only to the selected evidence. Repeat with a failed local service and a cancelled check. Neither may leave a process running or report successful verification.
+
 ## 9. Verification and release criteria
 
 | Layer | Required evidence |
 | --- | --- |
-| Graph core | Virtual-time replay for priorities, multi-slot reservation, backoff, timeout, cancellation, nested recovery, and invalidation. Assert lane usage never exceeds capacity, grants settle once, and terminal runs emit no further work. |
+| Graph core | Virtual-time replay for weighted priorities, direct and nested work, concurrent grants, pause, backoff, timeout, cancellation, recovery and invalidation. Assert lane usage never exceeds capacity, grants settle once, and terminal runs emit no further work. |
 | Persistence | Crash before save, after commit but before acknowledgement, during an effect, and after terminal save. Exercise conflicts, malformed snapshots, incompatible versions, native values in durable mode, and stale descendants. |
 | Transport | Split and coalesced frames, negotiated limits, invalid envelopes, encoded size boundaries, escaped text, dual-stream output, slow and abandoned consumers, temporary saturation versus permanent stalls, terminal ordering, simultaneous cancel/complete, EOF and unexpected runtime exit. |
 | Cross-language | Compare normalized actions, results, errors and snapshots. Resume a portable fixture from the other SDK, including a validated plan whose original agent and transcript are unavailable. Reject schema or workflow drift before reuse. |
-| OS and workspace | Actual confinement on every supported OS, offline verification, isolated environment, descendant termination, branch preservation, Git integrity, and concurrent checkout attempts. |
+| OS and workspace | Actual confinement on every supported OS, offline builds in scratch, restricted local services, complete command logs, descendant termination, branch preservation, Git integrity and independent lease lifetimes. |
 | Agent | Run the same fake ACP scenarios in Rust and both installed SDKs. Compare validated outputs, execution reports, launch counts and transcript bytes. Verify recording failures preserve usage and never authorize replay. Record capabilities from opt-in live qualification separately. |
 | Distribution | Rust formatting, clippy and workspace tests; generated schema drift check; Node build/typecheck/tests; Python tests; clean npm and wheel installs against matching binaries. Verify a mismatched binary fails at handshake. |
 
 Measure cold startup, callback round trips, peak buffering under a slow consumer or storage writer, cancellation latency, checkpoint size and recording overhead on representative workflows. Record the baseline and investigate regressions. Do not substitute line counts for these measurements.
 
-**Release rule:** ship only when a fresh consumer can install either SDK, consume a validated agent result independently of logging, run the reference workflow, interrupt it and recover without knowing the wire format or reimplementing graph semantics.
+**Release rule:** ship only the scope approved at Review D. A fresh installation of either SDK must run both reference scenarios, consume validated agent results independently of logging, and recover with either Cadre checkpoints or application-owned state as appropriate, without exposing the wire format or reimplementing graph semantics.
