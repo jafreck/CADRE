@@ -248,6 +248,10 @@ async def main(root: str, logs: str, commands: str) -> None:
         assert outcome and outcome["usage"].get("inputTokens") == 150
         for waiter in waiting:
             waiter.cancel()
+        await asyncio.sleep(0)
+        for waiter in waiting:
+            waiter.cancel()
+        assert await session.run_slot(again) == 2
         for waiter in waiting:
             try:
                 await waiter

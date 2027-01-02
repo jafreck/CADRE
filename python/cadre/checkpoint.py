@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import math
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
@@ -103,7 +104,8 @@ def portable(value: object, *, max_depth: int = 48) -> None:
 
 
 class Checkpoint:
-    def __init__(self, data: wire.Context, flush: Callable[[dict[str, object]], Awaitable[int]]):
+    def __init__(self, data: wire.Context,
+                 flush: Callable[[dict[str, object]], Awaitable[tuple[int, asyncio.CancelledError | None]]]):
         self.attempt = data["attempt"]
         self.revision = data["revision"]
         self._metadata = data["metadata"]
@@ -124,10 +126,12 @@ class Checkpoint:
         # Completion must not reapply flushed keys over a sibling's later writes.
         batch, self._changes = self._changes, {}
         try:
-            self.revision = await self._flush(batch)
+            self.revision, cancelled = await self._flush(batch)
         except BaseException:
             self._changes = batch | self._changes
             raise
+        if cancelled:
+            raise cancelled
 
     def completion(self, value: object) -> wire.Completion:
         portable(value)

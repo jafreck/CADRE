@@ -27,6 +27,23 @@ _PROTOCOL = 3
 _BUILD_ERROR = "expansion builder failed"
 
 
+async def _shield[T](
+    pending: asyncio.Future[T], on_cancel: Callable[[], None] | None = None,
+) -> tuple[T, asyncio.CancelledError | None]:
+    """Signal cancellation once, but drain the actual reply even across repeated cancel() calls."""
+    cancelled = None
+    while True:
+        try:
+            return await asyncio.shield(pending), cancelled
+        except asyncio.CancelledError as exc:
+            if pending.cancelled():
+                raise
+            if cancelled is None:
+                cancelled = exc
+                if on_cancel:
+                    on_cancel()
+
+
 @dataclass(frozen=True)
 class Execution:
     report: wire.Report
@@ -262,22 +279,32 @@ class Run:
             "params": {"handleId": self._handle},
         })
 
-    async def cancel(self) -> None:
+    def _request_cancel(self) -> None:
         if not self._finished.is_set() and not self._cancelling:
             self._cancelling = True
             self._session._cancel(self._handle)
-        await self._finished.wait()
-        if self._error and not isinstance(self._error, asyncio.CancelledError):
+
+    async def _wait(self, *, cancelling: bool = False) -> None:
+        # Event.wait gives each caller its own waiter. Wake it before the
+        # next invocation, without shield's extra event-loop turn.
+        cancelled = None
+        while not self._finished.is_set():
+            try:
+                await self._finished.wait()
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+                self._request_cancel()
+        if self._error and not (cancelling and isinstance(self._error, asyncio.CancelledError)):
             raise self._error
+        if cancelled:
+            raise cancelled
+
+    async def cancel(self) -> None:
+        self._request_cancel()
+        await self._wait(cancelling=True)
 
     async def result(self) -> Outputs:
-        try:
-            await self._finished.wait()
-        except asyncio.CancelledError:
-            await self.cancel()
-            raise
-        if self._error:
-            raise self._error
+        await self._wait()
         assert self._result is not None
         return self._result
 
@@ -393,22 +420,21 @@ class Run:
             self._save_error = error
         self._session._saved(self._handle, revision, committed)
 
-    async def _flush(self, invocation: int, changes: dict[str, object]) -> int:
+    async def _flush(self, invocation: int, changes: dict[str, object]) -> tuple[int, asyncio.CancelledError | None]:
         if (invocation in self._flushing or self._active.get(invocation) is not asyncio.current_task()
                 or self._finished.is_set()):
             raise RuntimeError("Flush requires the active callback and no outstanding flush")
         pending = self._flushing[invocation] = asyncio.get_running_loop().create_future()
         try:
             accepted = self._session._flush(self._handle, invocation, changes)
-            try:
-                await asyncio.shield(accepted)
-                return await asyncio.shield(pending)
-            except asyncio.CancelledError:
-                await accepted
-                await pending
-                raise
+            _, cancelled = await _shield(accepted)
+            revision, interrupted = await _shield(pending)
+            return revision, cancelled or interrupted
         finally:
             del self._flushing[invocation]
+            if pending.done():
+                # Session loss can fail both the acknowledgement and the commit.
+                pending.exception()
 
     def _stop_storage(self) -> None:
         if self._saving:
@@ -556,17 +582,11 @@ class Session:
             raise VerificationError(verification)
         return verification
 
+    async def _wait_reply(self, request: wire.Request) -> tuple[wire.ResultBody, asyncio.CancelledError | None]:
+        return await _shield(self._send(request), lambda: self._stop_request(request["id"]))
+
     async def _settle(self, request: wire.Request) -> wire.ResultBody:
-        pending = self._send(request)
-        cancelled = None
-        while True:
-            try:
-                result = await asyncio.shield(pending)
-                break
-            except asyncio.CancelledError as exc:
-                if cancelled is None:
-                    cancelled = exc
-                    self._stop_request(request["id"])
+        result, cancelled = await self._wait_reply(request)
         if cancelled:
             if (request["method"] == "workspace.apply"
                     and request["params"]["operation"]["action"] in ("checkout", "private")
@@ -613,14 +633,7 @@ class Session:
         else:
             request = {"kind": "request", "id": request_id, "method": "agent.run",
                        "params": {"launch": launch, "agent": agent, "invocation": invocation, "leaseId": lease_id}}
-        response = self._send(request)
-        cancelled = False
-        try:
-            result = await asyncio.shield(response)
-        except asyncio.CancelledError:
-            cancelled = True
-            self._stop_request(request_id)
-            result = await response
+        result, cancelled = await self._wait_reply(request)
         if "execution" not in result or result.get("invocation") != invocation:
             raise RuntimeError("Unexpected process result")
         report = result["execution"]
@@ -662,12 +675,10 @@ class Session:
                        "loops": [{"body": loop.body.id, "repair": loop.repair_id,
                                   "maxIterations": loop.max_iterations} for loop in loops]},
         }, run)
-        try:
-            await asyncio.shield(started)
-        except asyncio.CancelledError:
-            await started
+        _, cancelled = await _shield(started)
+        if cancelled:
             await run.cancel()
-            raise
+            raise cancelled
         return run
 
     def _send(self, request: wire.Request, run: Run | None = None) -> asyncio.Future[wire.ResultBody]:

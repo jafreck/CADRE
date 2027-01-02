@@ -225,6 +225,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             waiter = asyncio.create_task(run.result())
             asyncio.get_running_loop().call_soon(waiter.cancel)
             await cleaning.wait()
+            waiter.cancel()
             next_run = await session.start([Task("next", following)])
             self.assertFalse(waiter.done())
             release.set()
@@ -232,6 +233,29 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
                 await waiter
             await next_run.result()
         self.assertEqual(order, ["settled", "next"])
+
+    async def test_repeated_cancellation_drains_start_and_process_rejection_alongside_other_work(self) -> None:
+        async def block(_: Context) -> None:
+            await asyncio.Event().wait()
+
+        async def survive(_: Context) -> str:
+            return "unaffected"
+
+        async with asyncio.timeout(5), Session(runtime=BINARY) as session:
+            starting = asyncio.create_task(session.start([Task("block", block)]))
+            rejected = asyncio.create_task(session.exec({"program": "/usr/bin/true"}))
+            other = asyncio.create_task(session.run_slot(survive))
+            # Let both requests enqueue, then interrupt their in-flight waits twice.
+            for _ in range(2):
+                await asyncio.sleep(0)
+                starting.cancel()
+                rejected.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await starting
+            with self.assertRaises(RuntimeFailure) as failure:
+                await rejected
+            self.assertEqual(failure.exception.problem["code"], "NOT_AUTHORIZED")
+            self.assertEqual(await other, "unaffected")
 
     async def test_direct_leaves_share_graph_ranking_and_cancellation_but_not_other_lanes(self) -> None:
         release = asyncio.Event()
@@ -554,6 +578,42 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(PersistenceError) as failure:
                 await run.result()
             self.assertIsInstance(failure.exception.__cause__, OSError)
+
+    async def test_repeated_cancel_during_flush_observes_commit_before_propagating(self) -> None:
+        saving, release = asyncio.Event(), asyncio.Event()
+        callback: asyncio.Future[asyncio.Task[object]] = asyncio.get_running_loop().create_future()
+
+        class BlockingStore(Store):
+            async def save(self, run_key: str, expected_revision: int, snapshot: wire.Snapshot) -> int:
+                if snapshot["metadata"] and not snapshot["outputs"]:
+                    saving.set()
+                    await release.wait()
+                return await super().save(run_key, expected_revision, snapshot)
+
+        store = BlockingStore()
+
+        async def work(ctx: Context) -> int:
+            active = asyncio.current_task()
+            assert ctx.checkpoint and active
+            callback.set_result(active)
+            ctx.checkpoint.set_metadata("key", "value")
+            with self.assertRaises(asyncio.CancelledError):
+                await ctx.checkpoint.flush()
+            assert store.current
+            self.assertEqual(store.current["metadata"], {"key": "value"})
+            self.assertEqual(ctx.checkpoint.revision, store.current["revision"])
+            return ctx.checkpoint.revision
+
+        task = Task("flush", work)
+        async with asyncio.timeout(5), Session(runtime=BINARY) as session:
+            run = await session.start([task], durable=Durability("demo", "1", "job", store))
+            active = await callback
+            await saving.wait()
+            for _ in range(2):
+                active.cancel()
+                await asyncio.sleep(0)
+            release.set()
+            self.assertGreater((await run.result()).output(task), 1)
 
     async def test_cancelled_sibling_cleanup_cannot_replace_failing_durable_callback_cause(self) -> None:
         entered = asyncio.Event()
