@@ -10,7 +10,7 @@ $(local-sdk):
 	mkdir -p $(@D)
 	ln -s ../../../node $@
 
-.PHONY: sdk-parity factory integration migration scheduling build check native-check wire packages release-check
+.PHONY: sdk-parity factory integration migration scheduling control-flow build check native-check wire packages release-check
 sdk-parity: build $(local-sdk)
 	node $(scenarios)/sdk-parity/sdk-parity.ts "$(runtime)" > target/node.trace
 	PYTHONPATH=python python3 $(scenarios)/sdk-parity/sdk_parity.py "$(runtime)" > target/python.trace
@@ -40,10 +40,16 @@ scheduling: build $(local-sdk)
 	diff -u target/scheduling-node.trace target/scheduling-python.trace
 	cat target/scheduling-node.trace
 
+control-flow: build $(local-sdk)
+	timeout 30s node $(scenarios)/control-flow/control-flow.ts > target/control-node.trace
+	timeout 30s env PYTHONPATH=python python3 $(scenarios)/control-flow/control_flow.py > target/control-python.trace
+	diff -u target/control-node.trace target/control-python.trace
+	cat target/control-node.trace
+
 build:
 	cargo build --locked
 
-check: sdk-parity scheduling
+check: sdk-parity scheduling control-flow
 	cargo fmt --check
 	cargo clippy --locked --all-targets -- -D warnings
 	cargo test --locked --lib --bins --test scheduler --test pipe

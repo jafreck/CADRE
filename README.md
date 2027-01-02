@@ -105,6 +105,8 @@ and `ctx.retry`.
 - [Schedule work](docs/workflows.md#shared-scheduling). Set priorities and
   lanes, expand a manifest into parallel tasks or cancel a run. Callbacks run
   in your own process; keep the event loop responsive.
+- [Compose a graph](docs/workflows.md#control-flow). Use `map` for ordered
+  parallel results, `branch` to select one path and `loop` for bounded iteration.
 - [Run commands and agents](docs/execution.md). Use `ctx.exec` and `ctx.agent`
   inside a task. Await each call so cancellation and cleanup finish before
   the callback returns. Validate an agent's complete response independently

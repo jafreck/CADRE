@@ -29,11 +29,101 @@ arbitrary host code. Runtime loss fails outstanding work without replay.
 
 `expand(id, source, build)` returns a task whose value is a map keyed by
 child ID. `source` is a scheduled manifest task. Its synchronous, pure
-builder returns a list of tasks with unique IDs across the run and
+builder returns a list of tasks with unique IDs in the enclosing scope and
 dependencies on the source or one another. Nest expansions up to 16 levels.
 Rust validates the whole graph before granting any child. See
 [Node](../tests/integration/scheduling/scheduling.ts) and
 [Python](../tests/integration/scheduling/scheduling.py) examples of weighted graphs and keyed results.
+
+## Control flow
+
+The four primitives are `task`, `branch`, `loop` and `expand`. Python also
+accepts `Task(...)`. Use the same `session.start` for the whole graph.
+Rust schedules all children on the session's lanes. Waiting for a subgraph
+does not take a callback slot, so a single slot is enough.
+
+```ts
+const files = task("files", () => ["a", "b", "a"]);
+const sizes = map("sizes", files, name => name.length);
+const edit = task("edit", ctx => ctx.attempt.iteration);
+const check = task("check", ctx => ctx.output(edit) === 2);
+const fix = loop("fix", chain(edit, check), {
+  maxIterations: 2, until: state => state.previous?.check === true,
+  requireConvergence: true,
+});
+const choose = branch("choose", ctx => ctx.output(sizes).length ? "edit" : null,
+  { edit: [fix] }, [sizes]);
+const run = await session.start([files, sizes, choose]);
+console.log((await run.result).output(choose)); // selected: "edit", outputs.fix.reason: "until"
+```
+
+The same control decisions in Python, using async `discover`, `size(name,
+index, ctx)`, `edit_file` and `check_edit` callbacks:
+
+```python
+files = cadre.task("files", discover)
+sizes = cadre.map("sizes", files, size)
+edit = cadre.task("edit", edit_file)
+check = cadre.task("check", check_edit)
+fix = cadre.loop("fix", cadre.chain(edit, check), max_iterations=2,
+                 until=lambda state: state.previous is not None and state.previous["check"] is True,
+                 require_convergence=True)
+choose = cadre.branch("choose", lambda ctx: "edit" if ctx.output(sizes) else None,
+                      {"edit": [fix]}, [sizes])
+run = await session.start([files, sizes, choose])
+print((await run.result()).output(choose))
+```
+
+See the complete [Node](../tests/integration/control-flow/control-flow.ts) and
+[Python](../tests/integration/control-flow/control_flow.py) programs. These
+checks are application predicates, not proof of a verified Git revision.
+
+- `branch` calls the selector once. A name selects a case; booleans select
+  `then`/`else`. An unknown case fails the run. `null`/`None` skips with
+  `selected` null and empty `outputs`. A selected empty graph retains its name.
+  No callback or hook runs for unselected cases.
+- `loop` takes a fixed task list or a synchronous factory receiving `state`.
+  Set `maxIterations`/`max_iterations` from 1 to 8. `while`/`while_` can stop
+  before the first body. `until` tests each successful body, including the
+  last, before the next precondition. `state.iteration` starts at 1 and
+  `state.previous` holds the latest successful outputs, including the current
+  body during `until`. Pass dependencies in the loop options to read them
+  with `state.output(task)`. The result has successful `iterations` keyed by
+  local task ID within each round and a `reason`: `while`, `until` or
+  `exhausted`. `requireConvergence`/`require_convergence` turns exhaustion
+  into failure.
+- `recover(ctx, cause)` is an optional scheduled callback for a failed body
+  with a remaining iteration. Rust cancels and drains unfinished siblings
+  before recovery. A successful recovery permits the next body; the failed
+  round counts against the bound but is not a result. Recovery cannot undo
+  effects or completed hooks. Cancellation, builder errors and hook failures
+  do not request recovery. Agent retries stay in the same iteration.
+
+Selectors, predicates and builders are synchronous host code. Keep them pure;
+use tasks for I/O. `plan` reports only the submitted graph and its estimates,
+without running these functions. Every branch case, loop body, recovery and
+map gets its own numeric `attempt.scope` (root `0`); IDs can repeat across
+scopes but cannot shadow imported dependencies. Declare imported dependencies
+on the composite and on the child reading them. A plain expansion shares its
+enclosing scope. Read scoped outputs via the composite, not the root view.
+The 1,024-node limit includes all generated tasks across all rounds, even
+discarded ones. Composite nesting is limited to 16 levels. Keep retained
+native outputs small; the node bound is not a byte limit.
+
+### SDK helpers
+
+`chain(a, b, c)` adds sequential edges and preserves existing dependencies
+and original task references without mutating the originals. `map` (Python:
+`cadre.map`) expands a sequence into independent `(item, index, ctx)` callbacks.
+Results preserve input order and duplicates; empty input yields `[]`.
+Use `expand` instead for dependencies between children or named results.
+
+`agentTask(id, launch, agent)` / `agent_task` returns the full agent result
+with usage, decoding and opt-in retries. `commandTask(id, launch)` /
+`command_task` returns the execution report, streams and any log reference.
+A nonzero exit **does not throw**. Inspect `report.status` and `exitCode`
+before treating a command as successful. Both helpers are ordinary tasks
+and use the invocation's cancellation and policy.
 
 ## Git workspaces
 

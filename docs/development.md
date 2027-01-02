@@ -26,7 +26,11 @@ peers in `tests/fixtures/`. For source runs, Make links the Node SDK under
 to scenarios that opt into the development executable. Neither SDK reads that
 variable itself. Clean-install checks run without the link or these variables.
 
-`make check` includes scheduling demonstrations, Rust formatting, Clippy, Rust and
+`make control-flow` compares the two SDKs' discovery, ordered map, branch,
+bounded edit/check loop and result-consumption traces with one and three
+slots. Both the selected and skipped paths also run from installed archives.
+
+`make check` includes scheduling and control-flow demonstrations, Rust formatting, Clippy, Rust and
 pipe tests, TypeScript compilation, Pyright, and both SDK suites. The SDK tests
 also use a [deliberately broken peer](../tests/fixtures/peer.py) for lifecycle faults.
 

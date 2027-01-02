@@ -110,7 +110,7 @@ def exercise(app: Path, providers: dict[str, Path | None], *, providers_only: bo
         return
 
     (app / "target").mkdir()
-    callbacks = ("sdk-parity", "scheduling")
+    callbacks = ("sdk-parity", "scheduling", "control-flow")
     folders = [app / scenarios / name for name in callbacks] if callbacks_only else list((app / scenarios).glob("*/"))
     run("node", TOOLS / "typescript/bin/tsc", "--noEmit", "--strict", "--target", "esnext", "--module", "nodenext",
         "--allowImportingTsExtensions", "--typeRoots", TOOLS / "@types", "--types", "node",
