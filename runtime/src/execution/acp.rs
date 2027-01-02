@@ -516,7 +516,7 @@ impl Sandbox {
         let stdout = tokio::spawn(drain(peer.output, peer.recording, 2, 0));
         let mut settled = process.settle(stdout, stderr).await;
         let mut result = peer.result;
-        result.cleanup_error = settled.cleanup_error;
+        result.cleanup_error = settled.diagnostic.is_some();
         if let Some(writer) = recorder {
             let complete = settled.finish_recording(writer).await;
             result.transcript.as_mut().unwrap().complete = complete;

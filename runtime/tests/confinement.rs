@@ -641,11 +641,14 @@ async fn failed_log_finalization_keeps_the_command_exit_and_previews() {
         assert_eq!(result.report.exit_code, Some(code));
         assert_eq!(result.stdout, b"out\n");
         assert_eq!(result.stderr, b"err\n");
-        let [issue] = &result.report.settlement_errors[..] else {
-            panic!("expected just the failed recording: {:?}", result.report);
-        };
-        assert_eq!(issue.stage, "finishRecording");
-        assert_eq!(issue.kind, "NotFound");
+        assert!(
+            result
+                .report
+                .diagnostic
+                .as_deref()
+                .unwrap()
+                .contains("recording: NotFound")
+        );
         let log = result.report.log.unwrap();
         assert_eq!(log.id, id);
         assert!(!log.complete && !logs.join(format!("{id}.command")).exists());

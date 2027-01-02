@@ -647,12 +647,12 @@ export interface StreamLimits {
 }
 export interface Report {
   agent?: AgentOutcome | null;
+  diagnostic?: string | null;
   effective: Effective;
   exitCode?: number | null;
   log?: CommandLog | null;
   proof?: Proof | null;
   serviceError?: string | null;
-  settlementErrors?: SettlementError[];
   status: Status;
   stderrTruncated: boolean;
   stdoutTruncated: boolean;
@@ -703,14 +703,6 @@ export interface Proof {
   protectedWriteDenied: boolean;
   workspaceWritable: boolean;
 }
-/**
- * Failure after launch. Do not expose host paths or arbitrary error messages.
- */
-export interface SettlementError {
-  kind: string;
-  osCode?: number | null;
-  stage: string;
-}
 export interface Verification {
   advisories?: CheckFailure[];
   commands: CommandSettlement[];
@@ -725,10 +717,10 @@ export interface CheckFailure {
   reason: string;
 }
 export interface CommandSettlement {
+  diagnostic?: string | null;
   exitCode?: number | null;
   log?: CommandLog | null;
   serviceError?: string | null;
-  settlementErrors?: SettlementError[];
   status: Status;
 }
 export interface Info {

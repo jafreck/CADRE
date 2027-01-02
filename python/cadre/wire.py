@@ -437,12 +437,6 @@ class Service(TypedDict):
     program: str
 
 
-class SettlementError(TypedDict):
-    kind: str
-    osCode: NotRequired[int | None]
-    stage: str
-
-
 type Status = Literal['completed', 'failed', 'cancelled', 'timedOut']
 
 
@@ -548,10 +542,10 @@ class CheckFailure(TypedDict):
 
 
 class CommandSettlement(TypedDict):
+    diagnostic: NotRequired[str | None]
     exitCode: NotRequired[int | None]
     log: NotRequired[CommandLog | None]
     serviceError: NotRequired[str | None]
-    settlementErrors: NotRequired[list[SettlementError]]
     status: Status
 
 
@@ -572,12 +566,12 @@ class Policy(TypedDict):
 
 class Report(TypedDict):
     agent: NotRequired[AgentOutcome | None]
+    diagnostic: NotRequired[str | None]
     effective: Effective
     exitCode: NotRequired[int | None]
     log: NotRequired[CommandLog | None]
     proof: NotRequired[Proof | None]
     serviceError: NotRequired[str | None]
-    settlementErrors: NotRequired[list[SettlementError]]
     status: Status
     stderrTruncated: bool
     stdoutTruncated: bool

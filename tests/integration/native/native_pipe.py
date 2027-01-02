@@ -252,8 +252,7 @@ def recording(root: Path, logs: Path, disk_full: bool) -> None:
                 assert report["errorCode"] == "RECORDING_FAILED"
                 assert report["commands"][0]["log"] == {"id": "build", "complete": False}
                 assert report["commands"][0]["status"] == "failed"
-                issue, = report["commands"][0]["settlementErrors"]
-                assert issue["stage"] in ("recordStream", "finishRecording") and issue["osCode"] == errno.EFBIG, issue
+                assert f"OS error {errno.EFBIG}" in report["commands"][0]["diagnostic"], report
                 assert (commands / "build.partial").is_dir() and not (commands / "build.command").exists()
             else:
                 (commands / "claimed.partial").mkdir()
@@ -277,11 +276,10 @@ def recording(root: Path, logs: Path, disk_full: bool) -> None:
         assert report["transcript"] == {"id": mode, "complete": not disk_full}
         if disk_full:
             assert execution["status"] == "failed" and report["recordingError"]
-            issue, = execution["settlementErrors"]
-            assert issue["osCode"] == errno.EFBIG, issue
+            assert f"OS error {errno.EFBIG}" in execution["diagnostic"], execution
             assert (logs / "disk.partial").is_file() and not (logs / "disk.transcript").exists()
         else:
-            assert "settlementErrors" not in execution
+            assert "diagnostic" not in execution
             data = channels(logs / "audit.transcript")
             assert data[1] == (root / "received").read_bytes()
             assert data[2] == (root / "sent").read_bytes()

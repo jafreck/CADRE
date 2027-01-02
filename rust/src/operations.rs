@@ -9,8 +9,7 @@ use std::sync::{Arc, OnceLock, Weak};
 
 pub use cadre_runtime::execution::{
     Agent, AgentOutcome, AgentOutput, CONFINEMENT_SUPPORTED, CommandLog, Effective, Execution,
-    Launch, OutputRequest, Policy, Proof, Report, Service, SettlementError, Status, Tool,
-    Transcript, Usage,
+    Launch, OutputRequest, Policy, Proof, Report, Service, Status, Tool, Transcript, Usage,
 };
 pub use cadre_runtime::schema::Schema;
 pub use cadre_runtime::session::PolicyCheck;
@@ -61,7 +60,6 @@ pub struct AgentSettlement {
     pub transcript: Option<Transcript>,
     pub recording_error: bool,
     pub cleanup_error: bool,
-    pub settlement_errors: Vec<SettlementError>,
 }
 
 impl AgentSettlement {
@@ -93,9 +91,6 @@ impl AgentSettlement {
                 }),
             recording_error: agent.is_some_and(|a| a.recording_error),
             cleanup_error: agent.is_some_and(|a| a.cleanup_error),
-            settlement_errors: report
-                .map(|r| r.settlement_errors.clone())
-                .unwrap_or_default(),
         }
     }
 }

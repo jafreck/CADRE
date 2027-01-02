@@ -17,7 +17,7 @@ mod storage;
 mod transcript;
 use super::{
     AgentOutcome, CAPTURE, CommandLog, DEFAULT_RESULT_BYTES, Effective, Execution, Launch, Policy,
-    Proof, Report, Service, SettlementError, Status, Tool, agent,
+    Proof, Report, Service, Status, Tool, agent,
 };
 use pipeline::{Role, Startup};
 use services::Group;

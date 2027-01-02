@@ -1,8 +1,7 @@
 //! Bounded capture, pipe teardown and execution reports for all process roles.
 use super::pipeline::Process;
 use super::{
-    AgentOutcome, CAPTURE, CommandLog, DRAIN, Effective, Execution, Report, SettlementError,
-    Status, transcript,
+    AgentOutcome, CAPTURE, CommandLog, DRAIN, Effective, Execution, Report, Status, transcript,
 };
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -21,8 +20,15 @@ pub(super) struct Settlement {
     exit_code: Option<i32>,
     stdout: Capture,
     stderr: Capture,
-    pub(super) cleanup_error: bool,
-    errors: Vec<SettlementError>,
+    pub(super) diagnostic: Option<String>,
+}
+
+// Never forward arbitrary I/O error text, which can include private host paths.
+fn diagnostic(operation: &str, error: &io::Error) -> String {
+    match error.raw_os_error() {
+        Some(code) => format!("{operation}: {:?} (OS error {code})", error.kind()),
+        None => format!("{operation}: {:?}", error.kind()),
+    }
 }
 
 pub(crate) async fn capture(stream: impl AsyncRead + Unpin) -> io::Result<(Vec<u8>, bool)> {
@@ -80,45 +86,29 @@ impl Process {
         stdout: JoinHandle<io::Result<Capture>>,
         stderr: JoinHandle<io::Result<Capture>>,
     ) -> Settlement {
-        // The outer timeout drops the backend future. Keep its last stage here.
-        let mut stage = "terminate";
-        let exit = self.reap(&mut stage).await;
+        let exit = self.reap().await;
         let (stdout, stderr) = tokio::join!(finish_pipe(stdout), finish_pipe(stderr));
-        Settlement::from_results(stage, exit, stdout, stderr)
-    }
-}
-
-impl Settlement {
-    fn from_results(
-        stage: &'static str,
-        exit: io::Result<Option<i32>>,
-        stdout: io::Result<Capture>,
-        stderr: io::Result<Capture>,
-    ) -> Self {
-        let mut errors = Vec::new();
-        if let Err(error) = &exit {
-            errors.push(SettlementError::new(stage, error));
-        }
-        for (stream, result) in [("drainStdout", &stdout), ("drainStderr", &stderr)] {
-            if let Err(error) = result {
-                errors.push(SettlementError::new(stream, error));
-            }
-        }
         Settlement {
-            cleanup_error: !errors.is_empty(),
-            errors,
+            diagnostic: exit
+                .as_ref()
+                .err()
+                .map(|e| diagnostic("teardown", e))
+                .or_else(|| stdout.as_ref().err().map(|e| diagnostic("stdout drain", e)))
+                .or_else(|| stderr.as_ref().err().map(|e| diagnostic("stderr drain", e))),
             exit_code: exit.ok().flatten(),
             stdout: stdout.unwrap_or_default(),
             stderr: stderr.unwrap_or_default(),
         }
     }
+}
 
+impl Settlement {
     pub(super) async fn finish_recording(&mut self, writer: transcript::Recorder) -> bool {
-        if self.cleanup_error {
+        if self.diagnostic.is_some() {
             return false;
         }
         if let Err(error) = writer.finish(self.stdout.saved && self.stderr.saved).await {
-            self.errors.push(error);
+            self.diagnostic = Some(diagnostic("recording", &error));
             return false;
         }
         true
@@ -131,9 +121,7 @@ impl Settlement {
         agent: Option<AgentOutcome>,
         log: Option<CommandLog>,
     ) -> Execution {
-        if status == Status::Completed
-            && (self.cleanup_error || log.as_ref().is_some_and(|log| !log.complete))
-        {
+        if status == Status::Completed && self.diagnostic.is_some() {
             status = Status::Failed;
         }
         Execution {
@@ -144,7 +132,7 @@ impl Settlement {
                 stdout_truncated: self.stdout.truncated,
                 stderr_truncated: self.stderr.truncated,
                 log,
-                settlement_errors: self.errors,
+                diagnostic: self.diagnostic,
                 ..Report::new(effective, status, agent)
             },
         }
@@ -152,20 +140,9 @@ impl Settlement {
 }
 
 #[test]
-fn teardown_timeout_preserves_pipe_errors_without_leaking_messages() {
-    let settled = Settlement::from_results(
-        "waitProcessGroup",
-        Err(io::ErrorKind::TimedOut.into()),
-        Err(io::Error::from_raw_os_error(5)),
-        Err(io::Error::other("private host details")),
-    );
-    assert!(settled.cleanup_error);
+fn diagnostic_omits_private_error_text() {
     assert_eq!(
-        serde_json::to_value(&settled.errors).unwrap(),
-        serde_json::json!([
-            {"stage":"waitProcessGroup", "kind":"TimedOut"},
-            {"stage":"drainStdout", "kind":format!("{:?}", io::Error::from_raw_os_error(5).kind()), "osCode":5},
-            {"stage":"drainStderr", "kind":"Other"},
-        ])
+        diagnostic("teardown", &io::Error::other("private host details")),
+        "teardown: Other"
     );
 }

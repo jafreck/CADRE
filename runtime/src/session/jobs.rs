@@ -641,7 +641,7 @@ impl Checks {
                     status,
                     exit_code: None,
                     service_error: None,
-                    settlement_errors: vec![],
+                    diagnostic: None,
                     log: None,
                 })
                 .collect(),
@@ -708,7 +708,7 @@ async fn check(
                 status: report.status,
                 exit_code: report.exit_code,
                 service_error: report.service_error,
-                settlement_errors: report.settlement_errors,
+                diagnostic: report.diagnostic,
                 log: report.log,
             },
             Err(_) => {
@@ -719,7 +719,7 @@ async fn check(
                     status: Status::Failed,
                     exit_code: None,
                     service_error: None,
-                    settlement_errors: vec![],
+                    diagnostic: None,
                     log: None,
                 }
             }

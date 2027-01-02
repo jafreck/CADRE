@@ -165,5 +165,5 @@ async fn supervise(
         _ = stop => matches!(process.child.try_wait(), Ok(None)),
     };
     let settled = process.settle(stdout, stderr).await;
-    expected && !settled.cleanup_error
+    expected && settled.diagnostic.is_none()
 }

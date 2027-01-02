@@ -1,7 +1,7 @@
 //! Private binary log: `CADRE\x01`, then (u64 sequence from zero, u8 channel,
 //! u16 length, payload). Integers are big-endian. Only `.transcript` is complete.
 
-use super::{SettlementError, storage::Artifact};
+use super::storage::Artifact;
 use std::fs::File;
 use std::io::{self, Write};
 use std::time::Duration;
@@ -127,43 +127,22 @@ impl Recorder {
         }
     }
 
-    pub(super) async fn finish(self, saved: bool) -> Result<(), SettlementError> {
-        if !saved {
-            // A failed reservation means the writer either exited or stalled.
-            // Preserve its I/O error if it exited, but never publish a partial stream.
-            let error = if self.sink.queue.is_closed() {
-                match tokio::time::timeout(STALL, self.done).await {
-                    Ok(Ok(Err(error))) => error,
-                    Ok(_) => io::ErrorKind::BrokenPipe.into(),
-                    Err(error) => error.into(),
-                }
-            } else {
-                io::ErrorKind::TimedOut.into()
-            };
-            return Err(SettlementError::new("recordStream", &error));
+    pub(super) async fn finish(self, saved: bool) -> io::Result<()> {
+        // A closed writer can still return the underlying write error.
+        if !saved && !self.sink.queue.is_closed() {
+            return Err(io::ErrorKind::TimedOut.into());
         }
-        let target = self
-            .finalize()
-            .await
-            .map_err(|error| SettlementError::new("finishRecording", &error))?;
-        // Only this final poll can publish. Dropping the future while sync or
-        // close is blocked leaves no background task authorized to rename.
-        target
-            .publish()
-            .map_err(|error| SettlementError::new("publishRecording", &error))
-    }
-
-    async fn finalize(self) -> io::Result<Artifact> {
         let end = Instant::now() + STALL;
         let target = timeout_at(end, async {
             let _ = self.sink.queue.send(Work::Finish).await;
             self.done.await.map_err(io::Error::other)?
         })
         .await??;
-        if Instant::now() >= end {
+        if !saved || Instant::now() >= end {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        Ok(target)
+        // Only this final poll can publish, never a cancelled background writer.
+        target.publish()
     }
 }
 

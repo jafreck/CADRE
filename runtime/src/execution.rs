@@ -38,27 +38,6 @@ pub struct Proof {
     pub network_denied: bool,
 }
 
-/// Failure after launch. Do not expose host paths or arbitrary error messages.
-#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct SettlementError {
-    pub stage: &'static str,
-    pub kind: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub os_code: Option<i32>,
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-impl SettlementError {
-    fn new(stage: &'static str, error: &std::io::Error) -> Self {
-        Self {
-            stage,
-            kind: format!("{:?}", error.kind()),
-            os_code: error.raw_os_error(),
-        }
-    }
-}
-
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Report {
@@ -73,8 +52,8 @@ pub struct Report {
     pub log: Option<CommandLog>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service_error: Option<&'static str>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub settlement_errors: Vec<SettlementError>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -110,7 +89,7 @@ impl Report {
             proof: None,
             log: None,
             service_error: None,
-            settlement_errors: vec![],
+            diagnostic: None,
         }
     }
 }

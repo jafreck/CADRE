@@ -160,21 +160,14 @@ impl Guard {
         Ok((self, child, pid))
     }
 
-    pub(super) async fn stop(
-        &mut self,
-        child: &mut Child,
-        stage: &mut &'static str,
-    ) -> io::Result<Option<i32>> {
+    pub(super) async fn stop(&mut self, child: &mut Child) -> io::Result<Option<i32>> {
         let group = self.group.unwrap();
         match kill_process_group(group, Signal::KILL) {
             Ok(()) | Err(Errno::SRCH) => (),
             Err(e) => return Err(e.into()),
         }
-        *stage = "waitChild";
         let status = child.wait().await?;
-        *stage = "waitMonitor";
         self.monitor.as_mut().unwrap().wait().await?;
-        *stage = "waitProcessGroup";
         wait_for_group_exit(|| test_kill_process_group(group)).await?;
         self.group = None;
         Ok(status.code())
