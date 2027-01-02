@@ -165,11 +165,14 @@ impl Graph {
     }
 
     fn node_mut(&mut self, id: TaskId) -> Option<&mut Node> {
-        let node = self.nodes.iter_mut().find(|n| n.id == id);
-        if node.is_none() {
-            self.error = Some("target task belongs to a different graph".into());
+        // Nodes are appended in monotonically increasing TaskId order, even after cloning.
+        match self.nodes.binary_search_by_key(&id, |n| n.id) {
+            Ok(index) => Some(&mut self.nodes[index]),
+            Err(_) => {
+                self.error = Some("target task belongs to a different graph".into());
+                None
+            }
         }
-        node
     }
 
     pub fn depends_on<T, D>(&mut self, target: Task<T>, dependency: Task<D>) -> &mut Self {

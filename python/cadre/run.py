@@ -172,7 +172,8 @@ def _item_id(source: Task[object], index: int) -> str:
     return f"i{key}" if key == source.id else key
 
 
-def map[S, T](id: str, source: Task[Sequence[S]], async_fn: Callable[[S, int, Context], Awaitable[T]]) -> Task[list[T]]:
+def map[S, T](id: str, source: Task[Sequence[S]], async_fn: Callable[[S, int, Context], Awaitable[T]],
+              **options: Unpack[_Options]) -> Task[list[T]]:
     """Run one independent callback per item, collecting outputs in input order."""
     def child(index: int, item: S) -> Task[T]:
         return Task(_item_id(source, index), lambda ctx: async_fn(item, index, ctx), (source,))
@@ -182,7 +183,7 @@ def map[S, T](id: str, source: Task[Sequence[S]], async_fn: Callable[[S, int, Co
             raise TypeError("Expected a sequence as map input")
         return [child(i, item) for i, item in enumerate(cast(Sequence[S], value))]
 
-    return Task(id, None, (source,), _build=build, _scoped=True)
+    return Task(id, None, (source,), _build=build, _scoped=True, **options)
 
 
 def _lower(tasks: Sequence[Task[object]]) -> list[wire.Task]:

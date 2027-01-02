@@ -427,7 +427,7 @@ impl Workflow {
     // Validate it in isolation before changing the existing graph or grants.
     fn append(
         &mut self,
-        tasks: Vec<Task>,
+        mut tasks: Vec<Task>,
         parent: Option<usize>,
         lanes: &BTreeMap<String, u32>,
     ) -> Result<(), &'static str> {
@@ -440,6 +440,16 @@ impl Workflow {
         let end = start + tasks.len();
         let depth = parent.map_or(0, |p| self.nodes[p].depth + 1);
         let scope = parent.map_or(0, |p| self.child_scope(p));
+        if let Some(map) = parent
+            .map(|p| &self.definition.tasks[p])
+            .filter(|t| t.scoped)
+        {
+            for item in &mut tasks {
+                item.lane.clone_from(&map.lane);
+                item.weight = map.weight;
+                item.retry = map.retry;
+            }
+        }
         let iteration = parent.map_or(1, |p| match self.definition.tasks[p].control {
             Some(Control::Loop { .. }) => self.nodes[p].round.iteration(),
             _ => self.nodes[p].iteration,
@@ -473,6 +483,9 @@ impl Workflow {
             if task.lane != "default" && !lanes.contains_key(&task.lane) {
                 return Err("unknown task lane");
             }
+            if (task.expand || task.control.is_some()) && !task.scoped && task.lane != "default" {
+                return Err("assign lanes to callbacks, not builders");
+            }
             let verification = scope == 0 && loops.iter().any(|l| l.body == task.id);
             if task.scoped && !task.expand
                 || task.control.is_some()
@@ -482,7 +495,7 @@ impl Workflow {
                 return Err("invalid control task or iteration bound");
             }
             if let Some(policy) = task.retry
-                && (task.expand
+                && (task.expand && !task.scoped
                     || task.control.is_some()
                     || verification
                     || policy.delay_ms > MAX_DELAY_MS)

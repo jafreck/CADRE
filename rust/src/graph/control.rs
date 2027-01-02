@@ -150,10 +150,11 @@ impl Graph {
             for index in 0..items.len() {
                 let items = items.clone();
                 let apply = apply.clone();
-                let item = children.task(map_key(name, index), move |ctx| {
-                    apply(&items[index], index, ctx)
-                });
-                children.depends_on(item, source);
+                children.add::<T>(
+                    map_key(name, index),
+                    Kind::Callback(callback(move |ctx| apply(&items[index], index, ctx))),
+                    vec![source.id],
+                );
             }
             Ok(())
         });

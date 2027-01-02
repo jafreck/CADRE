@@ -192,6 +192,10 @@ native outputs small; the node bound is not a byte limit.
 and original task references without mutating the originals. `map` (Python:
 `cadre.map`) expands a sequence into independent `(item, index, ctx)` callbacks.
 Results preserve input order and duplicates; empty input yields `[]`.
+Set `lane`, `weight` and `retry` on the map to schedule each item, for example
+`graph.lane(items, "work")` in Rust, `map("items", source, apply, { lane: "work" })`
+in Node, or `cadre.map("items", source, apply, lane="work")` in Python.
+For other builders, assign lanes directly to their callbacks.
 Use `expand` instead for dependencies between children or named results.
 
 `agentTask(id, launch, agent)` / `agent_task` returns the full agent result

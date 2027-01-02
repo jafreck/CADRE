@@ -19,15 +19,18 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         async def seed(_: Context) -> list[int]:
             return [1, 2]
 
+        both = asyncio.Barrier(2)
+
         async def item(n: int, index: int, ctx: Context) -> int:
+            await asyncio.wait_for(both.wait(), timeout=5)
             return n
 
         source = task("seed", seed)
-        items = map("items", source, item)
-        async with Session(runtime=BINARY, limits={"maxTasks": 3}) as session:
+        items = map("items", source, item, lane="work")
+        async with Session(runtime=BINARY, lanes={"work": 2}, limits={"maxTasks": 3}) as session:
             with self.assertRaisesRegex(RuntimeError, "expansion limit"):
                 await (await session.start([source, items])).result()
-        async with Session(runtime=BINARY, lanes={"default": 300}, limits={"maxCallbacks": 300}) as session:
+        async with Session(runtime=BINARY, lanes={"work": 300}, limits={"maxCallbacks": 300}) as session:
             self.assertEqual((await (await session.start([source, items])).result()).output(items), [1, 2])
         with self.assertRaises(RuntimeFailure):
             async with Session(runtime=BINARY, limits={"maxProcesses": 0}):
