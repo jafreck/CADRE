@@ -72,6 +72,13 @@ def macos(root: Path) -> None:
         raise RuntimeError("process group survived teardown")
 
 
+def windows(root: Path) -> None:
+    subprocess.run(["cl", "/nologo", "/W4", "/EHsc", "/MT", HERE / "windows.cpp",
+                    "/Fe:probe.exe", "userenv.lib", "advapi32.lib"], cwd=root, check=True)
+    subprocess.run(["icacls", "out", "/setintegritylevel", "(OI)(CI)L"], cwd=root, check=True)
+    subprocess.run([root / "probe.exe", "fixture"], cwd=root, check=True, timeout=60)
+
+
 def main() -> None:
     print(platform.platform(), platform.machine(), flush=True)
     Path("target").mkdir(exist_ok=True)
@@ -81,8 +88,10 @@ def main() -> None:
         (root / "out").mkdir()
         if sys.platform == "darwin":
             macos(root)
+        elif sys.platform == "win32":
+            windows(root)
         else:
-            raise SystemExit("native feasibility requires macOS")
+            raise SystemExit("native feasibility requires macOS or Windows")
         if (root / "input").read_bytes() != b"x":
             raise RuntimeError("read-only fixture changed")
         for role in ("child", "descendant"):
