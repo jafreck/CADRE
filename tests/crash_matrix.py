@@ -12,6 +12,21 @@ COMMANDS = {"node": ["node", "node/review-b.ts"], "python": [sys.executable, "py
 CRASHES = ("before-commit", "lost-launch-ack", "lost-flush-ack", "after-flush", "after-effect", "lost-result-ack")
 
 
+def ledger(path: Path) -> sqlite3.Connection:
+    db = sqlite3.connect(path, isolation_level=None)
+    db.executescript((ROOT / "tests/store.sql").read_text())
+    # A later save containing the attempt does not establish intent-before-launch.
+    db.executescript("""
+        CREATE TRIGGER require_intent BEFORE INSERT ON launches BEGIN
+            SELECT RAISE(ABORT, 'launch before committed intent') WHERE NOT EXISTS (
+                SELECT 1 FROM json_each((SELECT snapshot FROM saves ORDER BY revision DESC LIMIT 1), '$.attempts')
+                WHERE value ->> 'attemptId' = NEW.attempt AND value ->> 'operationKey' = NEW.operation
+            );
+        END;
+    """)
+    return db
+
+
 def execute(host: str, path: Path, fault: str, code: int) -> list[dict]:
     child = subprocess.run([*COMMANDS[host], RUNTIME, path, fault], cwd=ROOT,
                            timeout=15, capture_output=True, text=True)
@@ -30,8 +45,7 @@ def revisions(snapshots: list[dict]) -> str:
 
 def scenario(first: str, second: str, fault: str, directory: Path) -> tuple[str, dict]:
     path = directory / f"{first}-{fault}.db"
-    db = sqlite3.connect(path, isolation_level=None)
-    db.executescript((ROOT / "tests/store.sql").read_text())
+    db = ledger(path)
     failed = fault.startswith("fail-")
     output = execute(first, path, fault, 1 if failed else 75)
     before = history(db)
@@ -68,9 +82,6 @@ def scenario(first: str, second: str, fault: str, directory: Path) -> tuple[str,
     assert effects == [(launches[-1][0], launches[-1][1], 42)]
     if fault in ("after-flush", "lost-flush-ack"):
         assert launches[-1][2] == "abc"
-    for op, attempt, _ in launches:
-        assert any({"operationKey": op, "task": "publish", "attemptId": attempt}
-                   in s["attempts"] for s in after)
     text += revisions(after[len(before):]) if after != before else "restored"
     # An identical write is safe, a competing write cannot replace even the head.
     row = db.execute("SELECT * FROM saves ORDER BY revision DESC LIMIT 1").fetchone()
@@ -93,8 +104,7 @@ def scenario(first: str, second: str, fault: str, directory: Path) -> tuple[str,
 
 def concurrent(first: str, second: str, directory: Path) -> dict:
     path = directory / "concurrent.db"
-    db = sqlite3.connect(path, isolation_level=None)
-    db.executescript((ROOT / "tests/store.sql").read_text())
+    db = ledger(path)
     assert not execute(first, path, "four-crash", 75)
     initial = history(db)[-1]
     attempts = initial["attempts"]
