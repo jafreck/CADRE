@@ -111,8 +111,6 @@ export interface Context extends Outputs {
   readonly attempt: Attempt;
   exec(launch: Launch): Promise<Execution>;
   agent(launch: Launch, agent: Agent): Promise<AgentResult>;
-  readonly iteration: number;
-  readonly retry: Extract<Action, { type: "invoke" }>["retry"];
   readonly failures: readonly CheckFailure[];
   check(commands: readonly Launch[], options?: CheckOptions): Promise<Verification>;
   readonly workspace: ReturnType<typeof workspace>;
@@ -723,7 +721,7 @@ export class Session implements AsyncDisposable {
       iteration: event.iteration ?? 1, retry: event.retry });
     if (this.#settled) run.attempts.set(invocation, attempt);
     const ctx: Context = { ...run.view(event.bindings), signal: controller.signal, attempt,
-      iteration: event.iteration ?? 1, failures: event.failures ?? [], retry: event.retry,
+      failures: event.failures ?? [],
       exec: launch => this.#process(launch, null, invocation),
       agent: (launch, agent) => this.#agent(launch, agent, invocation),
       check: (commands, options) => this.#check(commands, invocation, null, options),

@@ -94,7 +94,7 @@ The check report determines convergence, not the body's return value.
 You can return the verified Git head and read it via `ctx.output(verify)`;
 returning `{"failures":[]}` without running a check fails the body.
 
-Rust selects the next callback and exposes `ctx.iteration` and `ctx.failures`
+Rust selects the next callback and exposes `ctx.attempt.iteration` and `ctx.failures`
 in both languages. A loop has one repair callback and 1 to 8 iterations. Pass
 `{ body: verify, repair: { id: "repair", run: fix }, maxIterations: 2 }` in Node
 or `VerificationLoop(verify, "repair", fix, 2)` in Python. A repair is not a

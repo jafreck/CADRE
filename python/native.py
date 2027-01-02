@@ -129,9 +129,9 @@ async def main(root: str, logs: str, commands: str) -> None:
         receipts: dict[int, str] = {}
 
         async def correct(ctx: Context) -> object:
-            correction = ctx.retry and ctx.retry["code"] == "INVALID_RESULT"
+            correction = ctx.attempt.retry and ctx.attempt.retry["code"] == "INVALID_RESULT"
             try:
-                response = await ctx.agent(launch("role" if ctx.retry else "brief-limit"), {
+                response = await ctx.agent(launch("role" if ctx.attempt.retry else "brief-limit"), {
                     "prompt": "42" if correction else "false", "transcript": f"attempt-{len(receipts)}",
                     "output": {"mode": "json", "maxBytes": 1024, "schema": {"type": "integer"}}})
             except AgentError as failure:
@@ -139,7 +139,7 @@ async def main(root: str, logs: str, commands: str) -> None:
                 assert failure.execution.invocation and attempt and attempt["launched"]
                 receipts[failure.execution.invocation] = str(failure)
                 raise
-            assert ctx.retry and ctx.retry["corrections"] == ctx.retry["infrastructure"] == 1
+            assert ctx.attempt.retry and ctx.attempt.retry["corrections"] == ctx.attempt.retry["infrastructure"] == 1
             assert response.invocation
             receipts[response.invocation] = response.report["status"]
             return response.output
@@ -271,7 +271,7 @@ async def main(root: str, logs: str, commands: str) -> None:
             success: Launch = {"program": "/usr/bin/true"}
             fail: Launch = {"program": "/usr/bin/false"}
             await ctx.check([success] if repaired else [fail, success, fail])
-            return ctx.iteration, native
+            return ctx.attempt.iteration, native
 
         async def repair(ctx: Context) -> None:
             nonlocal repaired

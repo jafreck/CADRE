@@ -93,7 +93,9 @@ to `Session()` in Python. All options are optional.
 Use matching SDKs and runtime (**protocol 4**). Runs are in memory only.
 This version removes workflow checkpoints and automatic restoration. Before
 upgrading, reconcile outstanding effects using your previous ledger. Starting
-a graph always starts a new execution.
+a graph always starts a new execution. Read iteration and retry feedback
+through `ctx.attempt.iteration` and `ctx.attempt.retry` instead of `ctx.iteration`
+and `ctx.retry`.
 
 ## Build a workflow
 

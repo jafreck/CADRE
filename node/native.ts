@@ -99,15 +99,15 @@ try {
   }
   const receipts = new Map<number, string>();
   const correct = task("correct", async ctx => {
-    const correction = ctx.retry?.code === "INVALID_RESULT";
+    const correction = ctx.attempt.retry?.code === "INVALID_RESULT";
     const input = { prompt: correction ? "42" : "false", transcript: `attempt-${receipts.size}`,
       output: { mode: "json" as const, maxBytes: 1024, schema: { type: "integer" } } };
-    const result = await ctx.agent(launch(ctx.retry ? "role" : "brief-limit"), input).catch(error => {
+    const result = await ctx.agent(launch(ctx.attempt.retry ? "role" : "brief-limit"), input).catch(error => {
       assert(error instanceof AgentError && error.execution.report.agent?.launched);
       receipts.set(error.execution.invocation!, error.message);
       throw error;
     });
-    assert(ctx.retry?.corrections === 1 && ctx.retry.infrastructure === 1);
+    assert(ctx.attempt.retry?.corrections === 1 && ctx.attempt.retry.infrastructure === 1);
     receipts.set(result.invocation!, result.report.status);
     return result.output;
   }, [], { retry: { infrastructure: 1, corrections: 1, delayMs: 5 } });
@@ -175,7 +175,7 @@ try {
   const verify = task("verify", async ctx => {
     const pass = { program: "/usr/bin/true" }, fail = { program: "/usr/bin/false" };
     await ctx.check(repaired ? [pass] : [fail, pass, fail]);
-    return new Map([["iteration", ctx.iteration]]);
+    return new Map([["iteration", ctx.attempt.iteration]]);
   });
   const repair = { id: "repair", run(ctx: Context) {
     assert.deepEqual(ctx.failures.map(f => f.index), [0, 2]);

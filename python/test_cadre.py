@@ -471,12 +471,12 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         calls: list[str] = []
 
         async def verify(ctx: Context) -> str:
-            calls.append(f"verify:{ctx.iteration}")
-            await ctx.check([], policies=[{"name": "guard", "failure": "missing" if ctx.iteration == 1 else None}])
-            return f"head-{ctx.iteration}"
+            calls.append(f"verify:{ctx.attempt.iteration}")
+            await ctx.check([], policies=[{"name": "guard", "failure": "missing" if ctx.attempt.iteration == 1 else None}])
+            return f"head-{ctx.attempt.iteration}"
 
         async def repair(ctx: Context) -> object:
-            calls.append(f"repair:{ctx.iteration}")
+            calls.append(f"repair:{ctx.attempt.iteration}")
             self.assertEqual(ctx.failures[0]["reason"], "missing")
             return object()
 

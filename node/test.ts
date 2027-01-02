@@ -344,13 +344,13 @@ test("verification exposes only the converged typed value and ignores repair ret
   } });
   const calls: string[] = [];
   const body = task("verify", async ctx => {
-    calls.push(`verify:${ctx.iteration}`);
-    await ctx.check([], { policies: [{ name: "guard", failure: ctx.iteration === 1 ? "missing" : null }] });
-    return `head-${ctx.iteration}`;
+    calls.push(`verify:${ctx.attempt.iteration}`);
+    await ctx.check([], { policies: [{ name: "guard", failure: ctx.attempt.iteration === 1 ? "missing" : null }] });
+    return `head-${ctx.attempt.iteration}`;
   }, [], { outputSchema: { type: "string" } });
   const publish = task("publish", ctx => ctx.output(body), [body]);
   const repair = { id: "repair", async run(ctx: Context) {
-    calls.push(`repair:${ctx.iteration}`);
+    calls.push(`repair:${ctx.attempt.iteration}`);
     assert.equal(ctx.failures[0]?.reason, "missing");
     return Symbol("not portable");
   } };

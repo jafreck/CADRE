@@ -263,8 +263,6 @@ class Context(Outputs):
         self.attempt = attempt
         self._invocation = attempt.invocation
         self.workspace = Workspace(self._session, self._invocation)
-        self.iteration = attempt.iteration
-        self.retry = attempt.retry
         self.failures = failures
 
     def use(self, lease: Checkout) -> LeasedContext:

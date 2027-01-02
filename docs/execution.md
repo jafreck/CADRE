@@ -146,7 +146,7 @@ An agent call never retries itself. For a callback that performs one
 retry-safe agent call, opt in on the **task** with `retry` set to e.g.
 `{ "infrastructure": 1, "corrections": 1, "delayMs": 100 }`. Let the
 settled `AgentError` propagate after recording usage. Rust releases
-the grant during backoff and supplies `ctx.retry` with the previous
+the grant during backoff and supplies `ctx.attempt.retry` with the previous
 code and separate counters on the next attempt. Each counter is limited
 to eight retries. A rate limit consumes infrastructure budget; missing,
 malformed or schema-invalid results consume correction budget. Counters and
