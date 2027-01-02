@@ -100,6 +100,14 @@ for raw in sys.stdin:
         elif mode in ("limit", "long-limit", "brief-limit"):
             send(id=request["id"], error={"code": 429, "message": "private provider details",
                                          "data": {"retryAfterMs": {"long-limit": 60000, "limit": 1500, "brief-limit": 5}[mode]}})
+        elif mode == "metered":
+            update("token_usage", usage={"totalTokens": 12})
+            # Receipt of a reply proves Cadre parsed the preceding usage frame.
+            send(id=100, method="session/request_permission", params={
+                "sessionId": "s", "toolCall": {"kind": "read"}, "options": []})
+            assert json.loads(input())["id"] == 100
+            with open("ready", "w"):
+                pass
         elif mode in ("cooperate", "ignore", "flood"):
             lock = open("alive", "w")
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -157,7 +165,7 @@ for raw in sys.stdin:
             if mode == "totals":
                 result["usage"] = {"inputTokens": 150, "totalTokens": 150}
             send(id=request["id"], result=result)
-    elif method == "session/cancel" and mode == "cooperate":
+    elif method == "session/cancel" and mode in ("cooperate", "metered"):
         record("cancel")
         send(id=3, result={"stopReason": "cancelled"})
         break

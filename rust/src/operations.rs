@@ -4,6 +4,7 @@ use cadre_runtime::session::{Command, Response};
 use cadre_runtime::workspace::Operation;
 use serde::Deserialize;
 use std::ops::Deref;
+use std::pin::Pin;
 use std::sync::{Arc, OnceLock, Weak};
 
 pub use cadre_runtime::execution::{
@@ -45,6 +46,57 @@ pub struct AgentResult {
     pub execution: Arc<Execution>,
     pub invocation: Option<u32>,
 }
+
+/// Execution facts available after teardown, even if the awaiting callback was cancelled.
+/// Missing launch or usage information is unknown, not evidence of a refund.
+#[derive(Debug)]
+pub struct AgentSettlement {
+    pub invocation: Option<u32>,
+    pub status: Status,
+    pub launched: Option<bool>,
+    pub error_code: Option<&'static str>,
+    pub usage: Usage,
+    pub model: Option<String>,
+    pub transcript: Option<Transcript>,
+    pub recording_error: bool,
+    pub cleanup_error: bool,
+}
+
+impl AgentSettlement {
+    pub(crate) fn from_reply(invocation: Option<u32>, reply: &Result<crate::Delivery>) -> Self {
+        let report = match reply
+            .as_ref()
+            .ok()
+            .and_then(|delivery| delivery.response.as_ref())
+        {
+            Some(Response::Executed { execution, .. }) => Some(&execution.report),
+            _ => None,
+        };
+        let agent = report.and_then(|report| report.agent.as_ref());
+        Self {
+            invocation,
+            status: report.map_or(Status::Failed, |r| r.status),
+            launched: agent.map(|a| a.launched),
+            error_code: match reply {
+                Err(Error::Runtime { code, .. }) => Some(*code),
+                _ => agent.and_then(|a| a.error_code),
+            },
+            usage: agent.map(|a| a.usage.clone()).unwrap_or_default(),
+            model: agent.and_then(|a| a.model.clone()),
+            transcript: agent
+                .and_then(|a| a.transcript.as_ref())
+                .map(|t| Transcript {
+                    id: t.id.clone(),
+                    complete: t.complete,
+                }),
+            recording_error: agent.is_some_and(|a| a.recording_error),
+            cleanup_error: agent.is_some_and(|a| a.cleanup_error),
+        }
+    }
+}
+
+pub(crate) type SettlementHook =
+    Box<dyn FnOnce(AgentSettlement) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send>;
 
 impl Deref for AgentResult {
     type Target = Execution;
@@ -139,7 +191,28 @@ impl Session {
     }
 
     pub async fn agent(&self, launch: Launch, agent: Agent) -> Result<AgentResult> {
-        self.workspace().agent(launch, agent, None).await
+        self.workspace().agent(launch, agent, None, None).await
+    }
+
+    /// Await a session-owned write for an admitted call, even on caller cancellation.
+    pub async fn agent_with_settlement<F, Fut>(
+        &self,
+        launch: Launch,
+        agent: Agent,
+        settle: F,
+    ) -> Result<AgentResult>
+    where
+        F: FnOnce(AgentSettlement) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        self.workspace()
+            .agent(
+                launch,
+                agent,
+                None,
+                Some(Box::new(|event| Box::pin(settle(event)))),
+            )
+            .await
     }
 
     /// Probe the session's confinement grant.
@@ -172,7 +245,28 @@ impl Context {
     }
 
     pub async fn agent(&self, launch: Launch, agent: Agent) -> Result<AgentResult> {
-        self.workspace().agent(launch, agent, None).await
+        self.workspace().agent(launch, agent, None, None).await
+    }
+
+    /// As [`Session::agent_with_settlement`], with the current invocation's cancellation.
+    pub async fn agent_with_settlement<F, Fut>(
+        &self,
+        launch: Launch,
+        agent: Agent,
+        settle: F,
+    ) -> Result<AgentResult>
+    where
+        F: FnOnce(AgentSettlement) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        self.workspace()
+            .agent(
+                launch,
+                agent,
+                None,
+                Some(Box::new(|event| Box::pin(settle(event)))),
+            )
+            .await
     }
 
     pub async fn verify(&self) -> Result<Report> {
@@ -259,6 +353,7 @@ impl Workspace<'_> {
         launch: Launch,
         agent: Agent,
         lease_id: Option<&str>,
+        settlement: Option<SettlementHook>,
     ) -> Result<AgentResult> {
         let json = agent
             .output
@@ -266,15 +361,26 @@ impl Workspace<'_> {
             .map(|request| matches!(request, OutputRequest::Json { .. }));
         let transcript = agent.transcript.clone();
         let invocation = self.invocation();
-        let execution = Arc::new(
-            self.execute(Command::Agent {
-                launch,
-                agent,
-                invocation,
-                lease_id: lease_id.map(str::to_owned),
-            })
-            .await?,
-        );
+        let response = self
+            .client
+            .send(
+                Command::Agent {
+                    launch,
+                    agent,
+                    invocation,
+                    lease_id: lease_id.map(str::to_owned),
+                },
+                None,
+                settlement,
+            )
+            .await?;
+        let execution = match response {
+            Response::Executed {
+                execution,
+                invocation: owner,
+            } if owner == invocation => Arc::new(*execution),
+            _ => return Err(unexpected()),
+        };
         let valid = execution.report.status == Status::Completed
             && execution.report.agent.as_ref().is_some_and(|outcome| {
                 outcome
@@ -377,7 +483,30 @@ impl Leased<'_> {
     }
 
     pub async fn agent(&self, launch: Launch, agent: Agent) -> Result<AgentResult> {
-        self.workspace.agent(launch, agent, Some(self.id)).await
+        self.workspace
+            .agent(launch, agent, Some(self.id), None)
+            .await
+    }
+
+    /// As [`Session::agent_with_settlement`], bound to this checkout.
+    pub async fn agent_with_settlement<F, Fut>(
+        &self,
+        launch: Launch,
+        agent: Agent,
+        settle: F,
+    ) -> Result<AgentResult>
+    where
+        F: FnOnce(AgentSettlement) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        self.workspace
+            .agent(
+                launch,
+                agent,
+                Some(self.id),
+                Some(Box::new(|event| Box::pin(settle(event)))),
+            )
+            .await
     }
 
     pub async fn verify(&self) -> Result<Report> {

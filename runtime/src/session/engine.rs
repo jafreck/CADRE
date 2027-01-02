@@ -82,6 +82,24 @@ pub enum Command {
     },
 }
 
+impl Command {
+    /// Invocation whose lifetime bounds this operation, if any.
+    pub fn owner(&self) -> Option<u32> {
+        match self {
+            Self::Workspace {
+                operation: Operation::Release {},
+                ..
+            } => None,
+            Self::Exec { invocation, .. }
+            | Self::Verify { invocation, .. }
+            | Self::Agent { invocation, .. }
+            | Self::Workspace { invocation, .. } => *invocation,
+            Self::Check { invocation, .. } => Some(*invocation),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct GraphPlan {
     pub order: Vec<String>,
@@ -242,14 +260,7 @@ impl Engine {
         {
             return self.jobs.manage(id, Operation::Release {}, None, lease_id);
         }
-        let owner = match &command {
-            Command::Exec { invocation, .. }
-            | Command::Verify { invocation, .. }
-            | Command::Agent { invocation, .. }
-            | Command::Workspace { invocation, .. } => *invocation,
-            Command::Check { invocation, .. } => Some(*invocation),
-            _ => None,
-        };
+        let owner = command.owner();
         if owner.is_some_and(|i| !self.scheduler.is_active(i) || self.jobs.draining(i)) {
             return vec![invalid(id, "STALE_INVOCATION", "invocation is not active")];
         }

@@ -293,6 +293,146 @@ mod linux {
 
     #[tokio::test]
     #[ignore = "requires the Linux confinement prerequisites"]
+    async fn cancellation_drains_agent_usage_even_after_dropping_the_callback() -> Result<()> {
+        use std::{sync::Arc, time::Duration};
+        use tokio::sync::{Notify, mpsc};
+        let fixture = Fixture::new("metered");
+        let policy = Policy {
+            writable: true,
+            tool: Some(fs::canonicalize("../tests/fixtures/acp_peer.py")?),
+            ..fixture.policy()
+        };
+        let ready = policy.root.join("ready");
+        let session = Session::builder()
+            .policy(policy)
+            .lane("default", 2)
+            .open()
+            .await?;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let release = Arc::new(Notify::new());
+        let mut graph = Graph::new();
+        graph.task("metered", {
+            let release = release.clone();
+            move |ctx| {
+                let (tx, release) = (tx.clone(), release.clone());
+                async move {
+                    ctx.agent_with_settlement(
+                        Launch::new("/tool", ["metered"]),
+                        Agent::default(),
+                        move |facts| async move {
+                            tx.send(facts).unwrap();
+                            release.notified().await;
+                            Err(Error::Callback("ledger unavailable".into()))
+                        },
+                    )
+                    .await
+                }
+            }
+        });
+        let run = session.start(&graph).await?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !ready.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            run.cancel().await.unwrap();
+            let facts = rx.recv().await.unwrap();
+            assert_eq!(facts.status, Status::Cancelled);
+            assert_eq!(facts.launched, Some(true));
+            assert_eq!(facts.usage.total_tokens, Some(12));
+            assert!(facts.invocation.is_some());
+            session.run_slot(|_| async { Ok(()) }).await.unwrap();
+            tokio::select! {
+                biased;
+                _ = run.result() => panic!("run finished before the ledger write"),
+                _ = std::future::ready(()) => {}
+            }
+            release.notify_one();
+            assert!(matches!(run.result().await, Err(Error::Cancelled)));
+        })
+        .await
+        .unwrap();
+        assert_eq!(run.hook_errors()[0].to_string(), "ledger unavailable");
+        assert!(rx.try_recv().is_err());
+        session.close().await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the Linux confinement prerequisites"]
+    async fn close_drains_an_abandoned_direct_call_waiting_on_quota() -> Result<()> {
+        let fixture = Fixture::new("queued");
+        let session = Session::builder()
+            .policy(Policy {
+                writable: true,
+                tool: Some(fs::canonicalize("../tests/fixtures/acp_peer.py")?),
+                ..fixture.policy()
+            })
+            .open()
+            .await?;
+        let agent = Agent {
+            quota_key: Some("limited".into()),
+            ..Agent::default()
+        };
+        let denied = session
+            .agent(Launch::new("/tool", ["long-limit"]), agent.clone())
+            .await;
+        assert!(matches!(denied, Err(Error::Agent(_))));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let queued = session.agent_with_settlement(
+                Launch::new("/tool", ["role"]),
+                agent,
+                move |facts| async move {
+                    tx.send(facts).unwrap();
+                    Err(Error::Callback("direct settlement failed".into()))
+                },
+            );
+            tokio::select! {
+                biased;
+                _ = queued => panic!("quota wait ended early"),
+                result = session.run_slot(|_| async { Ok(()) }) => { result?; }
+            }
+        }
+        assert!(
+            matches!(session.close().await, Err(Error::Callback(message)) if message == "direct settlement failed")
+        );
+        let facts = rx.await.unwrap();
+        assert_eq!(facts.status, Status::Cancelled);
+        assert_eq!(facts.launched, Some(false));
+        assert_eq!(facts.usage.total_tokens, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the Linux confinement prerequisites"]
+    async fn each_agent_settles_and_a_failed_write_cannot_be_swallowed() -> Result<()> {
+        let fixture = Fixture::new("writes");
+        let session = confined_session(&fixture).await?;
+        let call = || Launch::new("/tool", ["role"]);
+        let result = session
+            .run_slot(move |ctx| async move {
+                ctx.agent_with_settlement(call(), role(r#"{"count":1}"#), |event| async move {
+                    assert_eq!(event.status, Status::Completed);
+                    assert_eq!(event.usage.total_tokens, Some(12));
+                    Ok(())
+                })
+                .await?;
+                let result = ctx
+                    .agent_with_settlement(call(), role("{}"), |event| async move {
+                        assert_eq!(event.error_code, Some("INVALID_RESULT"));
+                        assert_eq!(event.usage.total_tokens, Some(12));
+                        Err(Error::Callback("write failed".into()))
+                    })
+                    .await;
+                assert!(result.is_err());
+                Ok(())
+            })
+            .await;
+        assert!(matches!(result, Err(Error::Callback(message)) if message == "write failed"));
+        session.close().await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the Linux confinement prerequisites"]
     async fn only_the_invocations_own_propagated_agent_failure_retries() -> Result<()> {
         let fixture = Fixture::new("retry");
         let session = confined_session(&fixture).await?;

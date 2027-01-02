@@ -107,6 +107,9 @@ struct Active {
     abort: AbortHandle,
     acknowledging: bool,
     agent_failure: crate::operations::AgentFailure,
+    settling: usize,
+    returned_early: bool,
+    settlement_error: Option<Error>,
 }
 
 enum Returned {
@@ -119,6 +122,14 @@ struct Pending {
     reply: oneshot::Sender<Result<Delivery>>,
     acquires: bool,
     stoppable: bool,
+    settlement: Option<crate::operations::SettlementHook>,
+    invocation: Option<u32>,
+}
+
+struct Write {
+    invocation: Option<u32>,
+    reply: oneshot::Sender<Result<Delivery>>,
+    result: Result<Delivery>,
 }
 
 pub(crate) struct Driver {
@@ -131,6 +142,9 @@ pub(crate) struct Driver {
     runs: BTreeMap<u32, Box<State>>,
     workers: JoinSet<Returned>,
     active: BTreeMap<u32, Active>,
+    settlements: JoinSet<Result<()>>,
+    writes: BTreeMap<tokio::task::Id, Write>,
+    orphan_error: Option<Error>,
 }
 
 impl Driver {
@@ -150,6 +164,9 @@ impl Driver {
             runs: BTreeMap::new(),
             workers: JoinSet::new(),
             active: BTreeMap::new(),
+            settlements: JoinSet::new(),
+            writes: BTreeMap::new(),
+            orphan_error: None,
         }
     }
 
@@ -182,8 +199,12 @@ impl Driver {
     ) -> Result<()> {
         let mut deadline = None;
         loop {
-            if deadline.is_some() && self.runs.is_empty() {
-                return Ok(());
+            if deadline.is_some()
+                && self.runs.is_empty()
+                && self.writes.is_empty()
+                && !self.pending.values().any(|p| p.settlement.is_some())
+            {
+                return self.orphan_error.take().map_or(Ok(()), Err);
             }
             tokio::select! {
                 _ = &mut *closing, if deadline.is_none() => {
@@ -192,12 +213,13 @@ impl Driver {
                         let events = self.submit(Command::Cancel { handle_id })?;
                         self.dispatch(events)?;
                     }
+                    self.stop_pending(None)?;
                 }
                 _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
                     return Err(Error::ShutdownTimeout);
                 }
                 Some(request) = requests.recv() => {
-                    if deadline.is_some() && request.start.is_some() {
+                    if deadline.is_some() && (request.start.is_some() || request.settlement.is_some()) {
                         let _ = request.reply.send(Err(Error::Closed));
                     } else {
                         self.request(request)?;
@@ -220,25 +242,92 @@ impl Driver {
                     self.dispatch(events)?;
                 }
                 events = self.engine.next() => self.dispatch(events?)?,
+                Some(joined) = self.settlements.join_next_with_id(), if !self.settlements.is_empty() => {
+                    let (id, result) = joined.unwrap_or_else(|error| (error.id(), Err(Error::application(error))));
+                    let write = self.writes.remove(&id).unwrap();
+                    self.written(write, result)?;
+                }
                 Some(joined) = self.workers.join_next_with_id(), if !self.workers.is_empty() => {
                     let id = match &joined {
                         Ok((id, _)) => *id,
                         Err(error) => error.id(),
                     };
                     let (&invocation, _) = self.active.iter().find(|(_, a)| a.abort.id() == id).unwrap();
-                    let active = self.active.remove(&invocation).unwrap();
+                    let active = self.active.get_mut(&invocation).unwrap();
+                    if active.settling != 0 {
+                        // Cancellation drops the callback, not the admitted call's ledger write.
+                        active.returned_early = true;
+                        self.stop_pending(Some(invocation))?;
+                        continue;
+                    }
                     let returned = match joined {
                         Ok((_, returned)) => returned,
                         Err(error) if active.acknowledging => Returned::Acknowledged(Err(Error::application(error))),
                         Err(error) if error.is_cancelled() => Returned::Callback(Err(Error::Cancelled)),
                         Err(error) => Returned::Callback(Err(Error::application(error))),
                     };
-                    let command = self.returned(active, invocation, returned);
-                    let events = self.submit(command)?;
-                    self.dispatch(events)?;
+                    self.finish_worker(invocation, returned)?;
                 }
             }
         }
+    }
+
+    fn stop_pending(&mut self, invocation: Option<u32>) -> Result<()> {
+        let ids: Vec<_> = self
+            .pending
+            .iter()
+            .filter(|(_, p)| {
+                p.invocation == invocation && (invocation.is_some() || p.settlement.is_some())
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        for request_id in ids {
+            let events = self.submit(Command::Stop { request_id })?;
+            self.dispatch(events)?;
+        }
+        Ok(())
+    }
+
+    fn finish_worker(&mut self, invocation: u32, returned: Returned) -> Result<()> {
+        let mut active = self.active.remove(&invocation).unwrap();
+        let returned = active
+            .settlement_error
+            .take()
+            .map_or(returned, Returned::ApprovalFailed);
+        let command = self.returned(active, invocation, returned);
+        let events = self.submit(command)?;
+        self.dispatch(events)
+    }
+
+    fn written(&mut self, write: Write, result: Result<()>) -> Result<()> {
+        if let Some(invocation) = write.invocation {
+            let active = self.active.get_mut(&invocation).unwrap();
+            active.settling -= 1;
+            if let Err(error) = &result {
+                self.runs[&active.run]
+                    .hook_errors
+                    .lock()
+                    .unwrap()
+                    .push(error.clone());
+                active.settlement_error.get_or_insert(error.clone());
+            }
+            if active.returned_early && active.settling == 0 {
+                self.finish_worker(
+                    invocation,
+                    Returned::Callback(Err(Error::Callback(
+                        "Callback returned with unfinished agent settlement".into(),
+                    ))),
+                )?;
+            }
+        }
+        let failed = result.is_err();
+        if let Err(Err(error)) = write.reply.send(result.and(write.result))
+            && failed
+            && write.invocation.is_none()
+        {
+            self.orphan_error.get_or_insert(error);
+        }
+        Ok(())
     }
 
     fn submit(&mut self, command: Command) -> Result<Vec<Event>> {
@@ -261,8 +350,35 @@ impl Driver {
         {
             return Ok(());
         }
-        let pending = Pending {
+        let invocation = request.command.owner();
+        if let Some(active) = invocation.and_then(|id| self.active.get(&id))
+            && (active.returned_early || active.settlement_error.is_some())
+        {
+            let _ = request.reply.send(Err(Error::Runtime {
+                code: "STALE_INVOCATION",
+                message: "invocation is no longer accepting operations",
+            }));
+            return Ok(());
+        }
+        if request.settlement.is_some()
+            && self.writes.len()
+                + self
+                    .pending
+                    .values()
+                    .filter(|p| p.settlement.is_some())
+                    .count()
+                >= 64
+        {
+            let _ = request.reply.send(Err(Error::Runtime {
+                code: "BUSY",
+                message: "too many pending agent settlements",
+            }));
+            return Ok(());
+        }
+        let mut pending = Pending {
             reply: request.reply,
+            invocation,
+            settlement: None,
             acquires: matches!(
                 request.command,
                 Command::Start { .. }
@@ -271,21 +387,21 @@ impl Driver {
                         ..
                     }
             ),
-            stoppable: matches!(
-                request.command,
-                Command::Exec {
-                    invocation: None,
-                    ..
-                } | Command::Agent {
-                    invocation: None,
-                    ..
-                } | Command::Verify {
-                    invocation: None,
-                    ..
-                }
-            ),
+            stoppable: invocation.is_none()
+                && matches!(
+                    request.command,
+                    Command::Exec { .. } | Command::Agent { .. } | Command::Verify { .. }
+                ),
         };
         let events = self.submit(request.command)?;
+        // Immediate rejections have no physical operation to settle.
+        if events.is_empty() && request.settlement.is_some() {
+            pending.settlement = request.settlement;
+            pending.stoppable = true;
+            if let Some(id) = invocation {
+                self.active.get_mut(&id).unwrap().settling += 1;
+            }
+        }
         if let Some(state) = request.start
             && let Some(Event::Reply {
                 result: Ok(Response::Started { handle_id }),
@@ -304,14 +420,27 @@ impl Driver {
             match event {
                 Event::Reply { id, result } => {
                     if let Some(pending) = self.pending.remove(&id) {
-                        let _ = pending.reply.send(
-                            result
-                                .map(|response| Delivery {
-                                    response: Some(response),
-                                    cleanup: pending.acquires.then(|| self.cleanup.clone()),
-                                })
-                                .map_err(Error::from),
-                        );
+                        let result = result
+                            .map(|response| Delivery {
+                                response: Some(response),
+                                cleanup: pending.acquires.then(|| self.cleanup.clone()),
+                            })
+                            .map_err(Error::from);
+                        if let Some(hook) = pending.settlement {
+                            let facts =
+                                crate::AgentSettlement::from_reply(pending.invocation, &result);
+                            let task = self.settlements.spawn(async move { hook(facts).await });
+                            self.writes.insert(
+                                task.id(),
+                                Write {
+                                    invocation: pending.invocation,
+                                    reply: pending.reply,
+                                    result,
+                                },
+                            );
+                        } else {
+                            let _ = pending.reply.send(result);
+                        }
                     } else {
                         // Internal acknowledgements must succeed or the grant would be stranded.
                         result?;
@@ -398,6 +527,9 @@ impl Driver {
                         abort,
                         acknowledging: false,
                         agent_failure,
+                        settling: 0,
+                        returned_early: false,
+                        settlement_error: None,
                     },
                 );
             }
@@ -417,6 +549,9 @@ impl Driver {
                         abort,
                         acknowledging: true,
                         agent_failure: Default::default(),
+                        settling: 0,
+                        returned_early: false,
+                        settlement_error: None,
                     },
                 );
             }

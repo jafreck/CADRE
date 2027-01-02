@@ -205,6 +205,24 @@ defaults. See [example role schemas](../tests/fixtures/role-schemas.json).
 
 ### Usage and retries
 
+In Rust, use `agent_with_settlement(launch, agent, move |facts| async move { ... })`
+on a session, context or lease for required per-call accounting. Reserve first
+and capture the application's unique reservation key in the closure. The
+session owns this write once the engine admits the request, even if queued
+or the callback future is dropped. An immediate rejection (e.g. `BUSY` or
+`LAUNCH_REJECTED`) does not invoke the closure. The write sees launch status,
+usage parsed before interruption and recording/cleanup metadata, not agent
+content. `launched: None` means unknown. Attempts can contain multiple calls.
+
+Teardown frees process capacity before the write. The caller and run wait
+for acknowledgement; failures prevent publication and are retained in
+`run.hook_errors()` even during cancellation. Up to 64 calls can await
+settlement in one session. Bound the write and don't wait on the current
+run. Graceful close drains writes within its shutdown deadline; process
+death, unsubmitted requests and interrupted shutdown can leave outstanding
+reservations. Reconcile those in the application, not by repeating the call.
+See the [Rust ledger example](../tests/integration/factory/factory.rs).
+
 `token_usage` adds deltas; `usage_update.cumulativeUsage` and final `usage`
 report totals, not additional consumption. Unknown counts remain null.
 A 429 `retryAfterMs` cools the session's explicit `quotaKey` for up to

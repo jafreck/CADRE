@@ -184,6 +184,7 @@ pub(crate) struct Request {
     pub command: Command,
     pub reply: oneshot::Sender<Result<Delivery>>,
     pub start: Option<Box<crate::driver::State>>,
+    pub settlement: Option<crate::operations::SettlementHook>,
 }
 
 // A cancelled waiter may disappear even after a successful send. Retire the
@@ -214,10 +215,11 @@ impl Drop for Delivery {
 pub(crate) struct Client(mpsc::Sender<Request>);
 
 impl Client {
-    async fn send(
+    pub(crate) async fn send(
         &self,
         command: Command,
         start: Option<Box<crate::driver::State>>,
+        settlement: Option<crate::operations::SettlementHook>,
     ) -> Result<Response> {
         let (reply, response) = oneshot::channel();
         self.0
@@ -225,6 +227,7 @@ impl Client {
                 command,
                 reply,
                 start,
+                settlement,
             })
             .await
             .map_err(|_| Error::Closed)?;
@@ -237,7 +240,7 @@ impl Client {
     }
 
     pub(crate) async fn call(&self, command: Command) -> Result<Response> {
-        self.send(command, None).await
+        self.send(command, None, None).await
     }
 }
 
@@ -287,8 +290,10 @@ impl Session {
             await_completion: self.await_completion,
             observe_attempts: true,
         };
-        let Response::Started { handle_id } =
-            self.client.send(command, Some(Box::new(state))).await?
+        let Response::Started { handle_id } = self
+            .client
+            .send(command, Some(Box::new(state)), None)
+            .await?
         else {
             unreachable!("start returns a run handle")
         };

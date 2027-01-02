@@ -90,15 +90,26 @@ async fn agent(ctx: &Context, mode: &str, options: Option<Agent>) -> Result<Agen
         prompt: name.clone(),
         ..Default::default()
     });
-    let result = ctx.use_lease(&app.lease).agent(launch, options).await?;
+    let db = app.db.clone();
+    let result = ctx
+        .use_lease(&app.lease)
+        .agent_with_settlement(launch, options, move |facts| async move {
+            let state = match facts.launched {
+                Some(true) => "settled",
+                Some(false) => "released",
+                None => "unknown",
+            };
+            let settled = db.query(
+                "UPDATE budget SET state=?,invocation=?,tokens=?
+             WHERE attempt=? AND state='reserved' RETURNING attempt",
+                json!([state, facts.invocation, facts.usage.total_tokens, id]),
+            )?;
+            assert_eq!(settled.len(), 1);
+            Ok(())
+        })
+        .await?;
     let outcome = result.report.agent.as_ref().unwrap();
     assert!(outcome.launched);
-    let settled = app.db.query(
-        "UPDATE budget SET state='settled',invocation=?,tokens=?
-         WHERE attempt=? AND state='reserved' RETURNING attempt",
-        json!([result.invocation, outcome.usage.total_tokens, id]),
-    )?;
-    assert_eq!(settled.len(), 1);
     assert_eq!(outcome.stop_reason.as_deref(), Some("end_turn"));
     Ok(result)
 }
