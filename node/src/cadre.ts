@@ -185,6 +185,14 @@ class Callbacks {
 
 type Pending = PromiseWithResolvers<ResultBody> & { run?: Callbacks };
 
+export interface SessionOptions {
+  runtime?: string | undefined;
+  policy?: Policy;
+  repository?: string;
+  lanes?: Record<string, number>;
+  snapshotBytes?: number;
+}
+
 export class Session implements AsyncDisposable {
   readonly workspace = workspace(operation => this.#workspace(operation, null));
   readonly #child: ChildProcessWithoutNullStreams;
@@ -245,12 +253,11 @@ export class Session implements AsyncDisposable {
     });
   }
 
-  static async open(binary?: string, policy?: Policy, repository?: string, options: {
-    snapshotBytes?: number; lanes?: Record<string, number>;
-  } = {}): Promise<Session> {
-    const { snapshotBytes, lanes } = options;
+  static async open(options: SessionOptions = {}): Promise<Session> {
+    if (!options || typeof options !== "object" || Array.isArray(options)) throw new TypeError("Expected session options");
+    const { runtime, policy, repository, snapshotBytes, lanes } = options;
     if (lanes) portable(lanes);
-    const session = new Session(binary ?? fileURLToPath(import.meta.resolve("@cadre-dev/runtime-linux-x64-gnu")));
+    const session = new Session(runtime ?? fileURLToPath(import.meta.resolve("@cadre-dev/runtime-linux-x64-gnu")));
     const timer = setTimeout(() => session.#fail(new Error("Runtime hello timed out")), 5000);
     try {
       const hello = await session.#send({

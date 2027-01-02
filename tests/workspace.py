@@ -46,14 +46,14 @@ async def check(root: Path) -> None:
     repo = root / "repo"
     path = root / "branches" / "fix"
     policy: Policy = {"root": str(path.parent), "writable": True}
-    async with Session(BINARY, policy, str(repo)) as second:
+    async with Session(runtime=BINARY, policy=policy, repository=str(repo)) as second:
         workspace = second.workspace
 
         async def resume():
             return await workspace.checkout("fix", base="main", base_sha=base, expected_head=base)
 
         await refused(resume())
-        async with Session(BINARY, policy, str(repo)) as first:
+        async with Session(runtime=BINARY, policy=policy, repository=str(repo)) as first:
             lease = await first.workspace.checkout("fix", base="main", base_sha=base)
             assert lease.lease_id and lease.head == base and lease.clean
             assert await first.use(lease).inspect() == lease

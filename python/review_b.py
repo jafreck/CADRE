@@ -36,7 +36,7 @@ async def concurrent() -> None:
 
     tasks = [job(i) for i in range(1, 5)]
     recovery = None
-    async with Session(binary, lanes={"default": 4}) as session:
+    async with Session(runtime=binary, lanes={"default": 4}) as session:
         for _ in range(len(tasks) + 1):
             config = Durability("parallel", "v1", "job", Store(db), recovery=recovery)
             run = await session.start(tasks, durable=config)
@@ -71,7 +71,7 @@ async def publish(ctx: Context) -> int:
 
 async def execute(recovery: Recovery | None = None) -> int:
     task = Task("publish", publish)
-    async with Session(binary) as session:
+    async with Session(runtime=binary) as session:
         durable = Durability("demo", "v1", "job", Store(db, fault), recovery=recovery)
         run = await session.start([task], durable=durable)
         return (await run.result()).output(task)

@@ -4,10 +4,10 @@ import { Session, task } from "./src/cadre.ts";
 
 const [, , root, base] = process.argv;
 if (!root || !base) throw new Error("Run make native-check");
-const binary = resolve("target/debug/cadre-runtime");
+const runtime = resolve("target/debug/cadre-runtime");
 const policy = { root: resolve(root, "branches"), writable: true,
   inputs: { source: resolve(root, "input") }, toolchains: { build: resolve(root, "toolchain") } };
-await using session = await Session.open(binary, policy, resolve(root, "repo"), { lanes: { default: 3 } });
+await using session = await Session.open({ runtime, policy, repository: resolve(root, "repo"), lanes: { default: 3 } });
 const branches = await Promise.all([1, 2, 3].map(n =>
   session.workspace.checkout(`cadre/issue-${n}`, { base: "main", baseSha: base })));
 const edits = branches.map((lease, i) => task(`edit-${i}`, async ctx => {

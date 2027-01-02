@@ -15,7 +15,7 @@ const recording = scenario === "recorded" && !saved;
 const policy = { root: resolve(root, "branches"), writable: true, tool: resolve("tests/acp_peer.py"),
   commandDirectory: resolve(root, "commands"),
   transcriptDirectory: recording ? resolve(root, "logs") : null };
-await using session = await Session.open(process.env.CADRE_RUNTIME, policy, resolve(root, "repo"));
+await using session = await Session.open({ runtime: process.env.CADRE_RUNTIME, policy, repository: resolve(root, "repo") });
 const expected = saved?.metadata.lastGoodCommitSha;
 if (saved && typeof expected !== "string") throw new Error("Missing last good commit");
 const lease = await session.workspace.checkout("fix", { base: "main",

@@ -49,10 +49,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-await using session = await Session.open(process.env.CADRE_RUNTIME, {
+await using session = await Session.open({ runtime: process.env.CADRE_RUNTIME, policy: {
   root: resolve(root, "branches"), writable: true, tool: resolve("tests/acp_peer.py"),
   inputs: { source: resolve(root, "source"), attachment: resolve(root, "attachment") },
-}, repo, { lanes: { default: 2 } });
+}, repository: repo, lanes: { default: 2 } });
 const undo = action === "undo";
 const initial = !prior.reason;
 let pin = prior.header ?? git("rev-parse", "main");

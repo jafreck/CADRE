@@ -458,13 +458,13 @@ def _encode(value: object) -> bytes:
 
 
 class Session:
-    def __init__(self, binary: str | None = None, policy: wire.Policy | None = None, repository: str | None = None,
-                 *, snapshot_bytes: int | None = None, lanes: dict[str, int] | None = None) -> None:
-        if binary is None:
-            binary = str(Path(__file__).with_name("cadre-runtime"))
-        if not Path(binary).is_absolute():
+    def __init__(self, *, runtime: str | None = None, policy: wire.Policy | None = None, repository: str | None = None,
+                 lanes: dict[str, int] | None = None, snapshot_bytes: int | None = None) -> None:
+        if runtime is None:
+            runtime = str(Path(__file__).with_name("cadre-runtime"))
+        if not Path(runtime).is_absolute():
             raise ValueError("Expected an absolute runtime path")
-        self._binary = binary
+        self._runtime = runtime
         self._policy = policy
         self._repository = repository
         self._snapshot_bytes = snapshot_bytes
@@ -489,7 +489,7 @@ class Session:
         if self._child or self._closing:
             raise RuntimeError("Session already used")
         self._child = await asyncio.create_subprocess_exec(
-            self._binary, "serve", stdin=asyncio.subprocess.PIPE,
+            self._runtime, "serve", stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, limit=_LIMIT,
         )
         assert self._child.stdout and self._child.stderr

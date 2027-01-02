@@ -110,7 +110,7 @@ async def qualify(provider: str, tool: Path, root: Path, logs: Path) -> None:
             args = ["audit"]
         launch: Launch = {"program": "/tool", "args": args}
         (root / "info").write_text('{"edit":"misleading"}')
-        async with Session(os.environ.get("CADRE_RUNTIME"), policy) as session:
+        async with Session(runtime=os.environ.get("CADRE_RUNTIME"), policy=policy) as session:
             if provider != "fixture":
                 version = await session.exec({"program": "/tool", "args": ["--version"], "network": False})
                 assert version.report["status"] == "completed"

@@ -33,7 +33,7 @@ async def main(binary: str | None = None) -> None:
     async def report(name: str, run: Run, output: Task[int]) -> None:
         print("completed", name, (await run.result()).output(output))
 
-    async with Session(binary) as session:
+    async with Session(runtime=binary) as session:
         pipeline = await session.start([verified, built])
         await entered.wait()
         background = single("background", 1)

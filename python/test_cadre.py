@@ -47,7 +47,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             return ctx.output(a)
 
         use = Task("use", consume, (a, b))
-        async with Session(BINARY) as session:
+        async with Session(runtime=BINARY) as session:
             run = await session.start([use, unrelated, b, a])
             self.assertIs((await run.result()).output(use), native)
 
@@ -59,7 +59,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
         source = Task("source", discover)
 
-        async with asyncio.timeout(5), Session(BINARY) as session:
+        async with asyncio.timeout(5), Session(runtime=BINARY) as session:
             for first in native:
                 order: list[str] = []
 
@@ -100,7 +100,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         def broken(_: str) -> list[Task[str]]:
             raise cause
 
-        async with asyncio.timeout(5), Session(BINARY) as session:
+        async with asyncio.timeout(5), Session(runtime=BINARY) as session:
             source = Task("source", discover)
             run = await session.start([source, expand("broken", source, broken)])
             with self.assertRaises(RuntimeError) as failed:
@@ -136,7 +136,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             a = Task("a", first)
             return [a, Task("b", sibling), Task("next", following, (a,))]
 
-        async with asyncio.timeout(5), Session(BINARY, lanes={"default": 2}) as session:
+        async with asyncio.timeout(5), Session(runtime=BINARY, lanes={"default": 2}) as session:
             source = Task("source", discover)
             run = await session.start([source, expand("group", source, build)])
             await entered.wait()
@@ -171,7 +171,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             nonlocal consumed
             consumed = True
 
-        async with asyncio.timeout(5), Session(BINARY, lanes={"default": 2}) as session:
+        async with asyncio.timeout(5), Session(runtime=BINARY, lanes={"default": 2}) as session:
             source = Task("source", discover)
             group = expand("group", source, lambda ids: [Task(key, work) for key in ids])
             run = await session.start([source, group, Task("use", consume, (group,))])
@@ -190,7 +190,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
         producer = Task("fail", fail)
         consumer = Task("consumer", fail, (producer,))
-        async with Session(BINARY) as session:
+        async with Session(runtime=BINARY) as session:
             with self.assertRaises(RuntimeFailure) as rejected:
                 await session.start([consumer])
             self.assertEqual(rejected.exception.problem["code"], "REJECTED")
@@ -219,7 +219,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         async def following(_: Context) -> None:
             order.append("next")
 
-        async with Session(BINARY) as session:
+        async with Session(runtime=BINARY) as session:
             run = await session.start([Task("slow", slow)])
             await entered.wait()
             waiter = asyncio.create_task(run.result())
@@ -249,7 +249,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         async def git(_: Context) -> object:
             return native
 
-        async with asyncio.timeout(5), Session(BINARY, lanes={"work": 1, "git": 1}) as session:
+        async with asyncio.timeout(5), Session(runtime=BINARY, lanes={"work": 1, "git": 1}) as session:
             held = await session.start([Task("hold", hold, lane="work")])
             start = Task("start", record("start"), lane="work", weight=2)
             end = Task("end", record("end"), (start,), lane="work")
@@ -290,7 +290,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             await cleaning.wait()
             return "unaffected"
 
-        async with asyncio.timeout(5), Session(BINARY, lanes={"default": 3}) as session:
+        async with asyncio.timeout(5), Session(runtime=BINARY, lanes={"default": 3}) as session:
             run = await session.start([Task("a", sibling), Task("b", sibling)])
             await entered.wait()
             other = asyncio.create_task(session.run_slot(survivor))
@@ -315,7 +315,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 aborted.set()
 
-        async with Session(BINARY) as session:
+        async with Session(runtime=BINARY) as session:
             active = await session.start([Task("active", work)])
             await entered.wait()
             waiting = await session.start([Task("waiting", work)])
@@ -330,14 +330,14 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
     async def test_incompatible_hello(self) -> None:
         with patch.dict(os.environ, CADRE_TEST_BAD_VERSION="1"):
             with self.assertRaisesRegex(RuntimeError, "Incompatible"):
-                async with Session(PEER):
+                async with Session(runtime=PEER):
                     self.fail("admitted incompatible runtime")
 
     async def test_death_rejects_admitted_and_pending_runs(self) -> None:
         async def unused(_: Context) -> None:
             self.fail("no invocation")
 
-        async with Session(PEER) as session:
+        async with Session(runtime=PEER) as session:
             work = Task("unused", unused)
             admitted = await session.start([work])
             with self.assertRaisesRegex(RuntimeError, "peer stopped") as pending:
@@ -347,9 +347,9 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
                 await admitted.result()
 
     async def test_negotiated_stream_limits(self) -> None:
-        async with Session(PEER) as session:
+        async with Session(runtime=PEER) as session:
             self.assertEqual((await session.exec({"program": "fragmented"})).stdout, b"abc")
-        async with Session(PEER) as session:
+        async with Session(runtime=PEER) as session:
             with self.assertRaisesRegex(RuntimeError, "Invalid output chunk"):
                 await session.exec({"program": "oversized"})
 
@@ -357,7 +357,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         async def unused(_: Context) -> None:
             self.fail("no invocation")
 
-        async with asyncio.timeout(5), Session(PEER) as session:
+        async with asyncio.timeout(5), Session(runtime=PEER) as session:
             bulk = asyncio.create_task(session.plan([Task("λ" * 500000, unused)]))
             await asyncio.sleep(0)
             with self.assertRaisesRegex(RuntimeError, "request queue full"):
@@ -370,7 +370,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             self.fail("no invocation")
 
         with patch.dict(os.environ, CADRE_TEST_STALL="1"):
-            async with asyncio.timeout(10), Session(PEER) as session:
+            async with asyncio.timeout(10), Session(runtime=PEER) as session:
                 with self.assertRaisesRegex(TimeoutError, "writer stalled"):
                     await session.plan([Task("x" * 1000000, unused)])
 
@@ -382,7 +382,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             await ctx.workspace.private_checkout("abc")
             delivered = True
 
-        async with asyncio.timeout(5), Session(PEER) as session:
+        async with asyncio.timeout(5), Session(runtime=PEER) as session:
             run = await session.start([Task("acquire", acquire)])
             with self.assertRaises(asyncio.CancelledError):
                 await run.result()
@@ -390,7 +390,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_close_ack_is_not_a_successful_exit(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "Runtime exited"):
-            async with Session(PEER):
+            async with Session(runtime=PEER):
                 pass
 
     async def test_typed_verification_ignores_repair_returns_and_preserves_causes(self) -> None:
@@ -428,7 +428,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         async def reusable(_: Context) -> str:
             return "ok"
 
-        async with asyncio.timeout(5), Session(BINARY, {"root": str(ROOT / "tests")}) as session:
+        async with asyncio.timeout(5), Session(runtime=BINARY, policy={"root": str(ROOT / "tests")}) as session:
             legacy = Task("repair", reusable, output_schema={"type": "string"})
             with self.assertRaises(TypeError):
                 loop = VerificationLoop(body, "repair", legacy, 2)  # pyright: ignore[reportArgumentType]
@@ -465,7 +465,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         group = expand("group", source, lambda keys: [Task(key, work) for key in keys])
         store = Store()
         durable = Durability("demo", "1", "key", store)
-        async with Session(BINARY, snapshot_bytes=4096) as session:
+        async with Session(runtime=BINARY, snapshot_bytes=4096) as session:
             for _ in range(2):
                 run = await session.start([source, group], durable=durable)
                 self.assertEqual((await run.result()).output(group), {"child": payload})
@@ -482,7 +482,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             nonlocal consumed
             consumed = True
 
-        async with Session(BINARY) as session:
+        async with Session(runtime=BINARY) as session:
             for value in [cycle, {1: "key"}, float("nan"), float("inf"), 2**53, object(), (1, 2)]:
                 async def produce(_: Context) -> object:
                     return value
@@ -518,11 +518,11 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             return 42
 
         use = Task("use", consume, (built,))
-        async with Session(BINARY) as session:
+        async with Session(runtime=BINARY) as session:
             durable = Durability("demo", "1", "key", store)
             first = await session.start([use, built], durable=durable)
             self.assertEqual((await first.result()).output(use), 42)
-        async with Session(BINARY) as session:
+        async with Session(runtime=BINARY) as session:
             with self.assertRaisesRegex(RuntimeFailure, "version mismatch"):
                 await session.start([use, built], durable=Durability("demo", "2", "key", store))
             with self.assertRaisesRegex(RuntimeFailure, "structure"):
@@ -548,7 +548,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
                 return 42
             self.fail("flush reported success")
 
-        async with Session(BINARY) as session:
+        async with Session(runtime=BINARY) as session:
             run = await session.start([Task("work", work)],
                                       durable=Durability("demo", "1", "job", FailingStore()))
             with self.assertRaises(PersistenceError) as failure:
@@ -570,7 +570,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 raise ValueError("cleanup failed")
 
-        async with asyncio.timeout(5), Session(BINARY, lanes={"default": 2}) as session:
+        async with asyncio.timeout(5), Session(runtime=BINARY, lanes={"default": 2}) as session:
             tasks = [Task("fail", fail), Task("sibling", sibling)]
             durable = Durability("demo", "1", "key", Store())
             run = await session.start(tasks, durable=durable)
@@ -624,7 +624,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             return ctx.checkpoint.revision
 
         a, b = Task("a", first), Task("b", second)
-        async with asyncio.timeout(5), Session(BINARY, lanes={"default": 2}) as session:
+        async with asyncio.timeout(5), Session(runtime=BINARY, lanes={"default": 2}) as session:
             run = await session.start([a, b], durable=Durability("demo", "1", "key", store))
             outputs = await run.result()
             self.assertLess(outputs.output(a), outputs.output(b))
@@ -645,7 +645,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
         task = Task("nested", nested)
         for _ in range(2):
-            async with Session(BINARY) as session:
+            async with Session(runtime=BINARY) as session:
                 run = await session.start([task], durable=durable)
                 self.assertEqual((await run.result()).output(task), value)
         self.assertEqual(calls, 1)

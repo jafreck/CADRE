@@ -3,9 +3,9 @@ import { once } from "node:events";
 import { expand, PersistenceError, Recovery, Session, task, UncertainAttempt,
   type CheckpointStore, type Snapshot } from "@cadre-dev/sdk";
 
-const binary = process.env.CADRE_RUNTIME;
+const runtime = process.env.CADRE_RUNTIME;
 for (const width of [1, 4]) {
-  await using session = await Session.open(binary, undefined, undefined, { lanes: { work: width, git: 1 } });
+  await using session = await Session.open({ runtime, lanes: { work: width, git: 1 } });
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   let active = 0;
@@ -76,7 +76,7 @@ async function scan(session: Session, width: number, size: number, cancel = fals
 }
 
 for (const width of [1, 4]) {
-  await using session = await Session.open(binary, undefined, undefined, { lanes: { default: width } });
+  await using session = await Session.open({ runtime, lanes: { default: width } });
   for (const size of [32, 320]) await scan(session, width, size);
   if (width === 4) await scan(session, width, 32, true);
 }
@@ -96,7 +96,7 @@ async function resume() {
     },
   };
   async function execute(recovery?: Recovery) {
-    await using session = await Session.open(binary);
+    await using session = await Session.open({ runtime });
     const source = task("discover", () => { discoveries++; return [1, 2, 3]; });
     const leaves = expand("scan", source, units => units.map(n => task(`unit-${n}`, () => {
       receipts.push(n);

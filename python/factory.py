@@ -212,10 +212,10 @@ async def execute(session: Session) -> None:
 async def main() -> None:
     policy: Policy = {"root": str(root / "branches"), "writable": True,
                        "commandDirectory": str(root / "commands"),
-                           "tool": str(Path("tests/acp_peer.py").resolve())}
+                       "tool": str(Path("tests/acp_peer.py").resolve())}
     if scenario == "recorded" and phase == "interrupt":
         policy["transcriptDirectory"] = str(root / "logs")
-    async with Session(os.environ.get("CADRE_RUNTIME"), policy, str(root / "repo")) as session:
+    async with Session(runtime=os.environ.get("CADRE_RUNTIME"), policy=policy, repository=str(root / "repo")) as session:
         await execute(session)
 
 

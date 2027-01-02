@@ -7,7 +7,7 @@ binary = os.environ.get("CADRE_RUNTIME")
 
 
 async def schedule(width: int) -> None:
-    async with Session(binary, lanes={"work": width, "git": 1}) as session:
+    async with Session(runtime=binary, lanes={"work": width, "git": 1}) as session:
         entered, release = asyncio.Event(), asyncio.Event()
         active = 0
 
@@ -132,7 +132,7 @@ async def resume() -> None:
         return Task(f"unit-{n}", work)
 
     async def execute(recovery: Recovery | None = None) -> dict[str, int]:
-        async with Session(binary) as session:
+        async with Session(runtime=binary) as session:
             source = Task("discover", discover)
             leaves = expand("scan", source, lambda units: [child(n) for n in units])
             durable = Durability("scan", "v1", "job", store, recovery=recovery)
@@ -162,7 +162,7 @@ async def main() -> None:
     for width in (1, 4):
         await schedule(width)
     for width in (1, 4):
-        async with Session(binary, lanes={"default": width}) as session:
+        async with Session(runtime=binary, lanes={"default": width}) as session:
             for size in (32, 320):
                 await scan(session, width, size)
             if width == 4:

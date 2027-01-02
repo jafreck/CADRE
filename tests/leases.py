@@ -10,10 +10,10 @@ from workspace import BINARY, ROOT, git, refused, setup
 
 
 async def exercise(root: Path, base: str) -> str:
-    async with Session(BINARY, {"root": str(root / "branches"), "writable": True,
-                                "inputs": {"source": str(root / "input")},
-                                "toolchains": {"build": str(root / "toolchain")}},
-                       str(root / "repo"), lanes={"default": 3}) as session:
+    async with Session(runtime=BINARY, policy={"root": str(root / "branches"), "writable": True,
+                                               "inputs": {"source": str(root / "input")},
+                                               "toolchains": {"build": str(root / "toolchain")}},
+                       repository=str(root / "repo"), lanes={"default": 3}) as session:
         branches = await asyncio.gather(*(session.workspace.checkout(
             f"cadre/issue-{n}", base="main", base_sha=base) for n in (1, 2, 3)))
 
@@ -67,11 +67,11 @@ async def exercise(root: Path, base: str) -> str:
 
 async def drain(root: Path, base: str) -> None:
     policy: Policy = {"root": str(root / "branches"), "writable": True}
-    async with asyncio.timeout(15), Session(BINARY, policy, str(root / "repo")) as session:
+    async with asyncio.timeout(15), Session(runtime=BINARY, policy=policy, repository=str(root / "repo")) as session:
         lease = await session.workspace.checkout("active", base="main", base_sha=base)
         active = session.use(lease)
         other = session.use(await session.workspace.private_checkout(base))
-        async with Session(BINARY, policy, str(root / "repo")) as second:
+        async with Session(runtime=BINARY, policy=policy, repository=str(root / "repo")) as second:
             distinct = await second.workspace.checkout("different", base="main", base_sha=base)
             await refused(second.use(lease).inspect())
             await refused(second.workspace.checkout("active", base="main", base_sha=base, expected_head=base))
@@ -98,7 +98,7 @@ async def immutable_checks(root: Path, base: str) -> None:
     gate.mkdir()
     policy: Policy = {"root": str(branches), "writable": True, "commandDirectory": str(logs),
                       "inputs": {"gate": str(gate)}}
-    async with asyncio.timeout(15), Session(BINARY, policy, str(repo)) as session:
+    async with asyncio.timeout(15), Session(runtime=BINARY, policy=policy, repository=str(repo)) as session:
         lease = await session.workspace.checkout("edit", base="main", base_sha=base)
         active = session.use(lease)
         sibling = session.use(await session.workspace.private_checkout(base))

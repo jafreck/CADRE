@@ -180,10 +180,10 @@ async def migrate(session: Session) -> None:
 
 
 async def main() -> None:
-    async with Session(os.environ.get("CADRE_RUNTIME"), {
+    async with Session(runtime=os.environ.get("CADRE_RUNTIME"), policy={
         "root": str(root / "branches"), "writable": True, "tool": str(Path("tests/acp_peer.py").resolve()),
         "inputs": {key: str(root / key) for key in ("source", "attachment")},
-    }, str(repo), lanes={"default": 2}) as session:
+    }, repository=str(repo), lanes={"default": 2}) as session:
         await migrate(session)
     print(json.dumps(grants))
 

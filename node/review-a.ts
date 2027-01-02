@@ -1,6 +1,6 @@
 import { Session, task, type Task } from "@cadre-dev/sdk";
 
-await using session = await Session.open(process.argv[2]);
+await using session = await Session.open({ runtime: process.argv[2] });
 const entered = Promise.withResolvers<void>();
 const release = Promise.withResolvers<void>();
 const build = task("build", async () => {

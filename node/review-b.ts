@@ -9,7 +9,7 @@ const db = new DatabaseSync(path);
 const store = fixtureStore(db, fault);
 
 async function concurrent(runtime: string) {
-  await using session = await Session.open(runtime, undefined, undefined, { lanes: { default: 4 } });
+  await using session = await Session.open({ runtime, lanes: { default: 4 } });
   let arrivals = 0;
   const jobs = [1, 2, 3, 4].map(n => task(`job-${n}`, async ({ checkpoint }) => {
     assert(checkpoint);
@@ -59,7 +59,7 @@ const publish = task("publish", async ({ checkpoint }) => {
 });
 
 async function execute(runtime: string, recovery?: Recovery) {
-  await using session = await Session.open(runtime);
+  await using session = await Session.open({ runtime });
   const run = await session.start([publish], {
     durable: { workflowId: "demo", version: "v1", runKey: "job", store, ...(recovery && { recovery }) },
   });

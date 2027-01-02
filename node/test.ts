@@ -4,11 +4,12 @@ import { test } from "node:test";
 import { expand, PersistenceError, RuntimeError, Session, task, UncertainAttempt,
   type CheckpointStore, type Context, type Snapshot, type Task } from "./src/cadre.ts";
 
-const binary = fileURLToPath(new URL("../target/debug/cadre-runtime", import.meta.url));
+const runtime = fileURLToPath(new URL("../target/debug/cadre-runtime", import.meta.url));
 const peer = fileURLToPath(new URL("../tests/peer.py", import.meta.url));
+const root = fileURLToPath(new URL("../tests", import.meta.url));
 
 test("native objects stay local; null is distinct from an absent dependency", async () => {
-  await using session = await Session.open(binary);
+  await using session = await Session.open({ runtime });
   const native = new Map([["token", Symbol()]]);
   const a = task("__proto__", () => native);
   const b = task("iter-2/\nλ", () => null);
@@ -24,7 +25,7 @@ test("native objects stay local; null is distinct from an absent dependency", as
 });
 
 test("nested and empty expansions preserve native values by opaque key in either completion order", async () => {
-  await using session = await Session.open(binary);
+  await using session = await Session.open({ runtime });
   const native = new Map([["__proto__", Symbol()], ["a/λ", Symbol()]]);
   const source = task("source", () => native);
   for (const first of native.keys()) {
@@ -48,7 +49,7 @@ test("nested and empty expansions preserve native values by opaque key in either
 });
 
 test("a throwing expansion builder fails only its run and preserves the local cause", async () => {
-  await using session = await Session.open(binary);
+  await using session = await Session.open({ runtime });
   const source = task("source", () => null);
   const cause = new Error("private detail");
   const broken = expand("broken", source, () => { throw cause; });
@@ -59,7 +60,7 @@ test("a throwing expansion builder fails only its run and preserves the local ca
 });
 
 test("pausing an expansion lets siblings settle but withholds new grants until resume", async () => {
-  await using session = await Session.open(binary, undefined, undefined, { lanes: { default: 2 } });
+  await using session = await Session.open({ runtime, lanes: { default: 2 } });
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const resumed = Promise.withResolvers<void>();
@@ -88,7 +89,7 @@ test("pausing an expansion lets siblings settle but withholds new grants until r
 });
 
 test("cancelled expansion drains late child results without dispatching the join consumer", async () => {
-  await using session = await Session.open(binary, undefined, undefined, { lanes: { default: 2 } });
+  await using session = await Session.open({ runtime, lanes: { default: 2 } });
   const stop = new AbortController();
   const entered = Promise.withResolvers<void>();
   let active = 0, settled = 0, consumed = false;
@@ -109,7 +110,7 @@ test("cancelled expansion drains late child results without dispatching the join
 });
 
 test("Rust rejects invalid graphs; callback failures retain their local cause", async () => {
-  await using session = await Session.open(binary);
+  await using session = await Session.open({ runtime });
   const cause = new Error("bad");
   const fail = task("fail", () => { throw cause; });
   const consumer = task("consumer", () => assert.fail("ran dependent"), [fail]);
@@ -121,7 +122,7 @@ test("Rust rejects invalid graphs; callback failures retain their local cause", 
 });
 
 test("abort holds the slot through callback cleanup and drains settlement", async () => {
-  await using session = await Session.open(binary);
+  await using session = await Session.open({ runtime });
   const stop = new AbortController();
   const entered = Promise.withResolvers<void>();
   const cleaning = Promise.withResolvers<void>();
@@ -145,7 +146,7 @@ test("abort holds the slot through callback cleanup and drains settlement", asyn
 });
 
 test("direct leaves share priority, weight and cancellation with graphs but not other lanes", async () => {
-  await using session = await Session.open(binary, undefined, undefined, { lanes: { work: 1, git: 1 } });
+  await using session = await Session.open({ runtime, lanes: { work: 1, git: 1 } });
   const release = Promise.withResolvers<void>();
   const held = await session.start([task("hold", () => release.promise, [], { lane: "work" })]);
   const order: string[] = [];
@@ -169,7 +170,7 @@ test("direct leaves share priority, weight and cancellation with graphs but not 
 });
 
 test("cancellation drains both siblings without aborting a competing handle", async () => {
-  await using session = await Session.open(binary, undefined, undefined, { lanes: { default: 3 } });
+  await using session = await Session.open({ runtime, lanes: { default: 3 } });
   const stop = new AbortController();
   const release = Promise.withResolvers<void>();
   const entered = Promise.withResolvers<void>();
@@ -196,7 +197,7 @@ test("cancellation drains both siblings without aborting a competing handle", as
 });
 
 test("close signals running work, cancels waiters and stops admission", async () => {
-  const session = await Session.open(binary);
+  const session = await Session.open({ runtime });
   const entered = Promise.withResolvers<void>();
   const aborted = Promise.withResolvers<void>();
   const active = await session.start([task("active", ctx => {
@@ -219,7 +220,7 @@ test("an incompatible hello fails before use", async () => {
   const previous = process.env.CADRE_TEST_BAD_VERSION;
   process.env.CADRE_TEST_BAD_VERSION = "1";
   try {
-    await assert.rejects(Session.open(peer), /Incompatible/);
+    await assert.rejects(Session.open({ runtime: peer }), /Incompatible/);
   } finally {
     if (previous === undefined) delete process.env.CADRE_TEST_BAD_VERSION;
     else process.env.CADRE_TEST_BAD_VERSION = previous;
@@ -227,7 +228,7 @@ test("an incompatible hello fails before use", async () => {
 });
 
 test("unexpected death rejects admitted and pending work with bounded diagnostics", async () => {
-  await using session = await Session.open(peer);
+  await using session = await Session.open({ runtime: peer });
   const work = task("unused", () => assert.fail("no invocation"));
   const admitted = await session.start([work]);
   const diagnostic = (error: unknown) =>
@@ -239,14 +240,14 @@ test("unexpected death rejects admitted and pending work with bounded diagnostic
 });
 
 test("the negotiated byte limits allow fragmented output but reject oversized chunks", async () => {
-  await using session = await Session.open(peer);
+  await using session = await Session.open({ runtime: peer });
   assert.equal((await session.exec({ program: "fragmented" })).stdout.toString(), "abc");
-  await using invalid = await Session.open(peer);
+  await using invalid = await Session.open({ runtime: peer });
   await assert.rejects(invalid.exec({ program: "oversized" }), /Invalid runtime stream/);
 });
 
 test("a slow reader bounds admissions and drains one contiguous transfer before close", async () => {
-  await using session = await Session.open(peer);
+  await using session = await Session.open({ runtime: peer });
   const bulk = session.plan([task("λ".repeat(500000), () => null)]);
   const rejected = assert.rejects(session.plan([task("x".repeat(600000), () => null)]), /request queue full/);
   const [plan] = await Promise.all([bulk, rejected, session.close()]);
@@ -257,7 +258,7 @@ test("a stalled request writer fails pending work without requiring close", { ti
   const previous = process.env.CADRE_TEST_STALL;
   process.env.CADRE_TEST_STALL = "1";
   try {
-    await using session = await Session.open(peer);
+    await using session = await Session.open({ runtime: peer });
     await assert.rejects(session.plan([task("x".repeat(1000000), () => null)]), /writer stalled/);
   } finally {
     if (previous === undefined) delete process.env.CADRE_TEST_STALL;
@@ -266,7 +267,7 @@ test("a stalled request writer fails pending work without requiring close", { ti
 });
 
 test("a cancelled checkout releases the allocated lease before settling the callback", async () => {
-  await using session = await Session.open(peer);
+  await using session = await Session.open({ runtime: peer });
   let delivered = false;
   const run = await session.start([task("acquire", async ctx => {
     await ctx.workspace.checkout("fix", { base: "main", baseSha: "abc" });
@@ -277,7 +278,7 @@ test("a cancelled checkout releases the allocated lease before settling the call
 });
 
 test("a close acknowledgement is not a successful exit", async () => {
-  const session = await Session.open(peer);
+  const session = await Session.open({ runtime: peer });
   await assert.rejects(session.close(), /Runtime exited/);
 });
 
@@ -296,7 +297,7 @@ function memoryStore(): CheckpointStore {
 const identity = { workflowId: "example", version: "1", runKey: "key" };
 
 test("verification exposes only the converged typed value and ignores repair returns", async () => {
-  await using session = await Session.open(binary, { root: fileURLToPath(new URL("../tests", import.meta.url)) });
+  await using session = await Session.open({ runtime, policy: { root } });
   const calls: string[] = [];
   const body = task("verify", async ctx => {
     calls.push(`verify:${ctx.iteration}`);
@@ -342,7 +343,7 @@ test("verification exposes only the converged typed value and ignores repair ret
 });
 
 test("durable expansion joins restore from leaf outputs without replay", async () => {
-  await using session = await Session.open(binary, undefined, undefined, { snapshotBytes: 4096 });
+  await using session = await Session.open({ runtime, snapshotBytes: 4096 });
   const payload = "x".repeat(2048);
   const store = memoryStore();
   const durable = { ...identity, store };
@@ -361,7 +362,7 @@ test("durable expansion joins restore from leaf outputs without replay", async (
 });
 
 test("a cancelled sibling's cleanup cannot replace the failing durable callback's cause", async () => {
-  await using session = await Session.open(binary, undefined, undefined, { lanes: { default: 2 } });
+  await using session = await Session.open({ runtime, lanes: { default: 2 } });
   const entered = Promise.withResolvers<void>();
   const cause = new Error("original failure");
   const fail = task("fail", async () => { await entered.promise; throw cause; });
@@ -380,7 +381,7 @@ test("a cancelled sibling's cleanup cannot replace the failing durable callback'
 });
 
 test("overlapping sibling flushes observe their own serialized commits and never replay old writes", async () => {
-  await using session = await Session.open(binary, undefined, undefined, { lanes: { default: 2 } });
+  await using session = await Session.open({ runtime, lanes: { default: 2 } });
   const entered = Promise.withResolvers<void>();
   const saving = Promise.withResolvers<void>();
   const requested = Promise.withResolvers<void>();
@@ -428,7 +429,7 @@ test("overlapping sibling flushes observe their own serialized commits and never
 });
 
 test("a durable flush waits for commit, including inside an unfinished callback", async () => {
-  await using session = await Session.open(binary);
+  await using session = await Session.open({ runtime });
   const blocked = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   let returned = false;
@@ -461,7 +462,7 @@ test("a durable flush waits for commit, including inside an unfinished callback"
 });
 
 test("durable mode rejects lossy values and never dispatches their consumers", async () => {
-  await using session = await Session.open(binary);
+  await using session = await Session.open({ runtime });
   const cycle: unknown[] = [];
   cycle.push(cycle);
   let consumed = false;
@@ -478,7 +479,7 @@ test("durable mode rejects lossy values and never dispatches their consumers", a
 });
 
 test("a competing write cannot dispatch or report success", async () => {
-  await using session = await Session.open(binary);
+  await using session = await Session.open({ runtime });
   const store = memoryStore();
   const conflict = new Error("conflict");
   store.save = async () => { throw conflict; };
@@ -495,7 +496,7 @@ test("reloading preserves a deep portable result down to the last bit", async ()
   let calls = 0;
   const nested = task("nested", () => { calls++; return value; });
   for (let pass = 0; pass < 2; pass++) {
-    await using session = await Session.open(binary);
+    await using session = await Session.open({ runtime });
     const run = await session.start([nested], { durable });
     assert.deepEqual((await run.result).output(nested), value);
   }

@@ -12,10 +12,10 @@ const commands = await mkdtemp(`${tmpdir()}/cadre-commands-`);
 const oracle = await readFile("tests/oracle.py", "utf8");
 const compare = (mode: string) => ({ program: "/usr/bin/python3", args: ["-I", "-c", oracle, mode] });
 try {
-  await using session = await Session.open(process.env.CADRE_RUNTIME, {
+  await using session = await Session.open({ runtime: process.env.CADRE_RUNTIME, policy: {
     root, writable: true, tool: resolve("tests/acp_peer.py"), transcriptDirectory: logs, maxResultBytes: 9 * 1024 ** 2,
     commandDirectory: commands, services: { oracle: compare("serve") },
-  });
+  } });
   const { proof } = await session.verify();
   assert(proof?.networkDenied && proof.protectedWriteDenied && proof.workspaceWritable);
   const command = await session.exec({ program: "/usr/bin/python3",
