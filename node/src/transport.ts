@@ -17,10 +17,11 @@ type Pending = PromiseWithResolvers<ResultBody> & { run?: Callbacks };
 
 export function validateLimits(bounds: StreamLimits) {
   if (!bounds || ![bounds.chunkBytes, bounds.captureBytes, bounds.logicalBytes, bounds.inFlightBytes,
-      bounds.resultBytes, bounds.maxGrants, bounds.maxPending, bounds.admissionPending]
+      bounds.resultBytes, bounds.maxGrants, bounds.maxPending, bounds.admissionPending,
+      bounds.defaultTimeoutMs, bounds.maxTimeoutMs]
       .every(n => Number.isSafeInteger(n) && n > 0 && n <= 0xffffffff) ||
       bounds.chunkBytes > limit / 2 || bounds.logicalBytes < limit || bounds.captureBytes > limit ||
-      bounds.admissionPending >= bounds.maxPending ||
+      bounds.admissionPending >= bounds.maxPending || bounds.defaultTimeoutMs > bounds.maxTimeoutMs ||
       ![bounds.admissionMethods, bounds.replyMethods].every(methods =>
         Array.isArray(methods) && methods.length && methods.every(method => typeof method === "string"))) {
     throw new Error("Incompatible stream limits");
@@ -123,8 +124,8 @@ export class Transport {
       : request.method === "sandbox.exec" || request.method === "agent.run" ? [request.params.launch] : [];
     const started = performance.now();
     // Preserve invalid timeout values for the runtime's normal policy rejection.
-    const budgets = launches.map(launch => launch.timeoutMs ?? 30000);
-    const budget = budgets.every(ms => Number.isInteger(ms) && ms >= 1 && ms <= 3_600_000)
+    const budgets = launches.map(launch => launch.timeoutMs ?? this.limits.defaultTimeoutMs);
+    const budget = budgets.every(ms => Number.isInteger(ms) && ms >= 1 && ms <= this.limits.maxTimeoutMs)
       ? budgets.reduce((a, b) => Math.min(a, b), Infinity) : Infinity;
     let resume: (() => void) | undefined;
     let timer: NodeJS.Timeout | undefined;
@@ -143,11 +144,7 @@ export class Transport {
           if (resume) {
             request.id = ++this.#id;
           }
-          if (resume && Number.isFinite(budget)) {
-            const adjusted = launches.map((launch, i) => ({ ...launch, timeoutMs: budgets[i]! - elapsed }));
-            if (request.method === "sandbox.check") request.params.commands = adjusted;
-            if (request.method === "sandbox.exec" || request.method === "agent.run") request.params.launch = adjusted[0]!;
-          }
+          if (resume && Number.isFinite(budget)) request.admissionMs = elapsed;
           const data = this.encode(request);
           const total = this.#queuedBytes + this.#replyBytes + this.child.stdin.writableLength;
           if (!total || total + data.length <= this.limits.inFlightBytes) {

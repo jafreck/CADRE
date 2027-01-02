@@ -283,6 +283,7 @@ class Reply2(TypedDict):
 
 
 class Request2(TypedDict):
+    admissionMs: NotRequired[int]
     id: int
     kind: Literal['request']
     method: Literal['runtime.close']
@@ -296,6 +297,7 @@ class Params2(TypedDict):
 
 
 class Request4(TypedDict):
+    admissionMs: NotRequired[int]
     id: int
     kind: Literal['request']
     method: Literal['workspace.apply']
@@ -311,6 +313,7 @@ class Params3(TypedDict):
 
 
 class Request5(TypedDict):
+    admissionMs: NotRequired[int]
     id: int
     kind: Literal['request']
     method: Literal['sandbox.check']
@@ -322,6 +325,7 @@ class Params4(TypedDict):
 
 
 class Request6(TypedDict):
+    admissionMs: NotRequired[int]
     id: int
     kind: Literal['request']
     method: Literal['runtime.stop']
@@ -334,6 +338,7 @@ class Params5(TypedDict):
 
 
 class Request7(TypedDict):
+    admissionMs: NotRequired[int]
     id: int
     kind: Literal['request']
     method: Literal['sandbox.verify']
@@ -347,6 +352,7 @@ class Params6(TypedDict):
 
 
 class Request8(TypedDict):
+    admissionMs: NotRequired[int]
     id: int
     kind: Literal['request']
     method: Literal['sandbox.exec']
@@ -358,6 +364,7 @@ class Params8(TypedDict):
 
 
 class Request10(TypedDict):
+    admissionMs: NotRequired[int]
     id: int
     kind: Literal['request']
     method: Literal['runtime.cancel']
@@ -365,6 +372,7 @@ class Request10(TypedDict):
 
 
 class Request12(TypedDict):
+    admissionMs: NotRequired[int]
     id: int
     kind: Literal['request']
     method: Literal['graph.pause']
@@ -372,6 +380,7 @@ class Request12(TypedDict):
 
 
 class Request13(TypedDict):
+    admissionMs: NotRequired[int]
     id: int
     kind: Literal['request']
     method: Literal['graph.resume']
@@ -388,6 +397,7 @@ class Params13(TypedDict):
 
 
 class Request15(TypedDict):
+    admissionMs: NotRequired[int]
     id: int
     kind: Literal['request']
     method: Literal['graph.respond']
@@ -401,6 +411,7 @@ class Params14(TypedDict):
 
 
 class Request16(TypedDict):
+    admissionMs: NotRequired[int]
     id: int
     kind: Literal['request']
     method: Literal['graph.acknowledge']
@@ -444,10 +455,12 @@ class StreamLimits(TypedDict):
     admissionPending: int
     captureBytes: int
     chunkBytes: int
+    defaultTimeoutMs: int
     inFlightBytes: int
     logicalBytes: int
     maxGrants: int
     maxPending: int
+    maxTimeoutMs: int
     replyMethods: list[str]
     resultBytes: int
 
@@ -585,6 +598,7 @@ class Params(TypedDict):
 
 
 class Request1(TypedDict):
+    admissionMs: NotRequired[int]
     id: int
     kind: Literal['request']
     method: Literal['runtime.hello']
@@ -601,6 +615,7 @@ class Params1(TypedDict):
 
 
 class Request3(TypedDict):
+    admissionMs: NotRequired[int]
     id: int
     kind: Literal['request']
     method: Literal['graph.built']
@@ -615,6 +630,7 @@ class Params7(TypedDict):
 
 
 class Request9(TypedDict):
+    admissionMs: NotRequired[int]
     id: int
     kind: Literal['request']
     method: Literal['agent.run']
@@ -627,6 +643,7 @@ class Params9(TypedDict):
 
 
 class Request11(TypedDict):
+    admissionMs: NotRequired[int]
     id: int
     kind: Literal['request']
     method: Literal['graph.plan']
@@ -642,6 +659,7 @@ class Params12(TypedDict):
 
 
 class Request14(TypedDict):
+    admissionMs: NotRequired[int]
     id: int
     kind: Literal['request']
     method: Literal['graph.start']

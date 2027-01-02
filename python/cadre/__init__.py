@@ -23,7 +23,7 @@ __all__ = [
     "agent_task", "branch", "chain", "command_task", "expand", "loop", "map", "task",
 ]
 
-_PROTOCOL = 4
+_PROTOCOL = 5
 
 
 def _definition(tasks: Sequence[Task[object]], loops: Sequence[VerificationLoop]) -> tuple[list[wire.Task], list[wire.VerificationLoop]]:
@@ -83,6 +83,7 @@ class Session(Transport):
                                   and bounds["resultBytes"] > 0
                                   and 0 < bounds["admissionPending"] < bounds["maxPending"]
                                   and 0 < bounds["maxGrants"] <= bounds["maxPending"]
+                                  and 0 < bounds["defaultTimeoutMs"] <= bounds["maxTimeoutMs"] <= 0xffffffff
                                   and isinstance(bounds["admissionMethods"], list)
                                   and isinstance(bounds["replyMethods"], list)):
                 raise RuntimeError("Incompatible stream limits")

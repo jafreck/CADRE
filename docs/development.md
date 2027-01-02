@@ -127,13 +127,15 @@ version or move a release Git tag.
   dispatch callbacks and hooks, preserve local causes and keep native values by
   invocation ID. `ctx.output(task)` only reads bindings supplied by Rust.
 
-The protocol 4 handshake requires `controlFlow` and negotiates stream limits, pending
+The protocol 5 handshake requires `controlFlow` and negotiates stream limits, pending
 request budgets and the methods that need admission or reserved reply capacity.
 Lease release uses control capacity even when new admissions are paused. The
 64 KiB limit applies to **individual encoded frames**
 including the newline. Larger logical messages use identified 32 KiB
-chunks in both directions. Both SDKs wait for pipe capacity, reserve space
-for replies and control requests, and reject new admissions under pressure.
+chunks in both directions. Both SDKs wait for pipe capacity and reserve space
+for replies and control requests. The runtime advertises default and maximum
+launch timeouts. SDKs bound their wait by the shortest command deadline and
+send `admissionMs` so Rust charges that wait once against every launch.
 The [transport](../runtime/src/session/transport.rs) keeps the stdin reader
 independent of nonblocking output and rotates bulk replies one frame at a
 time. The SDKs wait for room in the admission window, sized for the

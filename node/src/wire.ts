@@ -166,6 +166,10 @@ export type Request = (
       };
     }
 ) & {
+  /**
+   * @default 0
+   */
+  admissionMs?: number;
   id: number;
   kind: "request";
 };
@@ -638,10 +642,12 @@ export interface StreamLimits {
   admissionPending: number;
   captureBytes: number;
   chunkBytes: number;
+  defaultTimeoutMs: number;
   inFlightBytes: number;
   logicalBytes: number;
   maxGrants: number;
   maxPending: number;
+  maxTimeoutMs: number;
   replyMethods: string[];
   resultBytes: number;
 }

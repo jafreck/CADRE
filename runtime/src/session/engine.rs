@@ -106,6 +106,35 @@ pub enum Command {
 }
 
 impl Command {
+    fn launches(&mut self) -> &mut [Launch] {
+        match self {
+            Self::Agent { launch, .. } | Self::Exec { launch, .. } => std::slice::from_mut(launch),
+            Self::Check { commands, .. } => commands,
+            _ => &mut [],
+        }
+    }
+
+    /// Invalid timeouts must reach policy validation unchanged.
+    pub fn admission_budget(&mut self) -> Option<u32> {
+        let mut launches = self.launches().iter();
+        let first = launches.next()?.timeout()?;
+        launches.try_fold(first, |ms, launch| Some(ms.min(launch.timeout()?)))
+    }
+
+    pub fn charge_wait(&mut self, elapsed_ms: u32) -> Result<(), Problem> {
+        if elapsed_ms != 0
+            && let Some(ms) = self.admission_budget()
+        {
+            if elapsed_ms >= ms {
+                return Err(Problem::runtime("TIMED_OUT", "timed out before admission"));
+            }
+            for launch in self.launches() {
+                launch.timeout_ms = Some(launch.timeout().unwrap() - elapsed_ms);
+            }
+        }
+        Ok(())
+    }
+
     pub fn needs_admission(&self) -> bool {
         match self {
             Self::Workspace { operation, .. } => !matches!(operation, Operation::Release {}),
@@ -595,6 +624,31 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::{Outcome, execution::Status};
+
+    #[test]
+    fn admission_preserves_distinct_deadlines_and_expires_the_group() {
+        let launch = Launch::new("check", Vec::<String>::new());
+        let mut command = Command::Check {
+            commands: vec![
+                launch.clone(),
+                Launch {
+                    timeout_ms: Some(10),
+                    ..launch
+                },
+            ],
+            invocation: 1,
+            policies: vec![],
+            advisory: vec![],
+            lease_id: None,
+        };
+        command.charge_wait(4).unwrap();
+        assert_eq!(
+            command.launches()[0].timeout_ms,
+            Some(crate::execution::DEFAULT_TIMEOUT_MS - 4)
+        );
+        assert_eq!(command.admission_budget(), Some(6));
+        assert_eq!(command.charge_wait(6).unwrap_err().code, "TIMED_OUT");
+    }
 
     fn with_pending_command() -> Engine {
         let policy = Policy {

@@ -16,7 +16,7 @@ use transport::{Chunk, Outbox, RequestBuffer};
 
 const LIMIT: usize = 64 * 1024;
 const MAX_RESULT_BYTES: usize = (u32::MAX as usize - LIMIT) / 6;
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 const ADMISSION_METHODS: &[&str] = &[
     "graph.start",
     "graph.plan",
@@ -33,6 +33,8 @@ const REPLY_METHODS: &[&str] = &["graph.respond", "graph.built", "graph.acknowle
 enum Request {
     Request {
         id: u32,
+        #[serde(default, rename = "admissionMs")]
+        admission_ms: u32,
         #[serde(flatten)]
         call: Call,
     },
@@ -82,6 +84,8 @@ enum Call {
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct StreamLimits {
+    default_timeout_ms: u32,
+    max_timeout_ms: u32,
     capture_bytes: usize,
     chunk_bytes: usize,
     result_bytes: usize,
@@ -199,7 +203,7 @@ struct Session {
 }
 
 impl Session {
-    fn request(&mut self, id: u32, call: Call, out: &mut Outbox) -> Vec<Reply> {
+    fn request(&mut self, id: u32, call: Call, admission_ms: u32, out: &mut Outbox) -> Vec<Reply> {
         if id <= self.last_id {
             return vec![invalid(
                 id,
@@ -220,7 +224,7 @@ impl Session {
                 return vec![invalid(
                     id,
                     "VERSION_MISMATCH",
-                    "expected a single protocol v4 hello",
+                    "expected a single protocol v5 hello",
                 )];
             }
             let mut capabilities = vec![
@@ -255,6 +259,8 @@ impl Session {
                     protocol_version: VERSION,
                     max_frame_bytes: LIMIT,
                     stream_limits: StreamLimits {
+                        default_timeout_ms: crate::execution::DEFAULT_TIMEOUT_MS,
+                        max_timeout_ms: crate::execution::MAX_TIMEOUT_MS,
                         capture_bytes: CAPTURE,
                         chunk_bytes: transport::CHUNK,
                         result_bytes,
@@ -273,7 +279,7 @@ impl Session {
         let Some(engine) = &mut self.engine else {
             return vec![invalid(id, "HELLO_REQUIRED", "send runtime.hello first")];
         };
-        let command = match call {
+        let mut command = match call {
             Call::Command(command) => command,
             Call::Built {
                 handle_id,
@@ -309,6 +315,9 @@ impl Session {
             }
             Call::Hello { .. } => unreachable!(),
         };
+        if let Err(error) = command.charge_wait(admission_ms) {
+            return vec![Reply::Err { id, error }];
+        }
         let events = engine.submit(id, command);
         events.into_iter().map(|event| self.reply(event)).collect()
     }
@@ -432,7 +441,11 @@ async fn drive(session: &mut Session, out: &mut Outbox) -> io::Result<Vec<Reply>
                 Ok(Request::Request { id, .. }) if transfer.is_some_and(|t| t != id) => {
                     return Err(io::Error::other("request transfer ID mismatch"));
                 }
-                Ok(Request::Request { id, call }) => session.request(id, call, out),
+                Ok(Request::Request {
+                    id,
+                    call,
+                    admission_ms,
+                }) => session.request(id, call, admission_ms, out),
                 Err(_) => {
                     let id = serde_json::from_slice::<serde_json::Value>(&line)
                         .ok()

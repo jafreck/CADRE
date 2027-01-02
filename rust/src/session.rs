@@ -236,19 +236,8 @@ impl Client {
         settlement: Option<crate::operations::SettlementHook>,
     ) -> Result<Response> {
         let permit = if command.needs_admission() {
-            let launches: &mut [_] = match &mut command {
-                Command::Agent { launch, .. } | Command::Exec { launch, .. } => {
-                    std::slice::from_mut(launch)
-                }
-                Command::Check { commands, .. } => commands.as_mut_slice(),
-                _ => &mut [],
-            };
             let acquire = self.admissions.clone().acquire_owned();
-            let budget = launches
-                .iter()
-                .map(|launch| launch.timeout_ms.unwrap_or(30_000));
-            let valid = budget.clone().all(|ms| (1..=3_600_000).contains(&ms));
-            let permit = if let Some(ms) = budget.min().filter(|_| valid) {
+            let permit = if let Some(ms) = command.admission_budget() {
                 let timeout = Error::Runtime {
                     code: "TIMED_OUT",
                     message: "timed out before admission",
@@ -258,16 +247,8 @@ impl Client {
                     tokio::time::timeout(std::time::Duration::from_millis(ms.into()), acquire)
                         .await
                         .map_err(|_| timeout.clone())?;
-                let elapsed = started.elapsed().as_millis();
-                if elapsed > 0 {
-                    if elapsed >= u128::from(ms) {
-                        return Err(timeout);
-                    }
-                    for launch in launches {
-                        launch.timeout_ms =
-                            Some(launch.timeout_ms.unwrap_or(30_000) - elapsed as u32);
-                    }
-                }
+                let elapsed = started.elapsed().as_millis().min(u128::from(ms)) as u32;
+                command.charge_wait(elapsed).map_err(|_| timeout)?;
                 permit
             } else {
                 acquire.await

@@ -106,9 +106,10 @@ def reply(result: dict[str, object]) -> None:
 
 
 reply({
-    "protocolVersion": 3 if "CADRE_TEST_BAD_VERSION" in os.environ else 4,
+    "protocolVersion": 4 if "CADRE_TEST_BAD_VERSION" in os.environ else 5,
     "maxFrameBytes": 65536,
     "streamLimits": {"chunkBytes": 4096, "captureBytes": 16384, "logicalBytes": 2097152,
+                     "defaultTimeoutMs": 30000, "maxTimeoutMs": 3600000,
                      "resultBytes": 16384, "inFlightBytes": 1500000,
                      "admissionMethods": ["graph.start", "graph.plan", "workspace.apply", "sandbox.check",
                                           "sandbox.exec", "sandbox.verify", "agent.run"],

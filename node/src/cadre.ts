@@ -11,7 +11,7 @@ export { agentTask, branch, chain, commandTask, expand, loop, map, task, type Br
 export { RuntimeError } from "./transport.ts";
 export type { Agent, Info, Launch, Limits, Policy, RetryPolicy, Tool, Verification } from "./wire.ts";
 
-const protocolVersion = 4;
+const protocolVersion = 5;
 
 function definition(tasks: readonly Task<unknown>[], loops: readonly VerificationLoop[] = []) {
   return { tasks: lower(tasks), loops: loops.map(({ body, repair, maxIterations }) => {
