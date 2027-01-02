@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { branch, expand, loop, RuntimeError, Session, task, type Context, type Task } from "./src/cadre.ts";
+import { branch, chain, expand, loop, RuntimeError, Session, task, type Context, type Task } from "./src/cadre.ts";
 
 const runtime = fileURLToPath(new URL("../target/debug/cadre-runtime", import.meta.url));
 const peer = fileURLToPath(new URL("../tests/fixtures/peer.py", import.meta.url));
@@ -21,6 +21,22 @@ test("native objects stay local; null is distinct from an absent dependency", as
   }, [a, b]);
   const run = await session.start([use, unrelated, b, a]);
   assert.equal((await run.result).output(use), native);
+});
+
+test("chain preserves other dependencies, original references and reusable definitions", async () => {
+  await using session = await Session.open({ runtime });
+  const other = task("other", () => 2);
+  const first = task("first", () => "a");
+  const second = task("second", ctx => ctx.output(first).repeat(ctx.output(other)), [other]);
+  const third = task("third", ctx => ctx.output(second).length, [second]);
+  const steps = chain(first, second, third);
+  const outputs = await (await session.start([other, ...steps])).result;
+  const text: string = outputs.output(steps[1]);
+  assert.equal(text, "aa");
+  assert.equal(outputs.output(second), text);
+  assert.equal(outputs.output(third), 2);
+  assert.deepEqual(second.dependencies, [other]);
+  assert.throws(() => outputs.output(task("second", () => "impostor")));
 });
 
 test("branch selects exactly once, hides child references and distinguishes skip from empty or null", async () => {

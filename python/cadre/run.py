@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
-from dataclasses import KW_ONLY, dataclass
+from dataclasses import KW_ONLY, dataclass, replace
 from inspect import iscoroutine
 from typing import TYPE_CHECKING, Literal, TypedDict, Unpack, cast
 
@@ -66,6 +66,7 @@ class Task[T]:
     retry: wire.RetryPolicy | None = None
     _build: Callable[[object], Sequence[Task[object]]] | None = None
     _control: _Branch | _Loop | None = None
+    _origin: Task[object] | None = None
 
 
 class _Options(TypedDict, total=False):
@@ -77,6 +78,18 @@ class _Options(TypedDict, total=False):
 def task[T](id: str, callback: Callable[[Context], Awaitable[T]], dependencies: Sequence[Task[object]] = (),
             output_schema: dict[str, object] | None = None, **options: Unpack[_Options]) -> Task[T]:
     return Task(id, callback, tuple(dependencies), output_schema, **options)
+
+
+def chain[*Tasks](*tasks: *Tasks) -> tuple[*Tasks]:
+    """Add sequential dependencies without changing definitions or their output references."""
+    result: list[Task[object]] = []
+    for current in tasks:
+        if not isinstance(current, Task):
+            raise TypeError("Expected tasks to chain")
+        if result and all(d.id != result[-1].id for d in current.dependencies):
+            current = replace(current, dependencies=(*current.dependencies, result[-1]), _origin=current)
+        result.append(current)
+    return cast(tuple[*Tasks], tuple(result))
 
 
 @dataclass(frozen=True)
@@ -165,7 +178,12 @@ def _lower(tasks: Sequence[Task[object]]) -> list[wire.Task]:
 class Outputs:
     def __init__(self, tasks: dict[str, Task[object]], refs: dict[str, int],
                  values: dict[int, object]) -> None:
-        self._outputs = {tasks[key]: values[ref] for key, ref in refs.items()}
+        self._outputs: dict[Task[object], object] = {}
+        for key, ref in refs.items():
+            current = tasks[key]
+            while current is not None:
+                self._outputs[current] = values[ref]
+                current = current._origin
 
     def output[T](self, task: Task[T]) -> T:
         return cast(T, self._outputs[task])

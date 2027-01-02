@@ -2,7 +2,7 @@ import type { Action, Completion, Decision, Request } from "./wire.ts";
 import type { Context, Execution, SessionOptions } from "./cadre.ts";
 import { limit, type Transport } from "./transport.ts";
 import { portableCopy } from "./portable.ts";
-import { lower, task, type Callback, type LoopResult, type Outputs, type Task } from "./tasks.ts";
+import { bindOutput, lower, task, type Callback, type LoopResult, type Outputs, type Task } from "./tasks.ts";
 
 type Decide = Extract<Action, { type: "decide" }>;
 type Build = Extract<Action, { type: "build" }>;
@@ -116,7 +116,7 @@ export class Callbacks {
     for (const [name, ref] of Object.entries(refs)) {
       const task = scope.get(name);
       if (!task) throw new Error("Unknown output task");
-      outputs.set(task.definition, this.value(ref));
+      bindOutput(outputs, task.definition, this.value(ref));
     }
     return {
       output: <T>(task: Task<T>) => {

@@ -84,6 +84,24 @@ export function task<T>(
   return Object.freeze({ id, callback, dependencies, outputSchema, lane, weight, ...(retry && { retry }) });
 }
 
+// A chained copy and the references captured before chaining denote the same output.
+const originals = new WeakMap<Task<unknown>, Task<unknown>>();
+
+export function bindOutput(outputs: Map<Task<unknown>, unknown>, task: Task<unknown>, value: unknown) {
+  for (let ref: Task<unknown> | undefined = task; ref; ref = originals.get(ref)) outputs.set(ref, value);
+}
+
+export function chain<T extends Task<unknown>[]>(...tasks: T): T {
+  for (let i = 1; i < tasks.length; i++) {
+    const previous = tasks[i - 1]!, current = tasks[i]!;
+    if (current.dependencies.some(dep => dep.id === previous.id)) continue;
+    const copy = Object.freeze({ ...current, dependencies: [...current.dependencies, previous] });
+    originals.set(copy, current);
+    tasks[i] = copy;
+  }
+  return tasks;
+}
+
 const composite = { callback: null, outputSchema: null, lane: "default", weight: 1 };
 
 /** Build a child DAG from a manifest using IDs unique within the enclosing scope. */

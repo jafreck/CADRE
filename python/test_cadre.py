@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from cadre import (Attempt, BranchResult, Checkout, CompletedAttempt, Context, LoopResult, LoopState,
                    Outputs, RuntimeFailure, Session, Task, VerificationLoop, WorkspaceCancelled,
-                   branch, expand, loop, task)
+                   branch, chain, expand, loop, task)
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = str(ROOT / "target/debug/cadre-runtime")
@@ -15,6 +15,33 @@ PEER = str(ROOT / "tests/fixtures/peer.py")
 
 
 class SessionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_chain_preserves_dependencies_and_original_typed_references(self) -> None:
+        async def seed(_: Context) -> int:
+            return 4
+
+        a, b = task("a", seed), task("b", seed)
+
+        async def add(ctx: Context) -> int:
+            return ctx.output(a) + ctx.output(b)
+
+        total = task("total", add, [a])
+
+        async def describe(ctx: Context) -> str:
+            return str(ctx.output(total))
+
+        end = task("end", describe, [total])
+        tasks = chain(a, b, total, end)
+        async with Session(runtime=BINARY) as session:
+            run = await session.start(tasks)
+            outputs = await run.result()
+            self.assertEqual(outputs.output(total), 8)
+            chained_total: int = outputs.output(tasks[2])
+            self.assertEqual(chained_total, 8)
+            self.assertEqual(outputs.output(end), "8")
+            self.assertEqual(total.dependencies, (a,))
+            with self.assertRaises(KeyError):
+                outputs.output(task("total", seed))
+
     async def test_branch_planning_selection_skip_and_empty_case(self) -> None:
         selections: list[object] = []
         attempts: list[Attempt] = []

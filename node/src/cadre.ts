@@ -6,7 +6,7 @@ import { lower, schemaForWire, task, type Callback, type Outputs, type Task, typ
 import { limit, Transport, validateLimits } from "./transport.ts";
 
 export { AgentError, type Attempt, type CompletedAttempt, type SettledAttempt } from "./run.ts";
-export { branch, expand, loop, task, type BranchResult, type LoopOptions,
+export { branch, chain, expand, loop, task, type BranchResult, type LoopOptions,
   type LoopResult, type LoopState, type Outputs, type Task, type TaskOptions, type VerificationLoop } from "./tasks.ts";
 export { RuntimeError } from "./transport.ts";
 export type { Agent, Info, Launch, Policy, RetryPolicy, Verification } from "./wire.ts";
