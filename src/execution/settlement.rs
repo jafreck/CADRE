@@ -1,5 +1,5 @@
 //! Bounded capture, pipe teardown and execution reports for all process roles.
-use super::linux::Process;
+use super::platform::Process;
 use super::{
     AgentOutcome, CAPTURE, CommandLog, DRAIN, Effective, Execution, Report, Status, transcript,
 };
@@ -102,11 +102,7 @@ impl Settlement {
         log: Option<CommandLog>,
     ) -> Execution {
         if status == Status::Completed
-            && (self.cleanup_error
-                || log.as_ref().is_some_and(|log| !log.complete)
-                || agent
-                    .as_ref()
-                    .is_some_and(|agent| agent.error_code.is_some()))
+            && (self.cleanup_error || log.as_ref().is_some_and(|log| !log.complete))
         {
             status = Status::Failed;
         }
@@ -114,22 +110,12 @@ impl Settlement {
             stdout: self.stdout.bytes,
             stderr: self.stderr.bytes,
             report: Report {
-                effective,
-                status,
-                agent,
                 exit_code: self.exit_code,
-                proof: None,
                 stdout_truncated: self.stdout.truncated,
                 stderr_truncated: self.stderr.truncated,
                 log,
-                service_error: None,
+                ..Report::new(effective, status, agent)
             },
         }
-    }
-}
-
-impl Execution {
-    pub fn unlaunched(effective: Effective, status: Status, agent: Option<AgentOutcome>) -> Self {
-        Settlement::default().execution(effective, status, agent, None)
     }
 }

@@ -1,8 +1,8 @@
 //! A complete `<id>.command` directory contains two independently grantable
 //! raw files. Neither file in `<id>.partial` is evidence of completion.
 
-use super::transcript::{Artifact, Output, Recorder, create_file, sync_close};
-use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, openat};
+use super::storage::{Artifact, create_file, sync_close};
+use super::transcript::{Output, Recorder};
 use std::fs::File;
 use std::io::{self, Write};
 
@@ -18,17 +18,7 @@ struct Streams {
 
 impl Streams {
     fn create(parent: &File, id: &str) -> io::Result<(Artifact, Self)> {
-        let (target, directory) =
-            Artifact::claim(parent, id, "command", AtFlags::REMOVEDIR, |parent, name| {
-                mkdirat(parent, name, Mode::RWXU)?;
-                Ok(openat(
-                    parent,
-                    name,
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                    Mode::empty(),
-                )?
-                .into())
-            })?;
+        let (target, directory) = Artifact::command(parent, id)?;
         let stdout = create_file(&directory, "stdout")?;
         let stderr = create_file(&directory, "stderr")?;
         Ok((
@@ -59,7 +49,7 @@ impl Output for Streams {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::fs;

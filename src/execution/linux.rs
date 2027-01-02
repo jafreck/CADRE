@@ -1,7 +1,8 @@
 //! Bubblewrap construction, gated namespace startup and pidfd-based teardown.
-use super::policy::below;
-use super::services::{self, Group};
-use super::{DRAIN, Effective, Launch, RUNTIME, Sandbox, Status, denied};
+use super::grants::below;
+use super::services::Group;
+use super::socket::Socket;
+use super::{DRAIN, Effective, Launch, Sandbox, Status, denied};
 use rustix::io::{Errno, FdFlags, fcntl_setfd};
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use serde::Deserialize;
@@ -15,10 +16,21 @@ use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 
+pub(super) const RUNTIME: [&str; 3] = ["/usr/bin", "/usr/lib", "/usr/lib64"];
+pub(super) const WORK: &str = "/work";
+pub(super) const PROBE_FAILED: &str = "bubblewrap or /usr/bin/python3 confinement probe failed";
+
+pub(super) fn probe() -> Launch {
+    Launch::new(
+        "/usr/bin/python3",
+        ["-I", "-c", include_str!("../probe.py")],
+    )
+}
+
 pub(super) enum Role<'a> {
     Agent,
     Command,
-    Service(&'a services::Socket),
+    Service(&'a Socket),
 }
 
 pub(super) enum Startup {
@@ -72,7 +84,7 @@ impl Sandbox {
         launch: &Launch,
         effective: &Effective,
         role: Role<'_>,
-        sockets: &[services::Socket],
+        sockets: &[Socket],
     ) -> io::Result<(Command, tokio::net::UnixStream, io::PipeWriter)> {
         let interactive = matches!(role, Role::Agent);
         if interactive
@@ -147,10 +159,10 @@ impl Sandbox {
             "/tmp",
         ]);
         let dest = if effective.scratch {
-            cmd.args(["--size", scratch_size, "--tmpfs", "/work"]);
+            cmd.args(["--size", scratch_size, "--tmpfs", WORK]);
             "/candidate"
         } else {
-            "/work"
+            WORK
         };
         let mut mounts = vec![(work, dest.to_owned(), effective.writable)];
         if effective.writable || effective.scratch {
@@ -223,7 +235,7 @@ impl Sandbox {
             .arg(report.as_raw_fd().to_string())
             .arg("--block-fd")
             .arg(gate.as_raw_fd().to_string());
-        cmd.args(["--remount-ro", "/", "--chdir", "/work", "--"]);
+        cmd.args(["--remount-ro", "/", "--chdir", WORK, "--"]);
         if effective.scratch {
             // Copy only inside the namespace. Keep .git on its own read-only
             // mount and pass candidate filenames and user argv as data.

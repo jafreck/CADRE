@@ -1,13 +1,12 @@
 //! One ACP v1 conversation. No process creation, retries, provider credentials or pricing.
 mod qualification;
-use super::linux::{Role, Startup};
+use super::agent::*;
+use super::platform::{Role, Startup, WORK};
 use super::services::Group;
 use super::settlement::drain;
 use super::transcript::{self, Recorder, Sink};
 use super::{DEFAULT_RESULT_BYTES, Execution, Launch, Sandbox, Status, denied};
-use crate::schema::{self, Schema};
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use crate::schema;
 use serde_json::{Value, json};
 use std::io;
 use std::time::Duration;
@@ -19,76 +18,6 @@ use tokio::time::timeout;
 const MAX_FRAME: usize = 65536;
 const GRACE: Duration = Duration::from_millis(250);
 const MAX_COUNT: u64 = 9_007_199_254_740_991;
-
-#[derive(Default, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Agent {
-    pub prompt: String,
-    pub output: Option<OutputRequest>,
-    pub transcript: Option<String>,
-    #[serde(default)]
-    pub require: Vec<String>,
-    #[serde(default)]
-    pub allow: Vec<String>,
-    #[serde(default)]
-    pub deny: Vec<String>,
-    pub quota_key: Option<String>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(
-    tag = "mode",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-pub enum OutputRequest {
-    Text { max_bytes: usize },
-    Json { max_bytes: usize, schema: Schema },
-}
-
-#[derive(Debug, Serialize, JsonSchema)]
-#[serde(tag = "mode", content = "value", rename_all = "camelCase")]
-pub enum AgentOutput {
-    Text(String),
-    Json(Value),
-}
-
-#[derive(Debug, Serialize, JsonSchema)]
-pub struct Transcript {
-    pub id: String,
-    pub complete: bool,
-}
-
-#[derive(Debug, Default, Clone, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct Usage {
-    pub input_tokens: Option<u64>,
-    pub output_tokens: Option<u64>,
-    pub total_tokens: Option<u64>,
-    pub cost: Option<Cost>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct Cost {
-    pub amount: f64,
-    pub currency: String,
-}
-
-#[derive(Debug, Default, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentOutcome {
-    pub launched: bool,
-    pub stop_reason: Option<String>,
-    pub error_code: Option<&'static str>,
-    pub retry_after_ms: Option<u32>,
-    pub usage: Usage,
-    pub model: Option<String>,
-    pub output: Option<AgentOutput>,
-    pub transcript: Option<Transcript>,
-    pub recording_error: bool,
-    pub cleanup_error: bool,
-}
 
 type Result<T> = std::result::Result<T, &'static str>;
 
@@ -395,7 +324,7 @@ impl Conversation {
             return Err("UNSUPPORTED_RESULT");
         }
         let new = self
-            .request(2, "session/new", json!({"cwd":"/work","mcpServers":[]}))
+            .request(2, "session/new", json!({"cwd":WORK,"mcpServers":[]}))
             .await?;
         let session = new["sessionId"]
             .as_str()

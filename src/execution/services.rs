@@ -1,14 +1,9 @@
 //! One invocation and any private, offline verification services share a deadline.
-use super::linux::{Process, Role, Startup};
-use super::policy::{below, check_mount_aliases, private_directory, valid_name};
+use super::platform::{Process, Role, Startup};
 use super::settlement::drain;
-use super::{CAPTURE, Effective, Launch, RUNTIME, Sandbox, Status, denied};
-use rustix::process::Pid;
-use schemars::JsonSchema;
-use serde::Deserialize;
-use std::fs::File;
-use std::io::{self, BufRead};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use super::socket::Socket;
+use super::{Effective, Launch, Sandbox, Status};
+use std::io;
 use std::path::Path;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
@@ -18,93 +13,6 @@ use tokio::time::{Instant, sleep_until};
 
 const START_FAILED: &str = "SERVICE_START_FAILED";
 const EXITED: &str = "SERVICE_EXITED";
-
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Service {
-    pub program: String,
-    #[serde(default)]
-    pub args: Vec<String>,
-}
-
-impl Service {
-    pub(super) fn validate(&self, name: &str) -> io::Result<()> {
-        // Linux sockaddr_un.sun_path includes a terminating NUL.
-        if !valid_name(name, b".")
-            || "/services//socket".len() + name.len() >= 108
-            || self.args.iter().any(|arg| arg.contains('\0'))
-        {
-            return Err(denied("invalid service grant"));
-        }
-        Ok(())
-    }
-}
-
-pub(super) struct Socket {
-    directory: tempfile::TempDir,
-    pin: File,
-    path: String,
-}
-
-impl Socket {
-    fn new(name: &str, sandbox: &Sandbox) -> io::Result<Self> {
-        let policy = &sandbox.policy;
-        let parent = std::env::temp_dir().canonicalize()?;
-        if std::iter::once(&policy.root)
-            .chain(policy.inputs.values())
-            .chain(policy.toolchains.values())
-            .chain(&policy.transcript_directory)
-            .chain(&policy.command_directory)
-            .any(|mount| parent.starts_with(mount))
-            || RUNTIME.iter().any(|mount| parent.starts_with(mount))
-        {
-            return Err(denied("service sockets must be outside sandbox grants"));
-        }
-        let directory = tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir_in(parent)?;
-        let pin = private_directory(directory.path())?;
-        check_mount_aliases(
-            [&pin, &sandbox.root]
-                .into_iter()
-                .chain(sandbox.inputs.values())
-                .chain(sandbox.toolchains.values()),
-        )?;
-        Ok(Self {
-            pin,
-            directory,
-            path: format!("/services/{name}"),
-        })
-    }
-
-    pub(super) fn mount(&self, writable: bool) -> io::Result<(File, String, bool)> {
-        Ok((self.pin.try_clone()?, self.path.clone(), writable))
-    }
-
-    fn listening(&self, pid: Pid) -> io::Result<bool> {
-        if !below(&self.pin, Path::new("socket"))?
-            .metadata()?
-            .file_type()
-            .is_socket()
-        {
-            return Ok(false);
-        }
-        // Observe SO_ACCEPTCON in the service's network namespace. A probe
-        // connection would consume a request and could break its protocol.
-        let table = File::open(format!("/proc/{}/net/unix", pid.as_raw_nonzero()))?;
-        let path = format!("{}/socket", self.path);
-        for line in io::BufReader::new(io::Read::take(table, CAPTURE as u64)).lines() {
-            let line = line?;
-            let fields: Vec<_> = line.split_ascii_whitespace().collect();
-            if let [_, _, _, "00010000", _, _, _, address] = fields.as_slice()
-                && *address == path
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-}
 
 pub(super) struct Group {
     pub(super) sockets: Vec<Socket>,
@@ -227,7 +135,7 @@ impl Group {
             }
         }
         for socket in self.sockets {
-            if socket.directory.close().is_err() {
+            if socket.close().is_err() {
                 self.error.get_or_insert(EXITED);
             }
         }
