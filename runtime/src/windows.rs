@@ -100,6 +100,9 @@ pub(crate) fn private(dir: &File) -> io::Result<()> {
                             WinLocalSystemSid,
                             WinBuiltinAdministratorsSid,
                             WinCreatorOwnerSid,
+                            // Python's mkdir(0o700) grants OWNER RIGHTS (S-1-3-4).
+                            // This refers to the owner already verified above.
+                            WinCreatorOwnerRightsSid,
                         ]
                         .iter()
                         .any(|&kind| IsWellKnownSid(trustee, kind) != 0)

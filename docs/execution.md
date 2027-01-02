@@ -25,7 +25,9 @@ Seatbelt is deprecated; check availability on the target OS.
 **Windows** requires a local NTFS workspace, AppContainer profiles, Job
 Objects, Windows PowerShell for verification, and Git for Windows installed
 in `%ProgramFiles%\Git` for worktrees. Allow only the session user, SYSTEM
-and Administrators access to the log directories and their children. The
+and Administrators access to the log directories and their children.
+An `OWNER RIGHTS` entry (as used by Python's `mkdir(mode=0o700)`) applies
+only to the verified owner and is accepted. The
 runtime creates a separate AppContainer and kill-on-close job per launch.
 Offline jobs have no network capabilities. Online jobs receive Windows
 Internet and private-network capabilities, not a loopback exemption.
