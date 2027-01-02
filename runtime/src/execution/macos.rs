@@ -175,15 +175,21 @@ impl Guard {
         *stage = "waitMonitor";
         self.monitor.as_mut().unwrap().wait().await?;
         *stage = "waitProcessGroup";
-        loop {
-            match test_kill_process_group(group) {
-                Err(Errno::SRCH) => break,
-                Err(e) => return Err(e.into()),
-                Ok(()) => tokio::time::sleep(Duration::from_millis(10)).await,
-            }
-        }
+        wait_for_group_exit(|| test_kill_process_group(group)).await?;
         self.group = None;
         Ok(status.code())
+    }
+}
+
+async fn wait_for_group_exit(mut probe: impl FnMut() -> rustix::io::Result<()>) -> io::Result<()> {
+    loop {
+        match probe() {
+            Err(Errno::SRCH) => return Ok(()),
+            // Darwin's killpg1 skips zombies. EPERM can mean the group still
+            // exists with no signalable members; only ESRCH proves it is gone.
+            Ok(()) | Err(Errno::PERM) => tokio::time::sleep(Duration::from_millis(10)).await,
+            Err(e) => return Err(e.into()),
+        }
     }
 }
 
@@ -193,4 +199,15 @@ impl Drop for Guard {
             let _ = kill_process_group(group, Signal::KILL);
         }
     }
+}
+
+#[tokio::test]
+async fn teardown_requires_a_missing_group_after_transient_permission_denial() {
+    let mut results = [Ok(()), Err(Errno::PERM), Err(Errno::SRCH)].into_iter();
+    wait_for_group_exit(|| results.next().unwrap())
+        .await
+        .unwrap();
+    assert!(results.next().is_none());
+    let error = wait_for_group_exit(|| Err(Errno::INVAL)).await.unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(Errno::INVAL.raw_os_error()));
 }

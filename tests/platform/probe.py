@@ -1,5 +1,6 @@
 """Native M0 probes; run from the repository root on the target OS."""
 
+import errno
 import os
 from pathlib import Path
 import platform
@@ -62,14 +63,22 @@ def macos(root: Path) -> None:
             status = child.wait(timeout=5)
         if status != -signal.SIGKILL:
             raise RuntimeError(f"unexpected Seatbelt child status {status}")
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            try:
-                os.killpg(child.pid, 0)
-            except ProcessLookupError:
-                return
-            time.sleep(0.05)
-        raise RuntimeError("process group survived teardown")
+        wait_for_group_exit(child.pid)
+
+
+def wait_for_group_exit(pgid: int) -> None:
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return
+        except PermissionError as error:
+            # Darwin can find a group but skip all its exiting members.
+            if error.errno != errno.EPERM:
+                raise
+        time.sleep(0.05)
+    raise RuntimeError(f"process group {pgid} survived teardown")
 
 
 def windows(root: Path) -> None:

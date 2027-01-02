@@ -36,7 +36,10 @@ The host checks both outputs and the unchanged input. A timeout is a failure.
   `/usr/bin/sandbox-exec` applies a deny-by-default profile with a single
   Unix socket endpoint. The C fixture forks inside the sandbox. The host
   checks both PIDs in its new process group, kills the group, waits for
-  the direct child and requires the group to disappear. This tests an
+  the direct child and requires the group to disappear. After a successful
+  kill, a signal-zero check may return `EPERM` while Darwin reaps the last
+  members. The probe and runtime keep polling within their existing deadlines;
+  only `ESRCH` confirms disappearance. This tests an
   ordinary descendant, not escape into another session or host death.
   `sandbox-exec` is deprecated; do not assume a stable, supported production
   interface. The log includes the UID and local `codesign` inspection;
