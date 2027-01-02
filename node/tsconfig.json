@@ -2,6 +2,7 @@
   "compilerOptions": {
     "rootDir": ".",
     "outDir": "dist",
+    "declaration": true,
     "module": "nodenext",
     "target": "esnext",
     "types": ["node"],

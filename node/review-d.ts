@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { resolve } from "node:path";
 import { expand, PersistenceError, Recovery, Session, task, UncertainAttempt,
-  type CheckpointStore, type Snapshot } from "./src/cadre.ts";
+  type CheckpointStore, type Snapshot } from "@cadre-dev/sdk";
 
-const binary = resolve("target/debug/cadre-runtime");
+const binary = process.env.CADRE_RUNTIME;
 for (const width of [1, 4]) {
   await using session = await Session.open(binary, undefined, undefined, { lanes: { work: width, git: 1 } });
   const entered = Promise.withResolvers<void>();

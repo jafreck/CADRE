@@ -1,9 +1,9 @@
 import asyncio
-from pathlib import Path
+import os
 
 from cadre import Context, Durability, PersistenceError, Recovery, Session, Snapshot, Task, UncertainAttempt, expand
 
-binary = str(Path("target/debug/cadre-runtime").resolve())
+binary = os.environ.get("CADRE_RUNTIME")
 
 
 async def schedule(width: int) -> None:

@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { isAbsolute } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { Action, Agent, Chunk, Completion, Launch, Policy, Problem, Reply, Report, Request, ResultBody } from "./wire.ts";
 import type { CheckFailure, Info, Operation, PolicyCheck, RetryPolicy, StreamLimits, Task as TaskDefinition, Verification } from "./wire.ts";
 export type { Agent, Info, Launch, Policy, RetryPolicy, Verification, Snapshot } from "./wire.ts";
@@ -244,12 +245,12 @@ export class Session implements AsyncDisposable {
     });
   }
 
-  static async open(binary: string, policy?: Policy, repository?: string, options: {
+  static async open(binary?: string, policy?: Policy, repository?: string, options: {
     snapshotBytes?: number; lanes?: Record<string, number>;
   } = {}): Promise<Session> {
     const { snapshotBytes, lanes } = options;
     if (lanes) portable(lanes);
-    const session = new Session(binary);
+    const session = new Session(binary ?? fileURLToPath(import.meta.resolve("@cadre-dev/runtime-linux-x64-gnu")));
     const timer = setTimeout(() => session.#fail(new Error("Runtime hello timed out")), 5000);
     try {
       const hello = await session.#send({

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import tempfile
 from pathlib import Path
 
@@ -20,7 +21,7 @@ async def main(root: str, logs: str, commands: str) -> None:
     policy: Policy = {"root": root, "writable": True, "tool": str(Path("tests/acp_peer.py").resolve()),
                       "commandDirectory": commands, "services": {"oracle": {"program": "/usr/bin/python3", "args": args("serve")}},
                       "transcriptDirectory": logs, "maxResultBytes": 9 * 1024**2}
-    async with Session(str(Path("target/debug/cadre-runtime").resolve()), policy) as session:
+    async with Session(os.environ.get("CADRE_RUNTIME"), policy) as session:
         proof = (await session.verify()).get("proof")
         assert proof and proof["networkDenied"] and proof["protectedWriteDenied"] and proof["workspaceWritable"]
         command = await session.exec({"program": "/usr/bin/python3",

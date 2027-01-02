@@ -4,7 +4,7 @@ import sys
 from cadre import Context, Run, Session, Task
 
 
-async def main(binary: str) -> None:
+async def main(binary: str | None = None) -> None:
     entered = asyncio.Event()
     release = asyncio.Event()
 
@@ -57,4 +57,4 @@ async def main(binary: str) -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main(sys.argv[1]))
+    asyncio.run(main(sys.argv[1] if len(sys.argv) > 1 else None))

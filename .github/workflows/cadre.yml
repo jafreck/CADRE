@@ -17,7 +17,7 @@ jobs:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@v6
       - run: npm ci --prefix node --ignore-scripts
-      - run: make wire && git diff --exit-code -- node/src/wire.ts python/wire.py
+      - run: make wire && git diff --exit-code -- node/src/wire.ts python/cadre/wire.py
       - run: make check
   linux-confinement:
     runs-on: ubuntu-24.04

@@ -7,10 +7,10 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 from uuid import uuid4
 
-import wire
+from . import wire
 
 if TYPE_CHECKING:
-    from cadre import Task
+    from . import Task
 
 
 class CheckpointStore(Protocol):

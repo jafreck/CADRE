@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import wire
+from cadre import wire
 from cadre import (Context, Durability, PersistenceError, Recovery, RuntimeFailure, Session, Task, UncertainAttempt,
                    VerificationLoop, expand)
 

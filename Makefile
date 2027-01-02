@@ -1,4 +1,5 @@
 runtime := $(CURDIR)/target/debug/cadre-runtime
+export CADRE_RUNTIME := $(runtime)
 tools := node/node_modules/.bin
 
 .PHONY: review-a review-b review-c review-d migration scheduling build check native-check wire
@@ -55,4 +56,4 @@ wire: build
 		--input target/protocol.json --input-file-type jsonschema \
 		--output-model-type typing.TypedDict --target-python-version 3.12 \
 		--no-use-closed-typed-dict --disable-timestamp --formatters builtin \
-		--output python/wire.py
+		--output python/cadre/wire.py

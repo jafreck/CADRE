@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fixtureStore } from "./fixture.ts";
 import { AgentError, expand, Recovery, Session, task, UncertainAttempt, RuntimeError,
-  type Agent, type Context, type Durability, type Execution } from "./src/cadre.ts";
+  type Agent, type Context, type Durability, type Execution } from "@cadre-dev/sdk";
 
 const [, , root, base, scenario, phase] = process.argv;
 if (!root || !base || !scenario || !phase) throw new Error("Run make review-c");
@@ -15,7 +15,7 @@ const recording = scenario === "recorded" && !saved;
 const policy = { root: resolve(root, "branches"), writable: true, tool: resolve("tests/acp_peer.py"),
   commandDirectory: resolve(root, "commands"),
   transcriptDirectory: recording ? resolve(root, "logs") : null };
-await using session = await Session.open(resolve("target/debug/cadre-runtime"), policy, resolve(root, "repo"));
+await using session = await Session.open(process.env.CADRE_RUNTIME, policy, resolve(root, "repo"));
 const expected = saved?.metadata.lastGoodCommitSha;
 if (saved && typeof expected !== "string") throw new Error("Missing last good commit");
 const lease = await session.workspace.checkout("fix", { base: "main",

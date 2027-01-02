@@ -1,8 +1,6 @@
-import { Session, task, type Task } from "./src/cadre.ts";
+import { Session, task, type Task } from "@cadre-dev/sdk";
 
-const binary = process.argv[2];
-if (!binary) throw new Error("Usage: node node/review-a.ts /path/to/cadre-runtime");
-await using session = await Session.open(binary);
+await using session = await Session.open(process.argv[2]);
 const entered = Promise.withResolvers<void>();
 const release = Promise.withResolvers<void>();
 const build = task("build", async () => {

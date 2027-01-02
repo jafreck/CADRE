@@ -11,9 +11,16 @@ from dataclasses import KW_ONLY, dataclass
 from pathlib import Path
 from typing import cast
 
-import wire
-from checkpoint import Checkpoint, Durability, PersistenceError, Recovery, UncertainAttempt, portable
-from wire import Agent, Launch, Policy, Snapshot, Verification
+from . import wire
+from .checkpoint import Checkpoint, CheckpointStore, Durability, PersistenceError, Recovery, UncertainAttempt, portable
+from .wire import Agent, Launch, Policy, Snapshot, Verification
+
+__all__ = [
+    "Agent", "AgentError", "AgentResult", "Checkpoint", "CheckpointStore", "Checkout", "Context",
+    "Durability", "Execution", "ExecutionCancelled", "Launch", "Leased", "LeasedContext", "Outputs",
+    "PersistenceError", "Policy", "Recovery", "Run", "RuntimeFailure", "Session", "Snapshot", "Task",
+    "UncertainAttempt", "Verification", "VerificationError", "VerificationLoop", "Workspace", "expand",
+]
 
 _LIMIT = 64 * 1024
 _BUILD_ERROR = "expansion builder failed"
@@ -451,8 +458,10 @@ def _encode(value: object) -> bytes:
 
 
 class Session:
-    def __init__(self, binary: str, policy: wire.Policy | None = None, repository: str | None = None,
+    def __init__(self, binary: str | None = None, policy: wire.Policy | None = None, repository: str | None = None,
                  *, snapshot_bytes: int | None = None, lanes: dict[str, int] | None = None) -> None:
+        if binary is None:
+            binary = str(Path(__file__).with_name("cadre-runtime"))
         if not Path(binary).is_absolute():
             raise ValueError("Expected an absolute runtime path")
         self._binary = binary

@@ -1,6 +1,7 @@
 """A migration owns its Git history, repair budget and restart decisions."""
 import asyncio
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -179,7 +180,7 @@ async def migrate(session: Session) -> None:
 
 
 async def main() -> None:
-    async with Session(str(Path("target/debug/cadre-runtime").resolve()), {
+    async with Session(os.environ.get("CADRE_RUNTIME"), {
         "root": str(root / "branches"), "writable": True, "tool": str(Path("tests/acp_peer.py").resolve()),
         "inputs": {key: str(root / key) for key in ("source", "attachment")},
     }, str(repo), lanes={"default": 2}) as session:

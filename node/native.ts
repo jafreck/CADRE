@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { existsSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
-import { AgentError, Session, task, VerificationError, type Agent, type Context, type Verification } from "./src/cadre.ts";
+import { AgentError, Session, task, VerificationError, type Agent, type Context, type Verification } from "@cadre-dev/sdk";
 
 const root = await mkdtemp(`${tmpdir()}/cadre-`);
 const logs = await mkdtemp(`${tmpdir()}/cadre-logs-`);
@@ -12,7 +12,7 @@ const commands = await mkdtemp(`${tmpdir()}/cadre-commands-`);
 const oracle = await readFile("tests/oracle.py", "utf8");
 const compare = (mode: string) => ({ program: "/usr/bin/python3", args: ["-I", "-c", oracle, mode] });
 try {
-  await using session = await Session.open(resolve("target/debug/cadre-runtime"), {
+  await using session = await Session.open(process.env.CADRE_RUNTIME, {
     root, writable: true, tool: resolve("tests/acp_peer.py"), transcriptDirectory: logs, maxResultBytes: 9 * 1024 ** 2,
     commandDirectory: commands, services: { oracle: compare("serve") },
   });

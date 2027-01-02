@@ -215,7 +215,7 @@ async def main() -> None:
                            "tool": str(Path("tests/acp_peer.py").resolve())}
     if scenario == "recorded" and phase == "interrupt":
         policy["transcriptDirectory"] = str(root / "logs")
-    async with Session(str(Path("target/debug/cadre-runtime").resolve()), policy, str(root / "repo")) as session:
+    async with Session(os.environ.get("CADRE_RUNTIME"), policy, str(root / "repo")) as session:
         await execute(session)
 
 

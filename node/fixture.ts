@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import type { CheckpointStore } from "./src/cadre.ts";
+import type { CheckpointStore } from "@cadre-dev/sdk";
 
 export function fixtureStore(db: DatabaseSync, fault?: string): CheckpointStore {
   return {

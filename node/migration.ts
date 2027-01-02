@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { expand, Session, task, type Context } from "./src/cadre.ts";
+import { expand, Session, task, type Context } from "@cadre-dev/sdk";
 
 const [, , root, action] = process.argv;
 if (!root) throw new Error("Run tests/migration.py");
@@ -49,7 +49,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-await using session = await Session.open(resolve("target/debug/cadre-runtime"), {
+await using session = await Session.open(process.env.CADRE_RUNTIME, {
   root: resolve(root, "branches"), writable: true, tool: resolve("tests/acp_peer.py"),
   inputs: { source: resolve(root, "source"), attachment: resolve(root, "attachment") },
 }, repo, { lanes: { default: 2 } });
