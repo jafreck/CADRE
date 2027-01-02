@@ -117,6 +117,8 @@ impl Retry {
 pub struct VerificationLoop {
     pub body: String,
     pub repair: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_lane: Option<String>,
     pub max_iterations: u8,
 }
 
@@ -237,6 +239,23 @@ impl Step<'_> {
 }
 
 impl Workflow {
+    pub(super) fn lane(&self, index: usize) -> &str {
+        let task = &self.definition.tasks[index];
+        if matches!(
+            self.nodes[index].round.recovery,
+            Some(Recovery::Verification(_))
+        ) && let Some(lane) = self
+            .definition
+            .loops
+            .iter()
+            .find(|policy| policy.body == task.id)
+            .and_then(|policy| policy.repair_lane.as_deref())
+        {
+            return lane;
+        }
+        &task.lane
+    }
+
     pub(super) fn step(&self, index: usize) -> Step<'_> {
         let node = &self.nodes[index];
         let task = &self.definition.tasks[index].id;
@@ -339,6 +358,13 @@ impl Workflow {
         let mut bodies = BTreeSet::new();
         let mut repairs = BTreeSet::new();
         for policy in &workflow.definition.loops {
+            if policy
+                .repair_lane
+                .as_ref()
+                .is_some_and(|lane| lane != "default" && !lanes.contains_key(lane))
+            {
+                return Err("unknown repair lane");
+            }
             if !(1..=MAX_ITERATIONS).contains(&policy.max_iterations)
                 || !workflow.ids.contains(&(0, policy.body.clone()))
                 || !bodies.insert(&policy.body)

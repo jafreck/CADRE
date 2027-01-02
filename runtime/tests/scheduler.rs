@@ -1229,6 +1229,7 @@ fn looping(body: &str, repair: &str, max_iterations: u8) -> Input {
         loops: vec![VerificationLoop {
             body: body.into(),
             repair: repair.into(),
+            repair_lane: None,
             max_iterations,
         }],
         await_completion: false,
@@ -1247,6 +1248,61 @@ fn checked(invocation: u32, failures: Vec<CheckFailure>) -> Input {
             ..Default::default()
         }),
     }
+}
+
+#[test]
+fn repair_waits_for_its_own_lane_and_releases_it_before_rechecking() {
+    let mut s = Scheduler::default();
+    let verification = || {
+        let mut input = looping("verify", "edit", 2);
+        if let Input::Start { loops, .. } = &mut input {
+            loops[0].repair_lane = Some("agent".into());
+        }
+        input
+    };
+    assert!(s.advance(0, verification()).is_err());
+    let mut s = Scheduler::default();
+    s.set_lanes(BTreeMap::from([("agent".into(), 1)])).unwrap();
+    let agent = || {
+        start(
+            0,
+            vec![Task {
+                lane: "agent".into(),
+                ..task("agent", &[])
+            }],
+        )
+    };
+    s.advance(0, verification()).unwrap();
+    s.advance(0, agent()).unwrap();
+    let failure = CheckFailure {
+        index: 0,
+        reason: "lint".into(),
+        log: None,
+        policy: None,
+    };
+    assert!(
+        s.advance(1, checked(1, vec![failure]))
+            .unwrap()
+            .actions
+            .is_empty()
+    );
+    let other = s.advance(2, start(0, vec![task("other", &[])])).unwrap();
+    assert!(matches!(
+        &other.actions[..],
+        [(3, Action::Invoke { invocation: 3, .. })]
+    ));
+    let repair = s.advance(3, done(2, 2)).unwrap();
+    assert!(
+        matches!(repair.actions.last(), Some((1, Action::Invoke { callback, invocation: 4, .. })) if callback == "edit")
+    );
+    assert!(s.advance(4, done(1, 4)).unwrap().actions.is_empty());
+    assert!(matches!(
+        &s.advance(5, agent()).unwrap().actions[..],
+        [(4, Action::Invoke { .. })]
+    ));
+    assert!(
+        matches!(s.advance(6, done(3, 3)).unwrap().actions.last(), Some((1, Action::Invoke { callback, .. })) if callback == "verify")
+    );
 }
 
 #[test]

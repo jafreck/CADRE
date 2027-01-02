@@ -242,6 +242,11 @@ in both languages. A loop has one repair callback and 1 to 8 iterations. Pass
 `{ body: verify, repair: { id: "repair", run: fix }, maxIterations: 2 }` in Node
 or `VerificationLoop(verify, "repair", fix, 2)` in Python. A repair is not a
 task. Its return value is ignored; successful repair authorizes a new check.
+Repairs use the body's lane by default. To schedule them alongside other
+agents, configure an `agent` lane and call `graph.repair_lane(verify, "agent")`
+after `graph.verify` in Rust, set `repair.lane` in Node or pass
+`repair_lane="agent"` to `VerificationLoop` in Python. A waiting repair
+does not hold the verification lane. Process capacity remains separate.
 
 ## Attempt hooks
 

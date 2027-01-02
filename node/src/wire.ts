@@ -575,6 +575,7 @@ export interface VerificationLoop {
   body: string;
   maxIterations: number;
   repair: string;
+  repairLane?: string | null;
 }
 export interface Completion {
   value: unknown;

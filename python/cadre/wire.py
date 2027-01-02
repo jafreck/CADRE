@@ -450,6 +450,7 @@ class VerificationLoop(TypedDict):
     body: str
     maxIterations: int
     repair: str
+    repairLane: NotRequired[str | None]
 
 
 class Action4(TypedDict):

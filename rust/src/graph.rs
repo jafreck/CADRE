@@ -260,9 +260,23 @@ impl Graph {
             let policy = rt::VerificationLoop {
                 body: node.definition.id.clone(),
                 repair: repair_id.into(),
+                repair_lane: None,
                 max_iterations,
             };
             self.repairs.push((policy, callback(repair)));
+        }
+        self
+    }
+
+    /// Override the body lane for the repair registered by `verify`.
+    pub fn repair_lane<T>(&mut self, body: Task<T>, name: impl Into<String>) -> &mut Self {
+        if let Some(node) = self.node_mut(body.id) {
+            let id = node.definition.id.clone();
+            if let Some((policy, _)) = self.repairs.iter_mut().find(|(p, _)| p.body == id) {
+                policy.repair_lane = Some(name.into());
+            } else {
+                self.error = Some("register verification before selecting its repair lane".into());
+            }
         }
         self
     }

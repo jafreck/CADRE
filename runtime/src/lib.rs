@@ -198,6 +198,7 @@ enum Phase {
 
 struct Grant {
     task: usize,
+    lane: String,
     awaiting_ack: bool,
     cancelled: bool,
 }
@@ -594,10 +595,7 @@ impl Scheduler {
         let state = self.runs.get_mut(&run).unwrap();
         let grant = state.grants.remove(&invocation).unwrap();
         let index = grant.task;
-        *self
-            .lanes
-            .get_mut(&state.workflow.definition.tasks[index].lane)
-            .unwrap() += 1;
+        *self.lanes.get_mut(&grant.lane).unwrap() += 1;
         // A failed ledger acknowledgement must still stop a recovering loop,
         // even when another child has already failed and retired this scope.
         let status = if state.stopping()
@@ -690,7 +688,7 @@ impl Scheduler {
                 let state = &self.runs[id];
                 state.can_grant()
                     && !state.deadlines.contains_key(index)
-                    && self.lanes[&state.workflow.definition.tasks[*index].lane] > 0
+                    && self.lanes[state.workflow.lane(*index)] > 0
             })
             .max_by_key(|(_, (id, task))| {
                 let workflow = &self.runs[id].workflow;
@@ -708,14 +706,13 @@ impl Scheduler {
         self.last_invocation += 1;
         let invocation = self.last_invocation;
         let state = self.runs.get_mut(&run).unwrap();
-        *self
-            .lanes
-            .get_mut(&state.workflow.definition.tasks[task].lane)
-            .unwrap() -= 1;
+        let lane = state.workflow.lane(task).to_owned();
+        *self.lanes.get_mut(&lane).unwrap() -= 1;
         state.grants.insert(
             invocation,
             Grant {
                 task,
+                lane,
                 awaiting_ack: false,
                 cancelled: false,
             },

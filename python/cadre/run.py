@@ -155,6 +155,7 @@ class VerificationLoop:
     repair_id: str
     repair_fn: Callable[[Context], Awaitable[object]]
     max_iterations: int
+    repair_lane: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.repair_id, str) or not callable(self.repair_fn):

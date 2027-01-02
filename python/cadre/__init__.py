@@ -182,7 +182,8 @@ class Session(Transport):
             "kind": "request", "id": next(self._ids), "method": "graph.start",
             "params": {"tasks": _lower(tasks), "priority": priority, "awaitCompletion": self._completed is not None,
                        "loops": [{"body": loop.body.id, "repair": loop.repair_id,
-                                  "maxIterations": loop.max_iterations} for loop in loops]},
+                                  "maxIterations": loop.max_iterations, "repairLane": loop.repair_lane}
+                                 for loop in loops]},
         }
         if self._settled is not None or (loops and self._settlements):
             request["params"]["observeAttempts"] = True

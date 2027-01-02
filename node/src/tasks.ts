@@ -35,7 +35,7 @@ export interface LoopOptions {
 
 export interface VerificationLoop {
   body: Task<unknown>;
-  repair: { id: string; run: Callback<unknown> };
+  repair: { id: string; run: Callback<unknown>; lane?: string };
   maxIterations: number;
 }
 

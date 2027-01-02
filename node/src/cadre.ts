@@ -266,7 +266,8 @@ export class Session implements AsyncDisposable {
         throw new TypeError("Expected a named repair callback { id, run }, not a task");
       }
       run.repairs.set(repair.id, repair.run);
-      return { body: body.id, repair: repair.id, maxIterations };
+      return { body: body.id, repair: repair.id, maxIterations,
+        ...(repair.lane !== undefined && { repairLane: repair.lane }) };
     });
     const { handleId } = await this.#transport.send({
       ...this.#transport.header(), method: "graph.start",
