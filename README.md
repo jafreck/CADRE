@@ -1,7 +1,7 @@
-# Cadre: Review C
+# Cadre: simplified workflow runtime
 
 One in-memory Rust scheduler, one slot per session, two host SDKs. This is the
-Factory workflow slice of the [implementation plan](docs/greenfield-rust-plan.md),
+post-Review C slice of the [implementation plan](docs/greenfield-rust-plan.md),
 not a published package.
 
 ## Review C: implement, verify, repair, publish
@@ -46,8 +46,11 @@ removed after validation; their commit IDs in these reports are not Cadre commit
 Pass an optional third `repository` argument to the SDK session alongside a
 writable policy with a dedicated, separate checkout parent. Use trusted local
 Git repositories, not arbitrary uploaded Git metadata or configuration.
-`workspace({action: ...})` supports checkout, inspect, commit, release and
-explicit prune. One session owns one persistent linked checkout. The Linux
+Use `session.workspace.checkout`, `inspect`, `commit`, `release` and `prune`.
+Inside a callback, use `ctx.workspace` to bind operations to that invocation:
+`await ctx.workspace.commit(message, head)` in Node and
+`await ctx.workspace.commit(message, expected_head=head)` in Python.
+One session owns one persistent linked checkout. The Linux
 advisory lock covers the entire common Git directory, not just one branch;
 other Git users are not forced to honor it. Short branch names use ASCII
 letters, digits, hyphens and underscores. Resume requires the expected head.
@@ -57,18 +60,24 @@ before graceful teardown; after abrupt loss, reconcile the actual checkout.
 Release, cancellation and EOF do not remove worktrees. Prune requires a
 matching inactive checkout and uses Git's non-forced removal, retaining the branch.
 
-The durable loop is deliberately narrow: one verification body, exactly two
-commands in `ctx.check`, one repair callback and a bound of 1 to 8 iterations.
-Rust owns the join, failed-check history, remaining attempts and next callback.
-The SDK registers callbacks; it never parses operation keys. A repair does not
-inherit replay safety from the check. Factory owns budget policy and the
+Pass `loops` to `session.start` independently of durability. A verification
+body calls `await ctx.check(commands)` once per iteration. The group contains
+one to four commands, always offline and read-only. Rust joins them and
+reports failures in command order. This typed result determines convergence,
+not the body's return value. Factory returns the verified Git head and reads
+it via `ctx.output(verify)`; an ordinary value like `{"failures":[]}` cannot
+stand in for execution. A missing check fails the body.
+
+Rust selects the next callback and exposes `ctx.iteration` and `ctx.failures`
+in both modes. A loop has one repair callback and 1 to 8 iterations. A repair
+does not inherit replay safety from the check. Factory owns budget policy and the
 idempotent sink. Unconfirmed transport outcomes must be reconciled, not
 refunded or retried automatically.
 
 ## Linux native execution
 
 `make native-check` requires Linux with user, mount, PID and network namespaces,
-`openat2`, `/usr/bin/bwrap` (tested with 0.9.0), `/usr/bin/python3` and a
+`openat2`, pidfds, `/usr/bin/bwrap` (tested with 0.9.0), `/usr/bin/python3` and a
 merged `/usr`. This gate fails if confinement is unavailable. It exercises
 [one test peer](tests/acp_peer.py) through the Rust library, raw pipe,
 [Node](node/native.ts) and [Python](python/native.py).
@@ -89,9 +98,15 @@ shares the host network, not an endpoint allowlist. Explicit `environment`
 entries apply only to `/tool`; do not put secrets in arguments. `verify()` runs
 an offline write, protected-path and route probe. Use `session.exec` or
 `session.agent` directly, or `ctx.exec` and `ctx.agent` for invocation-scoped
-cancellation. Each command drains both pipes, retaining the first 64 KiB of
-each in 32 KiB chunks. The four-process session cap, 32 updates of at most
-8 KiB per turn and independent control channel bound buffering. Consumers
+cancellation. Await every scoped call. If a callback returns early, Rust
+cancels and drains outstanding work before releasing the slot. That run fails;
+the session remains usable. The Linux driver pins the namespace init before
+exec so cancellation during startup does not orphan a process holding a pipe.
+
+The handshake advertises chunk, capture and update limits. Each command
+drains both pipes, retaining the first 64 KiB of each in chunks of up to
+32 KiB. The four-process session cap, 32 updates of at most 8 KiB per turn
+and independent input and output processing bound buffering. Consumers
 must not block the host event loop. Event truncation does not discard usage.
 The deadline defaults to 30 seconds (maximum five minutes), followed by at
 most 250 ms of ACP cancellation grace and bounded teardown.
@@ -103,7 +118,11 @@ uses an unbounded incoming channel. This driver instead bounds each frame
 and each event queue. `token_usage` adds deltas; `usage_update.cumulativeUsage`
 and final `usage` report totals, not additional consumption. Unknown counts
 remain null. A 429 `retryAfterMs` cools the session's explicit `quotaKey` for
-up to 60 seconds; nothing implicitly retries.
+up to 60 seconds; nothing implicitly retries. Direct and scheduled jobs use
+the same Rust admission policy. Up to 16 cooldown waiters retain their original
+deadlines but hold no process slots. A running process retains its slot through
+teardown. A check group must fit as a whole. This is separate from the one
+graph callback slot.
 
 ### Separate provider qualification
 
@@ -189,26 +208,32 @@ from memory.
 An interrupted attempt surfaces as `UncertainAttempt` with the task, stable
 operation key, attempt ID, revision and metadata. Rust will not replay it unless
 the original definition marked it replay-safe or the application explicitly
-supplies a `retry` decision. A `complete` decision supplies a reconciled value
-without invoking the callback. Both decisions must name the exact attempt and
-revision. **Effects are not exactly once.** The demo can infer absence from its
+supplies `Recovery.retry(error)`. `Recovery.complete(error, value)` supplies a
+reconciled value without invoking the callback. The SDK copies the exact
+attempt and revision from the error. **Effects are not exactly once.**
+The demo can infer absence from its
 ledger because the previous host is dead and the effect is the ledger insert.
 Real applications must exclude live writers and reconcile with an authoritative
 system or use idempotency keys.
 
-`invalidate` names a revision and exact task ID. Rust clears that result and
+`Recovery.invalidate(task, revision)` takes a task reference. Rust clears that result and
 its transitive consumers, retaining unrelated outputs and run-level metadata.
-`reset` clears all progress and metadata. Both commit before dispatch.
+`Recovery.reset(revision)` clears all progress and metadata. Both commit before dispatch.
 An unresolved attempt blocks reset and invalidation except for invalidating
 the exact replay-safe interrupted task. IDs containing `/` are opaque.
 
 ## Boundary
 
+- [Workflow state](src/workflow.rs) owns tasks, outputs, convergence, failures
+  and repair history. Ephemeral and durable runs use the same transitions.
+  The journal projects portable state at commit barriers; it never schedules.
 - [`Scheduler::advance`](src/lib.rs) takes an input and monotonic time. Rust
   validates the graph, finds ready tasks, ranks them by run priority, longest
   remaining unit-cost path and enqueue order, and owns the single active grant.
   Strict priority can delay lower-priority work indefinitely. Cancellation removes
   waiters; running callbacks keep the grant until they settle or the session ends.
+  [Process admission](src/admission.rs) owns capacity, cooldowns and deadlines;
+  [runtime jobs](src/jobs.rs) own the I/O, not a second capacity counter.
 - [`cadre-runtime serve`](src/main.rs) owns one scheduler and sequences its
   effects. A successful start yields a handle before any events. A response
   acknowledges an invocation; only the event stream dispatches or finishes work.
@@ -245,5 +270,9 @@ git diff --exit-code -- node/src/wire.ts python/wire.py
 `make check` includes Reviews A and B, Rust formatting, Clippy, Rust and
 pipe tests, TypeScript compilation, Pyright, and both SDK suites. The SDK tests
 also use a [deliberately broken peer](tests/peer.py) for lifecycle faults.
+The native gate also replays early callback return, a competing quota key
+while four agents wait, and non-pair check groups in both SDKs. The dedicated
+stdin reader, stdout writer and stall watchdog remain independent: a blocked
+OS pipe must not prevent cancellation or keep a session alive indefinitely.
 Review all changes relative to the clean starting commit `38769d0`, or
-milestones 3 and 4 relative to Review B at `772609b`.
+milestone 4.5 relative to Review C at `4e97c33`.

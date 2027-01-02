@@ -43,9 +43,9 @@ for raw in sys.stdin:
             send(id=request["id"], result={"stopReason": "end_turn"})
         elif mode == "malformed":
             print("not json", flush=True)
-        elif mode == "limit":
+        elif mode in ("limit", "long-limit"):
             send(id=request["id"], error={"code": 429, "message": "private provider details",
-                                         "data": {"retryAfterMs": 1500}})
+                                         "data": {"retryAfterMs": 60000 if mode == "long-limit" else 1500}})
         elif mode in ("cooperate", "ignore", "flood"):
             lock = open("alive", "w")
             fcntl.flock(lock, fcntl.LOCK_EX)
