@@ -69,12 +69,51 @@ fn expansion_replaces_its_estimate_and_joins_by_key_after_pause() {
 }
 
 #[test]
+fn expansion_path_limit_counts_prior_children_but_not_join_estimates_or_unrelated_work() {
+    for weight in [2, 3] {
+        let mut s = Scheduler::default();
+        let mut first = task("first", &["source"]);
+        first.expand = true;
+        let mut second = task("second", &["first"]);
+        second.expand = true;
+        let graph = vec![
+            weighted("source", &[], u32::MAX - 4),
+            first,
+            second,
+            task("other", &[]),
+        ];
+        s.advance(0, start(0, graph)).unwrap();
+        s.advance(0, done(1, 1)).unwrap();
+        let build = |id: &str, key: &str, weight| Input::Built {
+            run: 1,
+            expansion: id.into(),
+            error: None,
+            tasks: vec![weighted(key, &[], weight)],
+        };
+        s.advance(0, build("first", "a", 2)).unwrap();
+        s.advance(0, done(1, 2)).unwrap();
+        let actions = s.advance(0, build("second", "b", weight)).unwrap().actions;
+        if weight == 2 {
+            assert!(
+                matches!(&actions[..], [(1, Action::Invoke { callback, .. })] if callback == "b")
+            );
+        } else {
+            assert!(
+                matches!(&actions[..], [(1, Action::Finish { outcome: Outcome::Failed { message, .. } })]
+                if message == "critical path weight overflow")
+            );
+        }
+    }
+}
+
+#[test]
 fn invalid_dynamic_graphs_fail_before_dispatch_or_partial_admission() {
     for tasks in [
         vec![task("x", &[]), task("y", &["y"])],
         vec![task("x", &[]), task("x", &[])],
         vec![task("discover", &[])],
         vec![task("x", &["unknown"])],
+        vec![weighted("x", &[], u32::MAX)],
         (0..1024).map(|i| task(&i.to_string(), &[])).collect(),
     ] {
         let mut scheduler = Scheduler::default();

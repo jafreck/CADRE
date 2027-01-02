@@ -342,6 +342,34 @@ impl Workflow {
         Ok((workflow, order))
     }
 
+    // Only the new segment competes for grants. Its manifest and ancestors
+    // have completed, but the full path through them must still fit in u32.
+    fn check_expanded_path(&self, source: usize, tail: u32) -> Result<(), &'static str> {
+        let upper = self
+            .definition
+            .tasks
+            .iter()
+            .map(|t| u64::from(t.weight))
+            .sum::<u64>();
+        if upper + u64::from(tail) <= u64::from(u32::MAX) {
+            return Ok(());
+        }
+        let mut prefix = vec![0_u64; self.nodes.len()];
+        for &i in &self.order {
+            let node = &self.nodes[i];
+            prefix[i] = node.deps.iter().map(|&dep| prefix[dep]).max().unwrap_or(0);
+            if !matches!(node.kind, Kind::Join(_)) {
+                prefix[i] += u64::from(self.definition.tasks[i].weight);
+            }
+            if i == source {
+                break;
+            }
+        }
+        u32::try_from(prefix[source] + u64::from(tail))
+            .map(|_| ())
+            .map_err(|_| "critical path weight overflow")
+    }
+
     // A child segment may depend only on its manifest and its own members.
     // Validate it in isolation before changing the existing graph or grants.
     fn append(
@@ -456,45 +484,12 @@ impl Workflow {
                 .ok_or("critical path weight overflow")?;
         }
         if let (Some(parent), Some(source)) = (parent, source) {
-            // The former estimate is now a zero-cost join. Only ancestors
-            // of its manifest can have changed critical paths.
-            let mut updates = BTreeMap::from([(parent, downstream)]);
-            let mut affected = BTreeSet::from([source]);
-            for &index in self.order.iter().rev() {
-                if !affected.remove(&index) {
-                    continue;
-                }
-                let node = &self.nodes[index];
-                let mut next = node
-                    .next
-                    .iter()
-                    .map(|&child| {
-                        updates
-                            .get(&child)
-                            .copied()
-                            .unwrap_or(self.nodes[child].tail)
-                    })
-                    .max()
-                    .unwrap_or(0);
-                if index == source {
-                    next = next.max(nodes.iter().map(|n| n.tail).max().unwrap_or(0));
-                }
-                let weight = if matches!(node.kind, Kind::Join(_)) {
-                    0
-                } else {
-                    self.definition.tasks[index].weight
-                };
-                updates.insert(
-                    index,
-                    weight
-                        .checked_add(next)
-                        .ok_or("critical path weight overflow")?,
-                );
-                affected.extend(&node.deps);
-            }
-            for (i, tail) in updates {
-                self.nodes[i].tail = tail;
-            }
+            self.check_expanded_path(
+                source,
+                nodes.iter().map(|n| n.tail).max().unwrap_or(downstream),
+            )?;
+            let at = self.order.iter().position(|&i| i == parent).unwrap();
+            self.nodes[parent].tail = downstream;
             for (i, node) in nodes.iter_mut().enumerate() {
                 if node.deps.contains(&source) {
                     self.nodes[source].next.push(start + i);
@@ -505,7 +500,6 @@ impl Workflow {
             self.nodes[parent].deps.extend(start..end);
             self.expansions.push(parent);
             self.changed.insert(parent);
-            let at = self.order.iter().position(|&i| i == parent).unwrap();
             self.order.splice(at..at, order);
         } else {
             self.order = order;
