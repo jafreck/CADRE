@@ -325,18 +325,25 @@ impl Workspace {
         Ok(Access(lease))
     }
 
-    /// Check the source at admission, but run only against the pinned commit.
-    /// Neither ignored files nor later edits are inputs to the new checkout.
-    /// Release the returned lease after draining the check group on all paths.
-    pub async fn verification(&self, access: &Access) -> io::Result<(Info, Arc<Sandbox>)> {
+    /// Validate the source without materializing a checkout for policy-only checks.
+    pub async fn verification_revision(&self, access: &Access) -> io::Result<String> {
         let lease = &access.0;
         if !Arc::ptr_eq(&self.slot(&lease.id)?, OwnedRwLockReadGuard::rwlock(lease)) {
             return Err(io::Error::other("foreign lease"));
         }
-        if !self.inspect(lease).await?.clean {
+        let info = self.inspect(lease).await?;
+        if !info.clean {
             return Err(io::Error::other("verification requires a clean candidate"));
         }
-        self.acquire(Origin::private(lease.head.clone()), None, false, &mut Stop(None))
+        Ok(info.head)
+    }
+
+    /// Check the source at admission, but run only against the pinned commit.
+    /// Neither ignored files nor later edits are inputs to the new checkout.
+    /// Release the returned lease after draining the check group on all paths.
+    pub async fn verification(&self, access: &Access) -> io::Result<(Info, Arc<Sandbox>)> {
+        let revision = self.verification_revision(access).await?;
+        self.acquire(Origin::private(revision), None, false, &mut Stop(None))
             .await
     }
 
@@ -935,8 +942,14 @@ mod tests {
         fs::write(source.join("artifact"), "stale")?;
         fs::write(source.join("value"), "verified")?;
         assert!(ws.verification(&ws.access(&id)?).await.is_err());
+        assert!(ws.verification_revision(&ws.access(&id)?).await.is_err());
         let candidate = ws.apply(commit(&base), Some(&id)).await?;
         let access = ws.access(&id)?;
+        let busy = ws.metadata_lock().await?;
+        let revision = timeout(Duration::from_secs(5), ws.verification_revision(&access)).await??;
+        assert_eq!(revision, candidate.head);
+        assert_eq!(fs::read_dir(&ws.policy.root)?.count(), 1);
+        drop(busy);
         let (snapshot, sandbox) = ws.verification(&access).await?;
         assert_eq!(snapshot.head, candidate.head);
         assert_ne!(snapshot.head, base);

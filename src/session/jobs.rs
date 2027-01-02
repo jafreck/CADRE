@@ -375,6 +375,12 @@ impl Jobs {
             let done = match (work, source) {
                 (Work::Check(group), Some((access, workspace))) => {
                     let result = async {
+                        if group.commands.is_empty() {
+                            let revision = workspace.verification_revision(&access).await?;
+                            let mut report = check(sandbox, group, stop).await?;
+                            report.revision = Some(revision);
+                            return Ok(report);
+                        }
                         let (lease, pinned) = workspace.verification(&access).await?;
                         let checked = check(pinned, group, stop).await;
                         let released = workspace
@@ -547,6 +553,8 @@ async fn check(
 ) -> io::Result<Verification> {
     if !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
         return Ok(Verification {
+            // With no command settlements, an empty report would imply convergence.
+            error_code: group.commands.is_empty().then_some("CANCELLED"),
             failures: (0..group.commands.len())
                 .map(|index| CheckFailure {
                     index: index as u8,
