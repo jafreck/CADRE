@@ -1086,8 +1086,10 @@ fn sdk_parity() {
     step(done(pipeline, 3));
     step(done(background, 4));
     assert_eq!(
-        trace.join("\n"),
-        include_str!("../../tests/integration/sdk-parity/sdk-parity.txt").trim()
+        trace,
+        include_str!("../../tests/integration/sdk-parity/sdk-parity.txt")
+            .lines()
+            .collect::<Vec<_>>()
     );
 }
 
