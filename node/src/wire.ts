@@ -16,7 +16,6 @@ export type Request = (
         policy?: Policy | null;
         protocolVersion: number;
         repository?: string | null;
-        snapshotBytes?: number | null;
       };
     }
   | {
@@ -112,7 +111,10 @@ export type Request = (
   | {
       method: "graph.start";
       params: {
-        durable?: Durable | null;
+        /**
+         * @default false
+         */
+        awaitCompletion?: boolean;
         /**
          * @default []
          */
@@ -135,21 +137,11 @@ export type Request = (
       };
     }
   | {
-      method: "graph.flush";
+      method: "graph.acknowledge";
       params: {
-        changes: {
-          [k: string]: unknown;
-        };
         handleId: number;
         invocation: number;
-      };
-    }
-  | {
-      method: "graph.saved";
-      params: {
-        committed?: number | null;
-        handleId: number;
-        revision: number;
+        success: boolean;
       };
     }
 ) & {
@@ -216,23 +208,6 @@ export type OutputRequest =
       schema: {
         [k: string]: unknown;
       };
-    };
-export type Recovery =
-  | {
-      action: "retry";
-      attemptId: string;
-      revision: number;
-    }
-  | {
-      action: "complete";
-      attemptId: string;
-      revision: number;
-      value: unknown;
-    }
-  | {
-      action: "invalidate";
-      revision: number;
-      task: string;
     };
 export type Reply =
   | {
@@ -339,33 +314,19 @@ export type Action =
       };
       callback: string;
       completion: CompletionMode;
-      durable?: Context | null;
       failures?: CheckFailure[];
       invocation: number;
       iteration?: number;
       retry?: Retry | null;
+      task: string;
       type: "invoke";
     }
+  /**
+   * The callback and its scoped jobs succeeded. Await the host before publishing.
+   */
   | {
-      type: "restore";
-      values: {
-        /**
-         * This interface was referenced by `Action`'s JSON-Schema definition
-         * via the `patternProperty` "^\d+$".
-         */
-        [k: string]: unknown;
-      };
-    }
-  | {
-      expectedRevision: number;
-      snapshot: Snapshot;
-      type: "saveCheckpoint";
-    }
-  | {
-      committed: boolean;
       invocation: number;
-      revision: number;
-      type: "flushed";
+      type: "attemptCompleted";
     }
   | {
       invocation: number;
@@ -375,7 +336,7 @@ export type Action =
       outcome: Outcome;
       type: "finish";
     };
-export type CompletionMode = "native" | "portable" | "metadata";
+export type CompletionMode = "native" | "portable" | "ignore";
 export type Outcome =
   | {
       outputs: {
@@ -388,18 +349,6 @@ export type Outcome =
       invocation?: number | null;
       message: string;
       status: "failed";
-    }
-  | {
-      message: string;
-      status: "persistenceError";
-    }
-  | {
-      attempt: Attempt;
-      metadata: {
-        [k: string]: unknown;
-      };
-      revision: number;
-      status: "uncertain";
     }
   | {
       status: "cancelled";
@@ -544,102 +493,19 @@ export interface Task {
 /**
  * Authorizes fresh callback grants, not implicit agent launches. Each budget
  * permits up to eight retries. The delay plus any rate-limit hint is capped
- * at 60 seconds, and unfinished retries restart their full delay on resume.
+ * at 60 seconds.
  */
 export interface RetryPolicy {
   corrections: number;
   delayMs: number;
   infrastructure: number;
 }
-export interface Durable {
-  recovery?: Recovery | null;
-  replaySafe: string[];
-  runKey: string;
-  snapshot?: Snapshot | null;
-  version: string;
-  workflowId: string;
-  writer: string;
-}
-export interface Snapshot {
-  attempts: Attempt[];
-  expansions?: Expansion[];
-  failure?: Failure | null;
-  fingerprint: Fingerprint;
-  metadata: {
-    [k: string]: unknown;
-  };
-  outputs: {
-    [k: string]: unknown;
-  };
-  retries?: {
-    [k: string]: RetryState;
-  };
-  revision: number;
-  rounds?: {
-    [k: string]: Round[];
-  };
-  runKey: string;
-  schemaVersion: number;
-  version: string;
-  workflowId: string;
-  writer: string;
-}
-export interface Attempt {
-  attemptId: string;
-  callback?: string | null;
-  iteration?: number | null;
-  operationKey: string;
-  task: string;
-}
-export interface Expansion {
-  id: string;
-  tasks: Task[];
-}
-export interface Failure {
-  message: string;
-  task: string;
-}
-export interface Fingerprint {
-  loops?: VerificationLoop[];
-  priority: number;
-  replaySafe: string[];
-  tasks: Task[];
-}
 export interface VerificationLoop {
   body: string;
   maxIterations: number;
   repair: string;
 }
-export interface RetryState {
-  delayMs: number;
-  feedback: Retry;
-}
-/**
- * Last retryable failure and cumulative budgets consumed by this task.
- */
-export interface Retry {
-  code: string;
-  corrections: number;
-  infrastructure: number;
-}
-export interface Round {
-  failures: CheckFailure[];
-  repaired: boolean;
-}
-export interface CheckFailure {
-  index: number;
-  log?: CommandLog | null;
-  policy?: string | null;
-  reason: string;
-}
-export interface CommandLog {
-  complete: boolean;
-  id: string;
-}
 export interface Completion {
-  changes: {
-    [k: string]: unknown;
-  };
   value: unknown;
 }
 export interface StreamLimits {
@@ -653,7 +519,6 @@ export interface StreamLimits {
   maxPending: number;
   replyMethods: string[];
   resultBytes: number;
-  snapshotBytes: number;
 }
 export interface Report {
   agent?: AgentOutcome | null;
@@ -703,6 +568,10 @@ export interface Effective {
   toolchains: string[];
   writable: boolean;
 }
+export interface CommandLog {
+  complete: boolean;
+  id: string;
+}
 export interface Proof {
   networkDenied: boolean;
   protectedWriteDenied: boolean;
@@ -714,6 +583,12 @@ export interface Verification {
   errorCode?: string | null;
   failures: CheckFailure[];
   revision?: string | null;
+}
+export interface CheckFailure {
+  index: number;
+  log?: CommandLog | null;
+  policy?: string | null;
+  reason: string;
 }
 export interface CommandSettlement {
   exitCode?: number | null;
@@ -740,10 +615,11 @@ export interface Problem {
   domain: string;
   message: string;
 }
-export interface Context {
-  attempt: Attempt;
-  metadata: {
-    [k: string]: unknown;
-  };
-  revision: number;
+/**
+ * Last retryable failure and cumulative budgets consumed by this task.
+ */
+export interface Retry {
+  code: string;
+  corrections: number;
+  infrastructure: number;
 }

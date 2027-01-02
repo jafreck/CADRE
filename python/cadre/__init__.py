@@ -12,18 +12,18 @@ from pathlib import Path
 from typing import cast
 
 from . import wire
-from .checkpoint import Checkpoint, CheckpointStore, Durability, PersistenceError, Recovery, UncertainAttempt, portable
-from .wire import Agent, Launch, Policy, Snapshot, Verification
+from .portable import portable
+from .wire import Agent, Launch, Policy, Verification
 
 __all__ = [
-    "Agent", "AgentError", "AgentResult", "Checkpoint", "CheckpointStore", "Checkout", "Context",
-    "Durability", "Execution", "ExecutionCancelled", "Launch", "Leased", "LeasedContext", "Outputs",
-    "PersistenceError", "Policy", "Recovery", "Run", "RuntimeFailure", "Session", "Snapshot", "Task",
-    "UncertainAttempt", "Verification", "VerificationError", "VerificationLoop", "Workspace", "WorkspaceCancelled", "expand",
+    "Agent", "AgentError", "AgentResult", "Attempt", "Checkout", "CompletedAttempt", "Context",
+    "Execution", "ExecutionCancelled", "Launch", "Leased", "LeasedContext", "Outputs",
+    "Policy", "Run", "RuntimeFailure", "Session", "Task",
+    "Verification", "VerificationError", "VerificationLoop", "Workspace", "WorkspaceCancelled", "expand",
 ]
 
 _LIMIT = 64 * 1024
-_PROTOCOL = 3
+_PROTOCOL = 4
 
 
 async def _shield[T](
@@ -107,7 +107,7 @@ class VerificationLoop:
 
 
 def expand[S, T](id: str, source: Task[S], build: Callable[[S], Sequence[Task[T]]]) -> Task[dict[str, T]]:
-    """Build a child DAG with a pure builder that reuses run-unique IDs on restore."""
+    """Build a child DAG from a manifest using run-unique IDs."""
     return Task(id, None, (source,), _build=lambda value: build(cast(S, value)))
 
 
@@ -232,18 +232,30 @@ class LeasedContext(Leased):
         return await self._session._check(commands, self._invocation, self._lease_id, policies, advisory)
 
 
+@dataclass(frozen=True)
+class Attempt:
+    handle_id: int
+    invocation: int
+    task: str
+    callback: str
+    iteration: int
+    retry: wire.Retry | None
+
+
+@dataclass(frozen=True)
+class CompletedAttempt(Attempt):
+    output: object
+
+
 class Context(Outputs):
-    def __init__(self, run: Run, invocation: int, refs: dict[str, int], checkpoint: Checkpoint | None,
-                 iteration: int, failures: list[wire.CheckFailure], retry: wire.Retry | None):
+    def __init__(self, run: Run, attempt: Attempt, refs: dict[str, int], failures: list[wire.CheckFailure]):
         super().__init__(run._tasks, refs, run._values)
-        if checkpoint:
-            self._outputs = {task: deepcopy(value) for task, value in self._outputs.items()}
         self._session = run._session
-        self._invocation = invocation
+        self.attempt = attempt
+        self._invocation = attempt.invocation
         self.workspace = Workspace(self._session, self._invocation)
-        self.checkpoint = checkpoint
-        self.iteration = iteration
-        self.retry = retry
+        self.iteration = attempt.iteration
+        self.retry = attempt.retry
         self.failures = failures
 
     def use(self, lease: Checkout) -> LeasedContext:
@@ -267,13 +279,10 @@ class RuntimeFailure(RuntimeError):
 
 
 class Run:
-    def __init__(self, session: Session, tasks: Sequence[Task[object]], durable: Durability | None,
-                 loops: Sequence[VerificationLoop]) -> None:
+    def __init__(self, session: Session, tasks: Sequence[Task[object]], loops: Sequence[VerificationLoop]) -> None:
         self._session = session
-        self._durable = durable
-        self._saving: asyncio.Task[None] | None = None
-        self._save_error: BaseException | None = None
-        self._flushing: dict[int, asyncio.Future[int]] = {}
+        self._completions: dict[int, CompletedAttempt] = {}
+        self._hooks: set[asyncio.Task[None]] = set()
         self._tasks = {task.id: task for task in tasks}
         self._repairs = {loop.repair_id: loop.repair_fn for loop in loops}
         self._values: dict[int, object] = {}
@@ -331,57 +340,49 @@ class Run:
         self._seq += 1
         if self._seq != seq:
             raise RuntimeError("Unexpected event sequence")
-        if event["type"] == "restore":
-            self._values.update({int(key): value for key, value in event["values"].items()})
-        elif event["type"] == "build":
+        if event["type"] == "build":
             self._build(event["expansion"], event["source"])
         elif event["type"] == "assemble":
             self._values[event["reference"]] = {key: self._values[ref] for key, ref in event["entries"].items()}
-        elif event["type"] == "saveCheckpoint":
-            if self._saving and not self._saving.done():
-                raise RuntimeError("Overlapping checkpoint saves")
-            self._saving = asyncio.create_task(self._save(event["expectedRevision"], event["snapshot"]))
-        elif event["type"] == "flushed":
-            pending = self._flushing.get(event["invocation"])
-            if not pending or pending.done():
-                raise RuntimeError("Unexpected flush")
-            if event["committed"]:
-                pending.set_result(event["revision"])
-            else:
-                error = PersistenceError("Flush not committed")
-                error.__cause__ = self._save_error
-                pending.set_exception(error)
         elif event["type"] == "invoke":
             invocation = event["invocation"]
             if invocation in self._active:
                 raise RuntimeError("Duplicate invocation")
             name, completion = event["callback"], event["completion"]
-            if completion not in ("native", "portable", "metadata"):
+            if completion not in ("native", "portable", "ignore"):
                 raise RuntimeError("Unknown completion mode")
             task = self._tasks.get(name)
             callback = task.callback if task else self._repairs.get(name)
             if callback is None:
                 raise RuntimeError("Unknown callback")
-            data = event.get("durable")
-            if bool(data) != bool(self._durable):
-                raise RuntimeError("Wrong invocation mode")
-            checkpoint = Checkpoint(data, lambda changes: self._flush(invocation, changes)) if data else None
-            ctx = Context(self, invocation, event["bindings"], checkpoint, event.get("iteration", 1),
-                          event.get("failures", []), event.get("retry"))
+            attempt = Attempt(self._handle, invocation, event["task"], name,
+                              event.get("iteration", 1), event.get("retry"))
+            ctx = Context(self, attempt, event["bindings"], event.get("failures", []))
 
             async def invoke() -> object:
+                if self._session._before is not None:
+                    await self._session._before(attempt)
+                    current = asyncio.current_task()
+                    if current and current.cancelling():
+                        raise asyncio.CancelledError()
                 return await callback(ctx)
 
             active = self._active[invocation] = asyncio.create_task(invoke())
             # A task cancelled before its first poll never enters the coroutine.
-            active.add_done_callback(lambda done: self._respond(invocation, name, completion, done, checkpoint))
+            active.add_done_callback(lambda done: self._respond(attempt, completion, done))
+        elif event["type"] == "attemptCompleted":
+            completed = self._completions.pop(event["invocation"])
+            hook = asyncio.create_task(self._complete(completed))
+            self._hooks.add(hook)
+            hook.add_done_callback(self._hooks.discard)
         elif event["type"] == "cancel":
             active = self._active.get(event["invocation"])
             if not active:
                 raise RuntimeError("Unknown invocation")
             asyncio.get_running_loop().call_soon(active.cancel)
         elif event["type"] == "finish":
-            self._stop_storage()
+            for hook in self._hooks:
+                hook.cancel()
             outcome = event["outcome"]
             if outcome["status"] == "completed":
                 self._result = Outputs(self._tasks, outcome["outputs"], self._values)
@@ -390,11 +391,6 @@ class Run:
                 origin = outcome.get("invocation") or outcome.get("builder")
                 if origin is not None:
                     self._error.__cause__ = self._causes.get(origin)
-            elif outcome["status"] == "uncertain":
-                self._error = UncertainAttempt(outcome["attempt"], outcome["revision"], outcome["metadata"])
-            elif outcome["status"] == "persistenceError":
-                self._error = PersistenceError(outcome["message"])
-                self._error.__cause__ = self._save_error
             elif outcome["status"] == "cancelled":
                 self._error = asyncio.CancelledError()
             else:
@@ -409,7 +405,7 @@ class Run:
             raise RuntimeError("Unknown expansion")
         value = self._values[source]
         try:
-            children = build(deepcopy(value) if self._durable else value)
+            children = build(value)
             tasks = _lower(children)
             for child in children:
                 self._tasks.setdefault(child.id, child)
@@ -425,64 +421,41 @@ class Run:
                 "params": {"handleId": self._handle, "expansion": expansion, "tasks": [], "error": "build failed"},
             })
 
-    async def _save(self, expected: int, snapshot: wire.Snapshot) -> None:
-        committed = None
-        revision = snapshot["revision"]
+    async def _complete(self, event: CompletedAttempt) -> None:
+        success = False
         try:
-            if not self._durable:
-                raise RuntimeError("Missing checkpoint store")
-            result = await self._durable.store.save(snapshot["runKey"], expected, snapshot)
-            if type(result) is not int or result != revision:
-                raise ValueError(f"Unexpected committed revision {result}")
-            committed = result
-        except (Exception, asyncio.CancelledError) as error:
-            self._save_error = error
-        self._session._saved(self._handle, revision, committed)
+            hook = self._session._completed
+            if hook is None:
+                raise RuntimeError("Unexpected attempt completion")
+            await hook(event)
+            success = True
+        except (Exception, asyncio.CancelledError) as exc:
+            self._causes[event.invocation] = exc
+        self._session._control({
+            "kind": "request", "id": next(self._session._ids), "method": "graph.acknowledge",
+            "params": {"handleId": self._handle, "invocation": event.invocation, "success": success},
+        })
 
-    async def _flush(self, invocation: int, changes: dict[str, object]) -> tuple[int, asyncio.CancelledError | None]:
-        if (invocation in self._flushing or self._active.get(invocation) is not asyncio.current_task()
-                or self._finished.is_set()):
-            raise RuntimeError("Flush requires the active callback and no outstanding flush")
-        pending = self._flushing[invocation] = asyncio.get_running_loop().create_future()
-        try:
-            accepted = self._session._flush(self._handle, invocation, changes)
-            _, cancelled = await _shield(accepted)
-            revision, interrupted = await _shield(pending)
-            return revision, cancelled or interrupted
-        finally:
-            del self._flushing[invocation]
-            if pending.done():
-                # Session loss can fail both the acknowledgement and the commit.
-                pending.exception()
-
-    def _stop_storage(self) -> None:
-        if self._saving:
-            self._saving.cancel()
-        for pending in self._flushing.values():
-            if not pending.done():
-                pending.set_exception(PersistenceError("Run ended before flush"))
-
-    def _respond(self, invocation: int, name: str, completion: wire.CompletionMode, done: asyncio.Task[object],
-                 checkpoint: Checkpoint | None) -> None:
+    def _respond(self, attempt: Attempt, completion: wire.CompletionMode, done: asyncio.Task[object]) -> None:
+        invocation = attempt.invocation
         error = None
         output = None
         try:
             value = done.result()
             if completion == "portable":
-                if checkpoint:
-                    output = checkpoint.completion(value)
-                else:
-                    output = wire.Completion(value=portable(value), changes={})
-            elif completion == "metadata" and checkpoint:
-                output = checkpoint.completion(None)
+                output = wire.Completion(value=portable(value))
             if output and len(_encode(output)) > self._session._limits["logicalBytes"] - _LIMIT:
                 raise ValueError("Output exceeds negotiated budget")
-            if completion != "metadata":
+            if completion != "ignore":
                 self._values[invocation] = output["value"] if output else value
+            if self._session._completed is not None:
+                result = deepcopy(output["value"]) if output else self._values.get(invocation)
+                self._completions[invocation] = CompletedAttempt(
+                    self._handle, invocation, attempt.task, attempt.callback, attempt.iteration, attempt.retry, result)
         except (Exception, asyncio.CancelledError) as exc:
             self._causes[invocation] = exc
             output = None
-            error = f"Callback {name} failed"
+            error = f"Callback {attempt.callback} failed"
         # A cancellation can cross a response in flight.
         cause = self._causes.get(invocation)
         agent_failure = isinstance(cause, AgentError) and cause.execution.invocation == invocation
@@ -491,7 +464,8 @@ class Run:
             accepted.add_done_callback(lambda _: self._active.pop(invocation))
 
     def _fail(self, error: Exception) -> None:
-        self._stop_storage()
+        for hook in self._hooks:
+            hook.cancel()
         for active in self._active.values():
             active.cancel()
         self._error = error
@@ -504,7 +478,9 @@ def _encode(value: object) -> bytes:
 
 class Session:
     def __init__(self, *, runtime: str | None = None, policy: wire.Policy | None = None, repository: str | None = None,
-                 lanes: dict[str, int] | None = None, snapshot_bytes: int | None = None) -> None:
+                 lanes: dict[str, int] | None = None,
+                 on_before_attempt: Callable[[Attempt], Awaitable[None]] | None = None,
+                 on_attempt_completed: Callable[[CompletedAttempt], Awaitable[None]] | None = None) -> None:
         if runtime is None:
             runtime = str(Path(__file__).with_name("cadre-runtime"))
         if not Path(runtime).is_absolute():
@@ -512,8 +488,9 @@ class Session:
         self._runtime = runtime
         self._policy = policy
         self._repository = repository
-        self._snapshot_bytes = snapshot_bytes
         self._lanes = lanes
+        self._before = on_before_attempt
+        self._completed = on_attempt_completed
         self.workspace = Workspace(self, None)
         self._limits: wire.StreamLimits
         self._ids = itertools.count(1)
@@ -527,7 +504,6 @@ class Session:
         self._child: asyncio.subprocess.Process | None = None
         self._failure: Exception | None = None
         self._closing = False
-        self._checkpoints = False
         self._tail = b""
 
     async def __aenter__(self) -> Session:
@@ -546,10 +522,11 @@ class Session:
                 hello = await self._send({
                     "kind": "request", "id": next(self._ids), "method": "runtime.hello",
                     "params": {"protocolVersion": _PROTOCOL, "policy": self._policy, "repository": self._repository,
-                               "snapshotBytes": self._snapshot_bytes, "lanes": self._lanes},
+                               "lanes": self._lanes},
                 })
             if (hello.get("protocolVersion") != _PROTOCOL or hello.get("maxFrameBytes") != _LIMIT
                     or "tasks" not in hello.get("capabilities", [])
+                    or (self._completed is not None and "attemptHooks" not in hello.get("capabilities", []))
                     or (self._lanes is not None and "lanes" not in hello.get("capabilities", []))
                     or (self._policy and "sandbox" not in hello.get("capabilities", []))
                     or (self._repository and "workspace" not in hello.get("capabilities", []))):
@@ -557,14 +534,13 @@ class Session:
             bounds = hello.get("streamLimits")
             if not bounds or not (0 < bounds["chunkBytes"] <= _LIMIT // 2 and 0 < bounds["captureBytes"] <= _LIMIT
                                   and _LIMIT <= bounds["logicalBytes"] <= 0xffffffff and 0 < bounds["inFlightBytes"] <= 0xffffffff
-                                  and bounds["snapshotBytes"] > 0 and bounds["resultBytes"] > 0
+                                  and bounds["resultBytes"] > 0
                                   and 0 < bounds["admissionPending"] < bounds["maxPending"]
                                   and 0 < bounds["maxGrants"] <= bounds["maxPending"]
                                   and isinstance(bounds["admissionMethods"], list)
                                   and isinstance(bounds["replyMethods"], list)):
                 raise RuntimeError("Incompatible stream limits")
             self._limits = bounds
-            self._checkpoints = "checkpoints" in hello.get("capabilities", [])
             return self
         except BaseException:
             await self._stop()
@@ -675,16 +651,13 @@ class Session:
         return (await run.result()).output(slot)
 
     async def start(self, tasks: Sequence[Task[object]], *, priority: int = 0,
-                    durable: Durability | None = None, loops: Sequence[VerificationLoop] = ()) -> Run:
+                    loops: Sequence[VerificationLoop] = ()) -> Run:
         if self._closing:
             raise RuntimeError("Session is closing")
-        if durable and not self._checkpoints:
-            raise RuntimeError("Runtime lacks checkpoint support")
-        options = await durable.load() if durable else None
-        run = Run(self, tasks, durable, loops)
+        run = Run(self, tasks, loops)
         started = self._send({
             "kind": "request", "id": next(self._ids), "method": "graph.start",
-            "params": {"tasks": _lower(tasks), "priority": priority, "durable": options,
+            "params": {"tasks": _lower(tasks), "priority": priority, "awaitCompletion": self._completed is not None,
                        "loops": [{"body": loop.body.id, "repair": loop.repair_id,
                                   "maxIterations": loop.max_iterations} for loop in loops]},
         }, run)
@@ -771,18 +744,6 @@ class Session:
             return pending
         except Exception as exc:
             self._fail(exc)
-
-    def _flush(self, handle: int, invocation: int, changes: dict[str, object]) -> asyncio.Future[wire.ResultBody]:
-        return self._send({
-            "kind": "request", "id": next(self._ids), "method": "graph.flush",
-            "params": {"handleId": handle, "invocation": invocation, "changes": changes},
-        })
-
-    def _saved(self, handle: int, revision: int, committed: int | None) -> None:
-        self._control({
-            "kind": "request", "id": next(self._ids), "method": "graph.saved",
-            "params": {"handleId": handle, "revision": revision, "committed": committed},
-        })
 
     def _respond(self, handle: int, invocation: int, error: str | None,
                  output: wire.Completion | None, agent_failure: bool) -> asyncio.Future[wire.ResultBody] | None:

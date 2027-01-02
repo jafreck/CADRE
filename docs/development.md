@@ -24,7 +24,7 @@ For just the packages, run the `npm ci` step and `make release-check`.
 The Makefile exports `CADRE_RUNTIME` to examples that explicitly opt into
 the development executable; neither SDK reads that variable itself.
 
-`make check` includes Reviews A and B, Rust formatting, Clippy, Rust and
+`make check` includes scheduling demonstrations, Rust formatting, Clippy, Rust and
 pipe tests, TypeScript compilation, Pyright, and both SDK suites. The SDK tests
 also use a [deliberately broken peer](../tests/peer.py) for lifecycle faults.
 
@@ -53,9 +53,8 @@ files as `cadre-linux-x64-gnu`. It does not publish to a registry.
 
 ## Runtime and SDK boundary
 
-- [Workflow state](../src/workflow.rs) owns tasks, outputs, convergence, failures
-  and repair history. Ephemeral and durable runs use the same transitions.
-  The journal projects portable state at commit barriers; it never schedules.
+- [Workflow state](../src/workflow.rs) owns tasks, output references,
+  convergence and the current repair round for each live run.
 - [`Scheduler::advance`](../src/lib.rs) takes an input and monotonic time. Rust
   validates the graph and ranks eligible work by run priority, weighted
   critical-path tail, node weight and stable enqueue order. It owns all grants.
@@ -72,7 +71,7 @@ files as `cadre-linux-x64-gnu`. It does not publish to a registry.
   invocation ID. `ctx.output(task)` only reads bindings supplied by Rust.
   Callback errors retain their local cause.
 
-The protocol 3 handshake negotiates capabilities, stream limits, pending
+The protocol 4 handshake negotiates capabilities, stream limits, pending
 request budgets and the methods that need admission or reserved reply capacity.
 Lease release uses control capacity even when new admissions are paused. The
 64 KiB limit applies to **individual encoded frames**
@@ -89,6 +88,13 @@ explicitly schema-constrained values also cross the pipe for validation.
 The generators preserve tagged unions and maps but not integer ranges; Rust
 enforces the wire bounds. `cadre-runtime schema` prints the source schema.
 
+For runs with a completion hook, `graph.start` sets `awaitCompletion`.
+After `graph.respond`, Rust checks scoped jobs, verification and any output
+schema before emitting `attemptCompleted`. This retires the invocation's
+ability to launch work but holds its slot. `graph.acknowledge` either
+publishes the reference or fails the run. An unhooked run has no additional
+round trip. The SDK awaits the before hook locally when handling `invoke`.
+
 ## Review A: run the same workflow twice
 
 `make review-a` builds once, runs
@@ -102,37 +108,6 @@ cancelled before the barrier opens. Neither preemption nor a sleep is needed:
 urgent wins the next grant, `verify` (0) reads `build`'s 21 and returns 42,
 then background runs. The trace logs actual callback entry and terminal results,
 not submission order or a sorted event list.
-
-## Review B: interrupt and recover across languages
-
-```sh
-make review-b
-```
-
-The [crash harness](../tests/crash_matrix.py) starts the [Node](../node/review-b.ts)
-and [Python](../python/review_b.py) examples as separate processes. Each opens a
-fresh runtime. The only shared state is a temporary [SQLite database](../tests/store.sql).
-The host exits abruptly before a transaction commits, after each commit but
-before acknowledgement, inside an unfinished callback after `flush()`, or
-after the external effect but before returning its result. Three further cases
-roll back writes and require the first run to fail. Each case runs in both
-directions.
-
-The harness checks [expected revisions](../tests/review-b.txt) and writes
-`target/node-to-python.json` and `target/python-to-node.json`. Each single-task case has
-`beforeRestart` (the number of committed revisions), full `saves`, `launches`,
-`effects`, `recovery` and `errors`. The ledger intentionally permits duplicates.
-For `after-effect`, revision 1 records the launch, 2 adds `head=abc` while the
-callback is running, and 3 commits the receipt `42` from reconciliation. There
-is one launch and one effect. For `after-flush` the ledger is empty at restart:
-the application authorizes a second launch with a new attempt ID.
-
-`four-crash` starts four independent callbacks in one durable graph. All
-four flush distinct metadata; two write receipts and the host exits before
-any callback returns. The other SDK reconciles each outstanding attempt
-against its exact revision. It completes the two receipted operations and
-explicitly retries the other two. The final ledger must have four distinct
-effects, not six, in either language direction.
 
 ## Review C: plan, implement, verify, repair, publish
 
@@ -148,12 +123,11 @@ commands, process deaths and restarts are real.
 
 1. A scan holds the first slot. The higher-priority planner wins the next
    grant. Rust validates one fragmented [WorkPlan](../tests/work-plan.json)
-   with a 100,000-byte details field. Implementation reads the typed plan
-   through `ctx.output`, edits the checkout and flushes `lastGoodCommitSha`
-   after committing. Factory reserves and settles each launch.
-2. The host exits inside verification after a committed flush. A new session
-   reopens the branch at that exact head and invalidates the interrupted,
-   replay-safe check, retaining the implementation.
+   with a 100,000-byte details field. Factory uses attempt hooks to record
+   selected starts and results in SQLite. It reserves and settles each launch
+   and records the intended parent and file identity before committing.
+2. The host exits inside verification. The next host checks the saved head
+   and submits verification and publication without repeating implementation.
 3. An application diff guard and two offline commands check the candidate.
    The commands rendezvous using file locks, so sequential execution
    cannot pass. Both failures and their complete logs reach one repair callback. Rust runs the pair
@@ -171,7 +145,7 @@ also squashes the change and checks the published Git tree against the
 verified revision after recovery. No credentials or actual PR are involved.
 
 `commit-gap` and `missing-receipt` interrupt implementation and repair
-after Git advances but before the checkpoint catches up. The next host
+after Git advances but before the completion hook runs. The next host
 reconciles the commit against the recorded intent, with or without a ledger
 receipt. A conflicting receipt, unexpected commit or moved base must stop
 recovery rather than repeat an edit or silently accept a different tree.
@@ -191,11 +165,11 @@ removed after validation; their commit IDs in these reports are not Cadre commit
 make review-d
 ```
 
-This repeats Reviews A, B and C, compares [Node](../node/review-d.ts) and
+This repeats Reviews A and C, compares [Node](../node/review-d.ts) and
 [Python](../python/review_d.py) grant and join traces, and exercises two ways
-of recovering work. [Factory](../tests/factory.py) uses Cadre checkpoints.
-The [migration example](../tests/migration.py) uses an application ledger and
-Git revisions to construct fresh ephemeral graphs. Both use the public SDKs;
+of recovering work. [Factory](../tests/factory.py) records selected results
+through hooks. The [migration example](../tests/migration.py) records Git
+receipts directly. Both construct fresh graphs through the public SDKs;
 neither needs a private repository, live model or publication target.
 
 The [Node migration](../node/migration.ts) and [Python migration](../python/migration.py)
@@ -252,23 +226,9 @@ launch counts and byte-for-byte transcript fidelity including binary stderr.
 
 ## Release baseline
 
-One Linux x86-64 run of [the installed Python SDK](../tests/baseline.py)
-measured 2.03 ms median process start through handshake (10 fresh sessions),
-152 microseconds per one-task run (100 runs) and 253 ms from cancellation to
-settlement of an uncooperative agent (3 runs, including 250 ms grace).
-Factory's final compact checkpoint was 101,366 bytes. Five alternating trials
-per mode took 26.6 ms without recording and 37.2 ms with a 631,980-byte
-transcript.
-
-The four-slot durable expansion of a 100,000-byte manifest into 320 trivial
-leaves processed 238 leaves/s. The runtime peaked at 23,824 KiB RSS.
-The store received 643 writes totaling 82,624,399 compact JSON bytes; the
-last snapshot was 131,271 bytes. Queued completions can share a save, but
-these short callbacks did not accumulate behind a writer. Full snapshots
-still amplify writes. Each launch keeps its own revision because the
-`writer:revision` pair identifies an attempt during reconciliation.
-
-Repeat with `make release-check`. The separate
-`cargo test --lib stalled_writer_fails -- --nocapture` scenario measures
-queued transcript bytes, not process RSS or total log capacity. Timings are
-descriptive, not portable pass thresholds.
+`make release-check` runs [the installed Python SDK](../tests/baseline.py)
+with a 100,000-byte manifest and 320 leaves on four slots. It checks that
+the completion hook receives the manifest once and observes all 320 leaf
+results, and reports throughput and peak runtime RSS. It also measures
+handshake latency, callback round trips, cancellation and recording overhead.
+Timings are descriptive, not portable pass thresholds.

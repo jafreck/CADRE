@@ -107,7 +107,7 @@ may be unknown. Never infer a refund or a retry from missing output.
 `result.output` is the validated portable value. `result.decode(fn)` maps it
 to a typed host value. Declare the **task's** output schema separately
 (`task(id, fn, deps, { outputSchema: schema })` or `Task(id, fn, output_schema=schema)`) if
-the contract should be checked on return, reconciliation and restore. It
+the contract should be checked before exposing the task result. It
 may differ from the agent's schema when a callback transforms the result.
 Without `$schema` Rust uses a reference-free JSON Schema Draft 7 subset: `type` (including
 nullable unions), `const`, `enum`, `properties`, `required`, boolean
@@ -136,8 +136,8 @@ settled `AgentError` propagate after recording usage. Rust releases
 the grant during backoff and supplies `ctx.retry` with the previous
 code and separate counters on the next attempt. Each counter is limited
 to eight retries. A rate limit consumes infrastructure budget; missing,
-malformed or schema-invalid results consume correction budget. On restart
-an unfinished retry waits the full recorded delay again (up to 60 seconds).
+malformed or schema-invalid results consume correction budget. Counters and
+backoff apply only to the live run. Applications enforce budgets across runs.
 Choose a new prompt if needed and a fresh transcript ID per attempt. Do not opt in for a callback
 that cannot be rerun safely. Transport loss with unknown effects, failed
 recording and application exceptions do not authorize a retry.
@@ -151,7 +151,7 @@ digits, `_` or `-`). Keep this directory private and on a local filesystem.
 Each new mode-0600 file starts as `<id>.partial`. Only after teardown,
 drain, sync and close does Rust publish `<id>.transcript` without replacement.
 The application controls access, retention and deletion. These files may
-contain credentials and private application data. They are not checkpoints.
+contain credentials and private application data. They are not proof of an external effect.
 
 Tail complete records at an offset or read the file later. The header is
 `CADRE` followed by byte `0x01`. Each record contains a big-endian u64

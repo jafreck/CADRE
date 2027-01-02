@@ -2,16 +2,13 @@ runtime := $(CURDIR)/target/debug/cadre-runtime
 export CADRE_RUNTIME := $(runtime)
 tools := node/node_modules/.bin
 
-.PHONY: review-a review-b review-c review-d migration scheduling build check native-check wire packages release-check
+.PHONY: review-a review-c review-d migration scheduling build check native-check wire packages release-check
 review-a: build
 	node node/review-a.ts "$(runtime)" > target/node.trace
 	python3 python/review_a.py "$(runtime)" > target/python.trace
 	diff -u tests/review-a.txt target/node.trace
 	diff -u tests/review-a.txt target/python.trace
 	cat target/node.trace
-
-review-b: build
-	python3 tests/crash_matrix.py
 
 review-c: native-check
 	PYTHONPATH=python python3 tests/factory.py
@@ -38,10 +35,10 @@ scheduling: build
 build:
 	cargo build --locked
 
-check: review-a review-b scheduling
+check: review-a scheduling
 	cargo fmt --check
 	cargo clippy --locked --all-targets -- -D warnings
-	cargo test --locked --lib --bins --test scheduler --test recovery --test pipe
+	cargo test --locked --lib --bins --test scheduler --test pipe
 	npm --prefix node run build
 	npm --prefix node test
 	PYTHONPATH=python:tests $(tools)/pyright --pythonversion 3.12 python tests/*.py tools/*.py

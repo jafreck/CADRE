@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { expand, PersistenceError, RuntimeError, Session, task, UncertainAttempt,
-  type CheckpointStore, type Context, type Snapshot, type Task } from "./src/cadre.ts";
+import { expand, RuntimeError, Session, task, type Context, type Task } from "./src/cadre.ts";
 
 const runtime = fileURLToPath(new URL("../target/debug/cadre-runtime", import.meta.url));
 const peer = fileURLToPath(new URL("../tests/peer.py", import.meta.url));
@@ -61,7 +60,7 @@ test("a throwing expansion builder fails only its run and preserves the local ca
 
 test("unencodable and over-budget expansions fail locally without closing the session", async () => {
   await using session = await Session.open({
-    runtime, policy: { root, maxResultBytes: 4096 }, snapshotBytes: 4096, lanes: { default: 2 },
+    runtime, policy: { root, maxResultBytes: 4096 }, lanes: { default: 2 },
   });
   const release = Promise.withResolvers<string>();
   const survivor = session.runSlot(() => release.promise);
@@ -302,22 +301,11 @@ test("a close acknowledgement is not a successful exit", async () => {
   await assert.rejects(session.close(), /Runtime exited/);
 });
 
-function memoryStore(): CheckpointStore {
-  let current: Snapshot | null = null;
-  return {
-    async load() { return current; },
-    async save(_, expected, snapshot) {
-      assert.equal(current?.revision ?? 0, expected);
-      current = snapshot;
-      return snapshot.revision;
-    },
-  };
-}
-
-const identity = { workflowId: "example", version: "1", runKey: "key" };
-
 test("verification exposes only the converged typed value and ignores repair returns", async () => {
-  await using session = await Session.open({ runtime, policy: { root } });
+  const completed: string[] = [];
+  await using session = await Session.open({ runtime, policy: { root }, onAttemptCompleted(event) {
+    completed.push(`${event.task}:${event.callback}:${event.iteration}:${String(event.output)}`);
+  } });
   const calls: string[] = [];
   const body = task("verify", async ctx => {
     calls.push(`verify:${ctx.iteration}`);
@@ -328,15 +316,6 @@ test("verification exposes only the converged typed value and ignores repair ret
   const repair = { id: "repair", async run(ctx: Context) {
     calls.push(`repair:${ctx.iteration}`);
     assert.equal(ctx.failures[0]?.reason, "missing");
-    if (ctx.checkpoint) {
-      const cp = ctx.checkpoint;
-      assert.equal(cp.attempt.task, body.id);
-      assert.equal(cp.attempt.callback, "repair");
-      assert.equal(cp.attempt.iteration, ctx.iteration);
-      cp.setMetadata("started", true);
-      await cp.flush();
-      cp.setMetadata("repaired", true);
-    }
     return Symbol("not portable");
   } };
   const legacy = task("repair", () => "fix", [], { outputSchema: { type: "string" } });
@@ -344,16 +323,10 @@ test("verification exposes only the converged typed value and ignores repair ret
   await assert.rejects(session.start([body], { loops: [{ body, repair: legacy, maxIterations: 2 }] }), TypeError);
   assert.deepEqual(calls, []);
   const loops = [{ body, repair, maxIterations: 2 }];
-  const store = memoryStore();
-  for (const options of [{ loops }, { loops, durable: { ...identity, store } }]) {
-    calls.length = 0;
-    const run = await session.start([body, publish], options);
-    assert.equal((await run.result).output(publish), "head-2");
-    assert.deepEqual(calls, ["verify:1", "repair:1", "verify:2"]);
-  }
-  const saved = await store.load("key");
-  assert.deepEqual(saved?.metadata, { started: true, repaired: true });
-  assert.deepEqual(saved?.outputs, { verify: "head-2", publish: "head-2" });
+  const run = await session.start([body, publish], { loops });
+  assert.equal((await run.result).output(publish), "head-2");
+  assert.deepEqual(calls, ["verify:1", "repair:1", "verify:2"]);
+  assert.deepEqual(completed, ["verify:repair:1:undefined", "verify:verify:2:head-2", "publish:publish:1:head-2"]);
   const cause = new Error("cannot repair");
   const failed = await session.start([body], { loops: [{
     body, repair: { id: "broken", run() { throw cause; } }, maxIterations: 2,
@@ -362,26 +335,7 @@ test("verification exposes only the converged typed value and ignores repair ret
   assert.equal(await session.runSlot(() => "ok"), "ok");
 });
 
-test("durable expansion joins restore from leaf outputs without replay", async () => {
-  await using session = await Session.open({ runtime, snapshotBytes: 4096 });
-  const payload = "x".repeat(2048);
-  const store = memoryStore();
-  const durable = { ...identity, store };
-  let calls = 0;
-  const source = task("source", () => ["child"]);
-  const group = expand("group", source, keys => keys.map(key => task(key, () => {
-    calls++;
-    return payload;
-  })));
-  for (let pass = 0; pass < 2; pass++) {
-    const run = await session.start([source, group], { durable });
-    assert.deepEqual((await run.result).output(group), { child: payload });
-    assert.deepEqual((await store.load("key"))?.outputs, { source: ["child"], child: payload });
-  }
-  assert.equal(calls, 1);
-});
-
-test("a cancelled sibling's cleanup cannot replace the failing durable callback's cause", async () => {
+test("a cancelled sibling's cleanup cannot replace the failing callback's cause", async () => {
   await using session = await Session.open({ runtime, lanes: { default: 2 } });
   const entered = Promise.withResolvers<void>();
   const cause = new Error("original failure");
@@ -393,176 +347,96 @@ test("a cancelled sibling's cleanup cannot replace the failing durable callback'
     await aborted.promise;
     throw new Error("cleanup failed");
   });
-  const durable = { ...identity, store: memoryStore() };
-  const run = await session.start([fail, sibling], { durable });
+  const run = await session.start([fail, sibling]);
   await assert.rejects(run.result, (error: unknown) => error instanceof Error && error.cause === cause);
-  const resumed = await session.start([fail, sibling], { durable });
-  await assert.rejects(resumed.result, error => error instanceof UncertainAttempt && error.attempt.task === sibling.id);
 });
 
-test("overlapping sibling flushes observe their own serialized commits and never replay old writes", async () => {
-  await using session = await Session.open({ runtime, lanes: { default: 2 } });
-  const entered = Promise.withResolvers<void>();
-  const saving = Promise.withResolvers<void>();
-  const requested = Promise.withResolvers<void>();
-  const committed = Promise.withResolvers<void>();
-  const store = memoryStore();
-  const save = store.save;
-  let writing = false;
-  store.save = async (key, expected, snapshot) => {
-    assert(!writing);
-    writing = true;
-    if (snapshot.metadata.shared === "a") {
-      assert(!snapshot.failure && snapshot.attempts.length === 2);
-      saving.resolve();
-      await requested.promise;
-    }
-    const revision = await save(key, expected, snapshot);
-    writing = false;
-    return revision;
-  };
-  const a = task("a", async ({ checkpoint }) => {
-    assert(checkpoint);
-    await entered.promise;
-    checkpoint.setMetadata("shared", "a");
-    await checkpoint.flush();
-    await committed.promise;
-    assert.equal(checkpoint.getMetadata("shared"), "a");
-    return checkpoint.revision;
-  });
-  const b = task("b", async ({ checkpoint }) => {
-    assert(checkpoint);
-    entered.resolve();
-    await saving.promise;
-    assert.equal(checkpoint.getMetadata("shared"), undefined);
-    checkpoint.setMetadata("shared", "b");
-    requested.resolve();
-    await checkpoint.flush();
-    assert.equal((await store.load("key"))?.metadata.shared, "b");
-    committed.resolve();
-    return checkpoint.revision;
-  });
-  const run = await session.start([a, b], { durable: { ...identity, store } });
-  const outputs = await run.result;
-  assert(outputs.output(a) < outputs.output(b));
-  assert.equal((await store.load("key"))?.metadata.shared, "b");
-});
-
-test("a durable flush waits for commit, including inside an unfinished callback", async () => {
-  await using session = await Session.open({ runtime });
-  const blocked = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<void>();
-  let returned = false;
-  const store = memoryStore();
-  const save = store.save;
-  store.save = async (key, expected, snapshot) => {
-    if (snapshot.revision === 2) {
-      blocked.resolve();
-      await release.promise;
-    }
-    return save(key, expected, snapshot);
-  };
-  const work = task("work", async ({ checkpoint }) => {
-    assert(checkpoint);
-    checkpoint.setMetadata("value", 1);
-    assert.equal(checkpoint.getMetadata("value"), 1);
-    await checkpoint.flush();
-    returned = true;
-    checkpoint.setMetadata("value", 2);
-    await checkpoint.flush();
-    return checkpoint.revision;
-  });
-  const run = await session.start([work], { durable: { ...identity, store } });
-  await blocked.promise;
-  assert.equal(returned, false);
-  assert.equal((await store.load("key"))?.revision, 1);
-  release.resolve();
-  assert.equal((await run.result).output(work), 3);
-  assert.equal((await store.load("key"))?.metadata.value, 2);
-});
-
-test("durable mode rejects lossy values and never dispatches their consumers", async () => {
+test("schema-constrained tasks reject lossy values before dispatching consumers", async () => {
   await using session = await Session.open({ runtime });
   const cycle: unknown[] = [];
   cycle.push(cycle);
   let consumed = false;
   for (const value of [undefined, { omitted: undefined }, new Map(), NaN, Infinity, 2 ** 53,
       BigInt(1), new Array(2), cycle, new Date(), { [Symbol()]: 1 }]) {
-    const store = memoryStore();
-    const produce = task("produce", () => value);
+    const produce = task("produce", () => value, [], { outputSchema: {} });
     const use = task("use", () => { consumed = true; }, [produce]);
-    const run = await session.start([produce, use], { durable: { ...identity, store } });
+    const run = await session.start([produce, use]);
     await assert.rejects(run.result, /Callback produce failed/);
-    assert.deepEqual((await store.load("key"))?.failure, { task: "produce", message: "Callback produce failed" });
   }
   assert.equal(consumed, false);
 });
 
-test("a competing write cannot dispatch or report success", async () => {
-  await using session = await Session.open({ runtime });
-  const store = memoryStore();
-  const conflict = new Error("conflict");
-  store.save = async () => { throw conflict; };
-  let launched = false;
-  const run = await session.start([task("work", () => { launched = true; })], { durable: { ...identity, store } });
-  await assert.rejects(run.result, (e: unknown) => e instanceof PersistenceError && e.cause === conflict);
-  assert.equal(launched, false);
-});
-
-test("portable values and metadata duplicate shared subobjects both live and after restore", async () => {
-  await using session = await Session.open({ runtime });
-  const durable = { ...identity, store: memoryStore() };
-  const shared = { count: 1 };
-  const pair = { left: shared, right: shared };
-  const produce = task("produce", ({ checkpoint }) => {
-    assert(checkpoint);
-    checkpoint.setMetadata("pair", pair);
-    const metadata = checkpoint.getMetadata("pair") as typeof pair;
-    assert.notEqual(metadata.left, metadata.right);
-    return pair;
+test("hooks gate callbacks and consumers without serializing unrelated work or native results", async () => {
+  const before = Promise.withResolvers<void>(), completed = Promise.withResolvers<void>();
+  const enter = Promise.withResolvers<void>(), publish = Promise.withResolvers<void>();
+  const value = Symbol("native");
+  const calls: string[] = [];
+  await using session = await Session.open({ runtime, lanes: { default: 2 },
+    async onBeforeAttempt(event) {
+      if (event.task !== "a") return;
+      before.resolve();
+      await enter.promise;
+    },
+    async onAttemptCompleted(event) {
+      if (event.task !== "a") return;
+      assert.equal(event.output, value);
+      completed.resolve();
+      await publish.promise;
+    },
   });
-  const consume = task("consume", ctx => {
-    const { left, right } = ctx.output(produce);
-    left.count++;
-    return right.count;
-  }, [produce]);
-  for (let pass = 0; pass < 2; pass++) {
-    const result = await (await session.start([produce, consume], { durable })).result;
-    const { left, right } = result.output(produce);
-    assert.notEqual(left, right);
-    assert.equal(result.output(consume), 1);
-  }
-  assert.equal(await session.runSlot(() => pair), pair);
+  const a = task("a", () => { calls.push("a"); return value; });
+  const b = task("b", ctx => { calls.push("b"); return ctx.output(a); }, [a]);
+  const run = await session.start([a, b]);
+  await before.promise;
+  assert.deepEqual(calls, []);
+  enter.resolve();
+  await completed.promise;
+  assert.equal(await session.runSlot(() => 42), 42);
+  assert.deepEqual(calls, ["a"]);
+  publish.resolve();
+  assert.equal((await run.result).output(b), value);
+  assert.deepEqual(calls, ["a", "b"]);
 });
 
-test("reloading preserves full-depth portable outputs and schemas in static and expanded tasks", async () => {
-  const durable = { ...identity, store: memoryStore() };
-  let value: unknown = 1.8248425710452698e-127;
-  for (let depth = 0; depth < 48; depth++) value = [value];
-  let outputSchema: Record<string, unknown> = { type: "array" };
-  for (let depth = 1; depth < 48; depth++) outputSchema = { type: "array", items: outputSchema };
-  let calls = 0;
-  const nested = task("nested", () => { calls++; return value; }, [], { outputSchema });
-  const group = expand("group", nested, () => [task("child", () => { calls++; return value; }, [], { outputSchema })]);
-  for (let pass = 0; pass < 2; pass++) {
-    await using session = await Session.open({ runtime });
-    const run = await session.start([nested, group], { durable });
-    assert.deepEqual((await run.result).output(group), { child: value });
+test("hook failures are local and invalid outputs never trigger completion", async () => {
+  const cause = new Error("storage unavailable");
+  const calls: string[] = [];
+  await using session = await Session.open({ runtime,
+    onBeforeAttempt({ task }) { if (task === "before") throw cause; },
+    async onAttemptCompleted({ task }) { calls.push(task); if (task === "after") throw cause; },
+  });
+  for (const name of ["before", "after", "invalid"]) {
+    const a = task(name, () => { calls.push(`callback:${name}`); return 42; }, [],
+      { outputSchema: { type: name === "invalid" ? "string" : "number" } });
+    const b = task("consumer", () => calls.push("unexpected"), [a]);
+    const run = await session.start([a, b]);
+    await assert.rejects(run.result, e => e instanceof Error &&
+      (name === "invalid" ? e.message === "INVALID_RESULT" : e.cause === cause));
   }
-  assert.equal(calls, 2);
+  assert.deepEqual(calls, ["callback:after", "after", "callback:invalid"]);
+  assert.equal(await session.runSlot(() => "ok"), "ok");
 });
 
-test("loading rejects excessive payload depth and never invokes snapshot accessors", async () => {
+test("legacy durable options cannot silently start fresh work", async () => {
   await using session = await Session.open({ runtime });
-  const durable = { ...identity, store: memoryStore() };
-  const work = task("work", () => null);
-  await (await session.start([work], { durable })).result;
-  const snapshot = await durable.store.load(identity.runKey);
-  assert(snapshot);
-  let value: unknown = null;
-  for (let depth = 0; depth < 49; depth++) value = [value];
-  snapshot.metadata.deep = value;
-  await assert.rejects(session.start([work], { durable }), TypeError);
-  Object.defineProperty(snapshot, "metadata", { get() { assert.fail("invoked getter"); } });
-  await assert.rejects(session.start([work], { durable }), TypeError);
+  const work = task("publish", () => assert.fail("unexpected replay"));
+  // @ts-expect-error JavaScript callers can still pass removed options.
+  await assert.rejects(session.start([work], { durable: {} }), TypeError);
+});
+
+test("cancellation while a before hook is pending prevents callback entry", async () => {
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const stop = new AbortController();
+  let called = false;
+  await using session = await Session.open({ runtime, async onBeforeAttempt() {
+    entered.resolve();
+    await release.promise;
+  } });
+  const run = await session.start([task("work", () => { called = true; })], { signal: stop.signal });
+  await entered.promise;
+  stop.abort();
+  await session.plan([task("ready", () => null)]);
+  release.resolve();
+  await assert.rejects(run.result, { name: "AbortError" });
+  assert.equal(called, false);
 });

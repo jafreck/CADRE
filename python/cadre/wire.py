@@ -19,18 +19,11 @@ class Action2(TypedDict):
 
 
 class Action4(TypedDict):
-    type: Literal['restore']
-    values: dict[str, Any]
-
-
-class Action6(TypedDict):
-    committed: bool
     invocation: int
-    revision: int
-    type: Literal['flushed']
+    type: Literal['attemptCompleted']
 
 
-class Action7(TypedDict):
+class Action5(TypedDict):
     invocation: int
     type: Literal['cancel']
 
@@ -46,14 +39,6 @@ class AgentOutput2(TypedDict):
 
 
 type AgentOutput = AgentOutput1 | AgentOutput2
-
-
-class Attempt(TypedDict):
-    attemptId: str
-    callback: NotRequired[str | None]
-    iteration: NotRequired[int | None]
-    operationKey: str
-    task: str
 
 
 class Chunk1(TypedDict):
@@ -73,17 +58,10 @@ class CommandLog(TypedDict):
 
 
 class Completion(TypedDict):
-    changes: dict[str, Any]
     value: Any
 
 
-type CompletionMode = Literal['native', 'portable', 'metadata']
-
-
-class Context(TypedDict):
-    attempt: Attempt
-    metadata: dict[str, Any]
-    revision: int
+type CompletionMode = Literal['native', 'portable', 'ignore']
 
 
 class Cost(TypedDict):
@@ -101,11 +79,6 @@ class Effective(TypedDict):
     timeoutMs: int
     toolchains: list[str]
     writable: bool
-
-
-class Failure(TypedDict):
-    message: str
-    task: str
 
 
 class GraphPlan(TypedDict):
@@ -197,22 +170,10 @@ class Outcome2(TypedDict):
 
 
 class Outcome3(TypedDict):
-    message: str
-    status: Literal['persistenceError']
-
-
-class Outcome4(TypedDict):
-    attempt: Attempt
-    metadata: dict[str, Any]
-    revision: int
-    status: Literal['uncertain']
-
-
-class Outcome5(TypedDict):
     status: Literal['cancelled']
 
 
-type Outcome = Outcome1 | Outcome2 | Outcome3 | Outcome4 | Outcome5
+type Outcome = Outcome1 | Outcome2 | Outcome3
 
 
 class OutputRequest1(TypedDict):
@@ -244,28 +205,6 @@ class Proof(TypedDict):
     networkDenied: bool
     protectedWriteDenied: bool
     workspaceWritable: bool
-
-
-class Recovery1(TypedDict):
-    action: Literal['retry']
-    attemptId: str
-    revision: int
-
-
-class Recovery2(TypedDict):
-    action: Literal['complete']
-    attemptId: str
-    revision: int
-    value: Any
-
-
-class Recovery3(TypedDict):
-    action: Literal['invalidate']
-    revision: int
-    task: str
-
-
-type Recovery = Recovery1 | Recovery2 | Recovery3
 
 
 class Reply2(TypedDict):
@@ -386,29 +325,16 @@ class Request15(TypedDict):
 
 
 class Params14(TypedDict):
-    changes: dict[str, Any]
     handleId: int
     invocation: int
+    success: bool
 
 
 class Request16(TypedDict):
     id: int
     kind: Literal['request']
-    method: Literal['graph.flush']
+    method: Literal['graph.acknowledge']
     params: Params14
-
-
-class Params15(TypedDict):
-    committed: NotRequired[int | None]
-    handleId: int
-    revision: int
-
-
-class Request17(TypedDict):
-    id: int
-    kind: Literal['request']
-    method: Literal['graph.saved']
-    params: Params15
 
 
 class ResultBody4(TypedDict):
@@ -435,11 +361,6 @@ class RetryPolicy(TypedDict):
     infrastructure: int
 
 
-class RetryState(TypedDict):
-    delayMs: int
-    feedback: Retry
-
-
 class Service(TypedDict):
     args: NotRequired[list[str]]
     program: str
@@ -459,7 +380,6 @@ class StreamLimits(TypedDict):
     maxPending: int
     replyMethods: list[str]
     resultBytes: int
-    snapshotBytes: int
 
 
 class Task(TypedDict):
@@ -490,7 +410,7 @@ class VerificationLoop(TypedDict):
     repair: str
 
 
-class Action8(TypedDict):
+class Action6(TypedDict):
     outcome: Outcome
     type: Literal['finish']
 
@@ -532,18 +452,6 @@ class CommandSettlement(TypedDict):
     status: Status
 
 
-class Expansion(TypedDict):
-    id: str
-    tasks: list[Task]
-
-
-class Fingerprint(TypedDict):
-    loops: NotRequired[list[VerificationLoop]]
-    priority: int
-    replaySafe: list[str]
-    tasks: list[Task]
-
-
 class Policy(TypedDict):
     commandDirectory: NotRequired[str | None]
     environment: NotRequired[dict[str, str]]
@@ -575,7 +483,6 @@ class Params(TypedDict):
     policy: NotRequired[Policy | None]
     protocolVersion: int
     repository: NotRequired[str | None]
-    snapshotBytes: NotRequired[int | None]
 
 
 class Request1(TypedDict):
@@ -624,6 +531,23 @@ class Request11(TypedDict):
     params: Params9
 
 
+class Params12(TypedDict):
+    awaitCompletion: NotRequired[bool]
+    loops: NotRequired[list[VerificationLoop]]
+    priority: int
+    tasks: list[Task]
+
+
+class Request14(TypedDict):
+    id: int
+    kind: Literal['request']
+    method: Literal['graph.start']
+    params: Params12
+
+
+type Request = Request1 | Request2 | Request3 | Request4 | Request5 | Request6 | Request7 | Request8 | Request9 | Request10 | Request11 | Request12 | Request13 | Request14 | Request15 | Request16
+
+
 class ResultBody1(TypedDict):
     capabilities: list[str]
     maxFrameBytes: int
@@ -638,28 +562,6 @@ class ResultBody2(TypedDict):
     stdout: str
 
 
-class Round(TypedDict):
-    failures: list[CheckFailure]
-    repaired: bool
-
-
-class Snapshot(TypedDict):
-    attempts: list[Attempt]
-    expansions: NotRequired[list[Expansion]]
-    failure: NotRequired[Failure | None]
-    fingerprint: Fingerprint
-    metadata: dict[str, Any]
-    outputs: dict[str, Any]
-    retries: NotRequired[dict[str, RetryState]]
-    revision: int
-    rounds: NotRequired[dict[str, list[Round]]]
-    runKey: str
-    schemaVersion: int
-    version: str
-    workflowId: str
-    writer: str
-
-
 class Verification(TypedDict):
     advisories: NotRequired[list[CheckFailure]]
     commands: list[CommandSettlement]
@@ -672,31 +574,15 @@ class Action3(TypedDict):
     bindings: dict[str, int]
     callback: str
     completion: CompletionMode
-    durable: NotRequired[Context | None]
     failures: NotRequired[list[CheckFailure]]
     invocation: int
     iteration: NotRequired[int]
     retry: NotRequired[Retry | None]
+    task: str
     type: Literal['invoke']
 
 
-class Action5(TypedDict):
-    expectedRevision: int
-    snapshot: Snapshot
-    type: Literal['saveCheckpoint']
-
-
-type Action = Action1 | Action2 | Action3 | Action4 | Action5 | Action6 | Action7 | Action8
-
-
-class Durable(TypedDict):
-    recovery: NotRequired[Recovery | None]
-    replaySafe: list[str]
-    runKey: str
-    snapshot: NotRequired[Snapshot | None]
-    version: str
-    workflowId: str
-    writer: str
+type Action = Action1 | Action2 | Action3 | Action4 | Action5 | Action6
 
 
 class Reply3(TypedDict):
@@ -704,23 +590,6 @@ class Reply3(TypedDict):
     handleId: int
     kind: Literal['event']
     seq: int
-
-
-class Params12(TypedDict):
-    durable: NotRequired[Durable | None]
-    loops: NotRequired[list[VerificationLoop]]
-    priority: int
-    tasks: list[Task]
-
-
-class Request14(TypedDict):
-    id: int
-    kind: Literal['request']
-    method: Literal['graph.start']
-    params: Params12
-
-
-type Request = Request1 | Request2 | Request3 | Request4 | Request5 | Request6 | Request7 | Request8 | Request9 | Request10 | Request11 | Request12 | Request13 | Request14 | Request15 | Request16 | Request17
 
 
 class ResultBody3(TypedDict):

@@ -1,5 +1,10 @@
 # Cadre: target architecture and implementation plan
 
+> **Historical plan.** Protocol 4 supersedes the persistence and recovery
+> design below. Cadre now schedules in-memory runs and awaits [attempt
+> hooks](workflows.md#attempt-hooks). Applications retain their own records,
+> reconcile effects and construct new runs. See the [current guide](../README.md).
+
 Build one Rust workflow engine with Node.js and Python SDKs. This document specifies the intended behavior, implementation boundaries and acceptance gates, not a description of a particular checkout. Prove scheduling and recovery before adding agents, Git or platform-specific code.
 
 **Stop for human review four times:** after SDK parity (A), crash recovery (B), the first end-to-end Factory workflow (C), and both consumer scenarios before release work (D). [Section 8](#mandatory-design-reviews) defines the evidence, decisions, and conditions for stopping early.

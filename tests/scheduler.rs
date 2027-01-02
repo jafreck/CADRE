@@ -151,7 +151,7 @@ fn start(priority: i32, tasks: Vec<Task>) -> Input {
         priority,
         tasks,
         loops: vec![],
-        durable: None,
+        await_completion: false,
     }
 }
 
@@ -667,27 +667,79 @@ fn decode_requires_one_portable_value_without_coercion_or_duplicate_keys() {
 }
 
 #[test]
-fn ephemeral_contracts_validate_values_but_bind_only_the_host_reference() {
+fn completion_acknowledgements_are_scoped_and_gate_publication() {
+    let mut scheduler = Scheduler::default();
+    let graph = Input::Start {
+        priority: 0,
+        tasks: vec![task("first", &[]), task("consumer", &["first"])],
+        loops: vec![],
+        await_completion: true,
+    };
+    scheduler.advance(0, graph.clone()).unwrap();
+    let acknowledge = |run, invocation, success| Input::Acknowledged {
+        run,
+        invocation,
+        success,
+    };
+    assert!(scheduler.advance(0, acknowledge(1, 1, true)).is_err());
+    assert_eq!(
+        scheduler.advance(0, done(1, 1)).unwrap().actions,
+        [(1, Action::AttemptCompleted { invocation: 1 })]
+    );
+    assert!(!scheduler.is_active(1));
+    assert!(scheduler.advance(0, done(1, 1)).is_err());
+    assert!(scheduler.advance(0, graph).unwrap().actions.is_empty());
+    assert!(scheduler.advance(0, acknowledge(2, 1, true)).is_err());
+    let failed = scheduler.advance(0, acknowledge(1, 1, false)).unwrap();
+    assert!(matches!(&failed.actions[..], [
+        (1, Action::Finish { outcome: Outcome::Failed { invocation: Some(1), .. } }),
+        (2, Action::Invoke { invocation: 2, callback, .. })
+    ] if callback == "first"));
+    scheduler.advance(0, done(2, 2)).unwrap();
+    let next = scheduler.advance(0, acknowledge(2, 2, true)).unwrap();
+    assert!(matches!(&next.actions[..],
+        [(2, Action::Invoke { invocation: 3, bindings, .. })] if bindings["first"] == 2));
+    assert!(scheduler.advance(0, acknowledge(2, 2, true)).is_err());
+    scheduler.advance(0, done(2, 3)).unwrap();
+    assert!(
+        scheduler
+            .advance(0, Input::Cancel(2))
+            .unwrap()
+            .actions
+            .is_empty()
+    );
+    assert_eq!(
+        scheduler
+            .advance(0, acknowledge(2, 3, true))
+            .unwrap()
+            .actions,
+        [(
+            2,
+            Action::Finish {
+                outcome: Outcome::Cancelled
+            }
+        )]
+    );
+}
+
+#[test]
+fn schema_contracts_validate_values_but_bind_only_the_host_reference() {
     let job = || {
         let mut first = task("first", &[]);
         first.output_schema = Some(Schema(json!({"type": "null"})));
         start(0, vec![first, task("last", &["first"])])
     };
-    let response = |value, changes| Input::Respond {
+    let response = |value| Input::Respond {
         run: 1,
         invocation: 1,
         error: None,
-        output: Some(Completion { value, changes }),
+        output: Some(Completion { value }),
         verification: None,
     };
     let mut s = Scheduler::default();
     s.advance(0, job()).unwrap();
     assert!(s.advance(1, done(1, 1)).is_err());
-    let changes = BTreeMap::from([("metadata".into(), json!(1))]);
-    assert!(s.advance(1, response(json!(null), changes)).is_err());
-    let result = s
-        .advance(1, response(json!(null), BTreeMap::new()))
-        .unwrap();
+    let result = s.advance(1, response(json!(null))).unwrap();
     assert!(matches!(
         &result.actions[..],
         [(1, Action::Invoke { callback, bindings, .. })]
@@ -697,9 +749,7 @@ fn ephemeral_contracts_validate_values_but_bind_only_the_host_reference() {
 
     let mut s = Scheduler::default();
     s.advance(0, job()).unwrap();
-    let result = s
-        .advance(1, response(json!("null"), BTreeMap::new()))
-        .unwrap();
+    let result = s.advance(1, response(json!("null"))).unwrap();
     assert!(matches!(
         &result.actions[..],
         [(1, Action::Finish { outcome: Outcome::Failed { invocation: Some(1), builder: None, message } })]
@@ -724,7 +774,6 @@ fn review_a() {
                     callback,
                     invocation,
                     bindings,
-                    durable: None,
                     ..
                 } => {
                     let mut line = format!("invoke {callback}");
@@ -799,7 +848,7 @@ fn equal_priority_prefers_longer_tails_then_enqueue_order_not_run_age() {
                     iteration: 1,
                     failures: vec![],
                     retry: None,
-                    durable: None,
+                    task: callback.into(),
                 }
             ))
         );
@@ -909,7 +958,7 @@ fn looping(body: &str, repair: &str, max_iterations: u8) -> Input {
             repair: repair.into(),
             max_iterations,
         }],
-        durable: None,
+        await_completion: false,
     }
 }
 
@@ -946,8 +995,8 @@ fn native_values_follow_the_verified_body_not_the_repair_or_ordinary_checks() {
     let repair = s.advance(1, checked(1, failures.clone())).unwrap();
     assert!(matches!(
         &repair.actions[..],
-        [(1, Action::Invoke { callback, iteration: 1, failures: reports, durable: None, .. })]
-            if callback == "edit" && reports == &failures
+        [(1, Action::Invoke { task, callback, iteration: 1, failures: reports, .. })]
+            if task == "verify" && callback == "edit" && reports == &failures
     ));
     let retry = s.advance(2, done(1, 2)).unwrap();
     assert!(matches!(

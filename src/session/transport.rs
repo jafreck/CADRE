@@ -105,17 +105,12 @@ impl Outbox {
         })
     }
 
-    pub fn configure(&mut self, result: usize, snapshot: usize) -> bool {
-        if result == 0
-            || result > (u32::MAX as usize - LIMIT) / 6
-            || snapshot == 0
-            || snapshot > (u32::MAX as usize - LIMIT) / 3
-        {
+    pub fn configure(&mut self, result: usize) -> bool {
+        if result == 0 || result > (u32::MAX as usize - LIMIT) / 6 {
             return false;
         }
-        // Even a text result made entirely of JSON escapes must fit. Reload
-        // carries both a checkpoint and its definition, plus recovery data.
-        self.limit = (6 * result).max(3 * snapshot).max(4 * CAPTURE) + LIMIT;
+        // Even a text result made entirely of JSON escapes must fit.
+        self.limit = (6 * result).max(4 * CAPTURE) + LIMIT;
         true
     }
 

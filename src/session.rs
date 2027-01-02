@@ -3,9 +3,7 @@ mod jobs;
 mod transport;
 use crate::execution::{Agent, CAPTURE, DEFAULT_RESULT_BYTES, Launch, Policy, Report, Sandbox};
 use crate::workspace::{Info, Operation, Workspace};
-use crate::{
-    Action, Completion, Durable, Input, Scheduler, Task, Values, Verification, VerificationLoop,
-};
+use crate::{Action, Completion, Input, Scheduler, Task, Verification, VerificationLoop};
 use jobs::{Jobs, Work};
 use schemars::{JsonSchema, generate::SchemaSettings};
 use serde::{Deserialize, Serialize};
@@ -15,7 +13,7 @@ use std::time::{Duration, Instant};
 use transport::{Chunk, Outbox, RequestBuffer};
 
 const LIMIT: usize = 64 * 1024;
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const ADMISSION_PENDING: usize = 64;
 const MAX_PENDING: usize = 512;
 const ADMISSION_METHODS: &[&str] = &[
@@ -27,7 +25,7 @@ const ADMISSION_METHODS: &[&str] = &[
     "sandbox.verify",
     "agent.run",
 ];
-const REPLY_METHODS: &[&str] = &["graph.respond", "graph.built", "graph.flush"];
+const REPLY_METHODS: &[&str] = &["graph.respond", "graph.built", "graph.acknowledge"];
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -51,7 +49,6 @@ enum Call {
     Hello {
         protocol_version: u32,
         lanes: Option<BTreeMap<String, u32>>,
-        snapshot_bytes: Option<usize>,
         policy: Option<Policy>,
         repository: Option<std::path::PathBuf>,
     },
@@ -114,7 +111,8 @@ enum Call {
         tasks: Vec<Task>,
         #[serde(default)]
         loops: Vec<VerificationLoop>,
-        durable: Option<Box<Durable>>,
+        #[serde(default)]
+        await_completion: bool,
     },
     #[serde(rename = "graph.respond")]
     Respond {
@@ -125,17 +123,11 @@ enum Call {
         error: Option<String>,
         output: Option<Completion>,
     },
-    #[serde(rename = "graph.flush")]
-    Flush {
+    #[serde(rename = "graph.acknowledge")]
+    Acknowledge {
         handle_id: u32,
         invocation: u32,
-        changes: Values,
-    },
-    #[serde(rename = "graph.saved")]
-    Saved {
-        handle_id: u32,
-        revision: u32,
-        committed: Option<u32>,
+        success: bool,
     },
 }
 
@@ -145,7 +137,6 @@ struct StreamLimits {
     capture_bytes: usize,
     chunk_bytes: usize,
     result_bytes: usize,
-    snapshot_bytes: usize,
     logical_bytes: usize,
     in_flight_bytes: usize,
     admission_methods: &'static [&'static str],
@@ -225,7 +216,7 @@ enum Reply {
 #[schemars(untagged)]
 #[allow(dead_code)]
 enum Frame {
-    Request(Request),
+    Request(Box<Request>),
     Reply(Reply),
     Chunk(Chunk),
 }
@@ -264,7 +255,6 @@ impl Session {
         if let Call::Hello {
             protocol_version,
             lanes,
-            snapshot_bytes,
             policy,
             repository,
         } = call
@@ -273,23 +263,18 @@ impl Session {
                 return vec![invalid(
                     id,
                     "VERSION_MISMATCH",
-                    "expected a single protocol v3 hello",
+                    "expected a single protocol v4 hello",
                 )];
             }
-            let mut capabilities = vec!["tasks", "checkpoints", "lanes", "expansion"];
+            let mut capabilities = vec!["tasks", "attemptHooks", "lanes", "expansion"];
             let result_bytes = policy
                 .as_ref()
                 .and_then(|p| p.max_result_bytes)
                 .unwrap_or(DEFAULT_RESULT_BYTES);
-            let snapshot_bytes = snapshot_bytes.unwrap_or(crate::DEFAULT_SNAPSHOT_BYTES);
-            if !out.configure(result_bytes, snapshot_bytes) {
-                return vec![invalid(
-                    id,
-                    "INVALID_POLICY",
-                    "invalid result or snapshot budget",
-                )];
+            if !out.configure(result_bytes) {
+                return vec![invalid(id, "INVALID_POLICY", "invalid result budget")];
             }
-            self.scheduler = Scheduler::with_snapshot_budget(snapshot_bytes);
+            self.scheduler = Scheduler::default();
             if let Some(lanes) = lanes
                 && let Err(message) = self.scheduler.set_lanes(lanes)
             {
@@ -329,7 +314,6 @@ impl Session {
                         capture_bytes: CAPTURE,
                         chunk_bytes: transport::CHUNK,
                         result_bytes,
-                        snapshot_bytes,
                         logical_bytes: out.limit,
                         in_flight_bytes: transport::ADMISSION_BYTES,
                         admission_methods: ADMISSION_METHODS,
@@ -457,35 +441,24 @@ impl Session {
                 priority,
                 tasks,
                 loops,
-                durable,
+                await_completion,
             } => Input::Start {
                 priority,
                 tasks,
                 loops,
-                durable,
+                await_completion,
             },
-            Call::Respond { invocation, .. } | Call::Flush { invocation, .. }
-                if self.jobs.draining(invocation) =>
-            {
+            Call::Respond { invocation, .. } if self.jobs.draining(invocation) => {
                 return vec![invalid(id, "STALE_INVOCATION", "callback already returned")];
             }
-            Call::Flush {
+            Call::Acknowledge {
                 handle_id,
                 invocation,
-                changes,
-            } => Input::Flush {
+                success,
+            } => Input::Acknowledged {
                 run: handle_id,
                 invocation,
-                changes,
-            },
-            Call::Saved {
-                handle_id,
-                revision,
-                committed,
-            } => Input::Saved {
-                run: handle_id,
-                revision,
-                committed,
+                success,
             },
             Call::Cancel { handle_id } => Input::Cancel(handle_id),
             Call::Pause { handle_id } => Input::Pause(handle_id),

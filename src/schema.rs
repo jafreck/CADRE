@@ -189,15 +189,6 @@ pub(crate) fn read_value<'de, D: Deserializer<'de>>(d: D) -> Result<Value, D::Er
     d.deserialize_any(UniqueKeys)
 }
 
-pub(crate) fn read_outputs<'de, D: Deserializer<'de>>(
-    d: D,
-) -> Result<BTreeMap<String, Value>, D::Error> {
-    let Value::Object(outputs) = read_value(d)? else {
-        return Err(de::Error::custom("INVALID_JSON"));
-    };
-    Ok(outputs.into_iter().collect())
-}
-
 struct UniqueKeys;
 
 impl<'de> Visitor<'de> for UniqueKeys {

@@ -10,6 +10,8 @@ from workspace import ROOT, git, setup
 
 LEDGER = """
 CREATE TABLE openings(phase TEXT PRIMARY KEY, head TEXT, proof TEXT);
+CREATE TABLE work(attempt TEXT PRIMARY KEY, name TEXT NOT NULL, parent TEXT, blob TEXT, result TEXT);
+CREATE UNIQUE INDEX single_effect ON work(name) WHERE name != 'verify';
 CREATE TABLE budget(attempt TEXT PRIMARY KEY, name TEXT, state TEXT DEFAULT 'reserved',
                     invocation INTEGER, tokens INTEGER);
 CREATE TABLE commits(name TEXT, head TEXT, attempt TEXT PRIMARY KEY, operation TEXT UNIQUE);
@@ -49,7 +51,7 @@ def run(root: Path, host: str, case: str) -> dict:
     base = setup(root)
     db = sqlite3.connect(root / "ledger.db", isolation_level=None)
     db.row_factory = sqlite3.Row
-    db.executescript((ROOT / "tests/store.sql").read_text() + LEDGER)
+    db.executescript(LEDGER)
     commands = {"node": ["node", "node/factory.ts"], "python": [sys.executable, "python/factory.py"]}
     (root / "commands").mkdir(mode=0o700)
     commit_gap = case in ("commit-gap", "missing-receipt")
@@ -59,7 +61,8 @@ def run(root: Path, host: str, case: str) -> dict:
     if case == "recorded":
         (root / "logs").mkdir(mode=0o700)
     boundaries = []
-    snapshots = []
+    outputs: dict[str, object] = {}
+    outputs = {}
     published = None
     other = "python" if host == "node" else "node"
     for index, (phase, code) in enumerate(steps):
@@ -67,43 +70,42 @@ def run(root: Path, host: str, case: str) -> dict:
         result = subprocess.run([*commands[sdk], root, base, case, phase], cwd=ROOT, text=True,
                                 capture_output=True, timeout=40)
         assert result.returncode == code, (host, case, phase, result.stdout, result.stderr)
-        snapshot = json.loads(db.execute("SELECT snapshot FROM saves ORDER BY revision DESC LIMIT 1").fetchone()[0])
+        work = [dict(row) for row in db.execute("SELECT * FROM work ORDER BY rowid")]
+        outputs = {row["name"]: json.loads(row["result"]) for row in work if row["result"] is not None}
         live = git(root / "branches/fix", "rev-parse", "HEAD")
         assert not git(root / "branches/fix", "status", "--porcelain")
-        attempts = snapshot["attempts"]
-        assert snapshot["outputs"]["plan"] == {"edit": "implement", "details": "x" * 100000}
+        assert outputs["plan"] == {"edit": "implement", "details": "x" * 100000}
+        latest = work[-1]
         if phase in ("implement", "repair"):
-            attempt, = attempts
-            assert attempt.get("callback", attempt["task"]) == phase
-            assert git(root / "repo", "rev-parse", f"{live}^") == snapshot["metadata"]["lastGoodCommitSha"]
-            message = f"Factory {phase} {attempt['attemptId']} {attempt['operationKey']}"
+            assert latest["name"] == phase and latest["result"] is None
+            assert git(root / "repo", "rev-parse", f"{live}^") == latest["parent"]
+            message = f"Factory {phase} {latest['attempt']} fix/{phase}"
             assert git(root / "repo", "show", "-s", "--format=%B", live) == message
             if phase == "implement":
                 check_guards(root, commands[other], base, case, live, message)
-                assert db.execute("SELECT max(revision) FROM saves").fetchone()[0] == snapshot["revision"]
-            receipt = db.execute("SELECT head FROM commits WHERE attempt=?", (attempt["attemptId"],)).fetchone()
+                assert [dict(row) for row in db.execute("SELECT * FROM work ORDER BY rowid")] == work
+            receipt = db.execute("SELECT head FROM commits WHERE attempt=?", (latest["attempt"],)).fetchone()
             if case == "missing-receipt":
                 assert receipt is None
             else:
                 assert receipt and receipt[0] == live
         else:
-            assert live == snapshot["metadata"]["lastGoodCommitSha"]
-            assert not snapshot["metadata"].get("pendingCommit")
+            assert live == db.execute("SELECT head FROM commits ORDER BY rowid DESC LIMIT 1").fetchone()[0]
         if phase == "interrupt":
-            assert [a["task"] for a in attempts] == ["verify"] and not snapshot["outputs"].get("verify")
+            assert latest["name"] == "verify" and "verify" not in outputs
             if case == "recorded":
                 log = root / "logs/planner.transcript"
                 assert log.stat().st_size > 100000
                 log.unlink()
                 log.parent.rmdir()
         if phase == "publish":
-            assert [a["task"] for a in attempts] == ["publish"]
+            assert latest["name"] == "publish" and "publish" not in outputs and outputs["verify"] == live
             assert db.execute("SELECT head FROM publications").fetchone()[0] == live
             if case == "recorded":
                 # The local sink squashes the accepted change, not the live checkout.
                 repo = root / "repo"
                 tree = git(repo, "merge-tree", "--write-tree", base, live)
-                verified = snapshot["outputs"]["verify"]
+                verified = outputs["verify"]
                 assert tree == git(repo, "rev-parse", f"{verified}^{{tree}}")
                 published = git(repo, "commit-tree", tree, "-p", base, "-m", "Squashed fix")
                 git(repo, "update-ref", "refs/heads/published", published, "")
@@ -113,8 +115,7 @@ def run(root: Path, host: str, case: str) -> dict:
                 assert git(root / "repo", "rev-list", "main..published") == published
                 assert git(root / "repo", "rev-parse", "published^{tree}") == git(
                     root / "repo", "rev-parse", f"{live}^{{tree}}")
-        snapshots.append(snapshot)
-        boundaries.append({"phase": phase, "sdk": sdk, "revision": snapshot["revision"], "head": live, "attempts": attempts})
+        boundaries.append({"phase": phase, "sdk": sdk, "head": live, "attempt": latest["attempt"]})
 
     def rows(table: str) -> list[dict]:
         return [dict(row) for row in db.execute(f"SELECT * FROM {table} ORDER BY rowid")]
@@ -132,7 +133,7 @@ def run(root: Path, host: str, case: str) -> dict:
         assert rejected["name"] == "repair" and rejected["state"] == "released"
         assert rejected["invocation"] is None and rejected["tokens"] is None
     names = ["scan", "plan", "scan-next", "implement"] + (["repair"] if repaired else [])
-    assert [item["name"] for item in invocations] == names
+    assert [item["name"] for item in invocations] == names, invocations
     assert all(item["state"] == "settled" and item["tokens"] == 12 for item in invocations)
     assert [item["name"] for item in commits] == (["implement", "repair"] if repaired else ["implement"])
     assert [item["attempt"] for item in commits] == [
@@ -153,25 +154,18 @@ def run(root: Path, host: str, case: str) -> dict:
                 assert failure["log"]["complete"]
                 log = root / "commands" / (failure["log"]["id"] + ".command")
                 assert (log / "stderr").read_bytes() == b"x" * 70000 + side.encode()
-    terminal = snapshots[-1]
     if success:
-        assert not terminal.get("failure") and not terminal["attempts"]
-        assert terminal["outputs"]["implement"] == commits[0]["head"]
-        assert terminal["outputs"]["publish"] == commits[-1]["head"]
-        publish = boundaries[-2]["attempts"][0]
-        assert calls == [{"operation": publish["operationKey"], "attempt": publish["attemptId"]}]
-        assert publications == [{"operation": publish["operationKey"], "head": commits[-1]["head"]}]
-        if not commit_gap:
-            revision = boundaries[0]["revision"]
-            invalidated = json.loads(db.execute("SELECT snapshot FROM saves WHERE revision=?", (revision+1,)).fetchone()[0])
-            assert not invalidated["attempts"] and set(invalidated["outputs"]) == {"plan", "implement"}
+        assert outputs["implement"] == commits[0]["head"]
+        assert outputs["publish"] == outputs["verify"] == outputs["repair"] == commits[-1]["head"]
+        assert calls == [{"operation": "fix/publish", "attempt": boundaries[-2]["attempt"]}]
+        assert publications == [{"operation": "fix/publish", "head": commits[-1]["head"]}]
     else:
-        assert not calls and not publications and terminal["failure"]
+        assert not calls and not publications and "publish" not in outputs
     db.close()
     print(f"{host} {case}: settled={len(invocations)} commits={len(commits)} publications={len(publications)}")
     return {"base": base, "boundaries": boundaries, "openings": openings, "invocations": rows_budget,
             "commits": commits, "checks": checks, "publicationCalls": calls, "publications": publications, "squash": published,
-            "terminal": terminal}
+            "outputs": outputs}
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Switch SDKs at application-owned restarts; no Cadre checkpoint store."""
+"""Switch SDKs at application-owned restarts using Git and the migration ledger."""
 import json
 import sqlite3
 import subprocess

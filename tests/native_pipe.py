@@ -30,7 +30,7 @@ def check(root: Path, logs: Path, mode: str) -> dict:
                           text=True) as child:
         assert child.stdin and child.stdout
         fcntl.fcntl(child.stdout, fcntl.F_SETPIPE_SZ, 4096)
-        request(child, 1, "runtime.hello", protocolVersion=3, policy=policy(root, logs))
+        request(child, 1, "runtime.hello", protocolVersion=4, policy=policy(root, logs))
         request(child, 2, "agent.run", launch={"program": "/tool", "args": ["ignore"]},
                 agent={"prompt": "test", "transcript": mode})
         assert json.loads(child.stdout.readline())["kind"] == "ok"
@@ -117,7 +117,7 @@ def overlapping_checks(root: Path, logs: Path) -> None:
         def read() -> dict:
             return json.loads(stdout.readline())
 
-        request(child, 1, "runtime.hello", protocolVersion=3, policy=policy(root, logs), lanes={"default": 2})
+        request(child, 1, "runtime.hello", protocolVersion=4, policy=policy(root, logs), lanes={"default": 2})
         assert read()["kind"] == "ok"
         active = []
         for i in (2, 3):
@@ -151,7 +151,7 @@ def scoped_bulk_before_finish(root: Path) -> None:
     with subprocess.Popen(["target/debug/cadre-runtime", "serve"], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, text=True) as child:
         assert child.stdin and child.stdout
-        request(child, 1, "runtime.hello", protocolVersion=3, policy={"root": str(root), "writable": True})
+        request(child, 1, "runtime.hello", protocolVersion=4, policy={"root": str(root), "writable": True})
         assert json.loads(child.stdout.readline())["kind"] == "ok"
         request(child, 2, "graph.start", priority=0, tasks=[{"id": "early", "dependencies": []}])
         handle = json.loads(child.stdout.readline())["result"]["handleId"]
@@ -192,7 +192,7 @@ def service_group(root: Path) -> None:
         assert child.stdin and child.stdout
         stdout = child.stdout
         locks = [files.enter_context((root / name).open("w")) for name in ("service.lock", "client.lock")]
-        request(child, 1, "runtime.hello", protocolVersion=3, policy={
+        request(child, 1, "runtime.hello", protocolVersion=4, policy={
             "root": str(root), "services": {"oracle": launch("serve")}})
         assert json.loads(stdout.readline())["kind"] == "ok"
         request(child, 2, "sandbox.exec", launch={**launch("hold"), "services": ["oracle"]})
@@ -234,7 +234,7 @@ def recording(root: Path, logs: Path, disk_full: bool) -> None:
         assert child.stdin and child.stdout
         with tempfile.TemporaryDirectory() as command_dir:
             commands = Path(command_dir)
-            request(child, 1, "runtime.hello", protocolVersion=3,
+            request(child, 1, "runtime.hello", protocolVersion=4,
                     policy={**policy(root, logs), "commandDirectory": str(commands)})
             assert json.loads(child.stdout.readline())["kind"] == "ok"
             request(child, 2, "graph.start", priority=0, tasks=[{"id": "check", "dependencies": []}])

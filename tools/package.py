@@ -40,7 +40,7 @@ def npm(directory: Path, name: str, **properties: object) -> None:
 def wheel(directory: Path) -> None:
     package = directory / "cadre"
     package.mkdir(parents=True)
-    for name in ("__init__.py", "checkpoint.py", "wire.py", "py.typed"):
+    for name in ("__init__.py", "portable.py", "wire.py", "py.typed"):
         shutil.copy(ROOT / "python/cadre" / name, package)
     shutil.copy(BINARY, package)
     info = directory / f"cadre_dev-{VERSION}.dist-info"
@@ -65,7 +65,7 @@ def main() -> None:
         sdk.mkdir()
         shutil.copy(BINARY, runtime)
         npm(runtime, RUNTIME, exports="./cadre-runtime")
-        for module in ("cadre", "checkpoint", "wire"):
+        for module in ("cadre", "portable", "wire"):
             for ext in ("js", "d.ts"):
                 shutil.copy(ROOT / "node/dist/src" / f"{module}.{ext}", sdk)
         npm(sdk, SDK, type="module", engines={"node": ">=26"}, dependencies={RUNTIME: VERSION},

@@ -4,7 +4,7 @@ permissions:
   contents: read
 
 jobs:
-  sdk-boundary-and-recovery:
+  sdk-boundary-and-scheduling:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -88,7 +88,7 @@ jobs:
         run: python3 tests/distribution.py --providers-only --copilot "$RUNNER_TEMP/copilot" --agy "$RUNNER_TEMP/antigravity"
 
   release-candidate:
-    needs: [sdk-boundary-and-recovery, linux-confinement, provider-qualification]
+    needs: [sdk-boundary-and-scheduling, linux-confinement, provider-qualification]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4

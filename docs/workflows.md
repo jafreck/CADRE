@@ -31,9 +31,8 @@ arbitrary host code. Runtime loss fails outstanding work without replay.
 child ID. `source` is a scheduled manifest task. Its synchronous, pure
 builder returns a list of tasks with unique IDs across the run and
 dependencies on the source or one another. Nest expansions up to 16 levels.
-Rust validates the whole graph before granting any child. On restart it
-checks the rebuilt definitions against the checkpoint without rerunning
-committed discovery. See [Node](../node/review-d.ts) and
+Rust validates the whole graph before granting any child. See
+[Node](../node/review-d.ts) and
 [Python](../python/review_d.py) examples of weighted graphs and keyed results.
 
 ## Git workspaces
@@ -73,7 +72,7 @@ After abrupt loss, reconcile the actual checkout before resuming.
 
 ## Verification and repair
 
-Pass `loops` to `session.start` independently of durability. A verification
+Pass `loops` to `session.start`. A verification
 body calls `await ctx.check(commands)` once per iteration, or uses
 `ctx.use(lease).check` to bind the report to a clean Git revision. For a
 leased group containing commands, Rust creates one private read-only checkout
@@ -96,72 +95,69 @@ You can return the verified Git head and read it via `ctx.output(verify)`;
 returning `{"failures":[]}` without running a check fails the body.
 
 Rust selects the next callback and exposes `ctx.iteration` and `ctx.failures`
-in both modes. A loop has one repair callback and 1 to 8 iterations. Pass
+in both languages. A loop has one repair callback and 1 to 8 iterations. Pass
 `{ body: verify, repair: { id: "repair", run: fix }, maxIterations: 2 }` in Node
 or `VerificationLoop(verify, "repair", fix, 2)` in Python. A repair is not a
-task. It can flush metadata, but its return value is ignored and it does
-not inherit replay safety from the check.
+task. Its return value is ignored; successful repair authorizes a new check.
 
-## Durability and recovery
+## Attempt hooks
 
-Pass a workflow ID, application version, stable run key and async store:
+Both hooks are optional. These examples assume an application-provided
+`ledger` and a unique `sessionKey` or `session_key` for this session.
 
-- Node: `await session.start(tasks, { durable: { workflowId, version, runKey, store } })`
-- Python: `await session.start(tasks, durable=Durability(workflow_id, version, run_key, store))`
+```ts
+await using session = await Session.open({
+  async onBeforeAttempt(event) {
+    await ledger.begin(sessionKey, event.invocation, event.task, event.callback);
+  },
+  async onAttemptCompleted(event) {
+    await ledger.complete(sessionKey, event.invocation, event.output);
+  },
+});
+```
 
-The store loads the latest snapshot (absent only for a new key) and atomically saves against
-an expected revision. Return the committed revision **after** commit or throw.
-An identical replay at the head may return that revision; stale or competing
-writes must fail. Each start supplies a unique writer ID so competing launches
-cannot look like identical saves. See the example SQLite stores in
-[Node](../node/fixture.ts) and [Python](../python/fixture.py).
+```python
+from cadre import Attempt, CompletedAttempt, Session
 
-[Rust](../src/checkpoint.rs) compares the full ordered definition and policies
-instead of hashing them. Bump the version for changes inside callbacks. It
-commits intent before invocation, and outputs before reuse or success. The
-slot is reserved while launch intent commits; result saves release the slot
-for other runs. A callback's `ctx.checkpoint` provides the attempt, metadata
-and `flush()`. Metadata changes are visible locally at once and sent together
-at flush or successful return. Await one flush at a time inside each callback.
-Concurrent callbacks may have outstanding flushes, but only one save per
-run can be in flight. Adjacent completions queued behind a save can share a
-revision. Launch intents and explicit flushes keep individual revisions.
-The session also bounds the combined encoded size of durable changes waiting
-on writers by the snapshot budget. `PENDING_RESULTS_TOO_LARGE` stops the
-affected run; reopen against the store and reconcile outstanding attempts.
-Snapshots store leaf outputs once. Rust rebuilds
-keyed joins from references on restore, without replaying completed work.
-`attempts` and `failure` are independent. While draining after failure
-or cancellation, Rust keeps valid sibling receipts and removes unlaunched
-reservations. An unconfirmed effect remains uncertain even on a failed run.
-Reconcile it first; the original failure still requires a separate decision.
-Storage failure stops dispatch; reopen against the store rather than retrying
-from memory.
+async def before(event: Attempt) -> None:
+    await ledger.begin(session_key, event.invocation, event.task, event.callback)
 
-An interrupted attempt surfaces as `UncertainAttempt` with the task, stable
-operation key, attempt ID, revision and metadata. Rust will not replay it unless
-the original definition marked it replay-safe or the application explicitly
-supplies `Recovery.retry(error)`. `Recovery.complete(error, value)` supplies a
-reconciled value without invoking the callback. The SDK copies the exact
-attempt and revision from the error. **Effects are not exactly once.**
-Exclude live writers and reconcile with an authoritative
-system or use idempotency keys.
+async def completed(event: CompletedAttempt) -> None:
+    await ledger.complete(session_key, event.invocation, event.output)
 
-`Recovery.invalidate(task, revision)` takes a task reference. Rust clears that result and
-its transitive consumers, retaining unrelated outputs and run-level metadata.
-The change commits before dispatch. An uncertain effect blocks invalidation.
-An interrupted replay-safe check can be invalidated without refunding spent
-repairs. Use a **new run key** for a new execution, not a reset of an existing
-run: this creates new operation keys and does not reconcile old effects.
-IDs containing `/` are opaque.
+async with Session(on_before_attempt=before, on_attempt_completed=completed) as session:
+    run = await session.start(tasks)
+    outputs = await run.result()
+```
 
-Durable values are plain JSON, up to 48 nested containers per value or schema, with finite numbers,
-safe integers, no negative zero, and no lossy conversions. Repeated
-references to a mutable object become
-independent copies both before and after restart. Budget for
-the full snapshot including the definition and all retained values.
-Adjust the [session budget](../README.md#configure-a-session) with
-`snapshotBytes` in Node or `snapshot_bytes` in Python. Exceeding it fails the
-save before dispatch. Restart with the same or larger budget. For data
-not suited to in-memory JSON, persist it in application storage and return
-a stable, content-identified reference, not a transcript path.
+The SDK awaits the before hook before entering a scheduled callback. Rust
+waits for scoped operations to settle and validates the result before asking
+the SDK to run the completion hook. Only after that hook succeeds can
+dependents, expansion builders or the final result use the output. Throwing
+or raising in either hook fails the run and preserves the local cause.
+Hooks hold the callback slot. They can overlap across slots; don't wait on
+work that requires the slot you're holding.
+
+Each grant, including a retry or repair, has a fresh `invocation`. The event
+and `ctx.attempt` identify the run (`handleId` / `handle_id`), logical `task`,
+actual `callback`, `iteration` and optional `retry` feedback. These IDs are
+session-local, not stable idempotency keys. The completion event adds
+`output`, a host value, not necessarily JSON. Treat native objects as
+read-only. A repair has no output (`undefined` / `None`). A nonconverged
+verification, failed attempt or cancelled callback need not produce a
+completion. Builders, joins and direct session commands aren't callbacks.
+Cancellation drains completion hooks already in progress without dispatching
+dependents. Session loss can interrupt a hook.
+
+## Restarting work
+
+Every `start` creates a fresh in-memory run. Applications choose what facts
+to persist, including intermediate progress, stable operation keys and spent
+budgets. A start without a completion is **not proof an effect didn't happen**.
+Check the actual Git head or publication sink, exclude competing writers,
+then build a graph of the remaining valid work. Cadre never reads the
+application's records or replays work after a restart.
+
+See the Factory applications in [Node](../node/factory.ts) and
+[Python](../python/factory.py) for a shared application ledger, and the
+[migration example](../tests/migration.py) for recovery without hooks.

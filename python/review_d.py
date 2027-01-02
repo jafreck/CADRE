@@ -1,7 +1,7 @@
 import asyncio
 import os
 
-from cadre import Context, Durability, PersistenceError, Recovery, Session, Snapshot, Task, UncertainAttempt, expand
+from cadre import Context, Session, Task, expand
 
 binary = os.environ.get("CADRE_RUNTIME")
 
@@ -99,65 +99,6 @@ async def scan(session: Session, width: int, size: int, cancel: bool = False) ->
     assert active == 0 and peak == width
 
 
-async def resume() -> None:
-    discoveries = 0
-    interrupt = True
-    receipts: list[int] = []
-
-    class Store:
-        head: Snapshot | None = None
-
-        async def load(self, run_key: str) -> Snapshot | None:
-            return self.head
-
-        async def save(self, run_key: str, expected_revision: int, snapshot: Snapshot) -> int:
-            assert expected_revision == (self.head["revision"] if self.head else 0)
-            # At width one, the first result and second launch are already committed.
-            if interrupt and len(receipts) == 2:
-                raise OSError("lost host")
-            self.head = snapshot
-            return snapshot["revision"]
-
-    store = Store()
-
-    async def discover(_: Context) -> list[int]:
-        nonlocal discoveries
-        discoveries += 1
-        return [1, 2, 3]
-
-    def child(n: int) -> Task[int]:
-        async def work(_: Context) -> int:
-            receipts.append(n)
-            return n
-        return Task(f"unit-{n}", work)
-
-    async def execute(recovery: Recovery | None = None) -> dict[str, int]:
-        async with Session(runtime=binary) as session:
-            source = Task("discover", discover)
-            leaves = expand("scan", source, lambda units: [child(n) for n in units])
-            durable = Durability("scan", "v1", "job", store, recovery=recovery)
-            run = await session.start([source, leaves], durable=durable)
-            return (await run.result()).output(leaves)
-
-    try:
-        await execute()
-    except PersistenceError:
-        interrupt = False
-    else:
-        raise AssertionError("Expected an interrupted save")
-    assert len(receipts) == 2
-    try:
-        await execute()
-    except UncertainAttempt as error:
-        assert error.attempt["task"] == f"unit-{receipts[1]}"
-        values = await execute(Recovery.complete(error, receipts[1]))
-        assert values == {"unit-1": 1, "unit-2": 2, "unit-3": 3}
-    else:
-        raise AssertionError("Expected an uncertain child")
-    assert sorted(receipts) == [1, 2, 3] and discoveries == 1
-    print(f"resume discoveries={discoveries} leaves={len(receipts)}")
-
-
 async def main() -> None:
     for width in (1, 4):
         await schedule(width)
@@ -167,7 +108,6 @@ async def main() -> None:
                 await scan(session, width, size)
             if width == 4:
                 await scan(session, width, 32, cancel=True)
-    await resume()
 
 
 if __name__ == "__main__":

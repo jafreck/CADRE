@@ -61,9 +61,9 @@ def exercise(app: Path, providers: dict[str, Path | None], *, providers_only: bo
     if providers_only:
         return
 
-    copy("node", "review-a.ts review-d.ts native.ts factory.ts migration.ts fixture.ts")
-    copy("python", "review_a.py review_d.py native.py factory.py migration.py fixture.py")
-    copy("tests", "factory.py migration.py workspace.py store.sql offline_check.py oracle.py acp_peer.py "
+    copy("node", "review-a.ts review-d.ts native.ts factory.ts migration.ts")
+    copy("python", "review_a.py review_d.py native.py factory.py migration.py")
+    copy("tests", "factory.py migration.py workspace.py offline_check.py oracle.py acp_peer.py "
                   "work-plan.json role-schemas.json peer.py baseline.py")
     (app / "target").mkdir()
     run(TOOLS / ".bin/tsc", "--noEmit", "--strict", "--target", "esnext", "--module", "nodenext",

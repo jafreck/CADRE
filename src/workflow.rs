@@ -1,10 +1,9 @@
-//! The graph and its transitions, independent of how progress is committed.
+//! Live graph structure, scheduling decisions and verification state.
 use crate::schema::{self, Schema};
-use crate::{Action, Attempt, PROCESS_LIMIT, Recovery, Values};
+use crate::{Action, Bindings, Completion, PROCESS_LIMIT};
 use jsonschema::Validator;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const MAX_TASKS: usize = 1024;
@@ -39,7 +38,7 @@ pub struct Task {
 
 /// Authorizes fresh callback grants, not implicit agent launches. Each budget
 /// permits up to eight retries. The delay plus any rate-limit hint is capped
-/// at 60 seconds, and unfinished retries restart their full delay on resume.
+/// at 60 seconds.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RetryPolicy {
@@ -69,31 +68,6 @@ impl Retry {
             "INVALID_JSON" | "INVALID_RESULT" | "MISSING_RESULT" => Some(RetryKind::Correction),
             _ => None,
         }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RetryState {
-    pub feedback: Retry,
-    pub delay_ms: u32,
-}
-
-impl RetryState {
-    pub(super) fn valid(&self, policy: RetryPolicy) -> bool {
-        let retry = &self.feedback;
-        retry.infrastructure <= policy.infrastructure
-            && retry.corrections <= policy.corrections
-            && match retry.kind() {
-                Some(RetryKind::RateLimit) => {
-                    retry.infrastructure > 0
-                        && (policy.delay_ms..=MAX_DELAY_MS).contains(&self.delay_ms)
-                }
-                Some(RetryKind::Correction) => {
-                    retry.corrections > 0 && self.delay_ms == policy.delay_ms
-                }
-                None => false,
-            }
     }
 }
 
@@ -138,22 +112,17 @@ pub struct Verification {
     pub revision: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Round {
-    pub(super) failures: Vec<CheckFailure>,
-    pub(super) repaired: bool,
+#[derive(Default)]
+pub(super) struct Round {
+    failed: u8,
+    repair: Vec<CheckFailure>,
 }
 
-pub(super) type Rounds = BTreeMap<String, Vec<Round>>;
+pub(super) type Rounds = BTreeMap<String, Round>;
 
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Fingerprint {
+pub(super) struct Definition {
     pub(super) tasks: Vec<Task>,
     pub(super) priority: i32,
-    pub(super) replay_safe: BTreeSet<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) loops: Vec<VerificationLoop>,
 }
 
@@ -199,7 +168,7 @@ impl Step<'_> {
     }
 }
 
-impl Fingerprint {
+impl Definition {
     pub(super) fn step<'a>(&'a self, task: &'a str, rounds: &'a Rounds) -> Step<'a> {
         let Some(policy) = self.loops.iter().find(|p| p.body == task) else {
             return Step {
@@ -208,45 +177,21 @@ impl Fingerprint {
                 role: Role::Task,
             };
         };
-        let history = rounds.get(task).map(Vec::as_slice).unwrap_or_default();
-        if let Some(last) = history.last().filter(|round| !round.repaired) {
+        let round = rounds.get(task);
+        if let Some(last) = round.filter(|r| !r.repair.is_empty()) {
             Step {
                 callback: &policy.repair,
-                iteration: Some(history.len() as u8),
-                role: Role::Repair(&last.failures),
+                iteration: Some(last.failed),
+                role: Role::Repair(&last.repair),
             }
         } else {
             Step {
                 callback: task,
-                iteration: Some(history.len() as u8 + 1),
+                iteration: Some(round.map_or(1, |r| r.failed + 1)),
                 role: Role::Verify(policy.max_iterations),
             }
         }
     }
-}
-
-pub(super) struct Output {
-    // Restored values receive a fresh host reference only after the commit barrier.
-    pub reference: Option<u32>,
-    pub value: Option<Value>,
-}
-
-impl Output {
-    pub fn restored(value: Value) -> Self {
-        Self {
-            reference: None,
-            value: Some(value),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Failure {
-    pub task: String,
-    pub message: String,
-    #[serde(skip)]
-    pub invocation: Option<u32>,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Serialize, JsonSchema)]
@@ -254,34 +199,18 @@ pub struct Failure {
 pub enum CompletionMode {
     Native,
     Portable,
-    Metadata,
-}
-
-pub(super) enum Resume {
-    Continue,
-    Commit,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Acceptance {
-    Ephemeral,
-    Durable,
-    Receipt,
+    Ignore,
 }
 
 pub(super) struct Workflow {
-    pub definition: Fingerprint,
-    roots: usize,
+    pub definition: Definition,
     ids: BTreeMap<String, usize>,
     nodes: Vec<Node>,
     order: Vec<usize>,
-    expansions: Vec<usize>,
-    // Nodes to reconsider after the next commit barrier, not another grant queue.
     changed: BTreeSet<usize>,
-    pub outputs: BTreeMap<String, Output>,
+    pub outputs: Bindings,
     pub rounds: Rounds,
-    pub retries: BTreeMap<String, RetryState>,
-    pub failure: Option<Failure>,
+    pub retries: BTreeMap<String, Retry>,
 }
 
 enum Kind {
@@ -310,22 +239,18 @@ impl Workflow {
             return Err("expected 1 to 1024 tasks");
         }
         let mut workflow = Self {
-            roots: tasks.len(),
-            definition: Fingerprint {
+            definition: Definition {
                 tasks: vec![],
                 priority,
                 loops,
-                replay_safe: BTreeSet::new(),
             },
             nodes: vec![],
             ids: BTreeMap::new(),
             order: vec![],
-            expansions: vec![],
             changed: BTreeSet::new(),
             outputs: BTreeMap::new(),
             rounds: Rounds::new(),
             retries: BTreeMap::new(),
-            failure: None,
         };
         workflow.append(tasks, None, lanes)?;
         let mut bodies = BTreeSet::new();
@@ -505,7 +430,6 @@ impl Workflow {
             }
             self.nodes[parent].kind = Kind::Join(start..end);
             self.nodes[parent].deps.extend(start..end);
-            self.expansions.push(parent);
             self.changed.insert(parent);
             self.order.splice(at..at, order);
         } else {
@@ -518,18 +442,14 @@ impl Workflow {
         Ok(())
     }
 
-    pub fn validate_output(&self, task: &str, value: &Value) -> Result<(), &'static str> {
-        schema::validate(value, self.nodes[self.ids[task]].validator.as_ref())
-    }
-
-    pub fn mode(&self, index: usize, durable: bool) -> CompletionMode {
+    pub fn mode(&self, index: usize) -> CompletionMode {
         let task = &self.definition.tasks[index];
         if matches!(
             self.definition.step(&task.id, &self.rounds).role,
             Role::Repair(_)
         ) {
-            CompletionMode::Metadata
-        } else if durable || task.output_schema.is_some() {
+            CompletionMode::Ignore
+        } else if task.output_schema.is_some() {
             CompletionMode::Portable
         } else {
             CompletionMode::Native
@@ -539,11 +459,7 @@ impl Workflow {
     pub fn retry(&mut self, index: usize, code: &str, retry_after_ms: Option<u32>) -> Option<u32> {
         let task = &self.definition.tasks[index];
         let policy = task.retry?;
-        let mut feedback = self
-            .retries
-            .get(&task.id)
-            .map(|state| state.feedback.clone())
-            .unwrap_or_default();
+        let mut feedback = self.retries.get(&task.id).cloned().unwrap_or_default();
         feedback.code = code.to_owned();
         let delay_ms = match feedback.kind()? {
             RetryKind::RateLimit if feedback.infrastructure < policy.infrastructure => {
@@ -559,186 +475,64 @@ impl Workflow {
             }
             _ => return None,
         };
-        self.retries
-            .insert(task.id.clone(), RetryState { feedback, delay_ms });
+        self.retries.insert(task.id.clone(), feedback);
         self.changed.insert(index);
         Some(delay_ms)
     }
 
-    pub fn complete(
+    /// A blocking check schedules a repair instead of accepting a result.
+    pub fn validate(
         &mut self,
-        task: &str,
-        mut output: Output,
+        index: usize,
+        output: Option<&Completion>,
         verification: Option<Verification>,
-        acceptance: Acceptance,
-    ) -> Result<(), &'static str> {
-        let role = self.definition.step(task, &self.rounds).role;
-        if acceptance == Acceptance::Receipt
-            && !matches!(role, Role::Task)
-            && verification
-                .as_ref()
-                .is_some_and(|v| !v.failures.is_empty())
-        {
-            return Err("verification not complete");
-        }
-        match role {
-            Role::Task => {}
-            Role::Repair(_) => {
-                self.rounds
-                    .get_mut(task)
-                    .and_then(|history| history.last_mut())
-                    .expect("a repair follows a failed round")
-                    .repaired = true;
-                self.changed.insert(self.ids[task]);
-                return Ok(());
+    ) -> Result<bool, &'static str> {
+        let task = &self.definition.tasks[index].id;
+        if let Role::Verify(bound) = self.definition.step(task, &self.rounds).role {
+            let Verification {
+                failures,
+                advisories,
+                error_code,
+                ..
+            } = verification.ok_or("verification requires a check report")?;
+            if let Some(error) = error_code {
+                return Err(error);
             }
-            Role::Verify(bound) => {
-                let Verification {
-                    failures,
-                    advisories,
-                    error_code,
-                    ..
-                } = verification.ok_or("verification requires a check report")?;
-                if let Some(error) = error_code {
-                    return Err(error);
+            if !valid_failures(&failures) || !valid_failures(&advisories) {
+                return Err("invalid check failures");
+            }
+            if !failures.is_empty() {
+                let round = self.rounds.entry(task.clone()).or_default();
+                round.failed += 1;
+                if round.failed >= bound {
+                    return Err("verification exhausted");
                 }
-                if !valid_failures(&failures) || !valid_failures(&advisories) {
-                    return Err("invalid check failures");
-                }
-                if !failures.is_empty() {
-                    let history = self.rounds.entry(task.to_owned()).or_default();
-                    history.push(Round {
-                        failures,
-                        repaired: false,
-                    });
-                    if history.len() >= usize::from(bound) {
-                        return Err("verification exhausted");
-                    }
-                    self.changed.insert(self.ids[task]);
-                    return Ok(());
-                }
+                round.repair = failures;
+                self.changed.insert(index);
+                return Ok(false);
             }
         }
-        if let Some(value) = &output.value {
-            self.validate_output(task, value)?;
+        if let Some(output) = output {
+            schema::validate(&output.value, self.nodes[index].validator.as_ref())?;
         }
-        if acceptance == Acceptance::Ephemeral {
-            output.value = None;
+        Ok(true)
+    }
+
+    pub fn publish(&mut self, index: usize, invocation: u32) {
+        let task = &self.definition.tasks[index].id;
+        if let Some(round) = self.rounds.get_mut(task).filter(|r| !r.repair.is_empty()) {
+            round.repair.clear();
+            self.changed.insert(index);
+        } else {
+            self.outputs.insert(task.clone(), invocation);
+            self.changed.extend(&self.nodes[index].next);
         }
-        self.outputs.insert(task.to_owned(), output);
-        self.changed.extend(&self.nodes[self.ids[task]].next);
-        Ok(())
     }
 
     pub fn completed(&self) -> bool {
         self.outputs.len() == self.definition.tasks.len()
     }
 
-    pub fn uncertain(&self, attempts: &[Attempt]) -> Option<usize> {
-        attempts.iter().position(|attempt| {
-            let callback = attempt.callback.as_ref().unwrap_or(&attempt.task);
-            !self.definition.replay_safe.contains(callback)
-        })
-    }
-
-    pub fn resume(
-        &mut self,
-        interrupted: &mut Vec<Attempt>,
-        decision: Option<Recovery>,
-        committed: u32,
-    ) -> Result<Resume, &'static str> {
-        let uncertain = self.uncertain(interrupted);
-        let Some(decision) = decision else {
-            if uncertain.is_none() {
-                interrupted.clear();
-            }
-            return Ok(Resume::Continue);
-        };
-        let revision = match &decision {
-            Recovery::Retry { revision, .. }
-            | Recovery::Complete { revision, .. }
-            | Recovery::Invalidate { revision, .. } => *revision,
-        };
-        if revision != committed {
-            return Err("stale recovery revision");
-        }
-        match decision {
-            Recovery::Complete { ref attempt_id, .. } | Recovery::Retry { ref attempt_id, .. } => {
-                let index = uncertain.ok_or("no outstanding uncertain attempt")?;
-                let attempt = &interrupted[index];
-                if &attempt.attempt_id != attempt_id {
-                    return Err("stale reconciliation attempt");
-                }
-                let attempt = interrupted.remove(index);
-                // A retry without further uncertainties commits the decision
-                // together with the next launch, as in a single-slot run.
-                if self.uncertain(interrupted).is_none() {
-                    interrupted.clear();
-                }
-                if let Recovery::Complete { value, .. } = decision {
-                    self.complete(
-                        &attempt.task,
-                        Output::restored(value),
-                        None,
-                        Acceptance::Durable,
-                    )?;
-                } else if interrupted.is_empty() && self.failure.is_none() {
-                    return Ok(Resume::Continue);
-                }
-            }
-            Recovery::Invalidate { task, .. } => {
-                if uncertain.is_some()
-                    || (!interrupted.is_empty() && !interrupted.iter().any(|a| a.task == task))
-                {
-                    return Err("reconcile outstanding attempt before invalidation");
-                }
-                self.invalidate(task, !interrupted.is_empty())?;
-                interrupted.clear();
-            }
-        }
-        Ok(Resume::Commit)
-    }
-
-    fn invalidate(&mut self, task: String, interrupted: bool) -> Result<(), &'static str> {
-        let root = *self.ids.get(&task).ok_or("unknown invalidation target")?;
-        let mut removed = BTreeSet::new();
-        let mut work = vec![root];
-        // Explicitly invalidating a composite drops its subtree. Recomputing
-        // a join because one child changed must preserve the other children.
-        for &parent in &self.expansions {
-            if work.contains(&parent) {
-                work.extend(self.children(parent));
-            }
-        }
-        while let Some(i) = work.pop() {
-            if removed.insert(self.definition.tasks[i].id.clone()) {
-                work.extend(&self.nodes[i].next);
-            }
-        }
-        self.outputs.retain(|id, _| !removed.contains(id));
-        // Restarting a replay-safe callback must not refund a spent attempt.
-        let keep = |id: &String| !removed.contains(id) || (interrupted && *id == task);
-        self.rounds.retain(|id, _| keep(id));
-        self.retries.retain(|id, _| keep(id));
-        if self
-            .failure
-            .as_ref()
-            .is_some_and(|f| removed.contains(&f.task))
-        {
-            self.failure = None;
-        }
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Expansion {
-    pub id: String,
-    pub tasks: Vec<Task>,
-}
-
-impl Workflow {
     fn children(&self, index: usize) -> std::ops::Range<usize> {
         let Kind::Join(children) = &self.nodes[index].kind else {
             unreachable!("not a join")
@@ -746,120 +540,23 @@ impl Workflow {
         children.clone()
     }
 
-    pub fn expansion_count(&self) -> usize {
-        self.expansions.len()
-    }
-
-    pub fn is_expansion(&self, id: &str) -> bool {
-        self.definition.tasks[self.ids[id]].expand
-    }
-
-    pub fn matches_expansion(&self, index: usize, expansion: &Expansion) -> bool {
-        let parent = self.expansions[index];
-        self.definition.tasks[parent].id == expansion.id
-            && self.definition.tasks[self.children(parent)] == expansion.tasks
-    }
-
-    pub fn expansions(&self) -> Vec<Expansion> {
-        self.expansions
-            .iter()
-            .map(|&i| Expansion {
-                id: self.definition.tasks[i].id.clone(),
-                tasks: self.definition.tasks[self.children(i)].to_vec(),
-            })
-            .collect()
-    }
-
     pub fn install(
         &mut self,
-        expansion: Expansion,
+        expansion: &str,
+        tasks: Vec<Task>,
         lanes: &BTreeMap<String, u32>,
     ) -> Result<(), &'static str> {
         let parent = self
             .ids
-            .get(&expansion.id)
+            .get(expansion)
             .copied()
             .filter(|&i| matches!(self.nodes[i].kind, Kind::Builder))
             .ok_or("unknown or duplicate expansion")?;
-        self.append(expansion.tasks, Some(parent), lanes)
-    }
-
-    pub fn fingerprint(&self) -> Fingerprint {
-        Fingerprint {
-            tasks: self.definition.tasks[..self.roots].to_vec(),
-            priority: self.definition.priority,
-            loops: self.definition.loops.clone(),
-            replay_safe: self.definition.replay_safe.clone(),
-        }
-    }
-
-    pub fn prune_expansions(&mut self, lanes: &BTreeMap<String, u32>) -> Result<(), &'static str> {
-        let done = self.completed_indices_from(|key| self.outputs.contains_key(key));
-        if self
-            .expansions
-            .iter()
-            .all(|&p| done.contains(&self.nodes[p].deps[0]))
-        {
-            return Ok(());
-        }
-        let retained: Vec<_> = self
-            .expansions()
-            .into_iter()
-            .zip(&self.expansions)
-            .filter_map(|(e, &i)| done.contains(&self.nodes[i].deps[0]).then_some(e))
-            .collect();
-        let mut root = std::mem::take(&mut self.definition.tasks);
-        root.truncate(self.roots);
-        self.nodes.clear();
-        self.order.clear();
-        self.expansions.clear();
-        self.changed.clear();
-        self.ids.clear();
-        self.append(root, None, lanes)?;
-        for expansion in retained {
-            self.install(expansion, lanes)?;
-        }
-        Ok(())
+        self.append(tasks, Some(parent), lanes)
     }
 
     pub fn tail(&self, index: usize) -> u32 {
         self.nodes[index].tail
-    }
-
-    fn completed_indices_from(&self, has: impl Fn(&str) -> bool) -> BTreeSet<usize> {
-        let mut done = BTreeSet::new();
-        for &index in &self.order {
-            let node = &self.nodes[index];
-            if match node.kind {
-                Kind::Leaf => has(&self.definition.tasks[index].id),
-                Kind::Join(_) => node.deps.iter().all(|i| done.contains(i)),
-                Kind::Builder => false,
-            } {
-                done.insert(index);
-            }
-        }
-        done
-    }
-
-    pub fn completed_indices(&self, outputs: &Values) -> BTreeSet<usize> {
-        self.completed_indices_from(|key| outputs.contains_key(key))
-    }
-
-    pub fn ready_leaf(&self, id: &str, done: &BTreeSet<usize>) -> bool {
-        self.ids.get(id).is_some_and(|&i| {
-            matches!(self.nodes[i].kind, Kind::Leaf)
-                && self.nodes[i].deps.iter().all(|dep| done.contains(dep))
-        })
-    }
-
-    pub fn ready_builder(&self, id: &str, done: &BTreeSet<usize>) -> bool {
-        self.ids.get(id).is_some_and(|&i| {
-            matches!(self.nodes[i].kind, Kind::Builder) && done.contains(&self.nodes[i].deps[0])
-        })
-    }
-
-    pub fn manifest_ready(&self, id: &str, outputs: &Values) -> bool {
-        self.ready_builder(id, &self.completed_indices(outputs))
     }
 
     fn ready(&self, i: usize) -> bool {
@@ -872,13 +569,10 @@ impl Workflow {
 
     pub fn advance_controls(
         &mut self,
-        registered: usize,
         last_ref: &mut u32,
         run: u32,
         actions: &mut Vec<(u32, Action)>,
     ) -> Option<String> {
-        // Joins never acquire a grant or duplicate a portable value. On
-        // restore they use the same reference assembly as a live completion.
         while let Some(i) = self
             .changed
             .iter()
@@ -889,17 +583,12 @@ impl Workflow {
                 .children(i)
                 .map(|child| {
                     let key = &self.definition.tasks[child].id;
-                    (key.clone(), self.outputs[key].reference.unwrap())
+                    (key.clone(), self.outputs[key])
                 })
                 .collect();
             *last_ref += 1;
-            self.outputs.insert(
-                self.definition.tasks[i].id.clone(),
-                Output {
-                    reference: Some(*last_ref),
-                    value: None,
-                },
-            );
+            self.outputs
+                .insert(self.definition.tasks[i].id.clone(), *last_ref);
             self.changed.remove(&i);
             self.changed.extend(&self.nodes[i].next);
             actions.push((
@@ -910,19 +599,18 @@ impl Workflow {
                 },
             ));
         }
-        let i = self.expansions.get(registered).copied().or_else(|| {
-            self.changed
-                .iter()
-                .copied()
-                .find(|&i| matches!(self.nodes[i].kind, Kind::Builder) && self.ready(i))
-        })?;
+        let i = self
+            .changed
+            .iter()
+            .copied()
+            .find(|&i| matches!(self.nodes[i].kind, Kind::Builder) && self.ready(i))?;
         let expansion = self.definition.tasks[i].id.clone();
         let source = &self.definition.tasks[self.nodes[i].deps[0]].id;
         actions.push((
             run,
             Action::Build {
                 expansion: expansion.clone(),
-                source: self.outputs[source].reference.unwrap(),
+                source: self.outputs[source],
             },
         ));
         Some(expansion)

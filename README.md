@@ -1,9 +1,9 @@
 # Cadre: workflows for Node.js and Python
 
 Define tasks and their dependencies in your application. A Rust runtime
-schedules callbacks across runs, executes confined commands and agents,
-and tracks which results can be reused after a restart. Your application
-owns the callbacks, storage, access policy and external effects.
+schedules callbacks across runs, validates results and executes confined
+commands and agents. Your application owns persistence and decides which
+work to submit after a restart.
 
 ## Install the candidates
 
@@ -86,11 +86,13 @@ to `Session()` in Python. All options are optional.
 | `lanes` | `lanes` | Callback slots by lane, e.g. `{"default": 1, "work": 4}`. |
 | `policy` | `policy` | Grant commands and agents access to a dedicated directory and selected resources. Without a policy, only host callbacks run. |
 | `repository` | `repository` | Trusted local Git repository for managed checkouts. Requires a writable policy with a separate checkout parent. |
-| `snapshotBytes` | `snapshot_bytes` | Budget for each complete durable snapshot, including its definition and retained outputs (default 8 MiB). |
+| `onBeforeAttempt` | `on_before_attempt` | Await application approval before entering a scheduled callback. |
+| `onAttemptCompleted` | `on_attempt_completed` | Await the application after successful validation and before releasing dependent work. |
 
-Use matching SDKs and runtime (**protocol 3**, checkpoint schema 3). Earlier
-checkpoint schemas are not migrated. Reconcile outstanding effects against
-the old ledger before starting a new execution.
+Use matching SDKs and runtime (**protocol 4**). Runs are in memory only.
+This version removes workflow checkpoints and automatic restoration. Before
+upgrading, reconcile outstanding effects using your previous ledger. Starting
+a graph always starts a new execution.
 
 ## Build a workflow
 
@@ -104,11 +106,11 @@ the old ledger before starting a new execution.
 - [Work on a Git revision](docs/workflows.md#git-workspaces). Bind operations
   to a lease with `ctx.use(lease)`. A [verification loop](docs/workflows.md#verification-and-repair)
   can join offline checks and call a repair function before trying again.
-- [Resume after interruption](docs/workflows.md#durability-and-recovery).
-  Pass `durable` and a store to `start` to checkpoint portable JSON results.
-  Otherwise runs are ephemeral. External effects are **not exactly once**.
+- [Record attempts](docs/workflows.md#attempt-hooks). Use awaitable hooks
+  to record business facts in your own store. After interruption, reconcile
+  external effects and submit a new graph with only the remaining tasks.
 
-For complete applications, see the checkpoint-backed Factory example
+For complete applications, see the Factory example
 ([Node](node/factory.ts), [Python](python/factory.py)) and the migration
 example using an application-owned ledger
 ([Node](node/migration.ts), [Python](python/migration.py)).

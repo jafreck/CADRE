@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { expand, PersistenceError, Recovery, Session, task, UncertainAttempt,
-  type CheckpointStore, type Snapshot } from "@cadre-dev/sdk";
+import { expand, Session, task } from "@cadre-dev/sdk";
 
 const runtime = process.env.CADRE_RUNTIME;
 for (const width of [1, 4]) {
@@ -80,48 +79,3 @@ for (const width of [1, 4]) {
   for (const size of [32, 320]) await scan(session, width, size);
   if (width === 4) await scan(session, width, 32, true);
 }
-
-async function resume() {
-  let discoveries = 0, interrupt = true;
-  const receipts: number[] = [];
-  let head: Snapshot | null = null;
-  const store: CheckpointStore = {
-    async load() { return head; },
-    async save(_, expected, snapshot) {
-      assert.equal(expected, head?.revision ?? 0);
-      // At width one, the first result and second launch are already committed.
-      if (interrupt && receipts.length === 2) throw new Error("lost host");
-      head = snapshot;
-      return snapshot.revision;
-    },
-  };
-  async function execute(recovery?: Recovery) {
-    await using session = await Session.open({ runtime });
-    const source = task("discover", () => { discoveries++; return [1, 2, 3]; });
-    const leaves = expand("scan", source, units => units.map(n => task(`unit-${n}`, () => {
-      receipts.push(n);
-      return n;
-    })));
-    const run = await session.start([source, leaves], {
-      durable: { workflowId: "scan", version: "v1", runKey: "job", store, ...(recovery && { recovery }) },
-    });
-    return (await run.result).output(leaves);
-  }
-  await assert.rejects(execute(), PersistenceError);
-  interrupt = false;
-  assert.equal(receipts.length, 2);
-  try {
-    await execute();
-    assert.fail("Expected an uncertain child");
-  } catch (error) {
-    if (!(error instanceof UncertainAttempt)) throw error;
-    assert.equal(error.attempt.task, `unit-${receipts[1]}`);
-    const values = await execute(Recovery.complete(error, receipts[1]));
-    assert.deepEqual({ ...values }, { "unit-1": 1, "unit-2": 2, "unit-3": 3 });
-  }
-  assert.deepEqual(receipts.sort(), [1, 2, 3]);
-  assert.equal(discoveries, 1);
-  console.log(`resume discoveries=${discoveries} leaves=${receipts.length}`);
-}
-
-await resume();
