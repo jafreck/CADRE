@@ -463,6 +463,37 @@ impl Guard {
         self.profile.delete()?;
         Ok(code)
     }
+
+    #[cfg(test)]
+    pub(super) fn check_kill_on_close(mut self, pids: [u32; 2]) -> io::Result<()> {
+        let mut members = Vec::new();
+        // SAFETY: retain both process handles across the last job handle's close.
+        unsafe {
+            for pid in pids {
+                let raw = OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                    0,
+                    pid,
+                );
+                if raw.is_null() {
+                    return Err(io::Error::last_os_error());
+                }
+                members.push(OwnedHandle::from_raw_handle(raw));
+                let mut member = 0;
+                check(IsProcessInJob(raw, self.job.as_raw_handle(), &mut member))?;
+                assert_ne!(member, 0);
+                assert_eq!(WaitForSingleObject(raw, 0), WAIT_TIMEOUT);
+            }
+            drop(self.job);
+            for member in members {
+                assert_eq!(
+                    WaitForSingleObject(member.as_raw_handle(), 5000),
+                    WAIT_OBJECT_0
+                );
+            }
+        }
+        self.profile.delete()
+    }
 }
 
 fn environment(plan: &mut Plan) -> io::Result<Vec<u16>> {

@@ -8,6 +8,9 @@ mod pipeline;
 #[cfg_attr(windows, path = "windows.rs")]
 mod platform;
 mod policy;
+#[cfg(test)]
+#[path = "../../../tests/platform/probe.rs"]
+mod probe;
 mod services;
 mod settlement;
 mod socket;

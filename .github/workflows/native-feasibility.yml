@@ -9,8 +9,8 @@ permissions:
   contents: read
 
 jobs:
-  confinement-probe:
-    strategy: &targets
+  native-runtime:
+    strategy:
       fail-fast: false
       matrix:
         include:
@@ -23,30 +23,6 @@ jobs:
           - runner: windows-2025
             arch: X64
             target: win32-x64
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      - name: Verify runner architecture
-        run: python -c "assert '${{ runner.arch }}' == '${{ matrix.arch }}'"
-      - name: Seatbelt and process group
-        if: runner.os == 'macOS'
-        run: python tests/platform/probe.py
-      - name: AppContainer and Job Object
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
-          python tests/platform/probe.py
-
-  native-runtime:
-    strategy: *targets
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     env:
@@ -67,7 +43,21 @@ jobs:
           python -c "import platform; print(platform.platform(), platform.machine()); assert '${{ runner.arch }}' == '${{ matrix.arch }}'"
       - run: rustc -vV
       - run: cargo build --locked
-      - run: cargo test --locked -p cadre-runtime --lib --bins --test scheduler --test pipe
+      - run: cargo build --locked --example native-peer
+      - name: Record launcher UID and peer signature
+        if: runner.os == 'macOS'
+        run: |
+          id -u
+          codesign --display --verbose=2 target/debug/examples/native-peer || echo "No signature available"
+      - name: Record launcher elevation
+        if: runner.os == 'Windows'
+        run: |
+          $user = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+          Write-Host "Launcher administrator:" ($user.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
+      - name: Test runtime including confined child and descendant teardown
+        env:
+          CADRE_TEST_AMBIENT: parent-only
+        run: cargo test --locked -p cadre-runtime --lib --bins --test scheduler --test pipe -- --include-ignored
       - run: cargo test --locked -p cadre
       - name: Exercise native worktree leases through Python
         shell: python {0}

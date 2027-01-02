@@ -73,6 +73,8 @@ check: sdk-parity scheduling control-flow
 	python3 -X dev -W error -m unittest discover -s python
 
 native-check: build $(local-sdk)
+	cargo build --locked --example native-peer
+	CADRE_TEST_AMBIENT=parent-only cargo test --locked -p cadre-runtime --lib confined_process_tree -- --ignored
 	cargo test --locked --test confinement
 	cargo test --locked -p cadre --test operations -- --ignored
 	timeout 40s env PYTHONPATH=python python3 tests/workspace.py

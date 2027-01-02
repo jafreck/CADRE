@@ -41,9 +41,10 @@ fn oracle(server: bool) -> io::Result<()> {
         socket.bind(&address)?;
         socket.listen(1)?;
         println!("READY");
-        let (mut client, _) = socket.accept()?;
-        client.write_all(b"oracle")?;
-        thread::sleep(Duration::from_secs(30));
+        loop {
+            let (mut client, _) = socket.accept()?;
+            client.write_all(b"oracle")?;
+        }
     } else {
         socket
             .connect(&address)
@@ -76,6 +77,62 @@ fn main() -> io::Result<()> {
     assert_eq!(cwd.canonicalize()?, work.canonicalize()?);
     assert!(env::var_os("CADRE_TEST_AMBIENT").is_none());
     let mode = env::args().nth(1).unwrap();
+    if matches!(mode.as_str(), "probe" | "descendant") {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+            use windows_sys::Win32::{
+                Security::{GetTokenInformation, TOKEN_QUERY, TokenIsAppContainer},
+                System::Threading::{GetCurrentProcess, OpenProcessToken},
+            };
+            let mut token = std::ptr::null_mut();
+            let mut isolated = 0u32;
+            let mut size = 0;
+            // SAFETY: own the token until the query fills the live DWORD buffers.
+            unsafe {
+                assert_ne!(
+                    OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token),
+                    0
+                );
+                let token = OwnedHandle::from_raw_handle(token);
+                assert_ne!(
+                    GetTokenInformation(
+                        token.as_raw_handle(),
+                        TokenIsAppContainer,
+                        (&raw mut isolated).cast(),
+                        size_of_val(&isolated) as u32,
+                        &mut size
+                    ),
+                    0
+                );
+            }
+            assert_ne!(isolated, 0);
+            for key in ["SYSTEMROOT", "LOCALAPPDATA", "TEMP"] {
+                assert!(path(key).is_absolute());
+            }
+        }
+        let input = path("CADRE_INPUTS").join("source");
+        assert_eq!(fs::read(&input)?, b"input");
+        let denied = fs::OpenOptions::new().write(true).open(&input).unwrap_err();
+        assert!(
+            denied.kind() == io::ErrorKind::PermissionDenied
+                || (cfg!(target_os = "linux")
+                    && denied.kind() == io::ErrorKind::ReadOnlyFilesystem)
+        );
+        fs::write(&mode, "ok")?;
+        oracle(false)?;
+        println!("{}", std::process::id());
+        io::stdout().flush()?;
+        if mode == "probe" {
+            std::process::Command::new(env::current_exe()?)
+                .arg("descendant")
+                .spawn()?
+                .wait()?;
+        } else {
+            thread::sleep(Duration::from_secs(30));
+        }
+        return Err(io::Error::other("process tree survived teardown"));
+    }
     if mode == "check" {
         assert!(env::var_os("CADRE_TEST_TOOL").is_none());
         let first = env::split_paths(&env::var_os("PATH").unwrap())

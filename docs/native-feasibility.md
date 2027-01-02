@@ -1,9 +1,9 @@
 # Native confinement and installed SDK qualification
 
-The [native workflow](../.github/workflows/native-feasibility.yml) has two
-independent gates per target: an OS mechanism probe and the actual runtime
-and installed SDK tests. Neither a probe alone nor a cross-build demonstrates
-runtime confinement. No native run is claimed here.
+The [native workflow](../.github/workflows/native-feasibility.yml) requires
+a live process-tree probe using Cadre's launcher and the installed SDK tests
+on each target. Neither a probe alone nor a cross-build demonstrates runtime
+confinement.
 
 | Target | [GitHub-hosted label](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) | Evidence needed |
 | --- | --- | --- |
@@ -19,50 +19,31 @@ fallback. Keep the existing Linux gates.
 
 ## Confined process probe
 
-Run `python tests/platform/probe.py` from the checkout with Python 3.12.
-Use Xcode command-line tools on macOS or an x64 Visual Studio developer
-shell with the Windows SDK on Windows. No package install, signing identity,
-network exemption or elevation step is requested. Use a disposable runner:
-the harness creates a fresh directory under `target/` and Windows also
-creates a per-run AppContainer profile. An interrupted runner can leave
-resources behind.
+From the checkout, set `CADRE_TEST_AMBIENT=parent-only` in the environment and run:
 
-Both the child and its descendant must read an input the host just wrote,
-receive a permission error opening that same file for writing, write
-distinct outputs, answer a local challenge and remain alive for teardown.
-The host checks both outputs and the unchanged input. A timeout is a failure.
+```sh
+cargo build --locked --example native-peer
+cargo test --locked -p cadre-runtime --lib confined_process_tree -- --ignored --nocapture
+```
 
-- **macOS:** Following the earlier Seatbelt driver on `main`,
-  `/usr/bin/sandbox-exec` applies a deny-by-default profile with a single
-  Unix socket endpoint. The C fixture forks inside the sandbox. The host
-  checks both PIDs in its new process group, kills the group, waits for
-  the direct child and requires the group to disappear. After a successful
-  kill, a signal-zero check may return `EPERM` while Darwin reaps the last
-  members. The probe and runtime keep polling within their existing deadlines;
-  only `ESRCH` confirms disappearance. This tests an
-  ordinary descendant, not escape into another session or host death.
-  `sandbox-exec` is deprecated; do not assume a stable, supported production
-  interface. The log includes the UID and local `codesign` inspection;
-  an unsigned Intel build may have no signature to display.
-- **Windows:** Following the earlier Windows Rust helper on `main`, a
-  native SDK fixture creates a zero-capability AppContainer, grants its
-  SID access only on the disposable fixtures and labels the output
-  directory low integrity. The launcher supplies an explicit Unicode
-  environment with system paths and disposable profile and temporary paths.
-  Both processes check `TokenIsAppContainer`, required environment variables
-  and the absence of a parent-only marker.
-  The launcher restricts inheritance to two anonymous pipe ends for
-  the local exchange and attaches a kill-on-close Job Object at creation.
-  It verifies both live job members and waits on **both** process handles
-  after closing the job. The launcher logs elevation and deletes the
-  profile. An elevated runner cannot establish standard-user support.
+The [probe](../tests/platform/probe.rs) launches the same [peer](../tests/platform/peer.rs)
+as the installed suite. The child and descendant each check environment isolation,
+read a protected input, verify write denial, write separate scratch files and
+contact a confined local service. Both must report their PIDs before teardown.
 
-These exchanges test offline local IPC, not general network denial,
-service discovery or the legacy loopback/file-transfer regression.
+- **macOS:** The host checks membership in a separate process group and uses
+  production teardown. Darwin can return `EPERM` while reaping; only `ESRCH`
+  confirms disappearance. This does not cover descendants leaving the group.
+  `sandbox-exec` is deprecated. CI logs the UID and signature inspection.
+- **Windows:** Both processes check `TokenIsAppContainer` and required environment
+  variables. The host verifies both live members of the actual Job Object,
+  closes its last handle and waits for both processes to exit. The installed
+  suite separately checks explicit termination. An elevated runner cannot
+  establish standard-user support.
 
 ## Runtime and installed SDK gates
 
-The second job builds Rust with the lockfile, runs library, binary,
+The same job builds Rust with the lockfile, runs library, binary,
 scheduler, pipe and downstream Rust application tests, then compares Rust,
 Node 26 and Python 3.12 traces for [SDK parity](../tests/integration/sdk-parity/),
 [scheduling](../tests/integration/scheduling/) and
