@@ -188,6 +188,42 @@ async fn interruption_at_the_namespace_gate_never_runs_user_code() {
 }
 
 #[tokio::test]
+async fn only_inbound_session_activity_refreshes_silence_not_the_total_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let sandbox = fixture(&dir);
+    for (mode, total, expected, code) in [
+        (
+            "metered",
+            5000,
+            Status::TimedOut,
+            Some("INACTIVITY_TIMEOUT"),
+        ),
+        ("noise", 5000, Status::TimedOut, Some("INACTIVITY_TIMEOUT")),
+        ("active", 5000, Status::Completed, None),
+        ("active", 550, Status::TimedOut, None),
+    ] {
+        let mut launch = Launch::new("/tool", [mode]);
+        launch.timeout_ms = Some(total);
+        let options = Agent {
+            inactivity_ms: Some(350),
+            ..Agent::default()
+        };
+        let result = sandbox.agent(launch, options, None).await.unwrap();
+        assert_eq!(result.report.status, expected, "{mode}");
+        let agent = result.report.agent.unwrap();
+        assert_eq!(agent.error_code, code, "{mode}");
+        if mode == "metered" {
+            assert_eq!(agent.usage.total_tokens, Some(12));
+            assert!(
+                fs::read_to_string(dir.path().join("log"))
+                    .unwrap()
+                    .contains("cancel")
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn cancellation_reaps_detached_descendants_even_under_pressure() {
     for mode in ["cooperate", "ignore", "flood"] {
         let dir = tempfile::tempdir().unwrap();

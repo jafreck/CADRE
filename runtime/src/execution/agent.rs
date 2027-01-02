@@ -17,6 +17,8 @@ pub struct Agent {
     #[serde(default)]
     pub deny: Vec<String>,
     pub quota_key: Option<String>,
+    /// Maximum silence between inbound ACP messages, starting at launch.
+    pub inactivity_ms: Option<u32>,
 }
 
 #[derive(Clone, Deserialize, JsonSchema)]

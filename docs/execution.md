@@ -203,6 +203,17 @@ annotations including `default`. Remote references, cycles and unsupported
 constraints fail before launch. Rust does not coerce values or supply
 defaults. See [example role schemas](../tests/fixtures/role-schemas.json).
 
+### Agent inactivity
+
+Set `Agent.inactivity_ms` in Rust or `inactivityMs` in the Node/Python agent
+request to opt into a silence deadline (1 to 3,600,000 ms). It starts at
+launch and resets on a complete response, current-session update or
+permission request, not stderr, partial frames or traffic for another session.
+Expiry returns `timedOut` with `INACTIVITY_TIMEOUT` and follows the normal
+ACP cancellation and teardown path. This measures communication, not useful
+progress. Activity never extends the total launch deadline, which includes
+queue time. No log subscription or transcript is required.
+
 ### Usage and retries
 
 In Rust, use `agent_with_settlement(launch, agent, move |facts| async move { ... })`

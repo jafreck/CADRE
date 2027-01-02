@@ -100,6 +100,16 @@ for raw in sys.stdin:
         elif mode in ("limit", "long-limit", "brief-limit"):
             send(id=request["id"], error={"code": 429, "message": "private provider details",
                                          "data": {"retryAfterMs": {"long-limit": 60000, "limit": 1500, "brief-limit": 5}[mode]}})
+        elif mode in ("active", "noise"):
+            import time
+            for _ in range(20):
+                if mode == "active":
+                    update("token_usage", usage={"totalTokens": 1})
+                else:
+                    print("still here", file=sys.stderr, flush=True)
+                    send(method="session/update", params={"sessionId": "other", "update": {"sessionUpdate": "unused"}})
+                time.sleep(0.04)
+            send(id=request["id"], result={"stopReason": "end_turn"})
         elif mode == "metered":
             update("token_usage", usage={"totalTokens": 12})
             # Receipt of a reply proves Cadre parsed the preceding usage frame.

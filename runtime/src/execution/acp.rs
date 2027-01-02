@@ -13,10 +13,11 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::oneshot;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 
 const MAX_FRAME: usize = 65536;
 const GRACE: Duration = Duration::from_millis(250);
+const INACTIVE: &str = "INACTIVITY_TIMEOUT";
 const MAX_COUNT: u64 = 9_007_199_254_740_991;
 
 type Result<T> = std::result::Result<T, &'static str>;
@@ -140,6 +141,7 @@ struct Conversation {
     recording: Option<Sink>,
     answer: Option<Answer>,
     frame_limit: usize,
+    last_activity: Instant,
 }
 
 impl Conversation {
@@ -235,31 +237,46 @@ impl Conversation {
         })
     }
 
-    async fn request(&mut self, id: u32, method: &str, params: Value) -> Result<Value> {
-        self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
-            .await?;
+    async fn exchange(&mut self, outgoing: Option<Value>) -> Result<Value> {
+        if let Some(frame) = outgoing {
+            self.send(frame).await?;
+        }
+        let mut bytes = Vec::new();
         loop {
-            let mut bytes = Vec::new();
-            loop {
-                let data = self.output.fill_buf().await.map_err(|_| "DISCONNECTED")?;
-                if data.is_empty() {
-                    return Err("DISCONNECTED");
-                }
-                let end = data.iter().position(|&b| b == b'\n');
-                let n = end.map_or(data.len(), |i| i + 1);
-                if bytes.len() + n > self.frame_limit {
-                    return Err("FRAME_LIMIT");
-                }
-                if let Some(p) = reserve(&self.recording).await? {
-                    p.record(2, &data[..n]);
-                }
-                bytes.extend_from_slice(&data[..n]);
-                self.output.consume(n);
-                if end.is_some() {
-                    break;
-                }
+            let data = self.output.fill_buf().await.map_err(|_| "DISCONNECTED")?;
+            if data.is_empty() {
+                return Err("DISCONNECTED");
             }
-            let msg: Value = serde_json::from_slice(&bytes).map_err(|_| "MALFORMED")?;
+            let end = data.iter().position(|&b| b == b'\n');
+            let n = end.map_or(data.len(), |i| i + 1);
+            if bytes.len() + n > self.frame_limit {
+                return Err("FRAME_LIMIT");
+            }
+            if let Some(p) = reserve(&self.recording).await? {
+                p.record(2, &data[..n]);
+            }
+            bytes.extend_from_slice(&data[..n]);
+            self.output.consume(n);
+            if end.is_some() {
+                return serde_json::from_slice(&bytes).map_err(|_| "MALFORMED");
+            }
+        }
+    }
+
+    async fn request(&mut self, id: u32, method: &str, params: Value) -> Result<Value> {
+        let mut outgoing = Some(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}));
+        loop {
+            let msg = if let Some(ms) = self.options.inactivity_ms {
+                let deadline = self.last_activity + Duration::from_millis(ms.into());
+                if Instant::now() >= deadline {
+                    return Err(INACTIVE);
+                }
+                timeout_at(deadline, self.exchange(outgoing.take()))
+                    .await
+                    .map_err(|_| INACTIVE)??
+            } else {
+                self.exchange(outgoing.take()).await?
+            };
             if msg["jsonrpc"] != "2.0" {
                 return Err("MALFORMED");
             }
@@ -271,13 +288,15 @@ impl Conversation {
                     .is_some_and(|s| params["sessionId"] == s);
                 if let Some(peer_id) = msg.get("id") {
                     let reply = if method == "session/request_permission" && session {
+                        self.last_activity = Instant::now();
                         json!({"jsonrpc":"2.0","id":peer_id,"result":self.permission(params)?})
                     } else {
                         json!({"jsonrpc":"2.0","id":peer_id,"error":{"code":-32601,"message":"Unsupported method"}})
                     };
-                    self.send(reply).await?;
+                    outgoing = Some(reply);
                 } else if method == "session/update" && session {
                     self.update(&params["update"])?;
+                    self.last_activity = Instant::now();
                 }
                 continue;
             }
@@ -293,6 +312,7 @@ impl Conversation {
                 }
                 return Err("PEER_ERROR");
             }
+            self.last_activity = Instant::now();
             return Ok(msg["result"].clone());
         }
     }
@@ -376,6 +396,17 @@ impl Sandbox {
         if let Some(status) = group.pending() {
             return Ok(Execution::unlaunched(effective, status, Some(result)));
         }
+        if options
+            .inactivity_ms
+            .is_some_and(|ms| !(1..=3_600_000).contains(&ms))
+        {
+            result.error_code = Some("INVALID_INACTIVITY_TIMEOUT");
+            return Ok(Execution::unlaunched(
+                effective,
+                Status::Failed,
+                Some(result),
+            ));
+        }
         let budget = self.policy.max_result_bytes.unwrap_or(DEFAULT_RESULT_BYTES);
         let answer = match options
             .output
@@ -452,6 +483,7 @@ impl Sandbox {
             recording,
             answer,
             frame_limit: MAX_FRAME + 6 * budget,
+            last_activity: Instant::now(),
         };
         let status = tokio::select! {
             biased;
@@ -463,6 +495,7 @@ impl Sandbox {
             result=peer.run(&process.cwd)=>match result {
                 Ok(()) if peer.result.stop_reason.as_deref()==Some("cancelled")=>Status::Cancelled,
                 Ok(())=>Status::Completed,
+                Err(INACTIVE)=>{peer.result.error_code=Some(INACTIVE); Status::TimedOut}
                 Err(code)=>{peer.result.error_code=Some(code); Status::Failed}
             },
         };

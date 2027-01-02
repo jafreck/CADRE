@@ -539,6 +539,10 @@ export interface Agent {
    * @default []
    */
   deny?: string[];
+  /**
+   * Maximum silence between inbound ACP messages, starting at launch.
+   */
+  inactivityMs?: number | null;
   output?: OutputRequest | null;
   prompt: string;
   quotaKey?: string | null;

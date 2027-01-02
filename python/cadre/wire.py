@@ -505,6 +505,7 @@ class Action9(TypedDict):
 class Agent(TypedDict):
     allow: NotRequired[list[str]]
     deny: NotRequired[list[str]]
+    inactivityMs: NotRequired[int | None]
     output: NotRequired[OutputRequest | None]
     prompt: str
     quotaKey: NotRequired[str | None]
