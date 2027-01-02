@@ -877,7 +877,10 @@ fn checked(invocation: u32, failures: Vec<CheckFailure>) -> Input {
         invocation,
         error: None,
         output: None,
-        verification: Some(Verification { failures }),
+        verification: Some(Verification {
+            failures,
+            ..Default::default()
+        }),
     }
 }
 
@@ -894,6 +897,8 @@ fn native_values_follow_the_verified_body_not_the_repair_or_ordinary_checks() {
         .map(|index| CheckFailure {
             index,
             reason: format!("exit {index}"),
+            log: None,
+            policy: None,
         })
         .collect();
     let repair = s.advance(1, checked(1, failures.clone())).unwrap();
@@ -938,6 +943,8 @@ fn invalid_loops_are_rejected_and_missing_or_invalid_checks_fail_only_the_run() 
     let failure = |index| CheckFailure {
         index,
         reason: "lint".into(),
+        log: None,
+        policy: None,
     };
     for (bound, response) in [
         (2, done(1, 1)),

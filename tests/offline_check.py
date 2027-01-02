@@ -31,4 +31,5 @@ with open("left") as left, open("right") as right:
         wait_for(left, False)
 
 if Path("value").read_text() != "fixed":
+    sys.stderr.buffer.write(b"x" * 70000 + sys.argv[1].encode())
     sys.exit(11 if sys.argv[1] == "left" else 12)

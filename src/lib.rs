@@ -34,6 +34,7 @@ pub struct Completion {
 
 #[derive(Clone, Debug)]
 pub enum Input {
+    /// Reconsider timed work without a run-specific input (`Transition.run` is zero).
     Tick,
     Start {
         priority: i32,
@@ -400,7 +401,6 @@ impl Scheduler {
             .values()
             .filter(|state| state.can_grant())
             .flat_map(|state| state.deadlines.values().copied())
-            .filter(|&at| at > self.now)
             .min()
     }
 
@@ -429,6 +429,7 @@ impl Scheduler {
         if now < self.now {
             return Err("time moved backwards");
         }
+        self.now = now;
         let mut actions = Vec::new();
         let run = match input {
             Input::Tick => 0,
@@ -642,7 +643,9 @@ impl Scheduler {
                 run
             }
         };
-        self.now = now;
+        for state in self.runs.values_mut() {
+            state.deadlines.retain(|_, at| *at > now);
+        }
         while !self.ready.is_empty() && self.grant(&mut actions) {}
         Ok(Transition { run, actions })
     }
@@ -983,7 +986,7 @@ impl Scheduler {
             .filter(|(_, (id, index))| {
                 let state = &self.runs[id];
                 state.can_grant()
-                    && state.deadlines.get(index).is_none_or(|&at| at <= self.now)
+                    && !state.deadlines.contains_key(index)
                     && available[&state.workflow.definition.tasks[*index].lane] > 0
             })
             .max_by_key(|(_, (id, task))| {
@@ -999,7 +1002,6 @@ impl Scheduler {
         self.last_invocation += 1;
         let invocation = self.last_invocation;
         let state = self.runs.get_mut(&run).unwrap();
-        state.deadlines.remove(&task);
         state.grants.insert(invocation, task);
         if state.journal.is_some() {
             state.launching = Some(invocation);

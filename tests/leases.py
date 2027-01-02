@@ -1,5 +1,6 @@
 """Only the temporary repository's candidate ref may be published."""
 import asyncio
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -9,7 +10,9 @@ from workspace import BINARY, ROOT, git, refused, setup
 
 
 async def exercise(root: Path, base: str) -> str:
-    async with Session(BINARY, {"root": str(root / "branches"), "writable": True},
+    async with Session(BINARY, {"root": str(root / "branches"), "writable": True,
+                                "inputs": {"source": str(root / "input")},
+                                "toolchains": {"build": str(root / "toolchain")}},
                        str(root / "repo"), lanes={"default": 3}) as session:
         branches = await asyncio.gather(*(session.workspace.checkout(
             f"cadre/issue-{n}", base="main", base_sha=base) for n in (1, 2, 3)))
@@ -32,6 +35,23 @@ async def exercise(root: Path, base: str) -> str:
         leases = await asyncio.gather(*(session.workspace.private_checkout(base, writable=write)
                                         for write in (True, True, False)))
         left, right, reader = map(session.use, leases)
+
+        async def verify(ctx: Context) -> None:
+            target = ctx.use(leases[2])
+            report = await target.check([{"program": "/usr/bin/sh", "args": [
+                "-ec", "compile -I /inputs/source && test -s artifact"], "scratch": True,
+                "inputs": ["source"], "toolchains": ["build"]}],
+                policies=[{"name": "lint", "failure": "advisory only"}], advisory=[1])
+            assert not report["failures"] and report.get("revision") == base
+            advisory = report.get("advisories")
+            assert advisory and advisory[0].get("policy") == "lint"
+
+        async def guard(ctx: Context) -> None:
+            report = await ctx.use(leases[2]).check([], policies=[{"name": "diff"}])
+            assert not report["failures"] and report.get("revision") == base
+
+        await (await session.start([Task("build", verify), Task("guard", guard)])).result()
+        assert (await reader.exec({"program": "/usr/bin/test", "args": ["!", "-e", "artifact"]})).report.get("exitCode") == 0
         command: Launch = {"program": "/usr/bin/sh", "args": ["-c", "echo changed > value"]}
         assert (await left.exec(command)).report.get("exitCode") == 0
         assert (await reader.exec(command)).report.get("exitCode") != 0
@@ -82,6 +102,9 @@ for host in ("node", "python"):
         root = Path(directory)
         base = setup(root)
         repo = root / "repo"
+        (root / "toolchain/bin").mkdir(parents=True)
+        shutil.copy("/usr/bin/python3", root / "toolchain/bin/compile")
+        (root / "input").write_text("from pathlib import Path\nPath('artifact').write_bytes(Path('value').read_bytes())\n")
         git(repo, "branch", "candidate", base)
         head = (subprocess.check_output(["node", "node/leases.ts", root, base], cwd=ROOT, text=True, timeout=20).strip()
                 if host == "node" else asyncio.run(exercise(root, base)))

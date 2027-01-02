@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { isAbsolute } from "node:path";
 import type { Action, Agent, Chunk, Completion, Launch, Policy, Problem, Reply, Report, Request, ResultBody } from "./wire.ts";
-import type { CheckFailure, Info, Operation, RetryPolicy, StreamLimits, Task as TaskDefinition, Verification } from "./wire.ts";
+import type { CheckFailure, Info, Operation, PolicyCheck, RetryPolicy, StreamLimits, Task as TaskDefinition, Verification } from "./wire.ts";
 export type { Agent, Info, Launch, Policy, RetryPolicy, Verification, Snapshot } from "./wire.ts";
 import { checkpointView, load, PersistenceError, portable, UncertainAttempt,
   type Checkpoint, type CheckpointStore, type Durability } from "./checkpoint.ts";
@@ -82,6 +82,11 @@ function workspace(apply: (operation: Operation) => Promise<Info>) {
   };
 }
 
+export interface CheckOptions {
+  policies?: readonly PolicyCheck[];
+  advisory?: readonly number[];
+}
+
 export interface Context extends Outputs {
   readonly signal: AbortSignal;
   readonly checkpoint: Checkpoint | undefined;
@@ -90,7 +95,7 @@ export interface Context extends Outputs {
   readonly iteration: number;
   readonly retry: Extract<Action, { type: "invoke" }>["retry"];
   readonly failures: readonly CheckFailure[];
-  check(commands: readonly Launch[]): Promise<Verification>;
+  check(commands: readonly Launch[], options?: CheckOptions): Promise<Verification>;
   readonly workspace: ReturnType<typeof workspace>;
   use(lease: Info): ReturnType<Session["use"]> & Pick<Context, "check">;
 }
@@ -274,6 +279,7 @@ export class Session implements AsyncDisposable {
       agent: (launch: Launch, agent: Agent, options: { signal?: AbortSignal } = {}) =>
         this.#agent(launch, agent, invocation, options.signal, leaseId),
       inspect: () => apply({ action: "inspect" }),
+      diff: () => apply({ action: "diff" }),
       commit: (message: string, expectedHead: string) => apply({ action: "commit", expectedHead, message }),
       publish: (branch: string, expectedHead: string) => apply({ action: "publish", branch, expectedHead }),
       release: () => apply({ action: "release" }),
@@ -297,9 +303,10 @@ export class Session implements AsyncDisposable {
     return Object.freeze(workspace);
   }
 
-  async #check(commands: readonly Launch[], invocation: number, leaseId: string | null = null) {
+  async #check(commands: readonly Launch[], invocation: number, leaseId: string | null, options: CheckOptions = {}) {
     const result = await this.#send({ ...this.#header(), method: "sandbox.check",
-      params: { commands: [...commands], invocation, leaseId } });
+      params: { commands: [...commands], invocation, leaseId,
+        policies: [...options.policies ?? []], advisory: [...options.advisory ?? []] } });
     if (!result.verification || result.invocation !== invocation) throw new Error("Unexpected verification result");
     return result.verification;
   }
@@ -600,11 +607,11 @@ export class Session implements AsyncDisposable {
       iteration: event.iteration ?? 1, failures: event.failures ?? [], retry: event.retry,
       exec: launch => this.#process(launch, null, invocation),
       agent: (launch, agent) => this.#agent(launch, agent, invocation),
-      check: commands => this.#check(commands, invocation),
+      check: (commands, options) => this.#check(commands, invocation, null, options),
       workspace: workspace(operation => this.#workspace(operation, invocation)),
       use: ({ leaseId }) => ({
         ...this.#use(leaseId, invocation),
-        check: commands => this.#check(commands, invocation, leaseId),
+        check: (commands, options) => this.#check(commands, invocation, leaseId, options),
       }),
     };
     let error: string | null = null;

@@ -70,6 +70,10 @@ for raw in sys.stdin:
                 update("agent_message_chunk", messageId="second", content={"type": "text", "text": "null"})
             send(id=request["id"], result={"stopReason": mode if mode in ("refusal", "max_tokens") else "end_turn"})
         elif mode in ("implement", "repair", "bad-repair", "scan"):
+            if mode in ("repair", "bad-repair"):
+                from pathlib import Path
+                for side in ("left", "right"):
+                    assert Path(f"/evidence/{side}-1/stderr").read_bytes().endswith(side.encode())
             if mode != "scan":
                 with open("value", "w") as output:
                     output.write({"implement": "broken", "repair": "fixed", "bad-repair": "still broken"}[mode])

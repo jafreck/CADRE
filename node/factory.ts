@@ -13,6 +13,7 @@ const store = fixtureStore(db);
 const saved = await store.load("fix");
 const recording = scenario === "recorded" && !saved;
 const policy = { root: resolve(root, "branches"), writable: true, tool: resolve("tests/acp_peer.py"),
+  commandDirectory: resolve(root, "commands"),
   transcriptDirectory: recording ? resolve(root, "logs") : null };
 await using session = await Session.open(resolve("target/debug/cadre-runtime"), policy, resolve(root, "repo"));
 const expected = saved?.metadata.lastGoodCommitSha;
@@ -36,7 +37,8 @@ async function agent(ctx: Context, name: string, mode: string, options: Agent = 
       .run(state, execution?.invocation ?? null, outcome?.usage.totalTokens ?? null, attempt);
     assert.equal(row.changes, 1);
   }
-  const result = await ctx.use(checkout).agent({ program: "/tool", args: [mode], writable: !["scan", "plan"].includes(mode),
+  const evidence = ctx.failures.flatMap(f => f.log?.complete ? [f.log.id] : []);
+  const result = await ctx.use(checkout).agent({ program: "/tool", args: [mode], evidence, writable: !["scan", "plan"].includes(mode),
     network: scenario === "denied" && name === "repair" }, options).catch(error => {
     settle(error instanceof AgentError ? error.execution : undefined,
       error instanceof RuntimeError && error.problem.code === "LAUNCH_REJECTED");
@@ -80,15 +82,19 @@ const verify = task("verify", async ctx => {
   const cp = ctx.checkpoint;
   assert(cp);
   const workspace = ctx.use(lease);
-  const info = await workspace.inspect();
+  const info = await workspace.diff();
   assert(info.clean && info.head === cp.getMetadata("lastGoodCommitSha"));
   cp.setMetadata("checkedHead", info.head);
   if (phase === "interrupt") {
     await cp.flush();
     process.exit(75);
   }
-  const command = (side: string) => ({ program: "/usr/bin/python3", args: ["-I", "check.py", side] });
-  const checks = await workspace.check([command("left"), command("right")]);
+  const command = (side: string) => ({ program: "/usr/bin/python3", args: ["-I", "check.py", side], log: `${side}-${ctx.iteration}` });
+  const allowed = info.changedPaths?.length === 1 && info.changedPaths[0] === "value";
+  const checks = await workspace.check([command("left"), command("right")], {
+    policies: [{ name: "diff-guard", failure: allowed ? null : "unexpected change" }],
+  });
+  assert.equal(checks.revision, info.head);
   db.prepare("INSERT INTO checks VALUES (?, ?, ?)").run(ctx.iteration, info.head, JSON.stringify(checks));
   return info.head;
 }, [implement]);

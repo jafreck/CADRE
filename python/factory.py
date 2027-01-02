@@ -39,6 +39,7 @@ async def agent(ctx: Context, lease: Checkout, name: str, mode: str, options: Ag
     try:
         result = await ctx.use(lease).agent({
             "program": "/tool", "args": [mode], "writable": mode not in ("scan", "plan"),
+            "evidence": [log["id"] for f in ctx.failures if (log := f.get("log")) and log["complete"]],
             "network": scenario == "denied" and name == "repair",
         }, options or {"prompt": name})
     except (AgentError, ExecutionCancelled) as error:
@@ -81,7 +82,7 @@ async def check(ctx: Context, lease: Checkout) -> str:
     cp = ctx.checkpoint
     assert cp
     workspace = ctx.use(lease)
-    info = await workspace.inspect()
+    info = await workspace.diff()
     assert info.clean and info.head == cp.get_metadata("lastGoodCommitSha")
     cp.set_metadata("checkedHead", info.head)
     if phase == "interrupt":
@@ -89,9 +90,12 @@ async def check(ctx: Context, lease: Checkout) -> str:
         os._exit(75)
 
     def command(side: str) -> Launch:
-        return {"program": "/usr/bin/python3", "args": ["-I", "check.py", side]}
+        return {"program": "/usr/bin/python3", "args": ["-I", "check.py", side], "log": f"{side}-{ctx.iteration}"}
 
-    report = await workspace.check((command("left"), command("right")))
+    failure = None if info.changed_paths == ("value",) else "unexpected change"
+    report = await workspace.check((command("left"), command("right")),
+                                   policies=[{"name": "diff-guard", "failure": failure}])
+    assert report.get("revision") == info.head
     db.execute("INSERT INTO checks VALUES (?, ?, ?)", (ctx.iteration, info.head, json.dumps(report)))
     return info.head
 
@@ -207,6 +211,7 @@ async def execute(session: Session) -> None:
 
 async def main() -> None:
     policy: Policy = {"root": str(root / "branches"), "writable": True,
+                       "commandDirectory": str(root / "commands"),
                            "tool": str(Path("tests/acp_peer.py").resolve())}
     if scenario == "recorded" and phase == "interrupt":
         policy["transcriptDirectory"] = str(root / "logs")

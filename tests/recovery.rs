@@ -58,6 +58,8 @@ fn only_the_body_is_replay_safe_and_the_final_failure_cannot_schedule_another_re
     let failures = vec![CheckFailure {
         index: 3,
         reason: "lint".into(),
+        log: None,
+        policy: None,
     }];
     let failed_check = || checked(1, json!({"failures":[]}), failures.clone());
     save(&mut s, failed_check());
@@ -288,7 +290,14 @@ fn respond(invocation: u32, value: Value) -> Input {
 }
 
 fn checked(invocation: u32, value: Value, failures: Vec<CheckFailure>) -> Input {
-    response(invocation, value, Some(Verification { failures }))
+    response(
+        invocation,
+        value,
+        Some(Verification {
+            failures,
+            ..Default::default()
+        }),
+    )
 }
 
 fn response(invocation: u32, value: Value, verification: Option<Verification>) -> Input {

@@ -97,6 +97,7 @@ class Checkout:
     base_sha: str
     clean: bool
     lease_id: str
+    changed_paths: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -112,7 +113,9 @@ class _Workspace:
         info = response.get("workspace")
         if not info:
             raise RuntimeError("Missing workspace result")
-        return Checkout(info["branch"], info["head"], info["baseSha"], info["clean"], info["leaseId"])
+        changes = info.get("changedPaths")
+        return Checkout(info["branch"], info["head"], info["baseSha"], info["clean"], info["leaseId"],
+                        tuple(changes) if changes is not None else None)
 
 
 class Workspace(_Workspace):
@@ -143,6 +146,9 @@ class Leased(_Workspace):
     async def inspect(self) -> Checkout:
         return await self._apply({"action": "inspect"}, self._lease_id)
 
+    async def diff(self) -> Checkout:
+        return await self._apply({"action": "diff"}, self._lease_id)
+
     async def commit(self, message: str, *, expected_head: str) -> Checkout:
         return await self._apply({"action": "commit", "message": message, "expectedHead": expected_head}, self._lease_id)
 
@@ -157,8 +163,9 @@ class Leased(_Workspace):
 class LeasedContext(Leased):
     _invocation: int
 
-    async def check(self, commands: Sequence[Launch]) -> Verification:
-        return await self._session._check(commands, self._invocation, self._lease_id)
+    async def check(self, commands: Sequence[Launch], *, policies: Sequence[wire.PolicyCheck] = (),
+                    advisory: Sequence[int] = ()) -> Verification:
+        return await self._session._check(commands, self._invocation, self._lease_id, policies, advisory)
 
 
 class Context(Outputs):
@@ -184,8 +191,9 @@ class Context(Outputs):
     async def agent(self, launch: Launch, agent: Agent) -> AgentResult:
         return await self._session._agent(launch, agent, self._invocation)
 
-    async def check(self, commands: Sequence[Launch]) -> Verification:
-        return await self._session._check(commands, self._invocation)
+    async def check(self, commands: Sequence[Launch], *, policies: Sequence[wire.PolicyCheck] = (),
+                    advisory: Sequence[int] = ()) -> Verification:
+        return await self._session._check(commands, self._invocation, None, policies, advisory)
 
 
 class RuntimeFailure(RuntimeError):
@@ -487,10 +495,12 @@ class Session:
             raise RuntimeError("Missing confinement proof")
         return report
 
-    async def _check(self, commands: Sequence[Launch], invocation: int, lease_id: str | None = None) -> Verification:
+    async def _check(self, commands: Sequence[Launch], invocation: int, lease_id: str | None,
+                     policies: Sequence[wire.PolicyCheck], advisory: Sequence[int]) -> Verification:
         response = await self._settle({
             "kind": "request", "id": next(self._ids), "method": "sandbox.check",
-            "params": {"commands": list(commands), "invocation": invocation, "leaseId": lease_id},
+            "params": {"commands": list(commands), "invocation": invocation, "leaseId": lease_id,
+                       "policies": list(policies), "advisory": list(advisory)},
         })
         verification = response.get("verification")
         if not verification or response.get("invocation") != invocation:

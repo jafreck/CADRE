@@ -168,11 +168,25 @@ def recording(root: Path, logs: Path, disk_full: bool) -> None:
     with subprocess.Popen(["target/debug/cadre-runtime", "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           text=True, preexec_fn=storage_limit if disk_full else None) as child:
         assert child.stdin and child.stdout
-        request(child, 1, "runtime.hello", protocolVersion=1, policy=policy(root, logs))
-        assert json.loads(child.stdout.readline())["kind"] == "ok"
+        with tempfile.TemporaryDirectory() as command_dir:
+            commands = Path(command_dir)
+            request(child, 1, "runtime.hello", protocolVersion=1,
+                    policy={**policy(root, logs), "commandDirectory": str(commands)})
+            assert json.loads(child.stdout.readline())["kind"] == "ok"
+            if disk_full:
+                request(child, 2, "graph.start", priority=0, tasks=[{"id": "check", "dependencies": []}])
+                handle = json.loads(child.stdout.readline())["result"]["handleId"]
+                invocation = json.loads(child.stdout.readline())["event"]["invocation"]
+                request(child, 3, "sandbox.check", invocation=invocation, advisory=[0], commands=[{
+                    "program": "/usr/bin/python3", "args": ["-I", "-c", "print('x' * 200000)"], "log": "build"}])
+                assert json.loads(child.stdout.readline())["error"]["code"] == "EXECUTION_FAILED"
+                assert (commands / "build.partial").is_dir() and not (commands / "build.command").exists()
+                request(child, 4, "graph.respond", handleId=handle, invocation=invocation, error="log failed")
+                assert json.loads(child.stdout.readline())["kind"] == "ok"
+                assert json.loads(child.stdout.readline())["event"]["outcome"]["status"] == "failed"
         mode = "disk" if disk_full else "audit"
         launch = {"program": "/tool", "args": [mode]}
-        request(child, 2, "agent.run", launch=launch, agent={"prompt": "private", "transcript": mode})
+        request(child, 5, "agent.run", launch=launch, agent={"prompt": "private", "transcript": mode})
         line = child.stdout.readline()
         assert "private" not in line
         execution = json.loads(line)["result"]["execution"]
@@ -187,13 +201,13 @@ def recording(root: Path, logs: Path, disk_full: bool) -> None:
             assert data[1] == (root / "received").read_bytes()
             assert data[2] == (root / "sent").read_bytes()
             assert data[3] == bytes(range(256)) * 2048
-        request(child, 3, "agent.run", launch=launch, agent={"prompt": "again", "transcript": mode})
+        request(child, 6, "agent.run", launch=launch, agent={"prompt": "again", "transcript": mode})
         rejected = json.loads(child.stdout.readline())["result"]["execution"]["agent"]
         assert not rejected["launched"] and rejected["errorCode"] == "TRANSCRIPT_REJECTED"
         assert (root / "log").read_text().count("launch\n") == 1
-        request(child, 4, "sandbox.exec", launch={"program": "/usr/bin/true"})
+        request(child, 7, "sandbox.exec", launch={"program": "/usr/bin/true"})
         assert json.loads(child.stdout.readline())["result"]["execution"]["status"] == "completed"
-        request(child, 5, "agent.run", launch={"program": "/tool", "args": ["malformed"]},
+        request(child, 8, "agent.run", launch={"program": "/tool", "args": ["malformed"]},
                 agent={"prompt": "test", "transcript": "broken"})
         failed = json.loads(child.stdout.readline())["result"]["execution"]["agent"]
         assert failed["errorCode"] == "MALFORMED" and failed["transcript"]["complete"]

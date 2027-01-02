@@ -43,7 +43,9 @@ impl Task {
     }
 }
 
-/// Authorizes a fresh callback grant, not an implicit second agent launch.
+/// Authorizes fresh callback grants, not implicit agent launches. Each budget
+/// permits up to eight retries. The delay plus any rate-limit hint is capped
+/// at 60 seconds, and unfinished retries restart their full delay on resume.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RetryPolicy {
@@ -52,6 +54,7 @@ pub struct RetryPolicy {
     pub delay_ms: u32,
 }
 
+/// Last retryable failure and cumulative budgets consumed by this task.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Retry {
@@ -113,12 +116,20 @@ pub struct VerificationLoop {
 pub struct CheckFailure {
     pub index: u8,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log: Option<crate::execution::CommandLog>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Verification {
     pub failures: Vec<CheckFailure>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub advisories: Vec<CheckFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
@@ -145,10 +156,17 @@ pub(super) fn valid_id(s: &str) -> bool {
 }
 
 pub(super) fn valid_failures(failures: &[CheckFailure]) -> bool {
-    failures.len() <= PROCESS_LIMIT
-        && failures
-            .iter()
-            .all(|f| usize::from(f.index) < PROCESS_LIMIT && valid_id(&f.reason))
+    failures.len() <= 16
+        && failures.iter().all(|f| {
+            valid_id(&f.reason)
+                && match &f.policy {
+                    Some(name) => valid_id(name) && f.index < 16 && f.log.is_none(),
+                    None => {
+                        usize::from(f.index) < PROCESS_LIMIT
+                            && f.log.as_ref().is_none_or(|l| l.complete && valid_id(&l.id))
+                    }
+                }
+        })
         && failures
             .windows(2)
             .all(|pair| pair[0].index < pair[1].index)
@@ -403,9 +421,12 @@ impl Workflow {
                 return Ok(());
             }
             Role::Verify(bound) => {
-                let Verification { failures } =
-                    verification.ok_or("verification requires a check report")?;
-                if !valid_failures(&failures) {
+                let Verification {
+                    failures,
+                    advisories,
+                    ..
+                } = verification.ok_or("verification requires a check report")?;
+                if !valid_failures(&failures) || !valid_failures(&advisories) {
                     return Err("invalid check failures");
                 }
                 if !failures.is_empty() {

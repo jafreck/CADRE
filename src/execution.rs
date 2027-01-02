@@ -1,14 +1,15 @@
 //! Linux execution boundary. Both commands and ACP use the same pinned mounts.
 mod acp;
+mod command_log;
 mod transcript;
 pub use acp::{Agent, AgentOutcome, AgentOutput, OutputRequest, Transcript, Usage};
-use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
+use rustix::fs::{AtFlags, Mode, OFlags, ResolveFlags, StatxFlags, openat2, statx};
 use rustix::io::{Errno, FdFlags, fcntl_setfd};
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::fs::File;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{File, Metadata};
 use std::io::{self, Seek, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -25,6 +26,7 @@ use tokio::time::{Instant, sleep_until, timeout};
 pub const CAPTURE: usize = 65536;
 pub const DEFAULT_RESULT_BYTES: usize = 8 * 1024 * 1024;
 const DRAIN: Duration = Duration::from_secs(2);
+const RUNTIME: [&str; 3] = ["/usr/bin", "/usr/lib", "/usr/lib64"];
 
 #[derive(Clone, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -32,6 +34,8 @@ pub struct Policy {
     pub root: PathBuf,
     #[serde(rename = "transcriptDirectory")]
     pub transcript_directory: Option<PathBuf>,
+    #[serde(rename = "commandDirectory")]
+    pub command_directory: Option<PathBuf>,
     #[serde(rename = "maxResultBytes")]
     pub max_result_bytes: Option<usize>,
     #[serde(default)]
@@ -39,6 +43,10 @@ pub struct Policy {
     #[serde(default)]
     pub network: bool,
     pub tool: Option<PathBuf>,
+    #[serde(default)]
+    pub inputs: BTreeMap<String, PathBuf>,
+    #[serde(default)]
+    pub toolchains: BTreeMap<String, PathBuf>,
     #[serde(default)]
     pub environment: BTreeMap<String, String>,
 }
@@ -53,6 +61,15 @@ pub struct Launch {
     pub writable: Option<bool>,
     pub network: Option<bool>,
     pub timeout_ms: Option<u32>,
+    #[serde(default)]
+    pub inputs: Vec<String>,
+    #[serde(default)]
+    pub toolchains: Vec<String>,
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    #[serde(default)]
+    pub scratch: bool,
+    pub log: Option<String>,
 }
 
 impl Launch {
@@ -64,6 +81,11 @@ impl Launch {
             writable: None,
             network: None,
             timeout_ms: None,
+            inputs: Vec::new(),
+            toolchains: Vec::new(),
+            evidence: Vec::new(),
+            scratch: false,
+            log: None,
         }
     }
 }
@@ -75,6 +97,10 @@ pub struct Effective {
     pub writable: bool,
     pub network: bool,
     pub timeout_ms: u32,
+    pub inputs: Vec<String>,
+    pub toolchains: Vec<String>,
+    pub evidence: Vec<String>,
+    pub scratch: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, JsonSchema)]
@@ -104,6 +130,15 @@ pub struct Report {
     pub stderr_truncated: bool,
     pub proof: Option<Proof>,
     pub agent: Option<AgentOutcome>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log: Option<CommandLog>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CommandLog {
+    pub id: String,
+    pub complete: bool,
 }
 
 #[derive(Debug)]
@@ -116,7 +151,10 @@ pub struct Execution {
 pub struct Sandbox {
     root: File,
     tool: Option<File>,
+    inputs: BTreeMap<String, File>,
+    toolchains: BTreeMap<String, File>,
     logs: Option<File>,
+    command_logs: Option<File>,
     policy: Policy,
 }
 
@@ -124,8 +162,11 @@ fn denied(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, reason)
 }
 
-fn pin(path: &Path, directory: bool) -> io::Result<File> {
-    if !path.is_absolute() || path.parent().is_none() || path.canonicalize()? != path {
+fn pin(path: &Path, valid: fn(&Metadata) -> bool) -> io::Result<File> {
+    if !path.is_absolute()
+        || path.parent().is_none()
+        || path.canonicalize()?.as_os_str() != path.as_os_str()
+    {
         return Err(denied("authorization requires a canonical non-root path"));
     }
     let file = File::from(openat2(
@@ -136,10 +177,18 @@ fn pin(path: &Path, directory: bool) -> io::Result<File> {
         ResolveFlags::NO_SYMLINKS,
     )?);
     let meta = file.metadata()?;
-    if (directory && !meta.is_dir()) || (!directory && !meta.is_file()) {
+    if !valid(&meta) || (meta.is_file() && meta.nlink() != 1) {
         return Err(denied("invalid authorized file type"));
     }
     Ok(file)
+}
+
+fn private_directory(path: &Path) -> io::Result<File> {
+    pin(path, |meta| {
+        meta.is_dir()
+            && meta.uid() == rustix::process::geteuid().as_raw()
+            && meta.mode() & 0o7777 == 0o700
+    })
 }
 
 fn below(root: &File, path: &Path) -> Result<File, Errno> {
@@ -153,6 +202,75 @@ fn below(root: &File, path: &Path) -> Result<File, Errno> {
     .map(File::from)
 }
 
+fn valid_name(name: &str, extra: &[u8]) -> bool {
+    (1..=128).contains(&name.len())
+        && !name.starts_with('.')
+        && name.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-') || extra.contains(&byte)
+        })
+}
+
+fn validate_mounts(policy: &Policy) -> io::Result<()> {
+    let mut reserved = vec![policy.root.as_path()];
+    reserved.extend(policy.tool.as_deref());
+    reserved.extend(RUNTIME.map(Path::new));
+    for path in policy
+        .transcript_directory
+        .iter()
+        .chain(&policy.command_directory)
+        .chain(policy.inputs.values())
+        .chain(policy.toolchains.values())
+    {
+        if path.parent() == Some(Path::new("/"))
+            || std::env::var_os("HOME").is_some_and(|home| path == Path::new(&home))
+            || ["/dev", "/proc", "/sys", "/run", "/etc", "/boot"]
+                .iter()
+                .any(|root| path.starts_with(root))
+            || path.iter().any(|part| {
+                matches!(
+                    part.to_str(),
+                    Some(".git" | ".ssh" | ".gnupg" | ".aws" | ".kube" | ".docker")
+                )
+            })
+            || reserved
+                .iter()
+                .any(|other| path.starts_with(other) || other.starts_with(path))
+        {
+            return Err(denied("expected separate, non-sensitive grants"));
+        }
+        reserved.push(path);
+    }
+    Ok(())
+}
+
+// Canonical paths cannot distinguish two bind mounts of the same tree.
+// Require one view per filesystem so separate grants cannot alias each other.
+fn check_mount_aliases<'a>(files: impl Iterator<Item = &'a File>) -> io::Result<()> {
+    let mut mounts = BTreeMap::new();
+    for file in files {
+        let stat = statx(file, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)?;
+        let device = (stat.stx_dev_major, stat.stx_dev_minor);
+        if stat.stx_mask & StatxFlags::MNT_ID.bits() == 0
+            || mounts
+                .insert(device, stat.stx_mnt_id)
+                .is_some_and(|id| id != stat.stx_mnt_id)
+        {
+            return Err(denied("ambiguous mount aliases"));
+        }
+    }
+    Ok(())
+}
+
+fn select(names: &[String], allowed: impl Fn(&str) -> bool) -> io::Result<Vec<String>> {
+    let mut seen = BTreeSet::new();
+    for name in names {
+        if !allowed(name) || !seen.insert(name) {
+            return Err(denied("invalid, duplicate or unauthorized grant"));
+        }
+    }
+    Ok(names.to_vec())
+}
+
 impl Sandbox {
     pub fn new(policy: Policy) -> io::Result<Arc<Self>> {
         if policy
@@ -161,31 +279,53 @@ impl Sandbox {
         {
             return Err(denied("invalid result budget"));
         }
-        let root = pin(&policy.root, true)?;
-        let tool = policy.tool.as_deref().map(|p| pin(p, false)).transpose()?;
+        validate_mounts(&policy)?;
+        let root = pin(&policy.root, Metadata::is_dir)?;
+        let tool = policy
+            .tool
+            .as_deref()
+            .map(|p| pin(p, Metadata::is_file))
+            .transpose()?;
         let logs = policy
             .transcript_directory
             .as_deref()
-            .map(|path| {
-                if path.starts_with(&policy.root)
-                    || policy.root.starts_with(path)
-                    || ["/usr/bin", "/usr/lib", "/usr/lib64"]
-                        .iter()
-                        .any(|p| path.starts_with(p))
-                    || policy.tool.as_ref().is_some_and(|p| p.starts_with(path))
-                {
-                    return Err(denied("transcripts require a separate private directory"));
-                }
-                let dir = pin(path, true)?;
-                let metadata = dir.metadata()?;
-                if metadata.uid() != rustix::process::geteuid().as_raw()
-                    || metadata.mode() & 0o077 != 0
-                {
-                    return Err(denied("transcript directory is not private"));
-                }
-                Ok(dir)
-            })
+            .map(private_directory)
             .transpose()?;
+        let command_logs = policy
+            .command_directory
+            .as_deref()
+            .map(private_directory)
+            .transpose()?;
+        let mut inputs = BTreeMap::new();
+        let mut toolchains = BTreeMap::new();
+        for (name, path) in &policy.inputs {
+            if !valid_name(name, b".") {
+                return Err(denied("invalid input name"));
+            }
+            let file = pin(path, |meta| meta.is_file() || meta.is_dir())?;
+            inputs.insert(name.clone(), file);
+        }
+        for (name, path) in &policy.toolchains {
+            if !valid_name(name, b".") {
+                return Err(denied("invalid toolchain name"));
+            }
+            let dir = pin(path, Metadata::is_dir)?;
+            if !below(&dir, Path::new("bin"))?.metadata()?.is_dir() {
+                return Err(denied("expected a toolchain bin directory"));
+            }
+            toolchains.insert(name.clone(), dir);
+        }
+        if logs.is_some() || command_logs.is_some() || !inputs.is_empty() || !toolchains.is_empty()
+        {
+            check_mount_aliases(
+                std::iter::once(&root)
+                    .chain(&tool)
+                    .chain(inputs.values())
+                    .chain(toolchains.values())
+                    .chain(&logs)
+                    .chain(&command_logs),
+            )?;
+        }
         if policy.environment.iter().any(|(name, value)| {
             name.is_empty()
                 || name.contains(['=', '\0'])
@@ -197,19 +337,46 @@ impl Sandbox {
         Ok(Arc::new(Self {
             root,
             tool,
+            inputs,
+            toolchains,
             logs,
+            command_logs,
             policy,
         }))
     }
 
+    fn evidence(&self, id: &str) -> io::Result<[(File, &'static str); 2]> {
+        let logs = self
+            .command_logs
+            .as_ref()
+            .filter(|_| valid_name(id, b""))
+            .ok_or_else(|| denied("invalid command evidence grant"))?;
+        let dir = below(logs, Path::new(&format!("{id}.command")))?;
+        let stream = |name| {
+            let file = below(&dir, Path::new(name))?;
+            let meta = file.metadata()?;
+            if !meta.is_file() || meta.nlink() != 1 {
+                return Err(denied("expected a finalized command stream"));
+            }
+            Ok((file, name))
+        };
+        Ok([stream("stdout")?, stream("stderr")?])
+    }
+
     pub fn resolve(&self, launch: &Launch) -> io::Result<Effective> {
-        let writable = launch.writable.unwrap_or(self.policy.writable);
-        let network = launch.network.unwrap_or(self.policy.network);
+        let allow_write = self.policy.writable && !launch.scratch;
+        let allow_network = self.policy.network && !launch.scratch;
+        let writable = launch.writable.unwrap_or(allow_write);
+        let network = launch.network.unwrap_or(allow_network);
         let timeout_ms = launch.timeout_ms.unwrap_or(30000);
         let directory = launch.directory.clone().unwrap_or_else(|| ".".into());
-        if (network && !self.policy.network)
-            || (writable && !self.policy.writable)
-            || !(1..=300000).contains(&timeout_ms)
+        if (network && !allow_network)
+            || (writable && !allow_write)
+            || !(1..=3_600_000).contains(&timeout_ms)
+            || launch
+                .log
+                .as_ref()
+                .is_some_and(|id| self.command_logs.is_none() || !valid_name(id, b""))
             || directory.components().any(|part| match part {
                 Component::CurDir => false,
                 Component::Normal(name) => name == ".git",
@@ -218,6 +385,12 @@ impl Sandbox {
         {
             return Err(denied("launch exceeds authorized policy"));
         }
+        let inputs = select(&launch.inputs, |name| self.inputs.contains_key(name))?;
+        let toolchains = select(&launch.toolchains, |name| {
+            self.toolchains.contains_key(name)
+        })?;
+        // Resolve before opening any recorder; pin again at spawn for the actual bind.
+        let evidence = select(&launch.evidence, |id| self.evidence(id).is_ok())?;
         let program = Path::new(&launch.program);
         let meta = if launch.program == "/tool" {
             self.tool
@@ -226,8 +399,17 @@ impl Sandbox {
                 .metadata()?
         } else if program.parent() == Some(Path::new("/usr/bin")) {
             program.metadata()?
+        } else if let Some((name, file)) = launch
+            .program
+            .strip_prefix("/tools/")
+            .and_then(|path| path.split_once("/bin/"))
+        {
+            if !toolchains.iter().any(|grant| grant == name) || !valid_name(file, b".+") {
+                return Err(denied("expected a selected toolchain executable"));
+            }
+            below(&self.toolchains[name], &Path::new("bin").join(file))?.metadata()?
         } else {
-            return Err(denied("expected /usr/bin program or authorized /tool"));
+            return Err(denied("expected a runtime program or authorized tool"));
         };
         if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
             return Err(denied("not an executable file"));
@@ -237,6 +419,10 @@ impl Sandbox {
             writable,
             network,
             timeout_ms,
+            inputs,
+            toolchains,
+            evidence,
+            scratch: launch.scratch,
         })
     }
 
@@ -246,6 +432,9 @@ impl Sandbox {
         effective: &Effective,
         interactive: bool,
     ) -> io::Result<(Child, OwnedFd)> {
+        if interactive && (effective.scratch || launch.log.is_some()) {
+            return Err(denied("scratch and command logs are command-only"));
+        }
         let work = below(&self.root, &effective.directory)?;
         if !work.metadata()?.is_dir() {
             return Err(denied("expected working directory"));
@@ -272,11 +461,11 @@ impl Sandbox {
         if effective.network {
             cmd.arg("--share-net");
         }
-        for path in ["/usr/bin", "/usr/lib", "/usr/lib64"] {
+        for path in RUNTIME {
             cmd.args(["--ro-bind", path, path]);
         }
         // Standalone agent binaries can unpack their runtime into private scratch.
-        let scratch = if launch.program == "/tool" {
+        let scratch_size = if launch.program == "/tool" || effective.scratch {
             "536870912"
         } else {
             "67108864"
@@ -296,11 +485,11 @@ impl Sandbox {
             "--proc",
             "/proc",
             "--size",
-            scratch,
+            scratch_size,
             "--tmpfs",
             "/tmp",
             "--size",
-            scratch,
+            scratch_size,
             "--tmpfs",
             "/home",
             "--setenv",
@@ -309,21 +498,46 @@ impl Sandbox {
             "--setenv",
             "TMPDIR",
             "/tmp",
-            "--setenv",
-            "PATH",
-            "/usr/bin:/bin",
         ]);
-        let mut mounts = vec![(work, "/work", effective.writable)];
-        if effective.writable {
+        let dest = if effective.scratch {
+            cmd.args(["--size", scratch_size, "--tmpfs", "/work"]);
+            "/candidate"
+        } else {
+            "/work"
+        };
+        let mut mounts = vec![(work, dest.to_owned(), effective.writable)];
+        if effective.writable || effective.scratch {
             match below(&mounts[0].0, Path::new(".git")) {
-                Ok(git) => mounts.push((git, "/work/.git", false)),
+                Ok(git) => mounts.push((git, "/work/.git".to_owned(), false)),
                 Err(Errno::NOENT) => {}
                 Err(error) => return Err(error.into()),
             }
         }
+        let mut path = String::new();
+        for name in &effective.toolchains {
+            let dest = format!("/tools/{name}");
+            path.push_str(&dest);
+            path.push_str("/bin:");
+            mounts.push((self.toolchains[name].try_clone()?, dest, false));
+        }
+        path.push_str("/usr/bin:/bin");
+        cmd.args(["--setenv", "PATH", &path]);
+        for name in &effective.inputs {
+            let file = self.inputs[name].try_clone()?;
+            mounts.push((file, format!("/inputs/{name}"), false));
+        }
+        for id in &effective.evidence {
+            for (file, stream) in self.evidence(id)? {
+                mounts.push((file, format!("/evidence/{id}/{stream}"), false));
+            }
+        }
         let mut environment = None;
         if launch.program == "/tool" {
-            mounts.push((self.tool.as_ref().unwrap().try_clone()?, "/tool", false));
+            mounts.push((
+                self.tool.as_ref().unwrap().try_clone()?,
+                "/tool".into(),
+                false,
+            ));
             if !self.policy.environment.is_empty() {
                 // Keep provider environment values out of bwrap's argv and loader.
                 let mut args = File::from(rustix::fs::memfd_create(
@@ -352,9 +566,18 @@ impl Sandbox {
             .arg(report.as_raw_fd().to_string())
             .arg("--block-fd")
             .arg(gate.as_raw_fd().to_string());
-        cmd.args(["--remount-ro", "/", "--chdir", "/work", "--"])
-            .arg(&launch.program)
-            .args(&launch.args);
+        cmd.args(["--remount-ro", "/", "--chdir", "/work", "--"]);
+        if effective.scratch {
+            // Copy only inside the namespace. Keep .git on its own read-only
+            // mount and pass candidate filenames and user argv as data.
+            cmd.args([
+                "/usr/bin/sh",
+                "-ec",
+                r#"/usr/bin/find /candidate -mindepth 1 -maxdepth 1 ! -name .git -exec /usr/bin/cp -RP --preserve=mode,timestamps,links -t /work -- {} +; exec "$@""#,
+                "scratch",
+            ]);
+        }
+        cmd.arg(&launch.program).args(&launch.args);
         // SAFETY: only async-signal-safe fcntl calls in the forked child. Keep
         // the pinned files alive through exec, without changing parent flags.
         unsafe {
@@ -424,20 +647,58 @@ impl Sandbox {
             return Ok(Execution::unlaunched(effective, Status::Cancelled, None));
         }
         let deadline = Instant::now() + Duration::from_millis(effective.timeout_ms.into());
+        let mut recorder = match launch.log.as_deref() {
+            Some(id) => {
+                let directory = self
+                    .command_logs
+                    .as_ref()
+                    .ok_or_else(|| denied("no command log grant"))?;
+                Some(command_log::Recorder::open(directory, id).await?)
+            }
+            None => None,
+        };
+        if cancel
+            .as_mut()
+            .is_some_and(|c| !matches!(c.try_recv(), Err(oneshot::error::TryRecvError::Empty)))
+        {
+            return Ok(Execution::unlaunched(effective, Status::Cancelled, None));
+        }
+        if Instant::now() >= deadline {
+            return Ok(Execution::unlaunched(effective, Status::TimedOut, None));
+        }
         let (mut child, init) = self.spawn(&launch, &effective, false).await?;
-        let stdout = tokio::spawn(capture(child.stdout.take().unwrap()));
-        let stderr = tokio::spawn(capture(child.stderr.take().unwrap()));
-        let status = tokio::select! {
+        let sink = recorder.as_ref().map(command_log::Recorder::sink);
+        let stdout = tokio::spawn(capture_logged(
+            child.stdout.take().unwrap(),
+            sink.clone(),
+            2,
+        ));
+        let stderr = tokio::spawn(capture_logged(child.stderr.take().unwrap(), sink, 3));
+        let mut status = tokio::select! {
             biased;
             () = cancelled(cancel) => Status::Cancelled,
             () = sleep_until(deadline) => Status::TimedOut,
+            () = async { recorder.as_mut().unwrap().failed().await }, if recorder.is_some() => Status::Failed,
             exit = child.wait() => if exit?.success() {Status::Completed} else {Status::Failed},
         };
         let exit_code = reap(&mut child, init).await?;
-        let ((stdout, stdout_truncated), (stderr, stderr_truncated)) = timeout(DRAIN, async {
-            Ok::<_, io::Error>((stdout.await??, stderr.await??))
-        })
-        .await??;
+        let ((stdout, stdout_truncated, out_saved), (stderr, stderr_truncated, err_saved)) =
+            timeout(DRAIN, async {
+                Ok::<_, io::Error>((stdout.await??, stderr.await??))
+            })
+            .await??;
+        let log = if let Some(writer) = recorder {
+            let complete = writer.finish(out_saved && err_saved).await.is_ok();
+            if !complete && status == Status::Completed {
+                status = Status::Failed;
+            }
+            Some(CommandLog {
+                id: launch.log.unwrap(),
+                complete,
+            })
+        } else {
+            None
+        };
         Ok(Execution {
             stdout,
             stderr,
@@ -449,19 +710,43 @@ impl Sandbox {
                 stderr_truncated,
                 proof: None,
                 agent: None,
+                log,
             },
         })
     }
 }
 
-pub(crate) async fn capture(mut stream: impl AsyncRead + Unpin) -> io::Result<(Vec<u8>, bool)> {
-    let mut bytes = Vec::new();
-    (&mut stream)
-        .take(CAPTURE as u64)
-        .read_to_end(&mut bytes)
-        .await?;
-    let extra = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await?;
-    Ok((bytes, extra != 0))
+pub(crate) async fn capture(stream: impl AsyncRead + Unpin) -> io::Result<(Vec<u8>, bool)> {
+    let (bytes, truncated, _) = capture_logged(stream, None, 2).await?;
+    Ok((bytes, truncated))
+}
+
+async fn capture_logged(
+    mut stream: impl AsyncRead + Unpin,
+    sink: Option<transcript::Sink>,
+    channel: u8,
+) -> io::Result<(Vec<u8>, bool, bool)> {
+    let mut preview = Vec::new();
+    let mut buffer = [0; 8192];
+    let mut truncated = false;
+    let mut saved = true;
+    loop {
+        let n = stream.read(&mut buffer).await?;
+        if n == 0 {
+            return Ok((preview, truncated, saved));
+        }
+        let keep = n.min(CAPTURE - preview.len());
+        preview.extend_from_slice(&buffer[..keep]);
+        truncated |= keep != n;
+        if let Some(writer) = &sink
+            && saved
+        {
+            match writer.reserve().await {
+                Ok(permit) => permit.record(channel, &buffer[..n]),
+                Err(_) => saved = false,
+            }
+        }
+    }
 }
 
 async fn cancelled(cancel: Option<oneshot::Receiver<()>>) {
@@ -496,6 +781,7 @@ impl Execution {
                 proof: None,
                 stdout_truncated: false,
                 stderr_truncated: false,
+                log: None,
             },
         }
     }

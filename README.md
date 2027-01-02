@@ -27,8 +27,9 @@ commands, process deaths and restarts are real.
 2. The host exits inside verification after a committed flush. A new session
    reopens the branch at that exact head and invalidates the interrupted,
    replay-safe check, retaining the implementation.
-3. Two read-only commands rendezvous using file locks, so sequential execution
-   cannot pass. Both failures reach one repair callback. Rust runs the pair
+3. An application diff guard and two offline commands check the candidate.
+   The commands rendezvous using file locks, so sequential execution
+   cannot pass. Both failures and their complete logs reach one repair callback. Rust runs the pair
    again after the repair commit and admits publication only after convergence.
 4. The application checks the live base and head, then exits after inserting
    the fake publication but before acknowledging it. On restart, it reconciles
@@ -67,16 +68,25 @@ can run concurrently on one scheduler. A mutation waits for users of its
 lease, not for unrelated commands. Advisory exclusion is for cooperating
 sessions; it does not stop other Git users.
 
-`commit` checks the expected head. `publish` updates a local, unchecked-out
+`diff()` lists paths changed between the lease's base and committed head;
+the application decides whether those changes are allowed. `commit` checks
+the expected head. Private commits remain at `refs/cadre/candidates/<sha>`
+after release. `publish` updates a local, unchecked-out
 branch only if its expected head still matches. It does not push. Release
 or graceful shutdown removes private worktrees and preserves persistent
 branches. `workspace.prune` requires a matching inactive checkout.
 After abrupt loss, reconcile the actual checkout before resuming.
 
 Pass `loops` to `session.start` independently of durability. A verification
-body calls `await ctx.check(commands)` once per iteration. The group contains
-one to four commands, always offline and read-only. Rust joins them and
-reports failures in command order. This typed result determines convergence,
+body calls `await ctx.check(commands)` once per iteration, or uses
+`ctx.use(lease).check` to bind the report to a clean Git revision. Supply
+up to four parallel offline commands and optional application policy checks
+(`policies`, each with `name` and an optional failure string). A group has
+one to sixteen checks in all; policies alone are valid. `advisory` lists
+zero-based indices (commands first, then policies) whose failures do not
+block convergence. Pass these options in a second argument in Node and
+as keywords in Python. Rust joins results in definition order and returns
+`failures` separately from `advisories`. This typed result determines convergence,
 not the body's return value. Factory returns the verified Git head and reads
 it via `ctx.output(verify)`; an ordinary value like `{"failures":[]}` cannot
 stand in for execution. A missing check fails the body.
@@ -109,8 +119,17 @@ private `/home` and `/tmp`, and optionally one application-supplied executable
 at `/tool`. The driver pins mounts by descriptor, rejects symlinks and protects
 the checkout's `.git` metadata. Use a clean workspace, not a directory containing
 secrets, host sockets, nested mounts or untrusted hard links. The policy is not a
-CPU or memory quota. Scratch mounts are capped at 64 MiB each for OS commands
-and 512 MiB each for self-extracting tools.
+CPU or memory quota. Use `scratch: true` for a writable offline copy at
+`/work` with the candidate mounted read-only at `/candidate`. Run a build
+and its dependent test in the same invocation to share artifacts. Scratch
+mounts are capped at 64 MiB each for ordinary OS commands and 512 MiB each
+for scratch builds and self-extracting tools.
+
+Grant named `inputs` and `toolchains` as maps of names to canonical paths
+in the session policy. Each launch selects names explicitly using lists
+with those same keys. Inputs appear under `/inputs/<name>` and toolchain
+directories under `/tools/<name>` with their `bin` directories on `PATH`.
+Both are read-only. Do not grant entire home directories or state trees.
 
 Per-call `writable` and `network` may narrow the session grant. Network access
 shares the host network, not an endpoint allowlist. Explicit `environment`
@@ -122,10 +141,14 @@ cancels and drains outstanding work before releasing the slot. That run fails;
 the session remains usable. The Linux driver pins the namespace init before
 exec so cancellation during startup does not orphan a process holding a pipe.
 
-Each command drains both pipes, retaining the first 64 KiB of each with
-explicit truncation flags. This is diagnostic capture, not agent output.
-Do not use a truncated command capture as a complete value.
-The deadline defaults to 30 seconds (maximum five minutes), followed by at
+Each command drains both pipes, retaining the first 64 KiB of each as a
+diagnostic preview with explicit truncation flags. For full binary output
+grant a separate owner-only `commandDirectory` and set `log` to a fresh ID
+on the launch. Only `<id>.command/{stdout,stderr}` is complete, never
+`<id>.partial`. A required recording failure fails the operation even
+for advisory checks. Grant a repair read-only access with `evidence: [id]`;
+it sees `/evidence/<id>/{stdout,stderr}`, not the parent or agent transcripts.
+The deadline defaults to 30 seconds (maximum one hour), followed by at
 most 250 ms of ACP cancellation grace and bounded teardown.
 
 The Rust ACP v1 subset supports text prompts, capability checks and one-shot

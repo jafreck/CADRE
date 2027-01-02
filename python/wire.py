@@ -56,11 +56,6 @@ class Attempt(TypedDict):
     task: str
 
 
-class CheckFailure(TypedDict):
-    index: int
-    reason: str
-
-
 class Chunk1(TypedDict):
     base64: str
     kind: Literal['chunk']
@@ -70,6 +65,11 @@ class Chunk1(TypedDict):
 
 
 type Chunk = Chunk1
+
+
+class CommandLog(TypedDict):
+    complete: bool
+    id: str
 
 
 class Completion(TypedDict):
@@ -90,8 +90,12 @@ class Cost(TypedDict):
 
 class Effective(TypedDict):
     directory: str
+    evidence: list[str]
+    inputs: list[str]
     network: bool
+    scratch: bool
     timeoutMs: int
+    toolchains: list[str]
     writable: bool
 
 
@@ -103,6 +107,7 @@ class GraphPlan(TypedDict):
 class Info(TypedDict):
     baseSha: str
     branch: str
+    changedPaths: NotRequired[list[str] | None]
     clean: bool
     head: str
     leaseId: str
@@ -111,9 +116,14 @@ class Info(TypedDict):
 class Launch(TypedDict):
     args: NotRequired[list[str]]
     directory: NotRequired[str | None]
+    evidence: NotRequired[list[str]]
+    inputs: NotRequired[list[str]]
+    log: NotRequired[str | None]
     network: NotRequired[bool | None]
     program: str
+    scratch: NotRequired[bool]
     timeoutMs: NotRequired[int | None]
+    toolchains: NotRequired[list[str]]
     writable: NotRequired[bool | None]
 
 
@@ -142,22 +152,26 @@ class Operation4(TypedDict):
 
 
 class Operation5(TypedDict):
+    action: Literal['diff']
+
+
+class Operation6(TypedDict):
     action: Literal['publish']
     branch: str
     expectedHead: str
 
 
-class Operation6(TypedDict):
+class Operation7(TypedDict):
     action: Literal['release']
 
 
-class Operation7(TypedDict):
+class Operation8(TypedDict):
     action: Literal['prune']
     branch: str
     expectedHead: str
 
 
-type Operation = Operation1 | Operation2 | Operation3 | Operation4 | Operation5 | Operation6 | Operation7
+type Operation = Operation1 | Operation2 | Operation3 | Operation4 | Operation5 | Operation6 | Operation7 | Operation8
 
 
 class Outcome1(TypedDict):
@@ -205,13 +219,21 @@ type OutputRequest = OutputRequest1 | OutputRequest2
 
 
 class Policy(TypedDict):
+    commandDirectory: NotRequired[str | None]
     environment: NotRequired[dict[str, str]]
+    inputs: NotRequired[dict[str, str]]
     maxResultBytes: NotRequired[int | None]
     network: NotRequired[bool]
     root: str
     tool: NotRequired[str | None]
+    toolchains: NotRequired[dict[str, str]]
     transcriptDirectory: NotRequired[str | None]
     writable: NotRequired[bool]
+
+
+class PolicyCheck(TypedDict):
+    failure: NotRequired[str | None]
+    name: str
 
 
 class Problem(TypedDict):
@@ -288,9 +310,11 @@ class Request2(TypedDict):
 
 
 class Params2(TypedDict):
+    advisory: NotRequired[list[int]]
     commands: list[Launch]
     invocation: int
     leaseId: NotRequired[str | None]
+    policies: NotRequired[list[PolicyCheck]]
 
 
 class Request3(TypedDict):
@@ -438,11 +462,6 @@ class RetryState(TypedDict):
     feedback: Retry
 
 
-class Round(TypedDict):
-    failures: list[CheckFailure]
-    repaired: bool
-
-
 class State1(TypedDict):
     status: Literal['ready']
 
@@ -499,25 +518,10 @@ class Usage(TypedDict):
     totalTokens: NotRequired[int | None]
 
 
-class Verification(TypedDict):
-    failures: list[CheckFailure]
-
-
 class VerificationLoop(TypedDict):
     body: str
     maxIterations: int
     repair: str
-
-
-class Action3(TypedDict):
-    bindings: dict[str, int]
-    callback: str
-    durable: NotRequired[Context | None]
-    failures: NotRequired[list[CheckFailure]]
-    invocation: int
-    iteration: NotRequired[int]
-    retry: NotRequired[Retry | None]
-    type: Literal['invoke']
 
 
 class Action8(TypedDict):
@@ -548,6 +552,13 @@ class AgentOutcome(TypedDict):
     usage: Usage
 
 
+class CheckFailure(TypedDict):
+    index: int
+    log: NotRequired[CommandLog | None]
+    policy: NotRequired[str | None]
+    reason: str
+
+
 class Expansion(TypedDict):
     id: str
     tasks: list[Task]
@@ -564,6 +575,7 @@ class Report(TypedDict):
     agent: NotRequired[AgentOutcome | None]
     effective: Effective
     exitCode: NotRequired[int | None]
+    log: NotRequired[CommandLog | None]
     proof: NotRequired[Proof | None]
     status: Status
     stderrTruncated: bool
@@ -623,14 +635,9 @@ class ResultBody2(TypedDict):
     stdout: str
 
 
-class ResultBody3(TypedDict):
-    invocation: int
-    verification: Verification
-
-
-type ResultBody = ResultBody1 | ResultBody2 | ResultBody3 | ResultBody4 | ResultBody5 | ResultBody6 | dict[
-    str, Any
-]
+class Round(TypedDict):
+    failures: list[CheckFailure]
+    repaired: bool
 
 
 class Snapshot(TypedDict):
@@ -647,6 +654,23 @@ class Snapshot(TypedDict):
     version: str
     workflowId: str
     writer: str
+
+
+class Verification(TypedDict):
+    advisories: NotRequired[list[CheckFailure]]
+    failures: list[CheckFailure]
+    revision: NotRequired[str | None]
+
+
+class Action3(TypedDict):
+    bindings: dict[str, int]
+    callback: str
+    durable: NotRequired[Context | None]
+    failures: NotRequired[list[CheckFailure]]
+    invocation: int
+    iteration: NotRequired[int]
+    retry: NotRequired[Retry | None]
+    type: Literal['invoke']
 
 
 class Action5(TypedDict):
@@ -668,20 +692,11 @@ class Durable(TypedDict):
     writer: str
 
 
-class Reply1(TypedDict):
-    id: int
-    kind: Literal['ok']
-    result: ResultBody
-
-
 class Reply3(TypedDict):
     event: Action
     handleId: int
     kind: Literal['event']
     seq: int
-
-
-type Reply = Reply1 | Reply2 | Reply3
 
 
 class Params12(TypedDict):
@@ -699,6 +714,25 @@ class Request14(TypedDict):
 
 
 type Request = Request1 | Request2 | Request3 | Request4 | Request5 | Request6 | Request7 | Request8 | Request9 | Request10 | Request11 | Request12 | Request13 | Request14 | Request15 | Request16 | Request17
+
+
+class ResultBody3(TypedDict):
+    invocation: int
+    verification: Verification
+
+
+type ResultBody = ResultBody1 | ResultBody2 | ResultBody3 | ResultBody4 | ResultBody5 | ResultBody6 | dict[
+    str, Any
+]
+
+
+class Reply1(TypedDict):
+    id: int
+    kind: Literal['ok']
+    result: ResultBody
+
+
+type Reply = Reply1 | Reply2 | Reply3
 
 
 type Frame = Request | Reply | Chunk

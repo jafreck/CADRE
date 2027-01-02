@@ -7,9 +7,41 @@ use std::sync::Arc;
 use tokio::sync::{Mutex, OwnedRwLockReadGuard, RwLock, oneshot};
 use tokio::task::JoinSet;
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyCheck {
+    name: String,
+    failure: Option<String>,
+}
+
+#[derive(Default)]
+pub struct Checks {
+    pub commands: Vec<Launch>,
+    pub policies: Vec<PolicyCheck>,
+    pub advisory: Vec<u8>,
+    pub candidate: Option<(String, Arc<Mutex<Workspace>>)>,
+}
+
+impl Checks {
+    async fn revision(&self) -> io::Result<Option<String>> {
+        let Some((id, manager)) = &self.candidate else {
+            return Ok(None);
+        };
+        let info = manager
+            .lock()
+            .await
+            .apply(Operation::Inspect {}, Some(id))
+            .await?;
+        if !info.clean {
+            return Err(io::Error::other("verification requires a clean candidate"));
+        }
+        Ok(Some(info.head))
+    }
+}
+
 pub enum Work {
     Verify,
-    Check(Vec<Launch>),
+    Check(Checks),
     Exec(Launch),
     Agent(Launch, Agent),
 }
@@ -200,7 +232,24 @@ impl Jobs {
                     .map(|key| (key, effective.timeout_ms));
                 (1, quota, Some(effective))
             }
-            Work::Check(commands) => (commands.len(), None, None),
+            Work::Check(group) => {
+                let size = group.commands.len() + group.policies.len();
+                let valid = |s: &str| !s.trim().is_empty() && s.len() <= 128;
+                if !(1..=16).contains(&size)
+                    || group.advisory.iter().any(|&i| usize::from(i) >= size)
+                    || group
+                        .policies
+                        .iter()
+                        .any(|p| !valid(&p.name) || p.failure.as_deref().is_some_and(|s| !valid(s)))
+                {
+                    return vec![invalid(
+                        id,
+                        "INVALID_REQUEST",
+                        "expected a nonempty group of named checks",
+                    )];
+                }
+                (group.commands.len(), None, None)
+            }
             _ => (1, None, None),
         };
         let mut job = Job {
@@ -208,7 +257,14 @@ impl Jobs {
             _lease: access,
             ..Default::default()
         };
-        match admission.request(now, id, slots, quota) {
+        // The application evaluated policy checks under its existing callback
+        // grant. Only the confined commands require process admission.
+        let permit = if check && slots == 0 {
+            Ok(Permit::Run)
+        } else {
+            admission.request(now, id, slots, quota)
+        };
+        match permit {
             Ok(Permit::Run) => job.cancel = Some(self.spawn(id, work, sandbox, effective)),
             Ok(Permit::Wait) => {
                 job.pending = Some(Box::new(Pending {
@@ -248,7 +304,7 @@ impl Jobs {
         let grant = effective.map(|policy| (Instant::now(), policy));
         self.workers.spawn(async move {
             let done = match work {
-                Work::Check(commands) => Completed::Checked(check(sandbox, commands, stop).await),
+                Work::Check(group) => Completed::Checked(check(sandbox, group, stop).await),
                 _ => Completed::Process(execute(sandbox, work, stop, grant).await.map(Box::new)),
             };
             (id, done)
@@ -377,20 +433,24 @@ impl Jobs {
 
 async fn check(
     sandbox: Arc<Sandbox>,
-    mut commands: Vec<Launch>,
+    mut group: Checks,
     mut stop: oneshot::Receiver<()>,
 ) -> io::Result<Verification> {
     if !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
         return Ok(Verification {
-            failures: (0..commands.len())
+            failures: (0..group.commands.len())
                 .map(|index| CheckFailure {
                     index: index as u8,
                     reason: "Cancelled".into(),
+                    log: None,
+                    policy: None,
                 })
                 .collect(),
+            ..Default::default()
         });
     }
-    for command in &mut commands {
+    let revision = group.revision().await?;
+    for command in &mut group.commands {
         if command.writable == Some(true) || command.network == Some(true) {
             return Err(io::Error::other("checks must be offline and read-only"));
         }
@@ -400,14 +460,20 @@ async fn check(
     }
     let mut children = JoinSet::new();
     let mut cancels = Vec::new();
-    for (index, command) in commands.into_iter().enumerate() {
+    let count = group.commands.len();
+    for (index, command) in group.commands.drain(..).enumerate() {
         let sandbox = sandbox.clone();
         let (cancel, signal) = oneshot::channel();
         cancels.push(cancel);
         children.spawn(async move {
             let report = sandbox.exec(command, Some(signal)).await?.report;
+            if report.log.as_ref().is_some_and(|log| !log.complete) {
+                return Err(io::Error::other("required command log incomplete"));
+            }
             Ok::<_, io::Error>((report.status != Status::Completed).then(|| CheckFailure {
                 index: index as u8,
+                log: report.log,
+                policy: None,
                 reason: match (report.status, report.exit_code) {
                     (Status::Failed, Some(code)) => format!("exit {code}"),
                     (status, _) => format!("{status:?}"),
@@ -435,7 +501,27 @@ async fn check(
         }
     }
     failures.sort_unstable_by_key(|failure| failure.index);
-    Ok(Verification { failures })
+    if group.revision().await? != revision {
+        return Err(io::Error::other("candidate changed during verification"));
+    }
+    for (index, policy) in group.policies.into_iter().enumerate() {
+        if let Some(reason) = policy.failure {
+            failures.push(CheckFailure {
+                index: (count + index) as u8,
+                policy: Some(policy.name),
+                reason,
+                log: None,
+            });
+        }
+    }
+    let (advisories, failures) = failures
+        .into_iter()
+        .partition(|f| group.advisory.contains(&f.index));
+    Ok(Verification {
+        failures,
+        advisories,
+        revision,
+    })
 }
 
 fn unlaunched(effective: Effective, status: Status) -> Execution {
@@ -491,7 +577,16 @@ mod tests {
         command.directory = Some("Cargo.toml".into());
         let (cancel, stop) = oneshot::channel();
         cancel.send(()).unwrap();
-        let result = check(sandbox(), vec![command; 3], stop).await.unwrap();
+        let result = check(
+            sandbox(),
+            Checks {
+                commands: vec![command; 3],
+                ..Default::default()
+            },
+            stop,
+        )
+        .await
+        .unwrap();
         let reasons: Vec<_> = result
             .failures
             .iter()

@@ -592,6 +592,7 @@ impl Sandbox {
                 stderr_truncated: false,
                 proof: None,
                 agent: Some(result),
+                log: None,
             },
             stdout: vec![],
             stderr: vec![],

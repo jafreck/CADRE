@@ -24,6 +24,7 @@ def run(root: Path, host: str, case: str) -> dict:
     db.row_factory = sqlite3.Row
     db.executescript((ROOT / "tests/store.sql").read_text() + LEDGER)
     commands = {"node": ["node", "node/factory.ts"], "python": [sys.executable, "python/factory.py"]}
+    (root / "commands").mkdir(mode=0o700)
     success = case in ("success", "recorded")
     steps = [("interrupt", 75), ("publish", 75), ("resume", 0)] if success else [("normal", 2)]
     if case == "recorded":
@@ -83,11 +84,16 @@ def run(root: Path, host: str, case: str) -> dict:
     for i, check in enumerate(checks):
         assert check["iteration"] == i+1 and check["head"] == commits[i]["head"]
         check["report"] = json.loads(check["report"])
+        assert check["report"]["revision"] == check["head"]
         failures = check["report"]["failures"]
         if i == 1 and success:
             assert not failures
         else:
             assert [item["reason"] for item in failures] == ["exit 11", "exit 12"]
+            for side, failure in zip(("left", "right"), failures, strict=True):
+                assert failure["log"]["complete"]
+                log = root / "commands" / (failure["log"]["id"] + ".command")
+                assert (log / "stderr").read_bytes() == b"x" * 70000 + side.encode()
     terminal = snapshots[-1]
     if success:
         assert terminal["state"]["status"] == "completed"

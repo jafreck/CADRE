@@ -30,9 +30,14 @@ export type Request = (
   | {
       method: "sandbox.check";
       params: {
+        /**
+         * @default []
+         */
+        advisory?: number[];
         commands: Launch[];
         invocation: number;
         leaseId?: string | null;
+        policies?: PolicyCheck[];
       };
     }
   | {
@@ -171,6 +176,9 @@ export type Operation =
     }
   | {
       action: "inspect";
+    }
+  | {
+      action: "diff";
     }
   | {
       action: "publish";
@@ -422,10 +430,17 @@ export type Chunk = {
 };
 
 export interface Policy {
+  commandDirectory?: string | null;
   /**
    * @default {}
    */
   environment?: {
+    [k: string]: string;
+  };
+  /**
+   * @default {}
+   */
+  inputs?: {
     [k: string]: string;
   };
   maxResultBytes?: number | null;
@@ -435,6 +450,12 @@ export interface Policy {
   network?: boolean;
   root: string;
   tool?: string | null;
+  /**
+   * @default {}
+   */
+  toolchains?: {
+    [k: string]: string;
+  };
   transcriptDirectory?: string | null;
   /**
    * @default false
@@ -447,10 +468,31 @@ export interface Launch {
    */
   args?: string[];
   directory?: string | null;
+  /**
+   * @default []
+   */
+  evidence?: string[];
+  /**
+   * @default []
+   */
+  inputs?: string[];
+  log?: string | null;
   network?: boolean | null;
   program: string;
+  /**
+   * @default false
+   */
+  scratch?: boolean;
   timeoutMs?: number | null;
+  /**
+   * @default []
+   */
+  toolchains?: string[];
   writable?: boolean | null;
+}
+export interface PolicyCheck {
+  failure?: string | null;
+  name: string;
 }
 export interface Agent {
   /**
@@ -503,7 +545,9 @@ export interface Task {
   weight?: number;
 }
 /**
- * Authorizes a fresh callback grant, not an implicit second agent launch.
+ * Authorizes fresh callback grants, not implicit agent launches. Each budget
+ * permits up to eight retries. The delay plus any rate-limit hint is capped
+ * at 60 seconds, and unfinished retries restart their full delay on resume.
  */
 export interface RetryPolicy {
   corrections: number;
@@ -561,6 +605,9 @@ export interface RetryState {
   delayMs: number;
   feedback: Retry;
 }
+/**
+ * Last retryable failure and cumulative budgets consumed by this task.
+ */
 export interface Retry {
   code: string;
   corrections: number;
@@ -572,7 +619,13 @@ export interface Round {
 }
 export interface CheckFailure {
   index: number;
+  log?: CommandLog | null;
+  policy?: string | null;
   reason: string;
+}
+export interface CommandLog {
+  complete: boolean;
+  id: string;
 }
 export interface Attempt {
   attemptId: string;
@@ -599,6 +652,7 @@ export interface Report {
   agent?: AgentOutcome | null;
   effective: Effective;
   exitCode?: number | null;
+  log?: CommandLog | null;
   proof?: Proof | null;
   status: Status;
   stderrTruncated: boolean;
@@ -632,8 +686,12 @@ export interface Cost {
 }
 export interface Effective {
   directory: string;
+  evidence: string[];
+  inputs: string[];
   network: boolean;
+  scratch: boolean;
   timeoutMs: number;
+  toolchains: string[];
   writable: boolean;
 }
 export interface Proof {
@@ -642,11 +700,14 @@ export interface Proof {
   workspaceWritable: boolean;
 }
 export interface Verification {
+  advisories?: CheckFailure[];
   failures: CheckFailure[];
+  revision?: string | null;
 }
 export interface Info {
   baseSha: string;
   branch: string;
+  changedPaths?: string[] | null;
   clean: boolean;
   head: string;
   leaseId: string;

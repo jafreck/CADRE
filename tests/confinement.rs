@@ -4,6 +4,7 @@ use cadre_runtime::execution::{
 };
 use serde_json::json;
 use std::fs;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -270,4 +271,281 @@ async fn construction_and_wire_policy_cannot_widen_the_grant() {
     }
     let proof = sandbox.verify().await.unwrap();
     assert!(!proof.proof.unwrap().workspace_writable);
+}
+
+#[tokio::test]
+async fn selected_inputs_and_toolchains_are_pinned_read_only_and_not_inherited() {
+    let dir = tempfile::tempdir_in("target").unwrap();
+    let base = dir.path();
+    for path in ["work", "source", "compiler/bin", "unused/bin"] {
+        fs::create_dir_all(base.join(path)).unwrap();
+    }
+    fs::write(base.join("source/text"), "source").unwrap();
+    fs::write(base.join("brief"), "attachment").unwrap();
+    fs::write(base.join("private"), "not selected").unwrap();
+    let program = base.join("compiler/bin/show");
+    fs::write(
+        &program,
+        r#"#!/usr/bin/sh
+set -e
+test "$PATH" = /tools/compiler/bin:/usr/bin:/bin
+test ! -e /tools/unused
+test ! -e /inputs/private
+for file in /inputs/source/text /inputs/brief.txt "$0"; do
+    if (echo bad >> "$file") 2>/dev/null; then exit 1; fi
+done
+cat /inputs/source/text /inputs/brief.txt
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    symlink("show", base.join("compiler/bin/alias")).unwrap();
+    fs::write(base.join("compiler/bin/plain"), "not executable").unwrap();
+    let sandbox = Sandbox::new(
+        serde_json::from_value(json!({
+            "root": base.join("work"),
+            "inputs": {"source":base.join("source"), "brief.txt":base.join("brief"),
+                "private":base.join("private")},
+            "toolchains": {"compiler":base.join("compiler"), "unused":base.join("unused")}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    for name in ["compiler", "source", "brief"] {
+        fs::rename(base.join(name), base.join(format!("{name}.old"))).unwrap();
+        symlink("private", base.join(name)).unwrap();
+    }
+    let mut launch: Launch = serde_json::from_value(json!({
+        "program":"/tools/compiler/bin/show", "inputs":["source", "brief.txt"],
+        "toolchains":["compiler"], "timeoutMs":900000
+    }))
+    .unwrap();
+    let result = sandbox.exec(launch.clone(), None).await.unwrap();
+    assert_eq!(result.report.status, Status::Completed, "{result:?}");
+    assert_eq!(result.stdout, b"sourceattachment");
+    let effective = result.report.effective;
+    assert_eq!(effective.inputs, launch.inputs);
+    assert_eq!(effective.toolchains, launch.toolchains);
+    assert_eq!(effective.timeout_ms, 900_000);
+    for file in ["alias", "plain", "../bin/show", "/show"] {
+        launch.program = format!("/tools/compiler/bin/{file}");
+        assert!(sandbox.resolve(&launch).is_err(), "{file}");
+    }
+    launch.program = "/tools/compiler/bin/show".into();
+    launch.toolchains.clear();
+    assert!(sandbox.resolve(&launch).is_err());
+
+    let ordinary = Launch::new(
+        "/usr/bin/sh",
+        [
+            "-ec",
+            "test ! -e /inputs; test ! -e /tools; test \"$PATH\" = /usr/bin:/bin",
+        ],
+    );
+    let result = sandbox.exec(ordinary, None).await.unwrap();
+    assert_eq!(result.report.status, Status::Completed, "{result:?}");
+    assert_eq!(fs::read(base.join("private")).unwrap(), b"not selected");
+}
+
+#[tokio::test]
+async fn scratch_shares_build_outputs_only_inside_one_offline_command() {
+    let dir = tempfile::tempdir_in("target").unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join(".git")).unwrap();
+    fs::write(root.join(".git/HEAD"), "protected").unwrap();
+    fs::write(root.join(".source file"), "candidate").unwrap();
+    symlink(".source file", root.join("source")).unwrap();
+    let sandbox = Sandbox::new(Policy {
+        root: root.into(),
+        writable: true,
+        network: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut launch = Launch::new(
+        "/usr/bin/sh",
+        [
+            "-ec",
+            r#"
+test "$1" = '$(touch surprise)'
+test "$PWD" = /work && test "$HOME" = /home && test "$TMPDIR" = /tmp
+test -L source
+test ! -e build
+test ! -e "$HOME/cache"
+test ! -e "$TMPDIR/cache"
+touch "$HOME/cache" "$TMPDIR/cache"
+cat source > build
+test "$(cat build)" = candidate
+echo compiled > source
+test "$(cat /candidate/source)" = candidate
+test "$(cat .git/HEAD)" = protected
+for file in /candidate/source /candidate/.git/HEAD .git/HEAD; do
+    if (echo bad >> "$file") 2>/dev/null; then exit 1; fi
+done
+/usr/bin/python3 -I -c "$2"
+"#,
+            "build",
+            "$(touch surprise)",
+            include_str!("../src/probe.py"),
+        ],
+    );
+    launch.scratch = true;
+    for _ in 0..2 {
+        let result = sandbox.exec(launch.clone(), None).await.unwrap();
+        assert_eq!(result.report.status, Status::Completed, "{result:?}");
+        let effective = result.report.effective;
+        assert!(effective.scratch && !effective.writable && !effective.network);
+        let proof: cadre_runtime::execution::Proof =
+            serde_json::from_slice(&result.stdout).unwrap();
+        assert!(proof.workspace_writable && proof.network_denied);
+    }
+    assert_eq!(fs::read(root.join("source")).unwrap(), b"candidate");
+    assert_eq!(fs::read(root.join(".git/HEAD")).unwrap(), b"protected");
+    assert!(!root.join("build").exists() && !root.join("surprise").exists());
+    launch.writable = Some(true);
+    assert!(sandbox.resolve(&launch).is_err());
+    launch.writable = None;
+    launch.network = Some(true);
+    assert!(sandbox.resolve(&launch).is_err());
+}
+
+#[test]
+fn grants_reject_unsafe_paths_and_private_log_aliases() {
+    let dir = tempfile::tempdir_in("target").unwrap();
+    let base = dir.path();
+    for path in [
+        "work",
+        "private",
+        "private/command",
+        "compiler",
+        "valid",
+        "valid/bin",
+    ] {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(base.join(path))
+            .unwrap();
+    }
+    fs::write(base.join("private/secret"), "sensitive").unwrap();
+    fs::write(base.join("private/command/tool"), "tool").unwrap();
+    fs::hard_link(base.join("private/secret"), base.join("alias")).unwrap();
+    symlink("private", base.join("link")).unwrap();
+    symlink("/usr/bin", base.join("compiler/bin")).unwrap();
+    for mut policy in [
+        json!({"inputs":{"../escape":base.join("private")}}),
+        json!({"toolchains":{"a:b":base.join("valid")}}),
+        json!({"toolchains":{"unsafe":base.join("compiler")}}),
+        json!({"inputs":{"system":"/etc/passwd"}}),
+        json!({"inputs":{"link":base.join("link")}}),
+        json!({"commandDirectory":base.join("work")}),
+        json!({"commandDirectory":base.join("private"),"inputs":{"log":base.join("private/secret")}}),
+        json!({"transcriptDirectory":base.join("private"),"inputs":{"alias":base.join("alias")}}),
+        json!({"transcriptDirectory":base.join("private"),"commandDirectory":base.join("private/command")}),
+        json!({"commandDirectory":base.join("private/command"), "tool":base.join("private/command/tool")}),
+    ] {
+        policy["root"] = json!(base.join("work"));
+        assert!(
+            Sandbox::new(serde_json::from_value(policy.clone()).unwrap()).is_err(),
+            "{policy}"
+        );
+    }
+    fs::set_permissions(base.join("private"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        Sandbox::new(Policy {
+            root: base.join("work"),
+            command_directory: Some(base.join("private")),
+            ..Default::default()
+        })
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn only_selected_finalized_command_streams_reach_a_repair() {
+    let dir = tempfile::tempdir_in("target").unwrap();
+    let root = dir.path().join("work");
+    let logs = dir.path().join("logs");
+    fs::create_dir(&root).unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&logs).unwrap();
+    let sandbox = Sandbox::new(Policy {
+        root: root.clone(),
+        writable: true,
+        command_directory: Some(logs.clone()),
+        tool: Some(fs::canonicalize("tests/acp_peer.py").unwrap()),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut record = Launch::new(
+        "/usr/bin/sh",
+        [
+            "-ec",
+            "echo out; head -c 70000 /dev/zero >&2; printf last >&2",
+        ],
+    );
+    record.log = Some("build_1".into());
+    let result = sandbox.exec(record, None).await.unwrap();
+    assert!(result.report.stderr_truncated && result.report.log.unwrap().complete);
+    let pinned = dir.path().join("original");
+    fs::rename(&logs, &pinned).unwrap();
+    fs::create_dir(&logs).unwrap();
+    fs::write(pinned.join("build_1.command/other"), "private").unwrap();
+    fs::create_dir(pinned.join("other.command")).unwrap();
+    symlink(
+        "../build_1.command/stdout",
+        pinned.join("other.command/stdout"),
+    )
+    .unwrap();
+    fs::write(pinned.join("other.command/stderr"), "secret").unwrap();
+    fs::create_dir(pinned.join("unfinished.partial")).unwrap();
+    for stream in ["stdout", "stderr"] {
+        fs::write(pinned.join("unfinished.partial").join(stream), "partial").unwrap();
+    }
+    let mut repair = Launch::new(
+        "/usr/bin/sh",
+        [
+            "-ec",
+            r#"
+test "$(cat /evidence/build_1/stdout)" = out
+test "$(tail -c4 /evidence/build_1/stderr)" = last
+test ! -e /evidence/build_1/other
+test ! -e /evidence/other
+test ! -e /evidence/other.command
+test ! -e /evidence/unfinished.partial
+if (echo bad >> /evidence/build_1/stderr) 2>/dev/null; then exit 1; fi
+"#,
+        ],
+    );
+    repair.evidence.push("build_1".into());
+    let result = sandbox.exec(repair, None).await.unwrap();
+    assert_eq!(result.report.status, Status::Completed, "{result:?}");
+    assert_eq!(result.report.effective.evidence, ["build_1"]);
+    for opts in [
+        json!({"evidence":["other"]}),
+        json!({"evidence":["unfinished"], "log":"denied"}),
+        json!({"evidence":["../build_1"]}),
+        json!({"evidence":["build_1","build_1"]}),
+        json!({"inputs":["missing"]}),
+        json!({"toolchains":["missing"]}),
+        json!({"timeoutMs":3_600_001}),
+    ] {
+        let mut request = opts;
+        request["program"] = json!("/usr/bin/touch");
+        request["args"] = json!(["ran"]);
+        assert!(
+            sandbox
+                .exec(serde_json::from_value(request).unwrap(), None)
+                .await
+                .is_err()
+        );
+    }
+    for scratch in [false, true] {
+        let mut agent = Launch::new("/tool", ["audit"]);
+        agent.scratch = scratch;
+        agent.log = (!scratch).then(|| "agent".into());
+        let result = sandbox.agent(agent, Agent::default(), None).await.unwrap();
+        assert!(!result.report.agent.unwrap().launched);
+    }
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    assert!(!pinned.join("agent.partial").exists());
+    assert!(!pinned.join("denied.partial").exists());
 }

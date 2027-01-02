@@ -52,6 +52,10 @@ enum Call {
     #[serde(rename = "sandbox.check")]
     Check {
         commands: Vec<Launch>,
+        #[serde(default)]
+        policies: Vec<jobs::PolicyCheck>,
+        #[serde(default)]
+        advisory: Vec<u8>,
         invocation: u32,
         lease_id: Option<String>,
     },
@@ -389,8 +393,20 @@ impl Session {
                 let (work, lease) = match call {
                     Call::Verify { lease_id, .. } => (Work::Verify, lease_id),
                     Call::Check {
-                        commands, lease_id, ..
-                    } => (Work::Check(commands), lease_id),
+                        commands,
+                        policies,
+                        advisory,
+                        lease_id,
+                        ..
+                    } => (
+                        Work::Check(jobs::Checks {
+                            commands,
+                            policies,
+                            advisory,
+                            candidate: lease_id.clone().zip(self.jobs.workspace.clone()),
+                        }),
+                        lease_id,
+                    ),
                     Call::Exec {
                         launch, lease_id, ..
                     } => (Work::Exec(launch), lease_id),

@@ -16,7 +16,7 @@ const SLOTS: usize = 32;
 const CHUNK: usize = 8192;
 
 enum Work {
-    Record(Vec<u8>),
+    Record(u8, Vec<u8>),
     Finish,
 }
 
@@ -35,14 +35,10 @@ impl Permit<'_> {
     // Consume immediately after successful pipe I/O, without an intervening await.
     pub(super) fn record(self, channel: u8, bytes: &[u8]) {
         assert!((1..=3).contains(&channel) && bytes.len() <= CHUNK);
-        let mut frame = Vec::with_capacity(11 + bytes.len());
-        frame.resize(8, 0); // The single writer assigns sequence numbers in queue order.
-        frame.push(channel);
-        frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
-        frame.extend_from_slice(bytes);
+        let record = Work::Record(channel, bytes.to_vec());
         // Serialize the idle -> busy transition with the writer's empty check.
         self.deadline.send_if_modified(|deadline| {
-            self.slot.send(Work::Record(frame));
+            self.slot.send(record);
             let idle = deadline.is_none();
             deadline.get_or_insert_with(|| Instant::now() + STALL);
             idle
@@ -88,7 +84,7 @@ pub(super) struct Recorder {
     done: oneshot::Receiver<io::Result<Artifact>>,
 }
 
-struct Artifact {
+pub(super) struct Artifact {
     directory: File,
     partial: String,
     complete: String,
@@ -96,6 +92,16 @@ struct Artifact {
 
 impl Artifact {
     fn create(directory: &File, id: &str) -> io::Result<(Self, File)> {
+        Self::claim(directory, id, "transcript", AtFlags::empty(), create_file)
+    }
+
+    pub(super) fn claim(
+        directory: &File,
+        id: &str,
+        suffix: &str,
+        remove: AtFlags,
+        create: fn(&File, &str) -> io::Result<File>,
+    ) -> io::Result<(Self, File)> {
         if !(1..=128).contains(&id.len())
             || !id
                 .bytes()
@@ -105,19 +111,14 @@ impl Artifact {
         }
         let directory = directory.try_clone()?;
         let partial = format!("{id}.partial");
-        let complete = format!("{id}.transcript");
-        let file = File::from(openat(
-            &directory,
-            &partial,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        )?);
+        let complete = format!("{id}.{suffix}");
+        let file = create(&directory, &partial)?;
         // Claim the partial first: a concurrent finalization cannot slip between
         // checking the complete name and claiming the same ID.
         match statat(&directory, &complete, AtFlags::SYMLINK_NOFOLLOW) {
             Err(Errno::NOENT) => {}
             other => {
-                let _ = unlinkat(&directory, &partial, AtFlags::empty());
+                let _ = unlinkat(&directory, &partial, remove);
                 other?;
                 return Err(io::ErrorKind::AlreadyExists.into());
             }
@@ -134,15 +135,33 @@ impl Artifact {
     }
 }
 
+pub(super) fn create_file(directory: &File, name: &str) -> io::Result<File> {
+    Ok(openat(
+        directory,
+        name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?
+    .into())
+}
+
 impl Recorder {
     pub(super) async fn open(directory: &File, id: &str) -> io::Result<Self> {
+        Self::open_with(directory, id, Artifact::create).await
+    }
+
+    pub(super) async fn open_with<W: Output>(
+        directory: &File,
+        id: &str,
+        create: fn(&File, &str) -> io::Result<(Artifact, W)>,
+    ) -> io::Result<Self> {
         let directory = directory.try_clone()?;
         let id = id.to_owned();
         let (opened, ready) = oneshot::channel();
         // Even opening the file can stall. Tokio waits for its blocking pool
         // during shutdown, so use the same independent writer for setup.
         std::thread::Builder::new().spawn(move || {
-            let (target, file) = match Artifact::create(&directory, &id) {
+            let (target, output) = match create(&directory, &id) {
                 Ok(pair) => pair,
                 Err(error) => {
                     let _ = opened.send(Err(error));
@@ -153,7 +172,7 @@ impl Recorder {
             let deadline = sink.deadline.clone();
             let (reply, done) = oneshot::channel();
             if opened.send(Ok(Self { sink, done })).is_ok() {
-                let _ = reply.send(write_log(file, pending, deadline, target));
+                let _ = reply.send(write_log(output, pending, deadline, target));
             }
         })?;
         tokio::time::timeout(STALL, ready)
@@ -174,7 +193,7 @@ impl Recorder {
 
     pub(super) async fn finish(self, drained: bool) -> io::Result<()> {
         if !drained {
-            return Err(io::Error::other("transcript pipes not drained"));
+            return Err(io::Error::other("recording pipes not drained"));
         }
         let end = Instant::now() + STALL;
         let target = timeout_at(end, async {
@@ -198,13 +217,41 @@ impl Recorder {
     }
 }
 
+pub(super) trait Output: 'static {
+    fn start(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    fn record(&mut self, sequence: u64, channel: u8, bytes: &[u8]) -> io::Result<()>;
+    /// Return the partial file or directory to sync, close and publish.
+    fn finish(self) -> io::Result<File>;
+}
+
+impl Output for File {
+    fn start(&mut self) -> io::Result<()> {
+        self.write_all(b"CADRE\x01")
+    }
+
+    fn record(&mut self, sequence: u64, channel: u8, bytes: &[u8]) -> io::Result<()> {
+        let mut header = [0; 11];
+        header[..8].copy_from_slice(&sequence.to_be_bytes());
+        header[8] = channel;
+        header[9..].copy_from_slice(&(bytes.len() as u16).to_be_bytes());
+        self.write_all(&header)?;
+        self.write_all(bytes)
+    }
+
+    fn finish(self) -> io::Result<File> {
+        Ok(self)
+    }
+}
+
 fn write_log(
-    mut file: File,
+    mut output: impl Output,
     mut pending: mpsc::Receiver<Work>,
     deadline: watch::Sender<Option<Instant>>,
     target: Artifact,
 ) -> io::Result<Artifact> {
-    file.write_all(b"CADRE\x01")?;
+    output.start()?;
     let mut sequence = 0_u64;
     loop {
         if !deadline.send_if_modified(|end| {
@@ -218,15 +265,19 @@ fn write_log(
             return Err(io::ErrorKind::TimedOut.into());
         }
         match pending.blocking_recv() {
-            Some(Work::Record(mut frame)) => {
-                frame[..8].copy_from_slice(&sequence.to_be_bytes());
-                file.write_all(&frame)?;
+            Some(Work::Record(channel, bytes)) => {
+                output.record(sequence, channel, &bytes)?;
                 sequence += 1;
             }
             Some(Work::Finish) => break,
             None => return Err(io::ErrorKind::BrokenPipe.into()),
         }
     }
+    sync_close(output.finish()?, &target.directory, &target.partial)?;
+    Ok(target)
+}
+
+pub(super) fn sync_close(mut file: File, directory: &File, name: &str) -> io::Result<()> {
     file.flush()?;
     file.sync_all()?;
     let metadata = file.metadata()?;
@@ -239,15 +290,11 @@ fn write_log(
     if unsafe { close(file.into_raw_fd()) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    let entry = statat(
-        &target.directory,
-        &target.partial,
-        AtFlags::SYMLINK_NOFOLLOW,
-    )?;
+    let entry = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
     if (entry.st_dev, entry.st_ino) != (metadata.dev(), metadata.ino()) {
-        return Err(io::Error::other("transcript file changed"));
+        return Err(io::Error::other("recording entry changed"));
     }
-    Ok(target)
+    Ok(())
 }
 
 #[cfg(test)]

@@ -39,6 +39,7 @@ pub enum Operation {
         message: String,
     },
     Inspect {},
+    Diff {},
     Publish {
         branch: String,
         expected_head: String,
@@ -58,6 +59,8 @@ pub struct Info {
     pub head: String,
     pub base_sha: String,
     pub clean: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed_paths: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, Serialize, PartialEq)]
@@ -288,13 +291,20 @@ impl Workspace {
                 "expected separate authorized repository and checkout root",
             ));
         }
-        if let Some(logs) = &policy.transcript_directory
-            && (logs.canonicalize()? != *logs
+        for path in policy
+            .transcript_directory
+            .iter()
+            .chain(&policy.command_directory)
+            .chain(policy.inputs.values())
+            .chain(policy.toolchains.values())
+        {
+            if path.canonicalize()? != *path
                 || [&repo, &policy.root]
                     .iter()
-                    .any(|path| logs.starts_with(path) || path.starts_with(logs)))
-        {
-            return Err(io::Error::other("transcripts require a separate directory"));
+                    .any(|root| path.starts_with(root) || root.starts_with(path))
+            {
+                return Err(io::Error::other("logs and inputs require separate grants"));
+            }
         }
         let root = File::open(&policy.root)?;
         let common = File::open(repo.join(".git"))?;
@@ -405,6 +415,7 @@ impl Workspace {
             head: lease.head.clone(),
             base_sha: lease.origin.base_sha.clone(),
             clean: lease.tree.clean().await?,
+            changed_paths: None,
         })
     }
 
@@ -620,6 +631,7 @@ impl Workspace {
             head,
             base_sha: String::new(),
             clean: true,
+            changed_paths: None,
         })
     }
 
@@ -652,6 +664,26 @@ impl Workspace {
                 .ok_or_else(|| io::Error::other("unknown lease"))?;
             return match op {
                 Operation::Inspect {} => self.inspect(id, lease).await,
+                Operation::Diff {} => {
+                    let mut info = self.inspect(id, lease).await?;
+                    let paths = git(
+                        &self.repo,
+                        &[
+                            "diff",
+                            "--no-ext-diff",
+                            "--no-renames",
+                            "--name-only",
+                            "-z",
+                            &info.base_sha,
+                            &info.head,
+                            "--",
+                        ],
+                    )
+                    .await?;
+                    info.changed_paths =
+                        Some(paths.split_terminator('\0').map(str::to_owned).collect());
+                    Ok(info)
+                }
                 Operation::Commit {
                     expected_head,
                     message,
