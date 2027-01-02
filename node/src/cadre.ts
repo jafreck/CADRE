@@ -313,7 +313,7 @@ export class Session implements AsyncDisposable {
       diff: () => apply({ action: "diff" }),
       commit: (message: string, expectedHead: string) => apply({ action: "commit", expectedHead, message }),
       publish: (branch: string, expectedHead: string) => apply({ action: "publish", branch, expectedHead }),
-      release: () => apply({ action: "release" }),
+      release: () => this.#workspace({ action: "release" }, null, leaseId),
     };
   }
 

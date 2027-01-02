@@ -84,6 +84,26 @@ async def check(root: Path) -> None:
         assert git(repo, "worktree", "list", "--porcelain").count("worktree ") == 2
         await active.release()
         await refused(active.inspect())
+        acquired = asyncio.Event()
+
+        async def cancelled(ctx: Context) -> None:
+            held = await ctx.workspace.checkout("fix", base="main", base_sha=base, expected_head=base)
+            try:
+                acquired.set()
+                await asyncio.Event().wait()
+            finally:
+                await ctx.use(held).release()
+
+        run = await second.start([Task("cancel", cancelled)])
+        await acquired.wait()
+        await run.cancel()
+        try:
+            await run.result()
+        except asyncio.CancelledError:
+            pass
+        else:
+            raise AssertionError("expected cancellation")
+        await second.use(await resume()).release()
         await refused(workspace.prune("fix", expected_head="stale"))
         await workspace.prune("fix", expected_head=base)
         assert not path.exists()

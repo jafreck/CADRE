@@ -121,7 +121,13 @@ impl Jobs {
         invocation: Option<u32>,
         lease_id: Option<String>,
     ) -> Vec<Reply> {
-        if self.live.len() >= 64 {
+        let release = matches!(operation, Operation::Release {});
+        let limit = if release {
+            MAX_PENDING
+        } else {
+            ADMISSION_PENDING
+        };
+        if self.live.len() >= limit {
             return vec![invalid(id, "BUSY", "too many pending operations")];
         }
         let Some(workspace) = self.workspace.clone() else {

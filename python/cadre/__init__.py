@@ -220,7 +220,8 @@ class Leased(_Workspace):
         return await self._apply({"action": "publish", "branch": branch, "expectedHead": expected_head}, self._lease_id)
 
     async def release(self) -> None:
-        await self._apply({"action": "release"}, self._lease_id)
+        # Cleanup must outlive cancellation of the owning invocation.
+        await self._session.workspace._apply({"action": "release"}, self._lease_id)
 
 
 @dataclass(frozen=True)

@@ -345,6 +345,16 @@ impl Session {
         if !self.hello {
             return vec![invalid(id, "HELLO_REQUIRED", "send runtime.hello first")];
         }
+        // Release is cleanup, not new work. It remains available to a lease
+        // holder after its callback is cancelled and while admission is paused.
+        if let Call::Workspace {
+            operation: Operation::Release {},
+            lease_id,
+            ..
+        } = call
+        {
+            return self.jobs.manage(id, Operation::Release {}, None, lease_id);
+        }
         if out.congested()
             && matches!(
                 call,

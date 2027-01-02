@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { resolve } from "node:path";
 import { Session, task } from "./src/cadre.ts";
 
@@ -50,4 +51,16 @@ await assert.rejects(right.publish("candidate", base));
 await left.release();
 await right.release();
 assert.equal((await reader.inspect()).head, base);
+const stop = new AbortController();
+let released = false;
+const cleanup = session.runSlot(async ctx => {
+  const aborted = once(ctx.signal, "abort");
+  stop.abort();
+  await aborted;
+  await ctx.use(leases[2]!).release();
+  released = true;
+}, { signal: stop.signal });
+await assert.rejects(cleanup, { name: "AbortError" });
+assert(released);
+await assert.rejects(reader.inspect());
 console.log(candidate.head);
