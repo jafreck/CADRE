@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, VecDeque};
 pub use workflow::{
-    CheckFailure, Retry, RetryPolicy, RetryState, Task, Verification, VerificationLoop,
+    CheckFailure, CommandSettlement, Retry, RetryPolicy, RetryState, Task, Verification,
+    VerificationLoop,
 };
 use workflow::{
     Expansion, Failure, MAX_ITERATIONS, MAX_RETRIES, MAX_TASKS, Output, Resume, Workflow,

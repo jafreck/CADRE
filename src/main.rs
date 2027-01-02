@@ -232,8 +232,6 @@ struct Session {
     scheduler: Scheduler,
     sequences: BTreeMap<u32, u32>,
     jobs: Jobs,
-    // A callback can return before its last runtime operation has settled.
-    draining: BTreeMap<u32, u32>,
 }
 
 impl Session {
@@ -291,7 +289,7 @@ impl Session {
                 let Ok(workspace) = Workspace::new(repo, policy) else {
                     return vec![invalid(id, "INVALID_POLICY", "invalid workspace grant")];
                 };
-                self.jobs.workspace = Some(std::sync::Arc::new(tokio::sync::Mutex::new(workspace)));
+                self.jobs.workspace = Some(std::sync::Arc::new(workspace));
                 capabilities.extend(["workspace", "sandbox", "acp"]);
             } else if let Some(policy) = policy {
                 let Ok(sandbox) = Sandbox::new(policy) else {
@@ -351,7 +349,7 @@ impl Session {
             Call::Check { invocation, .. } => Some(*invocation),
             _ => None,
         };
-        if owner.is_some_and(|i| !self.scheduler.is_active(i) || self.draining.contains_key(&i)) {
+        if owner.is_some_and(|i| !self.scheduler.is_active(i) || self.jobs.draining(i)) {
             return vec![invalid(id, "STALE_INVOCATION", "invocation is not active")];
         }
         let starting = matches!(call, Call::Start { .. });
@@ -403,7 +401,6 @@ impl Session {
                             commands,
                             policies,
                             advisory,
-                            candidate: lease_id.clone().zip(self.jobs.workspace.clone()),
                         }),
                         lease_id,
                     ),
@@ -439,7 +436,7 @@ impl Session {
                 durable,
             },
             Call::Respond { invocation, .. } | Call::Flush { invocation, .. }
-                if self.draining.contains_key(&invocation) =>
+                if self.jobs.draining(invocation) =>
             {
                 return vec![invalid(id, "STALE_INVOCATION", "callback already returned")];
             }
@@ -493,7 +490,7 @@ impl Session {
                     if let Err(message) = self.scheduler.check_active(handle_id, invocation) {
                         return vec![invalid(id, "STALE_INVOCATION", message)];
                     }
-                    self.draining.insert(invocation, handle_id);
+                    self.jobs.begin_drain(invocation);
                     self.jobs
                         .cancel(&mut self.scheduler.admission, None, Some(invocation));
                     return vec![Reply::Ok {
@@ -501,9 +498,11 @@ impl Session {
                         result: ResultBody::Accepted {},
                     }];
                 }
+                let verification = self.jobs.verification(invocation);
+                let check_error = verification.as_ref().and_then(|v| v.error_code);
                 let failure = self.jobs.agent_failure(invocation);
                 if let Some((code, retry_after_ms)) =
-                    failure.filter(|_| agent_failure && error.is_some())
+                    failure.filter(|_| check_error.is_none() && agent_failure && error.is_some())
                 {
                     Input::AgentFailed {
                         run: handle_id,
@@ -515,9 +514,12 @@ impl Session {
                     Input::Respond {
                         run: handle_id,
                         invocation,
-                        error: error.or_else(|| failure.map(|(code, _)| code.into())),
+                        error: check_error
+                            .map(String::from)
+                            .or(error)
+                            .or_else(|| failure.map(|(code, _)| code.into())),
                         output,
-                        verification: self.jobs.verification(invocation),
+                        verification,
                     }
                 }
             }
@@ -556,11 +558,7 @@ impl Session {
     }
 
     fn settled(&mut self, now: u64, frames: &mut Vec<Reply>) -> io::Result<()> {
-        while let Some((&invocation, &run)) =
-            self.draining.iter().find(|(id, _)| !self.jobs.owns(**id))
-        {
-            self.draining.remove(&invocation);
-            self.jobs.retire(invocation);
+        while let Some((invocation, run)) = self.jobs.drained() {
             let input = Input::Respond {
                 run,
                 invocation,
@@ -579,9 +577,12 @@ impl Session {
 
     fn events(&mut self, frames: &mut Vec<Reply>, actions: Vec<(u32, Action)>) {
         for (handle_id, event) in actions {
+            if let Action::Invoke { invocation, .. } = &event {
+                self.jobs.register(*invocation, handle_id);
+            }
             if let Action::Cancel { invocation } = &event {
                 // A return was already acknowledged. Only its Rust jobs remain.
-                if self.draining.get(invocation) == Some(&handle_id) {
+                if self.jobs.draining(*invocation) {
                     continue;
                 }
                 self.jobs
@@ -646,7 +647,9 @@ async fn run() -> io::Result<()> {
                 continue;
             }
             replies = session.jobs.next(&mut session.scheduler.admission, clock), if session.jobs.active() => {
-                let mut frames = replies?;
+                let (handle,reply) = replies?;
+                out.push(handle,reply)?;
+                let mut frames = Vec::new();
                 session.settled(clock.elapsed().as_millis() as u64, &mut frames)?;
                 out.enqueue(frames)?;
                 continue;
@@ -701,16 +704,16 @@ async fn run() -> io::Result<()> {
         .jobs
         .cancel(&mut session.scheduler.admission, None, None);
     while session.jobs.active() {
-        let replies = session
+        let (handle, reply) = session
             .jobs
             .next(&mut session.scheduler.admission, clock)
             .await?;
         if session.closed {
-            out.enqueue(replies)?;
+            out.push(handle, reply)?;
         }
     }
     if let Some(manager) = session.jobs.workspace.take() {
-        manager.lock().await.close().await?;
+        manager.close().await?;
     }
     if session.closed {
         let actions = std::mem::take(&mut session.scheduler).shutdown();

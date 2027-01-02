@@ -40,6 +40,12 @@ class AgentError(RuntimeError):
         super().__init__(code or (outcome and outcome.get("errorCode")) or execution.report["status"])
 
 
+class VerificationError(RuntimeError):
+    def __init__(self, verification: Verification):
+        self.verification = verification
+        super().__init__(verification.get("errorCode"))
+
+
 @dataclass(frozen=True)
 class AgentResult(Execution):
     output: object
@@ -510,6 +516,8 @@ class Session:
         verification = response.get("verification")
         if not verification or response.get("invocation") != invocation:
             raise RuntimeError("Unexpected verification result")
+        if verification.get("errorCode") is not None:
+            raise VerificationError(verification)
         return verification
 
     async def _settle(self, request: wire.Request) -> wire.ResultBody:

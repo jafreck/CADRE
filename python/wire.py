@@ -538,6 +538,13 @@ class CheckFailure(TypedDict):
     reason: str
 
 
+class CommandSettlement(TypedDict):
+    exitCode: NotRequired[int | None]
+    log: NotRequired[CommandLog | None]
+    serviceError: NotRequired[str | None]
+    status: Status
+
+
 class Expansion(TypedDict):
     id: str
     tasks: list[Task]
@@ -667,6 +674,8 @@ class Snapshot(TypedDict):
 
 class Verification(TypedDict):
     advisories: NotRequired[list[CheckFailure]]
+    commands: list[CommandSettlement]
+    errorCode: NotRequired[str | None]
     failures: list[CheckFailure]
     revision: NotRequired[str | None]
 

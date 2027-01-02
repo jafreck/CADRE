@@ -120,6 +120,14 @@ export class AgentError extends Error {
   }
 }
 
+export class VerificationError extends Error {
+  readonly verification: Verification;
+  constructor(verification: Verification) {
+    super(verification.errorCode ?? undefined);
+    this.verification = verification;
+  }
+}
+
 export class RuntimeError extends Error {
   readonly problem: Problem;
   constructor(problem: Problem) {
@@ -320,6 +328,7 @@ export class Session implements AsyncDisposable {
       params: { commands: [...commands], invocation, leaseId,
         policies: [...options.policies ?? []], advisory: [...options.advisory ?? []] } });
     if (!result.verification || result.invocation !== invocation) throw new Error("Unexpected verification result");
+    if (result.verification.errorCode != null) throw new VerificationError(result.verification);
     return result.verification;
   }
 

@@ -3,7 +3,8 @@ import json
 import tempfile
 from pathlib import Path
 
-from cadre import Agent, AgentError, Context, Execution, ExecutionCancelled, Launch, Policy, Session, Task, VerificationLoop
+from cadre import (Agent, AgentError, Context, Execution, ExecutionCancelled, Launch, Policy, Session, Task,
+                   VerificationError, VerificationLoop)
 
 
 def launch(mode: str) -> Launch:
@@ -40,6 +41,33 @@ async def main(root: str, logs: str, commands: str) -> None:
                                    "evidence": ["comparison"], "writable": False})
         assert tail.stdout == b"REFERENCE_END\n"
         print("oracle offline; tail preserved; service failure detected")
+
+        async def lost_log(ctx: Context) -> None:
+            partial = Path(commands, "lost.partial/stdout")
+            recording = asyncio.create_task(ctx.check([
+                {"program": "/usr/bin/sh", "args": ["-c", "while [ ! -f removed ]; do sleep .01; done; exit 7"], "log": "lost"},
+                {"program": "/usr/bin/true"},
+            ]))
+            while not partial.exists():
+                if recording.done():
+                    await recording
+                    raise AssertionError("recording finished before removal")
+                await asyncio.sleep(.005)
+            partial.unlink()
+            Path(root, "removed").touch()
+            await recording
+
+        lost = await session.start([Task("lost-log", lost_log)])
+        try:
+            await lost.result()
+        except RuntimeError as error:
+            assert isinstance(error.__cause__, VerificationError)
+            assert str(error) == str(error.__cause__) == "RECORDING_FAILED"
+            facts = error.__cause__.verification["commands"]
+            assert [c.get("exitCode") for c in facts] == [7, 0]
+            assert facts[0].get("log") == {"id": "lost", "complete": False}
+        else:
+            raise AssertionError("incomplete command log accepted")
         text: Agent = {"prompt": "test", "output": {"mode": "text", "maxBytes": 8}}
         large = await session.agent(launch("large-text"), {
             "prompt": "test", "output": {"mode": "text", "maxBytes": 8 * 1024**2 + 1}})

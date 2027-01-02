@@ -717,8 +717,16 @@ export interface Proof {
 }
 export interface Verification {
   advisories?: CheckFailure[];
+  commands: CommandSettlement[];
+  errorCode?: string | null;
   failures: CheckFailure[];
   revision?: string | null;
+}
+export interface CommandSettlement {
+  exitCode?: number | null;
+  log?: CommandLog | null;
+  serviceError?: string | null;
+  status: Status;
 }
 export interface Info {
   baseSha: string;

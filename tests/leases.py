@@ -92,9 +92,59 @@ async def drain(root: Path, base: str) -> None:
         await refused(active.inspect())
 
 
-with tempfile.TemporaryDirectory() as tmp:
-    directory = Path(tmp)
-    asyncio.run(drain(directory, setup(directory)))
+async def immutable_checks(root: Path, base: str) -> None:
+    repo, branches, logs, gate = (root / name for name in ("repo", "branches", "logs", "gate"))
+    logs.mkdir(mode=0o700)
+    gate.mkdir()
+    policy: Policy = {"root": str(branches), "writable": True, "commandDirectory": str(logs),
+                      "inputs": {"gate": str(gate)}}
+    async with asyncio.timeout(15), Session(BINARY, policy, str(repo)) as session:
+        lease = await session.workspace.checkout("edit", base="main", base_sha=base)
+        active = session.use(lease)
+        sibling = session.use(await session.workspace.private_checkout(base))
+        edited = await active.exec({"program": "/usr/bin/sh", "args": [
+            "-ec", "echo artifact > .gitignore; echo stale > artifact; printf pinned > value"]})
+        assert edited.report.get("exitCode") == 0
+        candidate = await active.commit("candidate", expected_head=base)
+        assert candidate.clean and candidate.head != base and (branches / "edit/artifact").exists()
+
+        # Wait for both readers to start before editing the original. Neither
+        # the read-only mount nor a scratch copy may include the ignored file.
+        readers = ("plain", "scratch")
+
+        async def verify(ctx: Context) -> None:
+            report = await ctx.use(lease).check([{
+                "program": "/usr/bin/python3", "inputs": ["gate"], "scratch": name == "scratch", "log": name,
+                "args": ["-I", "-c", "import time\nfrom pathlib import Path\nprint('ready', flush=True)\n"
+                         "while not Path('/inputs/gate/open').exists(): time.sleep(.01)\n"
+                         "assert Path('value').read_bytes() == b'pinned'\n"
+                         "assert not Path('artifact').exists()"],
+            } for name in readers])
+            assert not report["failures"] and report.get("revision") == candidate.head
+
+        run = await session.start([Task("verify", verify)])
+        async with asyncio.TaskGroup() as tasks:
+            checking = tasks.create_task(run.result())
+            for name in readers:
+                ready = logs / f"{name}.partial/stdout"
+                while not ready.exists() or not ready.stat().st_size:
+                    assert not checking.done()
+                    await asyncio.sleep(.005)
+            edited = await active.exec({"program": "/usr/bin/sh", "args": ["-ec", "echo changed > value"]})
+            assert edited.report.get("exitCode") == 0
+            release = tasks.create_task(active.release())
+            await sibling.release()
+            assert not checking.done() and not release.done()
+            (gate / "open").touch()
+        await refused(active.inspect())
+        assert (branches / "edit/value").read_text() == "changed\n"
+        assert git(repo, "worktree", "list", "--porcelain").count("worktree ") == 2
+
+
+for scenario in (drain, immutable_checks):
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        asyncio.run(scenario(directory, setup(directory)))
 
 
 for host in ("node", "python"):

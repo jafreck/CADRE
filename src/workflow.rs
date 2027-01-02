@@ -122,10 +122,22 @@ pub struct CheckFailure {
     pub policy: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandSettlement {
+    pub status: crate::execution::Status,
+    pub exit_code: Option<i32>,
+    pub log: Option<crate::execution::CommandLog>,
+    pub service_error: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct Verification {
     pub failures: Vec<CheckFailure>,
+    pub commands: Vec<CommandSettlement>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<&'static str>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub advisories: Vec<CheckFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -424,8 +436,12 @@ impl Workflow {
                 let Verification {
                     failures,
                     advisories,
+                    error_code,
                     ..
                 } = verification.ok_or("verification requires a check report")?;
+                if let Some(error) = error_code {
+                    return Err(error);
+                }
                 if !valid_failures(&failures) || !valid_failures(&advisories) {
                     return Err("invalid check failures");
                 }

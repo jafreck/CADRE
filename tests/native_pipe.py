@@ -1,4 +1,5 @@
 """Pipe ordering and exit handling without either SDK."""
+import base64
 import fcntl
 import json
 import resource
@@ -161,6 +162,40 @@ def overlapping_checks(root: Path, logs: Path) -> None:
         assert child.wait(timeout=5) == 0
 
 
+def scoped_bulk_before_finish(root: Path) -> None:
+    with subprocess.Popen(["target/debug/cadre-runtime", "serve"], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, text=True) as child:
+        assert child.stdin and child.stdout
+        request(child, 1, "runtime.hello", protocolVersion=1, policy={"root": str(root), "writable": True})
+        assert json.loads(child.stdout.readline())["kind"] == "ok"
+        request(child, 2, "graph.start", priority=0, tasks=[{"id": "early", "dependencies": []}])
+        handle = json.loads(child.stdout.readline())["result"]["handleId"]
+        invocation = json.loads(child.stdout.readline())["event"]["invocation"]
+        request(child, 3, "sandbox.exec", invocation=invocation, launch={
+            "program": "/usr/bin/python3", "args": ["-I", "-c",
+                "import signal,sys,pathlib;sys.stdout.buffer.write(b'x'*200000);sys.stdout.flush();"
+                "pathlib.Path('ready').touch();signal.pause()"]})
+        deadline = time.monotonic() + 5
+        while not (root / "ready").exists():
+            assert time.monotonic() < deadline
+            time.sleep(.005)
+        request(child, 4, "graph.respond", handleId=handle, invocation=invocation)
+        assert json.loads(child.stdout.readline())["id"] == 4
+        data = bytearray()
+        while True:
+            chunk = json.loads(child.stdout.readline())
+            assert chunk["kind"] == "chunk" and chunk["offset"] == len(data)
+            data.extend(base64.b64decode(chunk["base64"], validate=True))
+            if len(data) == chunk["total"]:
+                break
+        reply = json.loads(data)
+        assert reply["id"] == 3 and reply["result"]["execution"]["status"] == "cancelled"
+        assert base64.b64decode(reply["result"]["stdout"]) == b"x" * 65536
+        assert json.loads(child.stdout.readline())["event"]["outcome"]["status"] == "failed"
+        child.stdin.close()
+        assert child.wait(timeout=5) == 0
+
+
 def service_group(root: Path) -> None:
     code = Path("tests/oracle.py").read_text()
 
@@ -217,17 +252,28 @@ def recording(root: Path, logs: Path, disk_full: bool) -> None:
             request(child, 1, "runtime.hello", protocolVersion=1,
                     policy={**policy(root, logs), "commandDirectory": str(commands)})
             assert json.loads(child.stdout.readline())["kind"] == "ok"
+            request(child, 2, "graph.start", priority=0, tasks=[{"id": "check", "dependencies": []}])
+            handle = json.loads(child.stdout.readline())["result"]["handleId"]
+            invocation = json.loads(child.stdout.readline())["event"]["invocation"]
             if disk_full:
-                request(child, 2, "graph.start", priority=0, tasks=[{"id": "check", "dependencies": []}])
-                handle = json.loads(child.stdout.readline())["result"]["handleId"]
-                invocation = json.loads(child.stdout.readline())["event"]["invocation"]
                 request(child, 3, "sandbox.check", invocation=invocation, advisory=[0], commands=[{
                     "program": "/usr/bin/python3", "args": ["-I", "-c", "print('x' * 200000)"], "log": "build"}])
-                assert json.loads(child.stdout.readline())["error"]["code"] == "EXECUTION_FAILED"
+                report = json.loads(child.stdout.readline())["result"]["verification"]
+                assert report["errorCode"] == "RECORDING_FAILED"
+                assert report["commands"][0]["log"] == {"id": "build", "complete": False}
+                assert report["commands"][0]["status"] == "failed"
                 assert (commands / "build.partial").is_dir() and not (commands / "build.command").exists()
-                request(child, 4, "graph.respond", handleId=handle, invocation=invocation, error="log failed")
-                assert json.loads(child.stdout.readline())["kind"] == "ok"
-                assert json.loads(child.stdout.readline())["event"]["outcome"]["status"] == "failed"
+            else:
+                (commands / "claimed.partial").mkdir()
+                request(child, 3, "sandbox.check", invocation=invocation, advisory=[0, 1], commands=[
+                    {"program": "/usr/bin/true", "log": "claimed"}, {"program": "/usr/bin/false", "log": "other"}])
+                report = json.loads(child.stdout.readline())["result"]["verification"]
+                assert report["errorCode"] == "EXECUTION_FAILED"
+                assert [c["exitCode"] for c in report["commands"]] == [None, 1]
+                assert report["commands"][1]["log"] == {"id": "other", "complete": True}
+            request(child, 4, "graph.respond", handleId=handle, invocation=invocation)
+            assert json.loads(child.stdout.readline())["kind"] == "ok"
+            assert json.loads(child.stdout.readline())["event"]["outcome"]["status"] == "failed"
         mode = "disk" if disk_full else "audit"
         launch = {"program": "/tool", "args": [mode]}
         request(child, 5, "agent.run", launch=launch, agent={"prompt": "private", "transcript": mode})
@@ -261,6 +307,8 @@ def recording(root: Path, logs: Path, disk_full: bool) -> None:
 
 
 records = []
+with tempfile.TemporaryDirectory() as directory:
+    scoped_bulk_before_finish(Path(directory))
 with tempfile.TemporaryDirectory() as directory:
     service_group(Path(directory))
 with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as logs:

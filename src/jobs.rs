@@ -1,10 +1,11 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use cadre_runtime::CheckFailure;
 use cadre_runtime::admission::{Admission, Permit, Rejected, Wake};
 use cadre_runtime::execution::{AgentOutcome, Effective, Execution, Status};
+use cadre_runtime::workspace::Access;
+use cadre_runtime::{CheckFailure, CommandSettlement};
 use std::sync::Arc;
-use tokio::sync::{Mutex, OwnedRwLockReadGuard, RwLock, oneshot};
+use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
 #[derive(Deserialize, JsonSchema)]
@@ -19,24 +20,6 @@ pub struct Checks {
     pub commands: Vec<Launch>,
     pub policies: Vec<PolicyCheck>,
     pub advisory: Vec<u8>,
-    pub candidate: Option<(String, Arc<Mutex<Workspace>>)>,
-}
-
-impl Checks {
-    async fn revision(&self) -> io::Result<Option<String>> {
-        let Some((id, manager)) = &self.candidate else {
-            return Ok(None);
-        };
-        let info = manager
-            .lock()
-            .await
-            .apply(Operation::Inspect {}, Some(id))
-            .await?;
-        if !info.clean {
-            return Err(io::Error::other("verification requires a clean candidate"));
-        }
-        Ok(Some(info.head))
-    }
 }
 
 pub enum Work {
@@ -57,13 +40,31 @@ struct Job {
     invocation: Option<u32>,
     cancel: Option<oneshot::Sender<()>>,
     pending: Option<Box<Pending>>,
-    _lease: Option<OwnedRwLockReadGuard<Arc<Sandbox>>>,
+    access: Option<Arc<Access>>,
 }
 
 enum Completed {
     Process(io::Result<Box<Execution>>),
     Checked(io::Result<Verification>),
-    Workspace(io::Result<Info>, Option<Arc<Sandbox>>),
+    Workspace(io::Result<Info>),
+}
+
+#[derive(Default)]
+enum CheckState {
+    #[default]
+    Unused,
+    Submitted,
+    Report(Verification),
+}
+
+#[derive(Default)]
+struct Invocation {
+    run: u32,
+    pending: usize,
+    draining: bool,
+    check: CheckState,
+    agent_calls: usize,
+    agent_failure: Option<(&'static str, Option<u32>)>,
 }
 
 #[derive(Default)]
@@ -71,15 +72,48 @@ pub struct Jobs {
     live: BTreeMap<u32, Job>,
     workers: JoinSet<(u32, Completed)>,
     pub sandbox: Option<Arc<Sandbox>>,
-    pub workspace: Option<Arc<Mutex<Workspace>>>,
-    leases: BTreeMap<String, Arc<RwLock<Arc<Sandbox>>>>,
-    // One aggregate per invocation. Only a completed worker can populate it.
-    checks: BTreeMap<u32, Option<Verification>>,
-    failed_agents: BTreeMap<u32, (&'static str, Option<u32>)>,
-    agent_calls: BTreeMap<u32, usize>,
+    pub workspace: Option<Arc<Workspace>>,
+    scopes: BTreeMap<u32, Invocation>,
 }
 
 impl Jobs {
+    pub fn register(&mut self, invocation: u32, run: u32) {
+        self.scopes.insert(
+            invocation,
+            Invocation {
+                run,
+                ..Default::default()
+            },
+        );
+    }
+
+    pub fn draining(&self, invocation: u32) -> bool {
+        self.scopes
+            .get(&invocation)
+            .is_some_and(|scope| scope.draining)
+    }
+
+    pub fn begin_drain(&mut self, invocation: u32) {
+        self.scopes.get_mut(&invocation).unwrap().draining = true;
+    }
+
+    pub fn drained(&mut self) -> Option<(u32, u32)> {
+        let (&id, scope) = self
+            .scopes
+            .iter()
+            .find(|(_, s)| s.draining && s.pending == 0)?;
+        let run = scope.run;
+        self.retire(id);
+        Some((id, run))
+    }
+
+    fn track(&mut self, id: u32, job: Job) {
+        if let Some(owner) = job.invocation {
+            self.scopes.get_mut(&owner).unwrap().pending += 1;
+        }
+        self.live.insert(id, job);
+    }
+
     pub fn manage(
         &mut self,
         id: u32,
@@ -93,41 +127,16 @@ impl Jobs {
         let Some(workspace) = self.workspace.clone() else {
             return vec![invalid(id, "NOT_AUTHORIZED", "no workspace grant")];
         };
-        let access = if let Some(key) = &lease_id {
-            let lock = if matches!(operation, Operation::Release {}) {
-                self.leases.remove(key)
-            } else {
-                self.leases.get(key).cloned()
-            };
-            let Some(lock) = lock else {
-                return vec![invalid(id, "WORKSPACE_FAILED", "unknown or released lease")];
-            };
-            Some(lock)
-        } else {
-            None
-        };
-        self.live.insert(
+        self.track(
             id,
             Job {
                 invocation,
                 ..Default::default()
             },
         );
-        // Drain this lease before taking the short Git mutation lock. Jobs
-        // using other leases keep running, even while release is waiting.
         self.workers.spawn(async move {
-            let _exclusive = match access {
-                Some(lock) => Some(lock.write_owned().await),
-                None => None,
-            };
-            let mut manager = workspace.lock().await;
-            let result = manager.apply(operation, lease_id.as_deref()).await;
-            let sandbox = result
-                .as_ref()
-                .ok()
-                .filter(|_| lease_id.is_none())
-                .and_then(|info| manager.sandbox(&info.lease_id));
-            (id, Completed::Workspace(result, sandbox))
+            let result = workspace.apply(operation, lease_id.as_deref()).await;
+            (id, Completed::Workspace(result))
         });
         vec![]
     }
@@ -136,19 +145,21 @@ impl Jobs {
     }
 
     pub fn owns(&self, invocation: u32) -> bool {
-        self.live
-            .values()
-            .any(|job| job.invocation == Some(invocation))
+        self.scopes.get(&invocation).is_some_and(|s| s.pending > 0)
     }
 
     pub fn verification(&self, invocation: u32) -> Option<Verification> {
-        self.checks.get(&invocation)?.clone()
+        match &self.scopes.get(&invocation)?.check {
+            CheckState::Report(report) => Some(report.clone()),
+            _ => None,
+        }
     }
 
     pub fn agent_failure(&self, invocation: u32) -> Option<(&'static str, Option<u32>)> {
-        let failure = *self.failed_agents.get(&invocation)?;
+        let scope = self.scopes.get(&invocation)?;
+        let failure = scope.agent_failure?;
         // A grant containing several calls cannot safely retry just one.
-        Some(if self.agent_calls.get(&invocation) == Some(&1) {
+        Some(if scope.agent_calls == 1 {
             failure
         } else {
             ("MULTIPLE_AGENT_CALLS", None)
@@ -156,9 +167,7 @@ impl Jobs {
     }
 
     pub fn retire(&mut self, invocation: u32) {
-        self.checks.remove(&invocation);
-        self.failed_agents.remove(&invocation);
-        self.agent_calls.remove(&invocation);
+        self.scopes.remove(&invocation);
     }
 
     pub fn cancel(
@@ -189,17 +198,26 @@ impl Jobs {
         lease_id: Option<&str>,
     ) -> Vec<Reply> {
         let access = if let Some(key) = lease_id {
-            let Some(lock) = self.leases.get(key) else {
+            let Some(manager) = self.workspace.as_ref() else {
                 return vec![invalid(id, "WORKSPACE_FAILED", "unknown or released lease")];
             };
-            let Ok(guard) = lock.clone().try_read_owned() else {
-                return vec![invalid(id, "BUSY", "workspace mutation pending")];
-            };
-            Some(guard)
+            match manager.access(key) {
+                Ok(guard) => Some(Arc::new(guard)),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return vec![invalid(id, "BUSY", "workspace mutation pending")];
+                }
+                Err(_) => {
+                    return vec![invalid(id, "WORKSPACE_FAILED", "unknown or released lease")];
+                }
+            }
         } else {
             None
         };
-        let Some(sandbox) = access.as_deref().cloned().or_else(|| self.sandbox.clone()) else {
+        let Some(sandbox) = access
+            .as_deref()
+            .map(Access::sandbox)
+            .or_else(|| self.sandbox.clone())
+        else {
             return vec![invalid(
                 id,
                 "NOT_AUTHORIZED",
@@ -207,7 +225,8 @@ impl Jobs {
             )];
         };
         let check = matches!(work, Work::Check(_));
-        if check && invocation.is_some_and(|i| self.checks.contains_key(&i)) {
+        if check && invocation.is_some_and(|i| !matches!(self.scopes[&i].check, CheckState::Unused))
+        {
             return vec![invalid(
                 id,
                 "DUPLICATE_CHECK",
@@ -217,7 +236,7 @@ impl Jobs {
         let (slots, quota, effective) = match &work {
             Work::Agent(launch, options) => {
                 if let Some(owner) = invocation {
-                    *self.agent_calls.entry(owner).or_default() += 1;
+                    self.scopes.get_mut(&owner).unwrap().agent_calls += 1;
                 }
                 let Ok(effective) = sandbox.resolve(launch) else {
                     return vec![invalid(
@@ -260,7 +279,7 @@ impl Jobs {
         };
         let mut job = Job {
             invocation,
-            _lease: access,
+            access,
             ..Default::default()
         };
         // The application evaluated policy checks under its existing callback
@@ -271,7 +290,9 @@ impl Jobs {
             admission.request(now, id, slots, quota)
         };
         match permit {
-            Ok(Permit::Run) => job.cancel = Some(self.spawn(id, work, sandbox, effective)),
+            Ok(Permit::Run) => {
+                job.cancel = Some(self.spawn(id, work, sandbox, effective, job.access.clone()))
+            }
             Ok(Permit::Wait) => {
                 job.pending = Some(Box::new(Pending {
                     work,
@@ -292,10 +313,12 @@ impl Jobs {
             }
         }
         if check {
-            self.checks
-                .insert(invocation.expect("checked invocation"), None);
+            self.scopes
+                .get_mut(&invocation.expect("checked invocation"))
+                .unwrap()
+                .check = CheckState::Submitted;
         }
-        self.live.insert(id, job);
+        self.track(id, job);
         Vec::new()
     }
 
@@ -305,13 +328,34 @@ impl Jobs {
         work: Work,
         sandbox: Arc<Sandbox>,
         effective: Option<Effective>,
+        access: Option<Arc<Access>>,
     ) -> oneshot::Sender<()> {
         let (cancel, stop) = oneshot::channel();
         let grant = effective.map(|policy| (Instant::now(), policy));
+        let source = access.zip(self.workspace.clone());
         self.workers.spawn(async move {
-            let done = match work {
-                Work::Check(group) => Completed::Checked(check(sandbox, group, stop).await),
-                _ => Completed::Process(execute(sandbox, work, stop, grant).await.map(Box::new)),
+            let done = match (work, source) {
+                (Work::Check(group), Some((access, workspace))) => {
+                    let result = async {
+                        let (lease, pinned) = workspace.verification(&access).await?;
+                        let checked = check(pinned, group, stop).await;
+                        let released = workspace
+                            .apply(Operation::Release {}, Some(&lease.lease_id))
+                            .await;
+                        let mut report = checked?;
+                        if released.is_err() {
+                            report.error_code.get_or_insert("TEARDOWN_FAILED");
+                        }
+                        report.revision = Some(lease.head);
+                        Ok(report)
+                    }
+                    .await;
+                    Completed::Checked(result)
+                }
+                (Work::Check(group), None) => Completed::Checked(check(sandbox, group, stop).await),
+                (work, _) => {
+                    Completed::Process(execute(sandbox, work, stop, grant).await.map(Box::new))
+                }
             };
             (id, done)
         });
@@ -322,7 +366,7 @@ impl Jobs {
         &mut self,
         admission: &mut Admission,
         clock: Instant,
-    ) -> io::Result<Vec<Reply>> {
+    ) -> io::Result<(Option<u32>, Reply)> {
         let (id, result) = loop {
             let at = admission.wake_at();
             // Consume completed hints before a simultaneous timer. Each promotion is
@@ -350,7 +394,7 @@ impl Jobs {
             let status = match wake {
                 Wake::Run { remaining_ms } => {
                     effective.timeout_ms = remaining_ms;
-                    let cancel = self.spawn(id, work, sandbox, Some(effective));
+                    let cancel = self.spawn(id, work, sandbox, Some(effective), None);
                     self.live.get_mut(&id).unwrap().cancel = Some(cancel);
                     continue;
                 }
@@ -363,6 +407,11 @@ impl Jobs {
             );
         };
         let job = self.live.remove(&id).unwrap();
+        let handle = job.invocation.map(|owner| {
+            let scope = self.scopes.get_mut(&owner).unwrap();
+            scope.pending -= 1;
+            scope.run
+        });
         let hint = match &result {
             Completed::Process(Ok(outcome)) => {
                 outcome.report.agent.as_ref().and_then(|a| a.retry_after_ms)
@@ -371,44 +420,50 @@ impl Jobs {
         };
         admission.finish(clock.elapsed().as_millis() as u64, id, hint);
         let outcome = match result {
-            Completed::Workspace(info, sandbox) => {
-                if let (Ok(lease), Some(sandbox)) = (&info, sandbox) {
-                    self.leases
-                        .insert(lease.lease_id.clone(), Arc::new(RwLock::new(sandbox)));
-                }
-                return Ok(vec![match info {
-                    Ok(workspace) => Reply::Ok {
-                        id,
-                        result: ResultBody::Workspace { workspace },
-                    },
-                    Err(e) => invalid(
-                        id,
-                        "WORKSPACE_FAILED",
-                        match e.kind() {
-                            io::ErrorKind::NotFound => "missing checkout or Git metadata",
-                            _ => "checkout, lease, branch or expected revision check failed",
+            Completed::Workspace(info) => {
+                return Ok((
+                    handle,
+                    match info {
+                        Ok(workspace) => Reply::Ok {
+                            id,
+                            result: ResultBody::Workspace { workspace },
                         },
-                    ),
-                }]);
+                        Err(e) => invalid(
+                            id,
+                            "WORKSPACE_FAILED",
+                            match e.kind() {
+                                io::ErrorKind::NotFound => "missing checkout or Git metadata",
+                                _ => "checkout, lease, branch or expected revision check failed",
+                            },
+                        ),
+                    },
+                ));
             }
             Completed::Checked(Ok(verification)) => {
                 let invocation = job.invocation.expect("checked invocation");
-                self.checks.insert(invocation, Some(verification.clone()));
-                return Ok(vec![Reply::Ok {
-                    id,
-                    result: ResultBody::Checked {
-                        verification,
-                        invocation,
+                self.scopes.get_mut(&invocation).unwrap().check =
+                    CheckState::Report(verification.clone());
+                return Ok((
+                    handle,
+                    Reply::Ok {
+                        id,
+                        result: ResultBody::Checked {
+                            verification,
+                            invocation,
+                        },
                     },
-                }]);
+                ));
             }
             Completed::Process(Ok(result)) => result,
             _ => {
-                return Ok(vec![invalid(
-                    id,
-                    "EXECUTION_FAILED",
-                    "confinement, policy, launch or teardown failed",
-                )]);
+                return Ok((
+                    handle,
+                    invalid(
+                        id,
+                        "EXECUTION_FAILED",
+                        "confinement, policy, launch or teardown failed",
+                    ),
+                ));
             }
         };
         if let (Some(owner), Some(agent)) = (job.invocation, &outcome.report.agent)
@@ -421,19 +476,24 @@ impl Jobs {
             } else {
                 agent.error_code.unwrap_or("AGENT_FAILED")
             };
-            self.failed_agents
-                .entry(owner)
-                .or_insert((code, agent.retry_after_ms));
+            self.scopes
+                .get_mut(&owner)
+                .unwrap()
+                .agent_failure
+                .get_or_insert((code, agent.retry_after_ms));
         }
-        Ok(vec![Reply::Ok {
-            id,
-            result: ResultBody::Executed {
-                execution: Box::new(outcome.report),
-                invocation: job.invocation,
-                stdout: STANDARD.encode(outcome.stdout),
-                stderr: STANDARD.encode(outcome.stderr),
+        Ok((
+            handle,
+            Reply::Ok {
+                id,
+                result: ResultBody::Executed {
+                    execution: Box::new(outcome.report),
+                    invocation: job.invocation,
+                    stdout: STANDARD.encode(outcome.stdout),
+                    stderr: STANDARD.encode(outcome.stderr),
+                },
             },
-        }])
+        ))
     }
 }
 
@@ -455,7 +515,6 @@ async fn check(
             ..Default::default()
         });
     }
-    let revision = group.revision().await?;
     for command in &mut group.commands {
         if command.writable == Some(true) || command.network == Some(true) {
             return Err(io::Error::other("checks must be offline and read-only"));
@@ -472,20 +531,13 @@ async fn check(
         let (cancel, signal) = oneshot::channel();
         cancels.push(cancel);
         children.spawn(async move {
-            let report = sandbox.exec(command, Some(signal)).await?.report;
-            if report.log.as_ref().is_some_and(|log| !log.complete) {
-                return Err(io::Error::other("required command log incomplete"));
-            }
-            Ok::<_, io::Error>((report.status != Status::Completed).then(|| CheckFailure {
-                index: index as u8,
-                log: report.log,
-                policy: None,
-                reason: match (report.service_error, report.status, report.exit_code) {
-                    (Some(error), _, _) => error.to_string(),
-                    (_, Status::Failed, Some(code)) => format!("exit {code}"),
-                    (_, status, _) => format!("{status:?}"),
-                },
-            }))
+            (
+                index,
+                sandbox
+                    .exec(command, Some(signal))
+                    .await
+                    .map(|exec| exec.report),
+            )
         });
     }
     // Never drop a sibling's reaping future, even on a launch or teardown error.
@@ -501,15 +553,46 @@ async fn check(
             done = children.join_next() => results.push(done.unwrap()),
         }
     }
+    let mut results = results.into_iter().collect::<Result<Vec<_>, _>>()?;
+    results.sort_unstable_by_key(|(index, _)| *index);
+    let mut verification = Verification::default();
     let mut failures = vec![];
-    for result in results {
-        if let Some(failure) = result?? {
-            failures.push(failure);
+    for (index, result) in results {
+        let command = match result {
+            Ok(report) => CommandSettlement {
+                status: report.status,
+                exit_code: report.exit_code,
+                service_error: report.service_error,
+                log: report.log,
+            },
+            Err(_) => {
+                // Setup failed before a report was available. Still return
+                // the other commands' settlements in declaration order.
+                verification.error_code.get_or_insert("EXECUTION_FAILED");
+                CommandSettlement {
+                    status: Status::Failed,
+                    exit_code: None,
+                    service_error: None,
+                    log: None,
+                }
+            }
+        };
+        if command.log.as_ref().is_some_and(|log| !log.complete) {
+            verification.error_code = Some("RECORDING_FAILED");
         }
-    }
-    failures.sort_unstable_by_key(|failure| failure.index);
-    if group.revision().await? != revision {
-        return Err(io::Error::other("candidate changed during verification"));
+        if command.status != Status::Completed {
+            failures.push(CheckFailure {
+                index: index as u8,
+                log: command.log.clone(),
+                policy: None,
+                reason: match (command.service_error, command.status, command.exit_code) {
+                    (Some(error), _, _) => error.to_string(),
+                    (_, Status::Failed, Some(code)) => format!("exit {code}"),
+                    (_, status, _) => format!("{status:?}"),
+                },
+            });
+        }
+        verification.commands.push(command);
     }
     for (index, policy) in group.policies.into_iter().enumerate() {
         if let Some(reason) = policy.failure {
@@ -521,14 +604,10 @@ async fn check(
             });
         }
     }
-    let (advisories, failures) = failures
+    (verification.advisories, verification.failures) = failures
         .into_iter()
         .partition(|f| group.advisory.contains(&f.index));
-    Ok(Verification {
-        failures,
-        advisories,
-        revision,
-    })
+    Ok(verification)
 }
 
 fn unlaunched(effective: Effective, status: Status) -> Execution {
@@ -615,6 +694,7 @@ mod tests {
         admission.request(0, 1, 1, Some(("a", 1000))).unwrap();
         admission.finish(0, 1, Some(100));
         for id in [2, 3, 4] {
+            jobs.register(id, 1);
             let mut launch = Launch::new("/usr/bin/true", [] as [&str; 0]);
             launch.timeout_ms = (id != 4).then_some(50);
             let agent = Agent {
@@ -649,18 +729,17 @@ mod tests {
                 jobs.cancel(&mut admission, Some(id), None);
             }
             assert!(jobs.owns(id));
-            let replies = jobs.next(&mut admission, clock).await.unwrap();
-            let [
-                Reply::Ok {
-                    id: settled,
-                    result:
-                        ResultBody::Executed {
-                            execution,
-                            invocation,
-                            ..
-                        },
-                },
-            ] = replies.as_slice()
+            let (handle, reply) = jobs.next(&mut admission, clock).await.unwrap();
+            assert_eq!(handle, Some(1));
+            let Reply::Ok {
+                id: settled,
+                result:
+                    ResultBody::Executed {
+                        execution,
+                        invocation,
+                        ..
+                    },
+            } = &reply
             else {
                 panic!("expected one terminal agent reply");
             };

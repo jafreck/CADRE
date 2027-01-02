@@ -1,5 +1,5 @@
-//! Independently leased Git worktrees. The runtime drains each sandbox before
-//! mutating or releasing its lease; branch locks also cover other processes.
+//! Independently leased Git worktrees. An access guard pins a lease through
+//! process settlement; branch locks also cover other processes.
 use crate::execution::{Policy, Sandbox, capture};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rustix::fs::{Mode, OFlags, openat};
@@ -11,9 +11,10 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::process::Command;
+use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 use tokio::time::{sleep, timeout};
 
 #[derive(Deserialize, JsonSchema)]
@@ -70,27 +71,71 @@ struct Origin {
     base_sha: String,
 }
 
+impl Origin {
+    fn private(base_sha: String) -> Self {
+        Self {
+            branch: String::new(),
+            base: String::new(),
+            base_sha,
+        }
+    }
+}
+
+struct CheckoutLock(File);
+
+impl CheckoutLock {
+    fn acquire(file: File, busy: &'static str) -> io::Result<Self> {
+        file.try_lock().map_err(|_| io::Error::other(busy))?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for CheckoutLock {
+    fn drop(&mut self) {
+        // A concurrent fork can retain a duplicate until exec, even with CLOEXEC.
+        // Do not make immediate reacquisition depend on that child's scheduling.
+        let _ = self.0.unlock();
+    }
+}
+
 struct Tree {
     path: PathBuf,
-    dir: File,
+    dir: CheckoutLock,
     admin: PathBuf,
     metadata: File,
 }
 
 struct Lease {
+    id: String,
     tree: Tree,
     // Absent for a detached, disposable checkout.
-    branch_lock: Option<File>,
+    branch_lock: Option<CheckoutLock>,
     origin: Origin,
     head: String,
     writable: bool,
     sandbox: Arc<Sandbox>,
 }
 
-struct Creation {
-    path: PathBuf,
-    dir: File,
-    revision: String,
+// Keep interrupted adds recoverable by close, independently for each lease.
+enum State {
+    Vacant,
+    Creating {
+        path: PathBuf,
+        dir: File,
+        revision: String,
+    },
+    Active(Lease),
+}
+
+type Registry = HashMap<String, Arc<RwLock<State>>>;
+
+/// Keep this guard, not just the sandbox, until every child has settled.
+pub struct Access(OwnedRwLockReadGuard<State, Lease>);
+
+impl Access {
+    pub fn sandbox(&self) -> Arc<Sandbox> {
+        self.0.sandbox.clone()
+    }
 }
 
 pub struct Workspace {
@@ -98,8 +143,7 @@ pub struct Workspace {
     policy: Policy,
     root: File,
     common: File,
-    leases: HashMap<String, Lease>,
-    creating: Option<Creation>,
+    leases: Mutex<Option<Registry>>,
 }
 
 async fn git(cwd: &Path, args: &[&str]) -> io::Result<String> {
@@ -189,8 +233,7 @@ fn verify_dir(path: &Path, fd: &File) -> io::Result<()> {
 impl Tree {
     fn open(repo: &Path, path: PathBuf, dir: File) -> io::Result<Self> {
         verify_dir(&path, &dir)?;
-        dir.try_lock()
-            .map_err(|_| io::Error::other("checkout in use"))?;
+        let dir = CheckoutLock::acquire(dir, "checkout in use")?;
         let link = metadata_text(&path.join(".git"))?;
         let admin = PathBuf::from(
             link.strip_prefix("gitdir: ")
@@ -213,7 +256,7 @@ impl Tree {
 
     // Validate both directions before invoking Git, especially worktree remove.
     fn verify_links(&self) -> io::Result<()> {
-        verify_dir(&self.path, &self.dir)?;
+        verify_dir(&self.path, &self.dir.0)?;
         verify_dir(&self.admin, &self.metadata)?;
         let link = self.path.join(".git");
         if metadata_text(&link)? != format!("gitdir: {}\n", text(&self.admin)?)
@@ -313,18 +356,50 @@ impl Workspace {
             policy,
             root,
             common,
-            leases: HashMap::new(),
-            creating: None,
+            leases: Mutex::new(Some(HashMap::new())),
         };
         manager.validate()?;
         Ok(manager)
     }
 
-    pub fn sandbox(&self, id: &str) -> Option<Arc<Sandbox>> {
-        let lease = self.leases.get(id)?;
-        self.validate().ok()?;
-        lease.tree.verify_links().ok()?;
-        Some(lease.sandbox.clone())
+    fn slot(&self, id: &str) -> io::Result<Arc<RwLock<State>>> {
+        self.leases
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|leases| leases.get(id).cloned())
+            .ok_or_else(|| io::Error::other("unknown or released lease"))
+    }
+
+    /// Never queue a new user behind a pending mutation or release.
+    pub fn access(&self, id: &str) -> io::Result<Access> {
+        let guard = self
+            .slot(id)?
+            .try_read_owned()
+            .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
+        let lease = OwnedRwLockReadGuard::try_map(guard, |state| match state {
+            State::Active(lease) => Some(lease),
+            _ => None,
+        })
+        .map_err(|_| io::Error::other("inactive lease"))?;
+        self.validate()?;
+        lease.tree.verify_links()?;
+        Ok(Access(lease))
+    }
+
+    /// Check the source at admission, but run only against the pinned commit.
+    /// Neither ignored files nor later edits are inputs to the new checkout.
+    /// Release the returned lease after draining the check group on all paths.
+    pub async fn verification(&self, access: &Access) -> io::Result<(Info, Arc<Sandbox>)> {
+        let lease = &access.0;
+        if !Arc::ptr_eq(&self.slot(&lease.id)?, OwnedRwLockReadGuard::rwlock(lease)) {
+            return Err(io::Error::other("foreign lease"));
+        }
+        if !self.inspect(lease).await?.clean {
+            return Err(io::Error::other("verification requires a clean candidate"));
+        }
+        self.acquire(Origin::private(lease.head.clone()), None, false)
+            .await
     }
 
     fn validate(&self) -> io::Result<()> {
@@ -361,7 +436,7 @@ impl Workspace {
         Ok(())
     }
 
-    async fn branch_lock(&self, branch: &str) -> io::Result<File> {
+    async fn branch_lock(&self, branch: &str) -> io::Result<CheckoutLock> {
         self.check_branch(branch).await?;
         // Never unlink a lock file: a waiter could still have its inode open.
         let lock = File::from(openat(
@@ -370,9 +445,7 @@ impl Workspace {
             OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::RUSR | Mode::WUSR,
         )?);
-        lock.try_lock()
-            .map_err(|_| io::Error::other("branch in use"))?;
-        Ok(lock)
+        CheckoutLock::acquire(lock, "branch in use")
     }
 
     async fn check_ref(&self, branch: &str, expected: &str) -> io::Result<()> {
@@ -407,10 +480,10 @@ impl Workspace {
         Ok(())
     }
 
-    async fn inspect(&self, id: &str, lease: &Lease) -> io::Result<Info> {
+    async fn inspect(&self, lease: &Lease) -> io::Result<Info> {
         self.verify(&lease.tree, &lease.origin, &lease.head).await?;
         Ok(Info {
-            lease_id: id.to_owned(),
+            lease_id: lease.id.clone(),
             branch: lease.origin.branch.clone(),
             head: lease.head.clone(),
             base_sha: lease.origin.base_sha.clone(),
@@ -420,12 +493,44 @@ impl Workspace {
     }
 
     async fn acquire(
-        &mut self,
+        &self,
         origin: Origin,
         expected_head: Option<String>,
         writable: bool,
-    ) -> io::Result<Info> {
+    ) -> io::Result<(Info, Arc<Sandbox>)> {
         let id = token()?;
+        let slot = Arc::new(RwLock::new(State::Vacant));
+        let mut state = slot.write().await;
+        self.leases
+            .lock()
+            .unwrap()
+            .as_mut()
+            .ok_or_else(|| io::Error::other("closed workspace"))?
+            .insert(id.clone(), slot.clone());
+        match self
+            .prepare(&id, &mut state, origin, expected_head, writable)
+            .await
+        {
+            Ok((lease, info)) => {
+                let sandbox = lease.sandbox.clone();
+                *state = State::Active(lease);
+                Ok((info, sandbox))
+            }
+            Err(error) => {
+                self.release(&id, &mut state).await?;
+                Err(error)
+            }
+        }
+    }
+
+    async fn prepare(
+        &self,
+        id: &str,
+        state: &mut State,
+        origin: Origin,
+        expected_head: Option<String>,
+        writable: bool,
+    ) -> io::Result<(Lease, Info)> {
         let (path, branch_lock) = if origin.branch.is_empty() {
             (
                 self.policy.root.join(format!(".private-{}", token()?)),
@@ -444,11 +549,11 @@ impl Workspace {
             let _guard = self.metadata_lock().await?;
             fs::DirBuilder::new().mode(0o700).create(&path)?;
             let dir = File::open(&path)?;
-            self.creating = Some(Creation {
+            *state = State::Creating {
                 path: path.clone(),
                 dir: dir.try_clone()?,
                 revision: origin.base_sha.clone(),
-            });
+            };
             git(
                 &self.repo,
                 &[
@@ -472,13 +577,13 @@ impl Workspace {
             writable,
             ..self.policy.clone()
         })?;
-        if self.creating.is_some() && branch_lock.is_some() {
+        if matches!(state, State::Creating { .. }) && branch_lock.is_some() {
             // Attach only after checkout and policy setup succeeded. Never reset
             // an existing branch, even when its worktree has been pruned.
             git(&tree.path, &["switch", "--no-track", "-c", &origin.branch]).await?;
-            self.creating = None;
         }
         let lease = Lease {
+            id: id.to_owned(),
             tree,
             branch_lock,
             origin,
@@ -486,31 +591,28 @@ impl Workspace {
             writable,
             sandbox,
         };
-        let info = self.inspect(&id, &lease).await?;
-        self.creating = None;
-        self.leases.insert(id, lease);
-        Ok(info)
+        let info = self.inspect(&lease).await?;
+        if !writable && !info.clean {
+            return Err(io::Error::other("dirty private checkout"));
+        }
+        Ok((lease, info))
     }
 
     // An interrupted add may leave an empty directory or a detached checkout.
     // Only reclaim the directory we created. A branch already attached is
     // persistent and must instead be reconciled by an expected-head resume.
-    async fn rollback(&mut self) -> io::Result<()> {
-        let Some(creation) = &self.creating else {
-            return Ok(());
-        };
+    async fn rollback(&self, path: &Path, dir: &File, revision: &str) -> io::Result<()> {
         let _guard = self.metadata_lock().await?;
-        if !creation.path.try_exists()? {
-            self.creating = None;
+        if !path.try_exists()? {
             return Ok(());
         }
-        verify_dir(&creation.path, &creation.dir)?;
-        if !creation.path.join(".git").try_exists()? {
-            fs::remove_dir(&creation.path)?;
+        verify_dir(path, dir)?;
+        if !path.join(".git").try_exists()? {
+            fs::remove_dir(path)?;
         } else {
-            let tree = Tree::open(&self.repo, creation.path.clone(), creation.dir.try_clone()?)?;
+            let tree = Tree::open(&self.repo, path.to_owned(), dir.try_clone()?)?;
             if !metadata_text(&tree.admin.join("HEAD"))?.starts_with("ref: ") {
-                tree.verify(&self.repo, "", &creation.revision).await?;
+                tree.verify(&self.repo, "", revision).await?;
                 git(
                     &self.repo,
                     &["worktree", "remove", "--force", "--", text(&tree.path)?],
@@ -518,12 +620,15 @@ impl Workspace {
                 .await?;
             }
         }
-        self.creating = None;
         Ok(())
     }
 
-    async fn commit(&mut self, id: &str, expected: String, message: String) -> io::Result<Info> {
-        let lease = &self.leases[id];
+    async fn commit(
+        &self,
+        lease: &mut Lease,
+        expected: String,
+        message: String,
+    ) -> io::Result<Info> {
         if !lease.writable
             || lease.head != expected
             || message.trim().is_empty()
@@ -566,12 +671,11 @@ impl Workspace {
             &["update-ref", "--no-deref", &reference, &head, &expected],
         )
         .await?;
-        self.leases.get_mut(id).unwrap().head = head;
-        self.inspect(id, &self.leases[id]).await
+        lease.head = head;
+        self.inspect(lease).await
     }
 
-    async fn publish(&self, id: &str, branch: String, expected: String) -> io::Result<Info> {
-        let lease = &self.leases[id];
+    async fn publish(&self, lease: &Lease, branch: String, expected: String) -> io::Result<Info> {
         if lease.branch_lock.is_some() || !lease.writable {
             return Err(io::Error::other("expected a writable private lease"));
         }
@@ -586,7 +690,7 @@ impl Workspace {
         {
             return Err(io::Error::other("target branch checked out"));
         }
-        let mut info = self.inspect(id, lease).await?;
+        let mut info = self.inspect(lease).await?;
         if !info.clean {
             return Err(io::Error::other("dirty candidate"));
         }
@@ -654,18 +758,34 @@ impl Workspace {
         Ok(())
     }
 
-    pub async fn apply(&mut self, op: Operation, lease_id: Option<&str>) -> io::Result<Info> {
-        self.validate()?;
-        self.rollback().await?;
+    async fn release(&self, id: &str, state: &mut State) -> io::Result<()> {
+        let result = match state {
+            State::Vacant => Ok(()),
+            State::Creating {
+                path,
+                dir,
+                revision,
+            } => self.rollback(path, dir, revision).await,
+            State::Active(lease) => self.dispose(lease).await,
+        };
+        // Invalidate queued writers too, even if cleanup failed.
+        *state = State::Vacant;
+        if let Some(leases) = self.leases.lock().unwrap().as_mut() {
+            leases.remove(id);
+        }
+        result
+    }
+
+    pub async fn apply(&self, op: Operation, lease_id: Option<&str>) -> io::Result<Info> {
         if let Some(id) = lease_id {
-            let lease = self
-                .leases
-                .get(id)
-                .ok_or_else(|| io::Error::other("unknown lease"))?;
+            let mut state = self.slot(id)?.write_owned().await;
+            let State::Active(lease) = &mut *state else {
+                return Err(io::Error::other("inactive lease"));
+            };
             return match op {
-                Operation::Inspect {} => self.inspect(id, lease).await,
+                Operation::Inspect {} => self.inspect(lease).await,
                 Operation::Diff {} => {
-                    let mut info = self.inspect(id, lease).await?;
+                    let mut info = self.inspect(lease).await?;
                     let paths = git(
                         &self.repo,
                         &[
@@ -687,22 +807,24 @@ impl Workspace {
                 Operation::Commit {
                     expected_head,
                     message,
-                } => self.commit(id, expected_head, message).await,
+                } => self.commit(lease, expected_head, message).await,
                 Operation::Publish {
                     branch,
                     expected_head,
-                } => self.publish(id, branch, expected_head).await,
+                } => self.publish(lease, branch, expected_head).await,
                 Operation::Release {} => {
-                    let result = self.inspect(id, lease).await;
-                    let cleanup = self.dispose(lease).await;
-                    self.leases.remove(id);
-                    cleanup?;
+                    let result = self.inspect(lease).await;
+                    self.release(id, &mut state).await?;
                     result
                 }
                 _ => Err(io::Error::other("unexpected lease")),
             };
         }
-        let result = match op {
+        self.validate()?;
+        if self.leases.lock().unwrap().is_none() {
+            return Err(io::Error::other("closed workspace"));
+        }
+        match op {
             Operation::Checkout {
                 branch,
                 base,
@@ -722,6 +844,7 @@ impl Workspace {
                     true,
                 )
                 .await
+                .map(|(info, _)| info)
             }
             Operation::Private { revision, writable } => {
                 if revision.is_empty() || revision.len() > 1024 {
@@ -737,35 +860,27 @@ impl Workspace {
                     ],
                 )
                 .await?;
-                self.acquire(
-                    Origin {
-                        branch: String::new(),
-                        base: String::new(),
-                        base_sha,
-                    },
-                    None,
-                    writable,
-                )
-                .await
+                self.acquire(Origin::private(base_sha), None, writable)
+                    .await
+                    .map(|(info, _)| info)
             }
             Operation::Prune {
                 branch,
                 expected_head,
             } => self.prune(branch, expected_head).await,
             _ => Err(io::Error::other("missing lease")),
-        };
-        self.rollback().await?;
-        result
+        }
     }
 
-    pub async fn close(&mut self) -> io::Result<()> {
-        let mut result = self.rollback().await;
-        for lease in self.leases.values() {
-            if let Err(error) = self.dispose(lease).await {
+    pub async fn close(&self) -> io::Result<()> {
+        let leases = self.leases.lock().unwrap().take().unwrap_or_default();
+        let mut result = Ok(());
+        for (id, slot) in leases {
+            let mut state = slot.write().await;
+            if let Err(error) = self.release(&id, &mut state).await {
                 result = Err(error);
             }
         }
-        self.leases.clear();
         result
     }
 }
@@ -820,6 +935,10 @@ mod tests {
         }
     }
 
+    fn checkout_path(ws: &Workspace, id: &str) -> io::Result<PathBuf> {
+        Ok(ws.access(id)?.0.tree.path.clone())
+    }
+
     #[tokio::test]
     async fn transcript_grant_must_be_separate_from_all_worktrees() -> io::Result<()> {
         let (_dir, ws, _) = fixture().await?;
@@ -836,8 +955,8 @@ mod tests {
 
     #[tokio::test]
     async fn branch_leases_compete_only_on_their_own_checkout() -> io::Result<()> {
-        let (_dir, mut first, base) = fixture().await?;
-        let mut second = Workspace::new(first.repo.clone(), first.policy.clone())?;
+        let (_dir, first, base) = fixture().await?;
+        let second = Workspace::new(first.repo.clone(), first.policy.clone())?;
         let branch = "cadre/issue-42";
         let (a, b) = tokio::try_join!(
             first.apply(checkout(branch, &base, None), None),
@@ -846,8 +965,14 @@ mod tests {
         let fix = first.apply(checkout("fix", &base, None), None).await?;
         assert!(first.policy.root.join("fix/.git").is_file());
         assert!(!first.policy.root.join("cadre").exists());
-        let path = first.leases[&a.lease_id].tree.path.clone();
-        assert!(second.sandbox(&a.lease_id).is_none());
+        let path = checkout_path(&first, &a.lease_id)?;
+        assert!(second.access(&a.lease_id).is_err());
+        assert!(
+            second
+                .verification(&first.access(&a.lease_id)?)
+                .await
+                .is_err()
+        );
         assert!(
             first
                 .apply(Operation::Inspect {}, Some(&b.lease_id))
@@ -870,13 +995,22 @@ mod tests {
         assert!(edit.clean);
         assert_ne!(edit.head, base);
         assert!(first.apply(commit(&base), Some(&a.lease_id)).await.is_err());
+        // Model descriptors inherited by an unrelated child between fork and exec.
+        let inherited = {
+            let access = first.access(&a.lease_id)?;
+            (
+                access.0.tree.dir.0.try_clone()?,
+                access.0.branch_lock.as_ref().unwrap().0.try_clone()?,
+            )
+        };
         first.close().await?;
-        assert!(first.sandbox(&fix.lease_id).is_none());
+        assert!(first.access(&fix.lease_id).is_err());
         assert!(path.is_dir());
         assert!(second.apply(prune(&base), None).await.is_err());
         let resumed = second
             .apply(checkout(branch, &base, Some(&edit.head)), None)
             .await?;
+        drop(inherited);
         assert_ne!(resumed.lease_id, a.lease_id);
         assert!(second.apply(prune(&edit.head), None).await.is_err());
         second
@@ -897,13 +1031,78 @@ mod tests {
         );
         assert!(!path.exists());
         assert_eq!(git(&first.repo, &["rev-parse", branch]).await?, edit.head);
-        assert!(second.sandbox(&b.lease_id).is_some());
+        assert!(second.access(&b.lease_id).is_ok());
         second.close().await
     }
 
     #[tokio::test]
+    async fn release_revokes_new_access_and_drains_only_its_own_lease() -> io::Result<()> {
+        let (_dir, ws, base) = fixture().await?;
+        let (a, b) = tokio::try_join!(
+            ws.apply(private(&base, true), None),
+            ws.apply(private(&base, false), None)
+        )?;
+        let access = ws.access(&a.lease_id)?;
+        let sibling = checkout_path(&ws, &b.lease_id)?;
+        let (released, stale, drained) = timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                biased;
+                ws.apply(Operation::Release {}, Some(&a.lease_id)),
+                ws.apply(Operation::Inspect {}, Some(&a.lease_id)),
+                async {
+                    assert!(ws.access(&a.lease_id).is_err());
+                    ws.apply(Operation::Release {}, Some(&b.lease_id)).await?;
+                    assert!(!sibling.exists());
+                    let (snapshot, _) = ws.verification(&access).await?;
+                    ws.apply(Operation::Release {}, Some(&snapshot.lease_id)).await?;
+                    assert!(access.0.tree.path.exists());
+                    drop(access);
+                    Ok::<_, io::Error>(())
+                },
+            )
+        })
+        .await?;
+        drained?;
+        released?;
+        assert!(stale.is_err());
+        assert!(ws.access(&a.lease_id).is_err());
+        assert_eq!(fs::read_dir(&ws.policy.root)?.count(), 0);
+        ws.close().await
+    }
+
+    #[tokio::test]
+    async fn verification_checks_out_only_the_reserved_commit() -> io::Result<()> {
+        let (_dir, ws, base) = fixture().await?;
+        let id = ws.apply(private(&base, true), None).await?.lease_id;
+        let source = checkout_path(&ws, &id)?;
+        fs::write(source.join(".gitignore"), "artifact\n")?;
+        fs::write(source.join("artifact"), "stale")?;
+        fs::write(source.join("value"), "verified")?;
+        assert!(ws.verification(&ws.access(&id)?).await.is_err());
+        let candidate = ws.apply(commit(&base), Some(&id)).await?;
+        let access = ws.access(&id)?;
+        let (snapshot, sandbox) = ws.verification(&access).await?;
+        assert_eq!(snapshot.head, candidate.head);
+        assert_ne!(snapshot.head, base);
+        assert!(snapshot.clean);
+        let mut write = Launch::new("/usr/bin/true", [""]);
+        write.writable = Some(true);
+        assert!(sandbox.resolve(&write).is_err());
+        let path = checkout_path(&ws, &snapshot.lease_id)?;
+        fs::write(source.join("value"), "changed while running")?;
+        assert_eq!(fs::read_to_string(path.join("value"))?, "verified");
+        assert!(!path.join("artifact").exists());
+        ws.apply(Operation::Release {}, Some(&snapshot.lease_id))
+            .await?;
+        assert!(!path.exists());
+        assert!(source.exists());
+        drop(access);
+        ws.close().await
+    }
+
+    #[tokio::test]
     async fn isolated_private_candidates_publish_by_compare_and_swap() -> io::Result<()> {
-        let (_dir, mut ws, base) = fixture().await?;
+        let (_dir, ws, base) = fixture().await?;
         let target = "cadre/target";
         git(&ws.repo, &["branch", target]).await?;
         let a = ws.apply(private("main", true), None).await?.lease_id;
@@ -911,10 +1110,10 @@ mod tests {
         let scan = ws.apply(private(&base, false), None).await?.lease_id;
         let mut launch = Launch::new("/usr/bin/true", [""]);
         launch.writable = Some(true);
-        assert!(ws.sandbox(&scan).unwrap().resolve(&launch).is_err());
+        assert!(ws.access(&scan)?.sandbox().resolve(&launch).is_err());
         assert!(ws.apply(commit(&base), Some(&scan)).await.is_err());
-        let left = ws.leases[&a].tree.path.clone();
-        let right = ws.leases[&b].tree.path.clone();
+        let left = checkout_path(&ws, &a)?;
+        let right = checkout_path(&ws, &b)?;
         fs::write(left.join("value"), "left")?;
         assert_eq!(fs::read_to_string(right.join("value"))?, "initial");
         fs::write(right.join("value"), "right")?;
@@ -947,7 +1146,7 @@ mod tests {
 
     #[tokio::test]
     async fn rollback_and_removal_only_touch_owned_verified_worktrees() -> io::Result<()> {
-        let (_dir, mut ws, base) = fixture().await?;
+        let (_dir, ws, base) = fixture().await?;
         git(&ws.repo, &["branch", "taken"]).await?;
         assert!(
             ws.apply(checkout("taken", &base, None), None)
@@ -972,14 +1171,14 @@ mod tests {
         assert_eq!(fs::read_to_string(path.join(".git"))?, "incomplete");
         let a = ws.apply(private(&base, true), None).await?.lease_id;
         let b = ws.apply(private(&base, true), None).await?.lease_id;
-        let changed = ws.leases[&a].tree.path.clone();
-        let intact = ws.leases[&b].tree.path.clone();
+        let changed = checkout_path(&ws, &a)?;
+        let intact = checkout_path(&ws, &b)?;
         fs::write(
-            ws.leases[&a].tree.admin.join("gitdir"),
+            ws.access(&a)?.0.tree.admin.join("gitdir"),
             text(&ws.repo.join(".git"))?,
         )?;
         assert!(ws.apply(Operation::Release {}, Some(&a)).await.is_err());
-        assert!(ws.sandbox(&a).is_none());
+        assert!(ws.access(&a).is_err());
         ws.close().await?;
         assert!(changed.exists());
         assert!(!intact.exists());

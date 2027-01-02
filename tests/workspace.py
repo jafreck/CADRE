@@ -5,7 +5,7 @@ import tempfile
 from collections.abc import Awaitable
 from pathlib import Path
 
-from cadre import Policy, RuntimeFailure, Session
+from cadre import Context, Policy, RuntimeFailure, Session, Task
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = str(ROOT / "target/debug/cadre-runtime")
@@ -32,11 +32,11 @@ def setup(root: Path) -> str:
     return git(repo, "rev-parse", "HEAD")
 
 
-async def refused(operation: Awaitable[object]) -> None:
+async def refused(operation: Awaitable[object], code: str = "WORKSPACE_FAILED") -> None:
     try:
         await operation
     except RuntimeFailure as exc:
-        assert exc.problem["code"] == "WORKSPACE_FAILED"
+        assert exc.problem["code"] == code
     else:
         raise AssertionError("unexpected workspace success")
 
@@ -68,6 +68,20 @@ async def check(root: Path) -> None:
         await refused(second.use(lease).inspect())
         active = second.use(resumed)
         assert await active.inspect() == resumed
+
+        async def dirty(ctx: Context) -> None:
+            await refused(ctx.use(resumed).check([], policies=[{"name": "guard"}]), "EXECUTION_FAILED")
+
+        (path / "value").write_text("uncommitted")
+        await (await second.start([Task("dirty", dirty)])).result()
+        (path / "value").write_text("initial")
+
+        async def invalid_launch(ctx: Context) -> None:
+            await refused(ctx.use(resumed).check([{"program": "/usr/bin/true", "writable": True}]),
+                          "EXECUTION_FAILED")
+
+        await (await second.start([Task("invalid-launch", invalid_launch)])).result()
+        assert git(repo, "worktree", "list", "--porcelain").count("worktree ") == 2
         await active.release()
         await refused(active.inspect())
         await refused(workspace.prune("fix", expected_head="stale"))

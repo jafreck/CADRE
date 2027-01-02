@@ -133,36 +133,41 @@ impl Outbox {
 
     pub fn enqueue(&mut self, replies: Vec<Reply>) -> io::Result<()> {
         for reply in replies {
-            let data = serde_json::to_vec(&reply)?;
-            if data.len() > self.limit {
-                return Err(io::Error::other("logical reply exceeds budget"));
-            }
-            if !self.pending() {
-                self.deadline = Instant::now() + STALL;
-            }
-            self.bytes += data.len();
-            self.transfer = self.transfer.wrapping_add(1);
-            let message = Delivery {
-                transfer: self.transfer,
-                offset: 0,
-                data,
-            };
-            let handle = match reply {
-                Reply::Event { handle_id, .. } => Some(handle_id),
+            let handle = match &reply {
+                Reply::Event { handle_id, .. } => Some(*handle_id),
                 _ => None,
             };
-            if handle.is_some()
-                && let Some(s) = self.streams.iter_mut().find(|s| s.handle == handle)
-            {
-                s.messages.push_back(message);
-            } else {
-                self.streams.push_back(Stream {
-                    // Ordinary single-frame events retain FIFO order. Once a
-                    // bulk transfer starts, queue successors until it drains.
-                    handle: handle.filter(|_| message.data.len() >= LIMIT),
-                    messages: [message].into(),
-                });
-            }
+            self.push(handle, reply)?;
+        }
+        Ok(())
+    }
+
+    pub fn push(&mut self, handle: Option<u32>, reply: Reply) -> io::Result<()> {
+        let data = serde_json::to_vec(&reply)?;
+        if data.len() > self.limit {
+            return Err(io::Error::other("logical reply exceeds budget"));
+        }
+        if !self.pending() {
+            self.deadline = Instant::now() + STALL;
+        }
+        self.bytes += data.len();
+        self.transfer = self.transfer.wrapping_add(1);
+        let message = Delivery {
+            transfer: self.transfer,
+            offset: 0,
+            data,
+        };
+        if handle.is_some()
+            && let Some(s) = self.streams.iter_mut().find(|s| s.handle == handle)
+        {
+            s.messages.push_back(message);
+        } else {
+            self.streams.push_back(Stream {
+                // Ordinary single-frame events retain FIFO order. Once a
+                // bulk transfer starts, queue successors until it drains.
+                handle: handle.filter(|_| message.data.len() >= LIMIT),
+                messages: [message].into(),
+            });
         }
         Ok(())
     }

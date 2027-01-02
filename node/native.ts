@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { existsSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
-import { AgentError, Session, task, type Agent, type Verification } from "./src/cadre.ts";
+import { AgentError, Session, task, VerificationError, type Agent, type Context, type Verification } from "./src/cadre.ts";
 
 const root = await mkdtemp(`${tmpdir()}/cadre-`);
 const logs = await mkdtemp(`${tmpdir()}/cadre-logs-`);
@@ -34,6 +34,25 @@ try {
     evidence: ["comparison"], writable: false });
   assert.equal(tail.stdout.toString(), "REFERENCE_END\n");
   console.log("oracle offline; tail preserved; service failure detected");
+  const lost = task("lost-log", async ctx => {
+    const partial = resolve(commands, "lost.partial/stdout");
+    const recording = ctx.check([
+      { program: "/usr/bin/sh", args: ["-c", "while [ ! -f removed ]; do sleep .01; done; exit 7"], log: "lost" },
+      { program: "/usr/bin/true" },
+    ]);
+    while (!existsSync(partial)) assert.equal(await Promise.race([recording, delay(5)]), undefined);
+    await rm(partial);
+    await writeFile(resolve(root, "removed"), "");
+    return recording;
+  });
+  await assert.rejects((await session.start([lost])).result, error => {
+    assert(error instanceof Error && error.cause instanceof VerificationError);
+    assert.equal(error.message, "RECORDING_FAILED");
+    assert.equal(error.cause.message, error.message);
+    assert.deepEqual(error.cause.verification.commands.map(c => c.exitCode), [7, 0]);
+    assert.deepEqual(error.cause.verification.commands[0]?.log, { id: "lost", complete: false });
+    return true;
+  });
   await assert.rejects(session.exec({ program: "/usr/bin/true", network: true }), /EXECUTION_FAILED/);
   const prompt = { prompt: "test" };
   const text: Agent = { ...prompt, output: { mode: "text", maxBytes: 8 } };
