@@ -1,16 +1,9 @@
 //! Pinned Unix workspace directories and branch locks.
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rustix::fs::{Mode, OFlags, openat};
 use std::fs::{DirBuilder, File};
-use std::io::{self, Read};
+use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::Path;
-
-pub(super) fn token() -> io::Result<String> {
-    let mut bytes = [0; 24];
-    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(URL_SAFE_NO_PAD.encode(bytes))
-}
 
 pub(super) fn verify_dir(path: &Path, fd: &File) -> io::Result<()> {
     let pinned = fd.metadata()?;

@@ -24,10 +24,10 @@ path = "../tests/platform/peer.rs"
 rustix = { version = "1.1.7", features = ["fs", "process"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+getrandom = "0.4.4"
 tempfile = "3.27.0"
 
 [target.'cfg(windows)'.dependencies]
-getrandom = "0.4.4"
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Security_Authorization",

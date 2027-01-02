@@ -1,6 +1,5 @@
 use crate::execution::Policy;
 use crate::windows::{canonical, identity, open, path, system};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
@@ -18,12 +17,6 @@ pub(super) fn normalize(mut policy: Policy) -> io::Result<Policy> {
         *grant = canonical(grant)?;
     }
     Ok(policy)
-}
-
-pub(super) fn token() -> io::Result<String> {
-    let mut bytes = [0; 24];
-    getrandom::fill(&mut bytes).map_err(io::Error::other)?;
-    Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
 pub(super) fn verify_dir(name: &Path, pinned: &File) -> io::Result<()> {

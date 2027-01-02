@@ -13,7 +13,9 @@ mod platform;
 
 use crate::execution::{Policy, Sandbox};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use platform::{token, verify_dir};
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+use platform::token;
+use platform::verify_dir;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -198,6 +200,13 @@ impl Stop {
             guard = lock => Ok(guard),
         }
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn token() -> io::Result<String> {
+    let mut bytes = [0; 24];
+    getrandom::fill(&mut bytes).map_err(io::Error::other)?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
 fn component(branch: &str) -> String {
