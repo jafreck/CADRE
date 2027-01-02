@@ -9,7 +9,12 @@ mode = sys.argv[1]
 
 
 def send(**message):
-    print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
+    data = json.dumps({"jsonrpc": "2.0", **message}) + "\n"
+    if mode == "audit":
+        with open("sent", "a") as out:
+            out.write(data)
+    sys.stdout.write(data)
+    sys.stdout.flush()
 
 
 def update(kind, **fields):
@@ -17,25 +22,50 @@ def update(kind, **fields):
 
 
 def record(line):
-    if mode not in ("read-only", "implement", "repair", "bad-repair", "scan"):
+    if mode not in ("read-only", "implement", "repair", "bad-repair", "scan", "plan"):
         with open("log", "a") as log:
             print(line, file=log)
 
 
 record("launch")
 for raw in sys.stdin:
+    if mode == "audit":
+        with open("received", "a") as incoming:
+            incoming.write(raw)
     request = json.loads(raw)
     method = request.get("method")
     if method == "initialize":
         send(id=request["id"], result={"protocolVersion": 99 if mode == "version" else 1,
-             "agentCapabilities": {"loadSession": True}})
+             "agentCapabilities": {"loadSession": True, "cadreFinalMessage": mode != "unsupported"}})
     elif method == "session/new":
         record("new")
         assert request["params"]["cwd"] == "/work"
         send(id=request["id"], result={"sessionId": "s"})
     elif method == "session/prompt":
         record("prompt")
-        if mode in ("implement", "repair", "bad-repair", "scan"):
+        if mode in ("plan", "audit", "duplicate", "missing-result", "nullable", "oversize", "refusal",
+                    "invalid", "bad-json", "max_tokens", "unidentified", "large-frame"):
+            if mode == "audit":
+                sys.stderr.buffer.write(bytes(range(256)) * 2048)
+                sys.stderr.flush()
+                send(id=100, method="session/request_permission", params={
+                    "sessionId": "s", "toolCall": {"kind": "read"}, "options": []})
+                with open("received", "a") as incoming:
+                    incoming.write(sys.stdin.readline())
+            update("agent_message_chunk", messageId="early", content={"type": "text", "text": '{"edit":"wrong"}'})
+            update("tool_call", toolCallId="t", title='{"edit":"wrong"}')
+            update("tool_call_update", toolCallId="t", status="completed", rawOutput={"edit": "wrong"})
+            update("token_usage", usage={"inputTokens": 10, "outputTokens": 2, "totalTokens": 12})
+            value = {"nullable": "null", "bad-json": '{"edit":', "invalid": '{"edit":3}',
+                     "missing-result": ""}.get(mode, json.dumps({"edit": "implement", "details": "x" * 100000}))
+            size = len(value) if mode == "large-frame" else 4096
+            for start in range(0, len(value), size):
+                update("agent_message_chunk", messageId=None if mode == "unidentified" else "answer",
+                       content={"type": "text", "text": value[start:start+size]})
+            if mode == "duplicate":
+                update("agent_message_chunk", messageId="second", content={"type": "text", "text": "null"})
+            send(id=request["id"], result={"stopReason": mode if mode in ("refusal", "max_tokens") else "end_turn"})
+        elif mode in ("implement", "repair", "bad-repair", "scan"):
             if mode != "scan":
                 with open("value", "w") as output:
                     output.write({"implement": "broken", "repair": "fixed", "bad-repair": "still broken"}[mode])
@@ -43,6 +73,10 @@ for raw in sys.stdin:
             send(id=request["id"], result={"stopReason": "end_turn"})
         elif mode == "malformed":
             print("not json", flush=True)
+        elif mode == "disk":
+            update("token_usage", usage={"totalTokens": 12})
+            while True:
+                update("agent_message_chunk", content={"type": "text", "text": "x" * 4096})
         elif mode in ("limit", "long-limit"):
             send(id=request["id"], error={"code": 429, "message": "private provider details",
                                          "data": {"retryAfterMs": 60000 if mode == "long-limit" else 1500}})
@@ -67,6 +101,11 @@ for raw in sys.stdin:
                 json.dump({"peerPid": os.getpid(), "detachedPid": child}, tree)
             update("agent_message_chunk", content={"type": "text", "text": "ready"})
             if mode == "flood":
+                for _ in range(64):
+                    update("agent_message_chunk", content={"type": "text", "text": "x" * 4096})
+            with open("ready", "w"):
+                pass
+            if mode == "flood":
                 while True:
                     update("agent_message_chunk", content={"type": "text", "text": "x" * 4096})
         elif mode in ("permission", "read-only"):
@@ -78,11 +117,13 @@ for raw in sys.stdin:
                     "options": [{"optionId": choice, "kind": choice, "name": choice}
                                 for choice in ("allow_once", "reject_once")]})
                 selected = json.loads(input())["result"]["outcome"]["optionId"]
+                if mode == "read-only":
+                    assert selected == ("allow_once" if kind == "read" else "reject_once")
                 record(f"{kind}:{selected}")
                 update("agent_message_chunk", content={"type": "text", "text": selected})
             send(id=request["id"], result={"stopReason": "end_turn"})
         else:
-            update("agent_message_chunk", content={"type": "text", "text": "begin"})
+            update("agent_message_chunk", messageId="final", content={"type": "text", "text": "begin"})
             if mode == "deltas":
                 for count in (100, 50):
                     update("token_usage", usage={"inputTokens": count, "totalTokens": count})
@@ -90,7 +131,7 @@ for raw in sys.stdin:
                 for count in (100, 150):
                     update("usage_update", used=9, size=4096, cost={"amount": 0.5, "currency": "USD"},
                            cumulativeUsage={"inputTokens": count, "totalTokens": count})
-            update("agent_message_chunk", content={"type": "text", "text": "end"})
+            update("agent_message_chunk", messageId="final", content={"type": "text", "text": "end"})
             result: dict[str, object] = {"stopReason": "end_turn"}
             if mode == "totals":
                 result["usage"] = {"inputTokens": 150, "totalTokens": 150}

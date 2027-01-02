@@ -11,11 +11,10 @@ from pathlib import Path
 from typing import cast
 
 import wire
-from checkpoint import Checkpoint, Durability, PersistenceError, Recovery, UncertainAttempt, VerificationLoop
-from wire import Agent, Launch, Policy, Snapshot, Update, Verification
+from checkpoint import Checkpoint, Durability, PersistenceError, Recovery, UncertainAttempt, VerificationLoop, portable
+from wire import Agent, Launch, Policy, Snapshot, Verification
 
 _LIMIT = 64 * 1024
-type Observer = Callable[[Update], None]
 
 
 @dataclass(frozen=True)
@@ -32,31 +31,22 @@ class ExecutionCancelled(asyncio.CancelledError):
         super().__init__("Execution cancelled")
 
 
-class _Stream:
-    def __init__(self, limits: wire.StreamLimits, observer: Observer | None):
-        self.limits = limits
-        self.observer = observer
-        self.stdout = bytearray()
-        self.stderr = bytearray()
-        self.seq = 0
-        self.updates = 0
+class AgentError(RuntimeError):
+    def __init__(self, execution: Execution, code: str | None = None):
+        self.execution = execution
+        outcome = execution.report.get("agent")
+        super().__init__(code or (outcome and outcome.get("errorCode")) or execution.report["status"])
 
-    def consume(self, seq: int, data: wire.Data) -> None:
-        self.seq += 1
-        if seq != self.seq:
-            raise RuntimeError("Invalid execution stream")
-        if data["type"] == "agent":
-            self.updates += 1
-            if self.updates > self.limits["maxUpdates"]:
-                raise RuntimeError("Agent update limit exceeded")
-            if self.observer:
-                asyncio.get_running_loop().call_soon(self.observer, data["update"])
-        else:
-            chunk = base64.b64decode(data["base64"], validate=True)
-            output = self.stdout if data["type"] == "stdout" else self.stderr
-            if not chunk or len(chunk) > self.limits["chunkBytes"] or len(output) + len(chunk) > self.limits["captureBytes"]:
-                raise RuntimeError("Invalid output chunk")
-            output.extend(chunk)
+
+@dataclass(frozen=True)
+class AgentResult(Execution):
+    output: object
+
+    def decode[T](self, decode: Callable[[object], T]) -> T:
+        try:
+            return decode(self.output)
+        except Exception as cause:
+            raise AgentError(self, "RESULT_DECODE_FAILED") from cause
 
 
 @dataclass(frozen=True, eq=False)
@@ -64,6 +54,7 @@ class Task[T]:
     id: str
     callback: Callable[[Context], Awaitable[T]]
     dependencies: tuple[Task[object], ...] = ()
+    output_schema: dict[str, object] | None = None
 
 
 class Outputs:
@@ -129,10 +120,10 @@ class Context(Outputs):
         self.failures = failures
 
     async def exec(self, launch: Launch) -> Execution:
-        return await self._session._process(launch, None, self._invocation, None)
+        return await self._session._process(launch, None, self._invocation)
 
-    async def agent(self, launch: Launch, agent: Agent, on_update: Observer | None = None) -> Execution:
-        return await self._session._process(launch, agent, self._invocation, on_update)
+    async def agent(self, launch: Launch, agent: Agent) -> AgentResult:
+        return await self._session._agent(launch, agent, self._invocation)
 
     async def check(self, commands: Sequence[Launch]) -> Verification:
         response = await self._session._settle({
@@ -289,10 +280,17 @@ class Run:
         output = None
         try:
             value = done.result()
-            output = checkpoint.completion(value) if checkpoint else None
+            if checkpoint:
+                output = checkpoint.completion(value)
+            elif self._tasks[name].output_schema is not None:
+                portable(value)
+                output = wire.Completion(value=deepcopy(value), changes={})
+            if output and len(_encode(output)) > self._session._limits["logicalBytes"] - _LIMIT:
+                raise ValueError("Output exceeds negotiated budget")
             self._values[self._invocation] = output["value"] if output else value
         except (Exception, asyncio.CancelledError) as exc:
             self._cause = exc
+            output = None
             error = f"Callback {name} failed"
         self._session._respond(self._handle, self._invocation, error, output)
 
@@ -304,17 +302,24 @@ class Run:
         self._finished.set()
 
 
+def _encode(value: object) -> bytes:
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+
+
 class Session:
-    def __init__(self, binary: str, policy: wire.Policy | None = None, repository: str | None = None) -> None:
+    def __init__(self, binary: str, policy: wire.Policy | None = None, repository: str | None = None,
+                 *, snapshot_bytes: int | None = None) -> None:
         if not Path(binary).is_absolute():
             raise ValueError("Expected an absolute runtime path")
         self._binary = binary
         self._policy = policy
         self._repository = repository
+        self._snapshot_bytes = snapshot_bytes
         self.workspace = Workspace(self)
         self._limits: wire.StreamLimits
         self._ids = itertools.count(1)
-        self._pending: dict[int, tuple[asyncio.Future[wire.ResultBody], Run | None, _Stream | None]] = {}
+        self._pending: dict[int, tuple[asyncio.Future[wire.ResultBody], Run | None]] = {}
+        self._transfers: dict[int, tuple[int, bytearray]] = {}
         self._runs: dict[int, Run] = {}
         self._child: asyncio.subprocess.Process | None = None
         self._failure: Exception | None = None
@@ -336,7 +341,8 @@ class Session:
             async with asyncio.timeout(5):
                 hello = await self._send({
                     "kind": "request", "id": next(self._ids), "method": "runtime.hello",
-                    "params": {"protocolVersion": 1, "policy": self._policy, "repository": self._repository},
+                    "params": {"protocolVersion": 1, "policy": self._policy, "repository": self._repository,
+                               "snapshotBytes": self._snapshot_bytes},
                 })
             if (hello.get("protocolVersion") != 1 or hello.get("maxFrameBytes") != _LIMIT
                     or "tasks" not in hello.get("capabilities", [])
@@ -344,8 +350,9 @@ class Session:
                     or (self._repository and "workspace" not in hello.get("capabilities", []))):
                 raise RuntimeError("Incompatible runtime")
             bounds = hello.get("streamLimits")
-            if not bounds or not (0 < bounds["chunkBytes"] <= bounds["captureBytes"] <= _LIMIT
-                                  and 0 < bounds["maxUpdates"] <= 256):
+            if not bounds or not (0 < bounds["chunkBytes"] <= _LIMIT // 2 and 0 < bounds["captureBytes"] <= _LIMIT
+                                  and _LIMIT <= bounds["logicalBytes"] <= 0xffffffff and bounds["inFlightBytes"] > 0
+                                  and bounds["snapshotBytes"] > 0 and bounds["resultBytes"] > 0):
                 raise RuntimeError("Incompatible stream limits")
             self._limits = bounds
             self._checkpoints = "checkpoints" in hello.get("capabilities", [])
@@ -372,18 +379,32 @@ class Session:
             raise
 
     async def exec(self, launch: wire.Launch) -> Execution:
-        return await self._process(launch, None, None, None)
+        return await self._process(launch, None, None)
 
-    async def agent(self, launch: wire.Launch, agent: wire.Agent,
-                    on_update: Observer | None = None) -> Execution:
-        return await self._process(launch, agent, None, on_update)
+    async def agent(self, launch: Launch, agent: Agent) -> AgentResult:
+        return await self._agent(launch, agent, None)
+
+    async def _agent(self, launch: Launch, agent: Agent, invocation: int | None) -> AgentResult:
+        requested = agent.get("output")
+        portable(requested, max_depth=49)
+        execution = await self._process(launch, agent, invocation)
+        outcome = execution.report.get("agent")
+        if not outcome or execution.report["status"] != "completed":
+            raise AgentError(execution)
+        output = outcome.get("output")
+        log = outcome.get("transcript")
+        if ((output and output["mode"]) != (requested and requested["mode"]) or
+                (agent.get("transcript") is not None and
+                 (not log or not log["complete"] or log["id"] != agent.get("transcript")))):
+            raise AgentError(execution, "INVALID_AGENT_OUTCOME")
+        return AgentResult(execution.report, execution.stdout, execution.stderr, invocation,
+                           output["value"] if output else None)
 
     def _stop_request(self, request_id: int) -> None:
         self._control({"kind": "request", "id": next(self._ids), "method": "runtime.stop",
                        "params": {"requestId": request_id}})
 
-    async def _process(self, launch: wire.Launch, agent: wire.Agent | None, invocation: int | None,
-                       observer: Observer | None) -> Execution:
+    async def _process(self, launch: Launch, agent: Agent | None, invocation: int | None) -> Execution:
         request_id = next(self._ids)
         request: wire.Request
         if agent is None:
@@ -391,10 +412,8 @@ class Session:
                        "params": {"launch": launch, "invocation": invocation}}
         else:
             request = {"kind": "request", "id": request_id, "method": "agent.run",
-                       "params": {"launch": launch, "agent": agent, "invocation": invocation,
-                                  "stream": observer is not None}}
-        stream = _Stream(self._limits, observer)
-        response = self._send(request, stream=stream)
+                       "params": {"launch": launch, "agent": agent, "invocation": invocation}}
+        response = self._send(request)
         cancelled = False
         try:
             result = await asyncio.shield(response)
@@ -402,10 +421,14 @@ class Session:
             cancelled = True
             self._stop_request(request_id)
             result = await response
-        report = result.get("execution")
-        if not report or result.get("invocation") != invocation:
+        if "execution" not in result or result.get("invocation") != invocation:
             raise RuntimeError("Unexpected process result")
-        execution = Execution(report, bytes(stream.stdout), bytes(stream.stderr), invocation)
+        report = result["execution"]
+        stdout = base64.b64decode(result["stdout"], validate=True)
+        stderr = base64.b64decode(result["stderr"], validate=True)
+        if max(len(stdout), len(stderr)) > self._limits["captureBytes"]:
+            raise RuntimeError("Invalid command capture")
+        execution = Execution(report, stdout, stderr, invocation)
         if cancelled:
             raise ExecutionCancelled(execution)
         return execution
@@ -420,9 +443,11 @@ class Session:
         if any(loop.repair.dependencies for loop in loops):
             raise ValueError("Repair callbacks inherit the body's dependencies")
         run = Run(self, [*tasks, *(loop.repair for loop in loops)], durable)
-        definitions: list[wire.Task] = [
-            {"id": t.id, "dependencies": [d.id for d in t.dependencies]} for t in tasks
-        ]
+        definitions: list[wire.Task] = []
+        for t in tasks:
+            portable(t.output_schema)
+            definitions.append({"id": t.id, "dependencies": [d.id for d in t.dependencies],
+                                "outputSchema": t.output_schema})
         started = self._send({
             "kind": "request", "id": next(self._ids), "method": "graph.start",
             "params": {"tasks": definitions, "priority": priority, "durable": options,
@@ -437,25 +462,31 @@ class Session:
             raise
         return run
 
-    def _send(self, request: wire.Request, run: Run | None = None,
-              stream: _Stream | None = None) -> asyncio.Future[wire.ResultBody]:
+    def _send(self, request: wire.Request, run: Run | None = None) -> asyncio.Future[wire.ResultBody]:
         if self._failure:
             raise self._failure
         if self._closing and request["method"] != "runtime.close":
             raise RuntimeError("Session is closing")
         if not self._child or not self._child.stdin:
             raise RuntimeError("Session not open")
-        data = (json.dumps(request, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n").encode()
-        if len(data) > _LIMIT:
-            raise ValueError("Request exceeds 64 KiB")
+        data = _encode(request)
+        if len(data) > (_LIMIT - 1 if request["method"] == "runtime.hello" else self._limits["logicalBytes"]):
+            raise ValueError("Request exceeds logical budget")
         stdin = self._child.stdin
         admission = run or request["method"] in ("sandbox.exec", "agent.run", "sandbox.verify",
                                                 "sandbox.check", "workspace.apply")
-        if admission and (len(self._pending) >= 64 or stdin.transport.get_write_buffer_size() + len(data) > 4 * _LIMIT):
+        if admission and (len(self._pending) >= 64 or stdin.transport.get_write_buffer_size() >= self._limits["inFlightBytes"]):
             raise RuntimeError("Runtime request queue full")
         response = asyncio.get_running_loop().create_future()
-        stdin.write(data)
-        self._pending[request["id"]] = (response, run, stream)
+        if len(data) < _LIMIT:
+            stdin.write(data + b"\n")
+        else:
+            size = self._limits["chunkBytes"]
+            for offset in range(0, len(data), size):
+                part: wire.Chunk = {"kind": "chunk", "transfer": request["id"], "total": len(data),
+                                    "offset": offset, "base64": base64.b64encode(data[offset:offset+size]).decode()}
+                stdin.write(_encode(part) + b"\n")
+        self._pending[request["id"]] = (response, run)
         return response
 
     def _control(self, request: wire.Request) -> None:
@@ -497,7 +528,22 @@ class Session:
             "params": {"handleId": handle},
         })
 
-    def _receive(self, reply: wire.Reply) -> None:
+    def _receive(self, reply: wire.Reply | wire.Chunk) -> None:
+        if reply["kind"] == "chunk":
+            key, offset, total = reply["transfer"], reply["offset"], reply["total"]
+            expected, data = self._transfers.setdefault(key, (total, bytearray()))
+            part = base64.b64decode(reply["base64"], validate=True)
+            if (not _LIMIT <= total <= self._limits["logicalBytes"] or total != expected or offset != len(data)
+                    or len(part) != min(self._limits["chunkBytes"], total - offset) or len(self._transfers) > 128):
+                raise RuntimeError("Invalid output chunk")
+            data.extend(part)
+            if len(data) == total:
+                del self._transfers[key]
+                message = json.loads(data.decode())
+                if message["kind"] == "chunk":
+                    raise RuntimeError("Nested output chunk")
+                self._receive(message)
+            return
         if reply["kind"] == "event":
             handle = reply["handleId"]
             run = self._runs[handle]
@@ -505,12 +551,7 @@ class Session:
             if run._finished.is_set():
                 del self._runs[handle]
             return
-        future, starting, stream = self._pending[reply["id"]]
-        if reply["kind"] == "stream":
-            if not stream:
-                raise RuntimeError("Unexpected process data")
-            stream.consume(reply["seq"], reply["data"])
-            return
+        future, starting = self._pending[reply["id"]]
         if reply["kind"] == "err":
             future.set_exception(RuntimeFailure(reply["error"]))
         elif reply["kind"] == "ok":
@@ -537,7 +578,7 @@ class Session:
                 self._receive(json.loads(line.decode()))
             async with asyncio.timeout(5):
                 await asyncio.shield(self._diagnostics)
-            if not self._closing or self._runs or self._pending:
+            if not self._closing or self._runs or self._pending or self._transfers:
                 raise RuntimeError(f"Runtime exited: {self._tail.decode(errors='replace')}")
         except Exception as exc:
             # A caller can clear the exception traceback while this reader is
@@ -551,7 +592,7 @@ class Session:
         if self._failure:
             return
         self._failure = error
-        for future, _, _ in self._pending.values():
+        for future, _ in self._pending.values():
             if not future.done():
                 future.set_exception(error)
         for run in self._runs.values():

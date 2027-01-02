@@ -1,8 +1,8 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { isAbsolute } from "node:path";
-import type { Action, Agent, Completion, Data, Launch, Policy, Problem, Reply, Report, Request, ResultBody, Update } from "./wire.ts";
+import type { Action, Agent, Chunk, Completion, Launch, Policy, Problem, Reply, Report, Request, ResultBody } from "./wire.ts";
 import type { CheckFailure, Info, Operation, StreamLimits, Verification } from "./wire.ts";
-export type { Agent, Launch, Policy, Update, Verification, Snapshot } from "./wire.ts";
+export type { Agent, Launch, Policy, Verification, Snapshot } from "./wire.ts";
 import { checkpointView, load, PersistenceError, portable, UncertainAttempt,
   type Checkpoint, type CheckpointStore, type Durability } from "./checkpoint.ts";
 export { PersistenceError, Recovery, UncertainAttempt, type CheckpointStore, type Durability } from "./checkpoint.ts";
@@ -13,14 +13,17 @@ export interface Task<T> {
   readonly id: string;
   readonly callback: (ctx: Context) => T | Promise<T>;
   readonly dependencies: readonly Task<unknown>[];
+  readonly outputSchema: Record<string, unknown> | null;
 }
 
 export function task<T>(
   id: string,
   callback: Task<T>["callback"],
   dependencies: readonly Task<unknown>[] = [],
+  outputSchema: Record<string, unknown> | null = null,
 ): Task<T> {
-  return Object.freeze({ id, callback, dependencies });
+  if (outputSchema) portable(outputSchema);
+  return Object.freeze({ id, callback, dependencies, outputSchema });
 }
 
 export interface Outputs {
@@ -48,14 +51,13 @@ export interface Context extends Outputs {
   readonly signal: AbortSignal;
   readonly checkpoint: Checkpoint | undefined;
   exec(launch: Launch): Promise<Execution>;
-  agent(launch: Launch, agent: Agent, onUpdate?: Observer): Promise<Execution>;
+  agent(launch: Launch, agent: Agent): Promise<AgentResult>;
   readonly iteration: number;
   readonly failures: readonly CheckFailure[];
   check(commands: readonly Launch[]): Promise<Verification>;
   readonly workspace: ReturnType<typeof workspace>;
 }
 
-type Observer = (event: Update) => void | Promise<void>;
 export interface Execution {
   report: Report;
   stdout: Buffer;
@@ -63,32 +65,16 @@ export interface Execution {
   invocation: number | null;
 }
 
-class Stream {
-  seq = 0;
-  updates = 0;
-  stdout = Buffer.alloc(0);
-  stderr = Buffer.alloc(0);
-  limits: StreamLimits;
-  observer: Observer | undefined;
+export interface AgentResult extends Execution {
+  output: unknown;
+  decode<T>(decode: (value: unknown) => T): T;
+}
 
-  constructor(limits: StreamLimits, observer?: Observer) {
-    this.limits = limits;
-    this.observer = observer;
-  }
-
-  consume(seq: number, data: Data) {
-    if (seq !== ++this.seq) throw new Error("Invalid execution stream");
-    if (data.type === "agent") {
-      if (++this.updates > this.limits.maxUpdates) throw new Error("Agent update limit exceeded");
-      Promise.resolve().then(() => this.observer?.(data.update)).catch(() =>
-        process.emitWarning("Agent observer failed", { code: "CADRE_OBSERVER" }));
-    } else {
-      const bytes = Buffer.from(data.base64, "base64");
-      const current = this[data.type];
-      if (!bytes.length || bytes.length > this.limits.chunkBytes ||
-          current.length + bytes.length > this.limits.captureBytes) throw new Error("Invalid output chunk");
-      this[data.type] = Buffer.concat([current, bytes]);
-    }
+export class AgentError extends Error {
+  readonly execution: Execution;
+  constructor(execution: Execution, cause?: unknown) {
+    super(execution.report.agent?.errorCode ?? (cause ? "RESULT_DECODE_FAILED" : execution.report.status), { cause });
+    this.execution = execution;
   }
 }
 
@@ -134,13 +120,14 @@ class Callbacks {
   }
 }
 
-type Pending = PromiseWithResolvers<ResultBody> & { run?: Callbacks; stream?: Stream };
+type Pending = PromiseWithResolvers<ResultBody> & { run?: Callbacks };
 
 export class Session implements AsyncDisposable {
   readonly workspace = workspace(operation => this.#workspace(operation, null));
   readonly #child: ChildProcessWithoutNullStreams;
   readonly #pending = new Map<number, Pending>();
   readonly #runs = new Map<number, Callbacks>();
+  readonly #transfers = new Map<number, { total: number; used: number; parts: Buffer[] }>();
   readonly #exited = Promise.withResolvers<void>();
   #id = 0;
   #closing?: Promise<void>;
@@ -171,7 +158,9 @@ export class Session implements AsyncDisposable {
           if (used + size >= limit) throw new Error("Runtime frame exceeds 64 KiB");
           used += chunk.copy(frame, used, 0, size);
           if (nl < 0) return;
-          this.#receive(JSON.parse(decoder.decode(frame.subarray(0, used))));
+          const message: Reply | Chunk = JSON.parse(decoder.decode(frame.subarray(0, used)));
+          if (message.kind === "chunk") this.#chunk(message, decoder);
+          else this.#receive(message);
           used = 0;
           chunk = chunk.subarray(nl + 1);
         }
@@ -180,20 +169,20 @@ export class Session implements AsyncDisposable {
       }
     });
     child.once("close", (code, signal) => {
-      if (!this.#closing || code !== 0 || used || this.#pending.size || this.#runs.size) {
+      if (!this.#closing || code !== 0 || used || this.#pending.size || this.#runs.size || this.#transfers.size) {
         this.#fail(new Error(`Runtime exited (${signal ?? code}): ${this.#tail}`));
       }
       this.#exited.resolve();
     });
   }
 
-  static async open(binary: string, policy?: Policy, repository?: string): Promise<Session> {
+  static async open(binary: string, policy?: Policy, repository?: string, snapshotBytes?: number): Promise<Session> {
     const session = new Session(binary);
     const timer = setTimeout(() => session.#fail(new Error("Runtime hello timed out")), 5000);
     try {
       const hello = await session.#send({
         ...session.#header(), method: "runtime.hello",
-        params: { protocolVersion: 1, policy: policy ?? null, repository: repository ?? null },
+        params: { protocolVersion: 1, policy: policy ?? null, repository: repository ?? null, snapshotBytes: snapshotBytes ?? null },
       });
       if (hello.protocolVersion !== 1 || hello.maxFrameBytes !== limit ||
           !hello.capabilities?.includes("tasks") || (policy && !hello.capabilities.includes("sandbox")) ||
@@ -201,9 +190,9 @@ export class Session implements AsyncDisposable {
         throw new Error("Incompatible runtime");
       }
       const bounds = hello.streamLimits;
-      if (!bounds || ![bounds.chunkBytes, bounds.captureBytes, bounds.maxUpdates].every(
-        n => Number.isSafeInteger(n) && n > 0 && n <= limit) ||
-        bounds.chunkBytes > bounds.captureBytes || bounds.maxUpdates > 256) {
+      if (!bounds || ![bounds.chunkBytes, bounds.captureBytes, bounds.logicalBytes, bounds.inFlightBytes,
+        bounds.snapshotBytes, bounds.resultBytes].every(n => Number.isSafeInteger(n) && n > 0 && n <= 0xffffffff) ||
+        bounds.chunkBytes > limit / 2 || bounds.logicalBytes < limit || bounds.captureBytes > limit) {
         throw new Error("Incompatible stream limits");
       }
       session.#limits = bounds;
@@ -242,17 +231,31 @@ export class Session implements AsyncDisposable {
     return this.#process(launch, null, null, signal);
   }
 
-  agent(launch: Launch, agent: Agent, options: { signal?: AbortSignal; onUpdate?: Observer } = {}) {
-    return this.#process(launch, agent, null, options.signal, options.onUpdate);
+  agent(launch: Launch, agent: Agent, options: { signal?: AbortSignal } = {}) {
+    return this.#agent(launch, agent, null, options.signal);
+  }
+
+  async #agent(launch: Launch, agent: Agent, invocation: number | null, signal?: AbortSignal): Promise<AgentResult> {
+    if (agent.output) portable(agent.output, 49);
+    const execution = await this.#process(launch, agent, invocation, signal);
+    const outcome = execution.report.agent;
+    if (!outcome || execution.report.status !== "completed" || outcome.output?.mode !== agent.output?.mode ||
+        (agent.transcript != null && (!outcome.transcript?.complete || outcome.transcript.id !== agent.transcript))) {
+      throw new AgentError(execution);
+    }
+    const output = outcome.output?.value;
+    return { ...execution, output, decode<T>(decode: (value: unknown) => T) {
+      try { return decode(output); }
+      catch (cause) { throw new AgentError(execution, cause); }
+    } };
   }
 
   async #process(launch: Launch, agent: Agent | null, invocation: number | null,
-                 signal?: AbortSignal, observer?: Observer): Promise<Execution> {
+                 signal?: AbortSignal): Promise<Execution> {
     signal?.throwIfAborted();
     const header = this.#header();
-    const stream = new Stream(this.#limits, observer);
     const request: Request = agent
-      ? { ...header, method: "agent.run", params: { launch, agent, invocation, stream: !!observer } }
+      ? { ...header, method: "agent.run", params: { launch, agent, invocation } }
       : { ...header, method: "sandbox.exec", params: { launch, invocation } };
     const abort = () => {
       if (!this.#closing && this.#pending.has(header.id)) {
@@ -262,9 +265,11 @@ export class Session implements AsyncDisposable {
     };
     signal?.addEventListener("abort", abort, { once: true });
     try {
-      const result = await this.#send(request, undefined, stream);
+      const result = await this.#send(request);
       if (!result.execution || (result.invocation ?? null) !== invocation) throw new Error("Unexpected process result");
-      return { report: result.execution, invocation, stdout: stream.stdout, stderr: stream.stderr };
+      const stdout = Buffer.from(result.stdout, "base64"), stderr = Buffer.from(result.stderr, "base64");
+      if ([stdout, stderr].some(data => data.length > this.#limits.captureBytes)) throw new Error("Invalid command capture");
+      return { report: result.execution, invocation, stdout, stderr };
     } finally {
       signal?.removeEventListener("abort", abort);
     }
@@ -287,7 +292,9 @@ export class Session implements AsyncDisposable {
     const run = new Callbacks([...tasks, ...definitions.map(loop => loop.repair)], options.durable?.store);
     const { handleId } = await this.#send({
       ...this.#header(), method: "graph.start",
-      params: { priority, durable, loops, tasks: tasks.map(t => ({ id: t.id, dependencies: t.dependencies.map(d => d.id) })) },
+      params: { priority, durable, loops, tasks: tasks.map(t => ({
+        id: t.id, dependencies: t.dependencies.map(d => d.id), outputSchema: t.outputSchema,
+      })) },
     }, run);
     if (signal && handleId !== undefined && this.#runs.has(handleId)) {
       const abort = () => {
@@ -307,33 +314,53 @@ export class Session implements AsyncDisposable {
     return { kind: "request" as const, id: ++this.#id };
   }
 
-  async #send(request: Request, run?: Callbacks, stream?: Stream): Promise<ResultBody> {
+  async #send(request: Request, run?: Callbacks): Promise<ResultBody> {
     if (this.#failure) throw this.#failure;
     if (this.#closing && request.method !== "runtime.close") throw new Error("Session is closing");
-    const frame = Buffer.from(JSON.stringify(request) + "\n");
-    if (frame.length > limit) throw new Error("Request exceeds 64 KiB");
+    const frame = Buffer.from(JSON.stringify(request));
+    if (frame.length > (this.#limits?.logicalBytes ?? limit - 1)) throw new Error("Request exceeds logical budget");
     // Bound queued starts; leave room for responses, cancellation and close.
-    if ((run || stream || ["sandbox.verify", "sandbox.check", "workspace.apply"].includes(request.method)) &&
-        (this.#pending.size >= 64 || this.#child.stdin.writableLength + frame.length > 4 * limit)) {
+    if ((run || ["sandbox.exec", "agent.run", "sandbox.verify", "sandbox.check", "workspace.apply"].includes(request.method)) &&
+        (this.#pending.size >= 64 || this.#child.stdin.writableLength >= this.#limits.inFlightBytes)) {
       throw new Error("Runtime request queue full");
     }
     const pending: Pending = Promise.withResolvers<ResultBody>();
     if (run) pending.run = run;
-    if (stream) pending.stream = stream;
     this.#pending.set(request.id, pending);
-    this.#child.stdin.write(frame);
+    if (frame.length < limit) {
+      this.#child.stdin.write(Buffer.concat([frame, Buffer.from("\n")]));
+    } else {
+      const size = this.#limits.chunkBytes;
+      for (let offset = 0; offset < frame.length; offset += size) {
+        const part: Chunk = { kind: "chunk", transfer: request.id, total: frame.length, offset,
+          base64: frame.subarray(offset, offset + size).toString("base64") };
+        this.#child.stdin.write(JSON.stringify(part) + "\n");
+      }
+    }
     return pending.promise;
+  }
+
+  #chunk(chunk: Chunk, decoder: TextDecoder) {
+    const { transfer, total, offset } = chunk;
+    const partial = this.#transfers.get(transfer) ?? { total, used: 0, parts: [] };
+    const data = Buffer.from(chunk.base64, "base64");
+    if (!Number.isSafeInteger(total) || total < limit || total > this.#limits.logicalBytes ||
+        !Number.isSafeInteger(transfer) || partial.total !== total || offset !== partial.used ||
+        data.length !== Math.min(this.#limits.chunkBytes, total - offset) ||
+        data.toString("base64") !== chunk.base64 || this.#transfers.size > 128) throw new Error("Invalid output chunk");
+    partial.parts.push(data);
+    partial.used += data.length;
+    if (partial.used < total) this.#transfers.set(transfer, partial);
+    else {
+      this.#transfers.delete(transfer);
+      this.#receive(JSON.parse(decoder.decode(Buffer.concat(partial.parts))));
+    }
   }
 
   #receive(reply: Reply) {
     if (reply.kind !== "event") {
       const pending = this.#pending.get(reply.id);
       if (!pending) throw new Error("Unknown request");
-      if (reply.kind === "stream") {
-        if (!pending.stream) throw new Error("Unexpected process data");
-        pending.stream.consume(reply.seq, reply.data);
-        return;
-      }
       if (reply.kind === "err") {
         pending.reject(new RuntimeError(reply.error));
       } else if (reply.kind === "ok") {
@@ -430,7 +457,7 @@ export class Session implements AsyncDisposable {
     const ctx: Context = { ...run.view(event.bindings), signal: controller.signal, checkpoint: checkpoint?.view,
       iteration: event.iteration ?? 1, failures: event.failures ?? [],
       exec: launch => this.#process(launch, null, invocation),
-      agent: (launch, agent, observe) => this.#process(launch, agent, invocation, undefined, observe),
+      agent: (launch, agent) => this.#agent(launch, agent, invocation),
       check: commands => this.#check(commands, invocation),
       workspace: workspace(operation => this.#workspace(operation, invocation)),
     };
@@ -438,10 +465,10 @@ export class Session implements AsyncDisposable {
     let output: Completion | null = null;
     try {
       const value = await Promise.resolve().then(() => task.callback(ctx));
-      if (checkpoint) {
+      if (checkpoint || task.outputSchema) {
         portable(value);
-        output = { value: structuredClone(value), changes: checkpoint.changes };
-        if (Buffer.byteLength(JSON.stringify(output)) > 24 * 1024) throw new Error("Durable result too large");
+        output = { value: structuredClone(value), changes: checkpoint?.changes ?? {} };
+        if (Buffer.byteLength(JSON.stringify(output)) > this.#limits.logicalBytes - limit) throw new Error("Output exceeds negotiated budget");
       }
       run.values.set(invocation, output ? output.value : value);
     } catch (cause) {

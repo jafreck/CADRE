@@ -1,6 +1,7 @@
 //! Linux execution boundary. Both commands and ACP use the same pinned mounts.
 mod acp;
-pub use acp::{Agent, AgentOutcome, Update, Usage};
+mod transcript;
+pub use acp::{Agent, AgentOutcome, AgentOutput, OutputRequest, Transcript, Usage};
 use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
 use rustix::io::{Errno, FdFlags, fcntl_setfd};
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
@@ -10,7 +11,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Seek, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
@@ -22,13 +23,17 @@ use tokio::sync::oneshot;
 use tokio::time::{Instant, sleep_until, timeout};
 
 pub const CAPTURE: usize = 65536;
-pub const MAX_UPDATES: usize = 32;
+pub const DEFAULT_RESULT_BYTES: usize = 8 * 1024 * 1024;
 const DRAIN: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
     pub root: PathBuf,
+    #[serde(rename = "transcriptDirectory")]
+    pub transcript_directory: Option<PathBuf>,
+    #[serde(rename = "maxResultBytes")]
+    pub max_result_bytes: Option<usize>,
     #[serde(default)]
     pub writable: bool,
     #[serde(default)]
@@ -111,6 +116,7 @@ pub struct Execution {
 pub struct Sandbox {
     root: File,
     tool: Option<File>,
+    logs: Option<File>,
     policy: Policy,
 }
 
@@ -149,8 +155,37 @@ fn below(root: &File, path: &Path) -> Result<File, Errno> {
 
 impl Sandbox {
     pub fn new(policy: Policy) -> io::Result<Arc<Self>> {
+        if policy
+            .max_result_bytes
+            .is_some_and(|n| n == 0 || n > (u32::MAX as usize - 65536) / 6)
+        {
+            return Err(denied("invalid result budget"));
+        }
         let root = pin(&policy.root, true)?;
         let tool = policy.tool.as_deref().map(|p| pin(p, false)).transpose()?;
+        let logs = policy
+            .transcript_directory
+            .as_deref()
+            .map(|path| {
+                if path.starts_with(&policy.root)
+                    || policy.root.starts_with(path)
+                    || ["/usr/bin", "/usr/lib", "/usr/lib64"]
+                        .iter()
+                        .any(|p| path.starts_with(p))
+                    || policy.tool.as_ref().is_some_and(|p| p.starts_with(path))
+                {
+                    return Err(denied("transcripts require a separate private directory"));
+                }
+                let dir = pin(path, true)?;
+                let metadata = dir.metadata()?;
+                if metadata.uid() != rustix::process::geteuid().as_raw()
+                    || metadata.mode() & 0o077 != 0
+                {
+                    return Err(denied("transcript directory is not private"));
+                }
+                Ok(dir)
+            })
+            .transpose()?;
         if policy.environment.iter().any(|(name, value)| {
             name.is_empty()
                 || name.contains(['=', '\0'])
@@ -159,7 +194,12 @@ impl Sandbox {
         }) {
             return Err(denied("invalid or reserved environment key"));
         }
-        Ok(Arc::new(Self { root, tool, policy }))
+        Ok(Arc::new(Self {
+            root,
+            tool,
+            logs,
+            policy,
+        }))
     }
 
     pub fn resolve(&self, launch: &Launch) -> io::Result<Effective> {

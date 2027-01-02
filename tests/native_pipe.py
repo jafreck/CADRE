@@ -1,27 +1,55 @@
 """Pipe ordering and exit handling without either SDK."""
 import fcntl
 import json
+import resource
+import signal
+import struct
 import subprocess
 import tempfile
 import time
 from pathlib import Path
 
 
-def check(root: Path, mode: str) -> dict:
+def request(child: subprocess.Popen[str], index: int, method: str, **params: object) -> None:
+    assert child.stdin
+    print(json.dumps({"kind": "request", "id": index, "method": method, "params": params}),
+          file=child.stdin, flush=True)
+
+
+def policy(root: Path, logs: Path) -> dict:
+    return {"root": str(root), "writable": True, "tool": str(Path("tests/acp_peer.py").resolve()),
+            "transcriptDirectory": str(logs)}
+
+
+def channels(path: Path) -> dict[int, bytearray]:
+    assert path.stat().st_mode & 0o777 == 0o600
+    data = {i: bytearray() for i in (1, 2, 3)}
+    with path.open("rb") as f:
+        assert f.read(6) == b"CADRE\x01"
+        index = 0
+        while header := f.read(11):
+            seq, channel, size = struct.unpack(">QBH", header)
+            assert seq == index and 0 < size <= 8192
+            part = f.read(size)
+            assert len(part) == size
+            data[channel].extend(part)
+            index += 1
+    return data
+
+
+def check(root: Path, logs: Path, mode: str) -> dict:
     with subprocess.Popen(["target/debug/cadre-runtime", "serve"], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, text=True) as child:
         assert child.stdin and child.stdout
-        policy = {"root": str(root), "writable": True, "tool": str(Path("tests/acp_peer.py").resolve())}
-        for i, (method, params) in enumerate([
-            ("runtime.hello", {"protocolVersion": 1, "policy": policy}),
-            ("agent.run", {"launch": {"program": "/tool", "args": ["ignore"]},
-                           "agent": {"prompt": "test"}, "stream": True}),
-        ], 1):
-            print(json.dumps({"kind": "request", "id": i, "method": method, "params": params}),
-                  file=child.stdin, flush=True)
+        fcntl.fcntl(child.stdout, fcntl.F_SETPIPE_SZ, 4096)
+        request(child, 1, "runtime.hello", protocolVersion=1, policy=policy(root, logs))
+        request(child, 2, "agent.run", launch={"program": "/tool", "args": ["ignore"]},
+                agent={"prompt": "test", "transcript": mode})
         assert json.loads(child.stdout.readline())["kind"] == "ok"
-        ready = json.loads(child.stdout.readline())
-        assert ready["id"] == 2 and ready["seq"] == 1 and ready["data"]["update"]["text"] == "ready"
+        deadline = time.monotonic() + 5
+        while not (root / "ready").exists():
+            assert time.monotonic() < deadline and child.poll() is None
+            time.sleep(.005)
         with (root / "alive").open() as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -29,7 +57,29 @@ def check(root: Path, mode: str) -> dict:
                 pass
             else:
                 raise AssertionError("peer was not holding the lock")
-            if mode == "runtime-death":
+            partial = logs / f"{mode}.partial"
+            if mode in ("pressure", "stall"):
+                # Fill the OS pipe and exceed the old 256-frame queue without reading.
+                for i in range(3, 603):
+                    request(child, i, "runtime.cancel", handleId=99)
+                if mode == "pressure":
+                    request(child, 603, "runtime.stop", requestId=2)
+                    deadline = time.monotonic() + 4
+                    while True:
+                        try:
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except BlockingIOError:
+                            assert time.monotonic() < deadline
+                            time.sleep(.005)
+                    assert child.poll() is None
+                    replies = [json.loads(child.stdout.readline()) for _ in range(602)]
+                    assert [r["id"] for r in replies] == [*range(3, 604), 2]
+                    assert replies[-1]["result"]["execution"]["status"] == "cancelled"
+                    child.stdin.close()
+                else:
+                    assert child.wait(timeout=9) == 1
+            elif mode == "runtime-death":
                 child.kill()
             elif mode == "cancel":
                 print(json.dumps({"kind": "request", "id": 3, "method": "runtime.stop",
@@ -46,7 +96,13 @@ def check(root: Path, mode: str) -> dict:
                 child.stdin.close()
             else:
                 child.stdin.close()
-            assert child.wait(timeout=5) == (-9 if mode == "runtime-death" else 0)
+            assert child.wait(timeout=5) == {"runtime-death": -9, "stall": 1}.get(mode, 0)
+            if mode == "runtime-death":
+                assert partial.exists() and not (logs / f"{mode}.transcript").exists()
+            else:
+                traffic = channels(logs / f"{mode}.transcript")
+                assert b"session/cancel" in traffic[1] and b"ready" in traffic[2]
+                assert traffic[3] == b"x" * 200000
             deadline = time.monotonic() + 3
             while True:
                 try:
@@ -59,8 +115,49 @@ def check(root: Path, mode: str) -> dict:
                     "descendantLockReleased": True}
 
 
+def storage_limit() -> None:
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (65536, 65536))
+
+
+def recording(root: Path, logs: Path, disk_full: bool) -> None:
+    with subprocess.Popen(["target/debug/cadre-runtime", "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          text=True, preexec_fn=storage_limit if disk_full else None) as child:
+        assert child.stdin and child.stdout
+        request(child, 1, "runtime.hello", protocolVersion=1, policy=policy(root, logs))
+        assert json.loads(child.stdout.readline())["kind"] == "ok"
+        mode = "disk" if disk_full else "audit"
+        launch = {"program": "/tool", "args": [mode]}
+        request(child, 2, "agent.run", launch=launch, agent={"prompt": "private", "transcript": mode})
+        line = child.stdout.readline()
+        assert "private" not in line
+        execution = json.loads(line)["result"]["execution"]
+        report = execution["agent"]
+        assert report["launched"] and report["usage"]["totalTokens"] == 12
+        assert report["transcript"] == {"id": mode, "complete": not disk_full}
+        if disk_full:
+            assert execution["status"] == "failed" and report["recordingError"]
+            assert (logs / "disk.partial").is_file() and not (logs / "disk.transcript").exists()
+        else:
+            data = channels(logs / "audit.transcript")
+            assert data[1] == (root / "received").read_bytes()
+            assert data[2] == (root / "sent").read_bytes()
+            assert data[3] == bytes(range(256)) * 2048
+        request(child, 3, "agent.run", launch=launch, agent={"prompt": "again", "transcript": mode})
+        rejected = json.loads(child.stdout.readline())["result"]["execution"]["agent"]
+        assert not rejected["launched"] and rejected["errorCode"] == "TRANSCRIPT_REJECTED"
+        assert (root / "log").read_text().count("launch\n") == 1
+        request(child, 4, "sandbox.exec", launch={"program": "/usr/bin/true"})
+        assert json.loads(child.stdout.readline())["result"]["execution"]["status"] == "completed"
+        child.stdin.close()
+        assert child.wait(timeout=5) == 0
+
+
 records = []
-for scenario in ("cancel", "stdin-eof", "runtime-death"):
-    with tempfile.TemporaryDirectory() as directory:
-        records.append(check(Path(directory), scenario))
+for scenario in ("cancel", "stdin-eof", "runtime-death", "pressure", "stall"):
+    with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as logs:
+        records.append(check(Path(directory), Path(logs), scenario))
+for full in (True, False):
+    with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as logs:
+        recording(Path(directory), Path(logs), full)
 Path("target/process-tree.json").write_text(json.dumps(records, indent=2) + "\n")

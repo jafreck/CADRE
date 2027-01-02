@@ -29,7 +29,7 @@ test("Rust rejects invalid graphs; callback failures retain their local cause", 
   const consumer = task("consumer", () => assert.fail("ran dependent"), [fail]);
   await assert.rejects(session.start([consumer]), (e: unknown) =>
     e instanceof RuntimeError && e.problem.domain === "graph" && e.problem.code === "REJECTED");
-  await assert.rejects(session.start([task("λ".repeat(33000), () => 0)]), /64 KiB/);
+  await assert.rejects(session.start([task("λ".repeat(33000), () => 0)]), /task IDs/);
   const run = await session.start([fail, consumer]);
   await assert.rejects(run.result, (e: unknown) => e instanceof Error && e.cause === cause);
 });

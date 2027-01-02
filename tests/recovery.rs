@@ -1,6 +1,6 @@
 use cadre_runtime::{
     Action, CheckFailure, Completion, Durable, Input, Outcome, Recovery, Scheduler, Snapshot,
-    State, Task, Verification, VerificationLoop,
+    State, Task, Verification, VerificationLoop, schema::Schema,
 };
 use serde_json::{Value, json};
 
@@ -14,6 +14,7 @@ fn graph() -> Vec<Task> {
     .map(|(id, deps)| Task {
         id: id.into(),
         dependencies: deps.into_iter().map(String::from).collect(),
+        output_schema: None,
     })
     .collect()
 }
@@ -166,6 +167,107 @@ fn start(d: Durable) -> Input {
         loops: vec![],
         durable: Some(Box::new(d)),
     }
+}
+
+fn declared(d: Durable) -> Input {
+    let mut input = start(d);
+    if let Input::Start { tasks, .. } = &mut input {
+        tasks[0].output_schema = Some(Schema(json!({"type": ["integer", "null"]})));
+    }
+    input
+}
+
+#[test]
+fn invalid_declared_outputs_commit_failure_not_the_result() {
+    for (value, code) in [
+        (json!("123"), "INVALID_RESULT"),
+        (json!(9007199254740992_u64), "NON_PORTABLE_RESULT"),
+    ] {
+        let mut s = Scheduler::default();
+        save(&mut s, declared(config(None)));
+        step(&mut s, saved(1));
+        let failed = save(&mut s, respond(1, value));
+        assert!(failed.outputs.is_empty());
+        assert!(matches!(failed.state, State::Failed { task, message }
+            if task == "publish" && message == code));
+        assert!(matches!(
+            &step(&mut s, saved(2))[..],
+            [(
+                1,
+                Action::Finish {
+                    outcome: Outcome::Failed { .. }
+                }
+            )]
+        ));
+    }
+}
+
+#[test]
+fn reconciliation_and_restore_enforce_the_original_declared_contract() {
+    let launch = save(&mut Scheduler::default(), declared(config(None)));
+    let reconcile = |value| {
+        let mut d = config(Some(launch.clone()));
+        d.recovery = Some(Recovery::Complete {
+            revision: 1,
+            attempt_id: "worker:1".into(),
+            value,
+        });
+        declared(d)
+    };
+    let mut s = Scheduler::default();
+    let snapshot = save(&mut s, reconcile(json!(null)));
+    assert_eq!(snapshot.outputs.get("publish"), Some(&Value::Null));
+    assert!(matches!(
+        &step(&mut s, saved(2))[..],
+        [(1, Action::Restore { values }), (1, Action::SaveCheckpoint { .. })]
+            if values.get(&1) == Some(&Value::Null)
+    ));
+    let mut fresh = Scheduler::default();
+    let wire = serde_json::to_string(&snapshot).unwrap();
+    let duplicate = wire.replace(r#""publish":null"#, r#""publish":false,"publish":null"#);
+    assert!(serde_json::from_str::<Snapshot>(&duplicate).is_err());
+    let restored = config(Some(serde_json::from_str(&wire).unwrap()));
+    assert_eq!(
+        fresh.advance(0, start(restored.clone())).unwrap_err(),
+        "workflow structure or policy mismatch"
+    );
+    for (value, code) in [
+        (json!(false), "INVALID_RESULT"),
+        (json!(9007199254740992_u64), "NON_PORTABLE_RESULT"),
+    ] {
+        let mut corrupted = snapshot.clone();
+        corrupted.outputs.insert("publish".into(), value.clone());
+        let input = declared(config(Some(corrupted)));
+        assert_eq!(fresh.advance(0, input).unwrap_err(), code);
+        assert_eq!(fresh.advance(0, reconcile(value)).unwrap_err(), code);
+    }
+    assert!(matches!(
+        &step(&mut fresh, declared(restored))[..],
+        [(1, Action::Restore { values }), (1, Action::SaveCheckpoint { .. })]
+            if values.get(&1) == Some(&Value::Null)
+    ));
+}
+
+#[test]
+fn snapshot_size_limit_applies_to_the_whole_snapshot_not_one_frame() {
+    let mut s = Scheduler::default();
+    save(&mut s, start(config(None)));
+    step(&mut s, saved(1));
+    let value = Value::String("x".repeat(100_000));
+    let snapshot = save(&mut s, respond(1, value.clone()));
+    let mut fresh = Scheduler::with_snapshot_budget(150_000);
+    assert!(matches!(
+        &step(&mut fresh, start(config(Some(snapshot))))[..],
+        [(1, Action::Restore { values }), (1, Action::SaveCheckpoint { .. })]
+            if values[&1] == value
+    ));
+    step(&mut fresh, saved(3));
+    let too_large = Value::String("x".repeat(60_000));
+    assert!(matches!(
+        &step(&mut fresh, respond(2, too_large))[..],
+        [(1, Action::Finish { outcome: Outcome::PersistenceError { message } })]
+            if message == "SNAPSHOT_TOO_LARGE"
+    ));
 }
 
 fn saved(revision: u32) -> Input {

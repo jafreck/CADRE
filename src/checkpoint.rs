@@ -1,4 +1,5 @@
 //! Portable projection and recovery. No invocation handles, host references or lane grants.
+use crate::schema;
 use crate::workflow::{
     Failure, Fingerprint, Output, Resume, Rounds, Step, Workflow, valid_failures, valid_id,
 };
@@ -9,8 +10,6 @@ use std::collections::BTreeMap;
 
 pub type Values = BTreeMap<String, Value>;
 const SCHEMA: u32 = 1;
-// Leave space for the definition and envelope when reloading a single frame.
-const MAX_BYTES: usize = 24 * 1024;
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -39,6 +38,7 @@ pub enum Recovery {
     Complete {
         attempt_id: String,
         revision: u32,
+        #[serde(deserialize_with = "schema::read_value")]
         value: Value,
     },
     Invalidate {
@@ -106,6 +106,7 @@ pub struct Snapshot {
     pub fingerprint: Fingerprint,
     pub revision: u32,
     pub writer: String,
+    #[serde(deserialize_with = "schema::read_outputs")]
     pub outputs: Values,
     pub metadata: Values,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -113,18 +114,8 @@ pub struct Snapshot {
     pub state: State,
 }
 
-fn portable(value: &Value, depth: usize) -> bool {
-    match value {
-        Value::Array(items) => depth < 48 && items.iter().all(|v| portable(v, depth + 1)),
-        Value::Object(map) => depth < 48 && map.values().all(|v| portable(v, depth + 1)),
-        Value::Number(n) => n
-            .as_f64()
-            .is_some_and(|n| n.abs() <= 9_007_199_254_740_991.0),
-        _ => true,
-    }
-}
-
 pub(super) struct Journal {
+    pub budget: usize,
     pub workflow_id: String,
     version: String,
     pub run_key: String,
@@ -134,7 +125,11 @@ pub(super) struct Journal {
 }
 
 impl Journal {
-    pub fn open(options: Durable, workflow: &mut Workflow) -> Result<(Self, Resume), &'static str> {
+    pub fn open(
+        options: Durable,
+        workflow: &mut Workflow,
+        budget: usize,
+    ) -> Result<(Self, Resume), &'static str> {
         let Durable {
             workflow_id,
             version,
@@ -158,6 +153,7 @@ impl Journal {
         }
         workflow.definition.replay_safe = replay_safe.into_iter().collect();
         let mut journal = Self {
+            budget,
             workflow_id,
             version,
             run_key,
@@ -169,7 +165,7 @@ impl Journal {
             if recovery.is_some() {
                 return Err("recovery requires a committed checkpoint");
             }
-            journal.snapshot(workflow, None).check_size()?;
+            journal.snapshot(workflow, None).check_size(budget)?;
             return Ok((journal, Resume::Continue));
         };
         if saved.schema_version != SCHEMA {
@@ -184,7 +180,7 @@ impl Journal {
         if saved.fingerprint != workflow.definition {
             return Err("workflow structure or policy mismatch");
         }
-        saved.validate()?;
+        saved.validate(workflow, budget)?;
         journal.revision = saved.revision;
         if !matches!(recovery, Some(Recovery::Reset { .. })) {
             journal.metadata = saved.metadata;
@@ -209,7 +205,7 @@ impl Journal {
         };
         let action = workflow.resume(interrupted, recovery, journal.revision)?;
         if matches!(action, Resume::Commit) {
-            journal.snapshot(workflow, None).check_size()?;
+            journal.snapshot(workflow, None).check_size(budget)?;
         }
         Ok((journal, action))
     }
@@ -250,16 +246,19 @@ impl Journal {
 }
 
 impl Snapshot {
-    fn validate(&self) -> Result<(), &'static str> {
-        self.check_size()?;
+    fn validate(&self, workflow: &Workflow, budget: usize) -> Result<(), &'static str> {
         if self.revision == 0 || !valid_id(&self.writer) {
             return Err("invalid checkpoint revision or writer");
         }
         let tasks = &self.fingerprint.tasks;
         let ready = |id: &str| tasks.iter().any(|t| t.id == id && t.ready(&self.outputs));
-        if self.outputs.keys().any(|id| !ready(id)) {
-            return Err("checkpoint contains unknown or unreachable outputs");
+        for (id, value) in &self.outputs {
+            if !ready(id) {
+                return Err("checkpoint contains unknown or unreachable outputs");
+            }
+            workflow.validate_output(id, value)?;
         }
+        self.check_size(budget)?;
         for (body, rounds) in &self.rounds {
             let policy = self
                 .fingerprint
@@ -317,21 +316,16 @@ impl Snapshot {
         Ok(())
     }
 
-    pub(crate) fn check_size(&self) -> Result<(), &'static str> {
-        if !self
-            .metadata
-            .values()
-            .chain(self.outputs.values())
-            .all(|v| portable(v, 0))
-        {
+    pub(crate) fn check_size(&self, budget: usize) -> Result<(), &'static str> {
+        if !self.metadata.values().all(schema::portable) {
             return Err("non-portable checkpoint value");
         }
         if serde_json::to_vec(self)
             .map_err(|_| "invalid snapshot")?
             .len()
-            > MAX_BYTES
+            > budget
         {
-            return Err("checkpoint exceeds 24 KiB");
+            return Err("SNAPSHOT_TOO_LARGE");
         }
         Ok(())
     }

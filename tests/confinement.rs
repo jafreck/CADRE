@@ -1,9 +1,11 @@
 #![cfg(target_os = "linux")]
-use cadre_runtime::execution::{Agent, Launch, Policy, Sandbox, Status, Update};
+use cadre_runtime::execution::{
+    Agent, AgentOutput, Launch, OutputRequest, Policy, Sandbox, Status,
+};
 use serde_json::json;
 use std::fs;
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 fn fixture(dir: &tempfile::TempDir) -> std::sync::Arc<Sandbox> {
@@ -33,6 +35,8 @@ async fn usage_protocol_errors_and_permissions_never_relaunch() {
         launch.writable = Some(mode != "read-only");
         let agent = Agent {
             prompt: "hello".into(),
+            output: matches!(mode, "deltas" | "totals")
+                .then_some(OutputRequest::Text { max_bytes: 8 }),
             require: vec![
                 if mode == "missing" {
                     "absent"
@@ -45,11 +49,7 @@ async fn usage_protocol_errors_and_permissions_never_relaunch() {
             deny: vec!["execute".into()],
             ..Default::default()
         };
-        let (tx, mut rx) = mpsc::channel(32);
-        let execution = fixture(&dir)
-            .agent(launch, agent, Some(tx), None)
-            .await
-            .unwrap();
+        let execution = fixture(&dir).agent(launch, agent, None).await.unwrap();
         let result = execution.report.agent.unwrap();
         assert_eq!(result.error_code, error, "{mode}: {:?}", execution.stderr);
         if mode != "read-only" {
@@ -65,19 +65,76 @@ async fn usage_protocol_errors_and_permissions_never_relaunch() {
                 assert_eq!(result.usage.input_tokens, Some(150));
                 assert_eq!(result.usage.output_tokens, None);
                 assert_eq!(result.usage.cost.is_some(), mode == "totals");
-                assert_eq!(result.text, "beginend");
-                assert!(matches!(rx.recv().await,Some(Update::Message{ text }) if text=="begin"));
-                for count in [100, 150] {
-                    assert!(
-                        matches!(rx.recv().await,Some(Update::Usage{usage}) if usage.input_tokens==Some(count))
-                    );
-                }
-                assert!(matches!(rx.recv().await,Some(Update::Message{ text }) if text=="end"));
+                assert!(matches!(result.output, Some(AgentOutput::Text(text)) if text=="beginend"));
             }
-            "permission" => assert_eq!(result.text, "allow_onceallow_oncereject_once"),
-            "read-only" => assert_eq!(result.text, "allow_oncereject_oncereject_once"),
+            "permission" => assert!(
+                fs::read_to_string(dir.path().join("log"))
+                    .unwrap()
+                    .ends_with("read:allow_once\nedit:allow_once\nexecute:reject_once\n")
+            ),
+            "read-only" => assert_eq!(execution.report.status, Status::Completed),
             "limit" => assert_eq!(result.retry_after_ms, Some(1500)),
             _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_one_complete_validated_final_message_can_succeed() {
+    for (mode, error) in [
+        ("large-frame", None),
+        ("nullable", None),
+        ("unsupported", Some("UNSUPPORTED_RESULT")),
+        ("missing-result", Some("MISSING_RESULT")),
+        ("duplicate", Some("AMBIGUOUS_RESULT")),
+        ("unidentified", Some("AMBIGUOUS_RESULT")),
+        ("bad-json", Some("INVALID_JSON")),
+        ("invalid", Some("INVALID_RESULT")),
+        ("oversize", Some("RESULT_TOO_LARGE")),
+        ("refusal", Some("INCOMPLETE_TURN")),
+        ("max_tokens", Some("INCOMPLETE_TURN")),
+        ("schema", Some("UNSUPPORTED_SCHEMA")),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let schema = if mode == "schema" {
+            json!({"$ref":"https://invalid.example/test"})
+        } else {
+            json!({"type":["object","null"], "required":["edit"], "properties":{"edit":{"type":"string"}}})
+        };
+        let agent = serde_json::from_value(json!({"prompt":"plan","output":{
+            "mode":"json","maxBytes":if mode=="oversize" { 10 } else { 150000 }, "schema":schema
+        }}))
+        .unwrap();
+        let execution = fixture(&dir)
+            .agent(Launch::new("/tool", [mode]), agent, None)
+            .await
+            .unwrap();
+        let outcome = execution.report.agent.unwrap();
+        assert_eq!(outcome.error_code, error, "{mode}");
+        assert_eq!(outcome.launched, mode != "schema");
+        if !outcome.launched {
+            assert!(!dir.path().join("log").exists());
+            continue;
+        }
+        let trace = fs::read_to_string(dir.path().join("log")).unwrap();
+        assert_eq!(trace.matches("launch").count(), 1);
+        if mode == "unsupported" {
+            assert!(!trace.contains("new"));
+            continue;
+        }
+        assert_eq!(outcome.usage.total_tokens, Some(12));
+        if error.is_some() {
+            assert!(outcome.output.is_none());
+            assert_eq!(execution.report.status, Status::Failed);
+        } else {
+            let Some(AgentOutput::Json(value)) = outcome.output else {
+                panic!("missing {mode}")
+            };
+            if mode == "nullable" {
+                assert!(value.is_null());
+            } else {
+                assert_eq!(value["details"], "x".repeat(100000));
+            }
         }
     }
 }
@@ -108,28 +165,18 @@ async fn cancellation_reaps_detached_descendants_even_under_pressure() {
         let dir = tempfile::tempdir().unwrap();
         let sandbox = fixture(&dir);
         let (stop, cancel) = oneshot::channel();
-        let (tx, mut rx) = mpsc::channel(1);
         let task = tokio::spawn(async move {
             sandbox
-                .agent(
-                    Launch::new("/tool", [mode]),
-                    Agent::default(),
-                    Some(tx),
-                    Some(cancel),
-                )
+                .agent(Launch::new("/tool", [mode]), Agent::default(), Some(cancel))
                 .await
         });
-        let ready = timeout(Duration::from_secs(5), rx.recv()).await.unwrap();
-        assert!(matches!(ready,Some(Update::Message{text}) if text=="ready"));
-        if mode == "flood" {
-            timeout(Duration::from_secs(3), async {
-                while rx.capacity() != 0 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-        }
+        timeout(Duration::from_secs(5), async {
+            while !dir.path().join("ready").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
         let lock = fs::File::open(dir.path().join("alive")).unwrap();
         assert!(lock.try_lock().is_err());
         stop.send(()).unwrap();

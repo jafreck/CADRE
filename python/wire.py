@@ -23,12 +23,17 @@ class Action5(TypedDict):
     type: Literal['cancel']
 
 
-class Agent(TypedDict):
-    allow: NotRequired[list[str]]
-    deny: NotRequired[list[str]]
-    prompt: str
-    quotaKey: NotRequired[str | None]
-    require: NotRequired[list[str]]
+class AgentOutput1(TypedDict):
+    mode: Literal['text']
+    value: str
+
+
+class AgentOutput2(TypedDict):
+    mode: Literal['json']
+    value: Any
+
+
+type AgentOutput = AgentOutput1 | AgentOutput2
 
 
 class Attempt(TypedDict):
@@ -42,6 +47,17 @@ class Attempt(TypedDict):
 class CheckFailure(TypedDict):
     index: int
     reason: str
+
+
+class Chunk1(TypedDict):
+    base64: str
+    kind: Literal['chunk']
+    offset: int
+    total: int
+    transfer: int
+
+
+type Chunk = Chunk1
 
 
 class Completion(TypedDict):
@@ -58,16 +74,6 @@ class Context(TypedDict):
 class Cost(TypedDict):
     amount: float
     currency: str
-
-
-class Data1(TypedDict):
-    base64: str
-    type: Literal['stdout']
-
-
-class Data2(TypedDict):
-    base64: str
-    type: Literal['stderr']
 
 
 class Effective(TypedDict):
@@ -154,11 +160,27 @@ class Outcome5(TypedDict):
 type Outcome = Outcome1 | Outcome2 | Outcome3 | Outcome4 | Outcome5
 
 
+class OutputRequest1(TypedDict):
+    maxBytes: int
+    mode: Literal['text']
+
+
+class OutputRequest2(TypedDict):
+    maxBytes: int
+    mode: Literal['json']
+    schema: dict[str, Any]
+
+
+type OutputRequest = OutputRequest1 | OutputRequest2
+
+
 class Policy(TypedDict):
     environment: NotRequired[dict[str, str]]
+    maxResultBytes: NotRequired[int | None]
     network: NotRequired[bool]
     root: str
     tool: NotRequired[str | None]
+    transcriptDirectory: NotRequired[str | None]
     writable: NotRequired[bool]
 
 
@@ -211,6 +233,7 @@ class Params(TypedDict):
     policy: NotRequired[Policy | None]
     protocolVersion: int
     repository: NotRequired[str | None]
+    snapshotBytes: NotRequired[int | None]
 
 
 class Request1(TypedDict):
@@ -272,20 +295,6 @@ class Request6(TypedDict):
     kind: Literal['request']
     method: Literal['sandbox.exec']
     params: Params4
-
-
-class Params5(TypedDict):
-    agent: Agent
-    invocation: NotRequired[int | None]
-    launch: Launch
-    stream: NotRequired[bool]
-
-
-class Request7(TypedDict):
-    id: int
-    kind: Literal['request']
-    method: Literal['agent.run']
-    params: Params5
 
 
 class Request8(TypedDict):
@@ -387,23 +396,21 @@ type Status = Literal['completed', 'failed', 'cancelled', 'timedOut']
 class StreamLimits(TypedDict):
     captureBytes: int
     chunkBytes: int
-    maxUpdates: int
+    inFlightBytes: int
+    logicalBytes: int
+    resultBytes: int
+    snapshotBytes: int
 
 
 class Task(TypedDict):
     dependencies: list[str]
     id: str
+    outputSchema: NotRequired[dict[str, Any] | None]
 
 
-class Update1(TypedDict):
-    text: str
-    type: Literal['message']
-
-
-class Update2(TypedDict):
-    allowed: bool
-    kind: str
-    type: Literal['permission']
+class Transcript(TypedDict):
+    complete: bool
+    id: str
 
 
 class Usage(TypedDict):
@@ -438,14 +445,26 @@ class Action6(TypedDict):
     type: Literal['finish']
 
 
+class Agent(TypedDict):
+    allow: NotRequired[list[str]]
+    deny: NotRequired[list[str]]
+    output: NotRequired[OutputRequest | None]
+    prompt: str
+    quotaKey: NotRequired[str | None]
+    require: NotRequired[list[str]]
+    transcript: NotRequired[str | None]
+
+
 class AgentOutcome(TypedDict):
+    cleanupError: bool
     errorCode: NotRequired[str | None]
-    eventsTruncated: bool
     launched: bool
     model: NotRequired[str | None]
+    output: NotRequired[AgentOutput | None]
+    recordingError: bool
     retryAfterMs: NotRequired[int | None]
     stopReason: NotRequired[str | None]
-    text: str
+    transcript: NotRequired[Transcript | None]
     usage: Usage
 
 
@@ -466,6 +485,19 @@ class Report(TypedDict):
     stdoutTruncated: bool
 
 
+class Params5(TypedDict):
+    agent: Agent
+    invocation: NotRequired[int | None]
+    launch: Launch
+
+
+class Request7(TypedDict):
+    id: int
+    kind: Literal['request']
+    method: Literal['agent.run']
+    params: Params5
+
+
 class ResultBody1(TypedDict):
     capabilities: list[str]
     maxFrameBytes: int
@@ -476,6 +508,8 @@ class ResultBody1(TypedDict):
 class ResultBody2(TypedDict):
     execution: Report
     invocation: NotRequired[int | None]
+    stderr: str
+    stdout: str
 
 
 class ResultBody3(TypedDict):
@@ -502,14 +536,6 @@ class Snapshot(TypedDict):
     writer: str
 
 
-class Update3(TypedDict):
-    type: Literal['usage']
-    usage: Usage
-
-
-type Update = Update1 | Update2 | Update3
-
-
 class Action3(TypedDict):
     expectedRevision: int
     snapshot: Snapshot
@@ -517,14 +543,6 @@ class Action3(TypedDict):
 
 
 type Action = Action1 | Action2 | Action3 | Action4 | Action5 | Action6
-
-
-class Data3(TypedDict):
-    type: Literal['agent']
-    update: Update
-
-
-type Data = Data1 | Data2 | Data3
 
 
 class Durable(TypedDict):
@@ -550,14 +568,7 @@ class Reply3(TypedDict):
     seq: int
 
 
-class Reply4(TypedDict):
-    data: Data
-    id: int
-    kind: Literal['stream']
-    seq: int
-
-
-type Reply = Reply1 | Reply2 | Reply3 | Reply4
+type Reply = Reply1 | Reply2 | Reply3
 
 
 class Params7(TypedDict):
@@ -577,4 +588,4 @@ class Request10(TypedDict):
 type Request = Request1 | Request2 | Request3 | Request4 | Request5 | Request6 | Request7 | Request8 | Request9 | Request10 | Request11 | Request12 | Request13
 
 
-type Frame = Request | Reply
+type Frame = Request | Reply | Chunk

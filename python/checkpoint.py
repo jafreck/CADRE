@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import math
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
@@ -137,7 +136,4 @@ class Checkpoint:
 
     def completion(self, value: object) -> wire.Completion:
         portable(value)
-        output: wire.Completion = {"value": deepcopy(value), "changes": self._changes}
-        if len(json.dumps(output, ensure_ascii=False, separators=(",", ":")).encode()) > 24 * 1024:
-            raise ValueError("Durable result too large")
-        return output
+        return {"value": deepcopy(value), "changes": self._changes}

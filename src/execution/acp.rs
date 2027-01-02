@@ -1,9 +1,10 @@
 //! One ACP v1 conversation. No process creation, retries, provider credentials or pricing.
+use super::transcript::{Recorder, Sink};
 use super::*;
+use crate::schema::{self, Schema};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout};
-use tokio::sync::mpsc;
 
 const MAX_FRAME: usize = 65536;
 const GRACE: Duration = Duration::from_millis(250);
@@ -13,6 +14,8 @@ const MAX_COUNT: u64 = 9_007_199_254_740_991;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Agent {
     pub prompt: String,
+    pub output: Option<OutputRequest>,
+    pub transcript: Option<String>,
     #[serde(default)]
     pub require: Vec<String>,
     #[serde(default)]
@@ -20,6 +23,31 @@ pub struct Agent {
     #[serde(default)]
     pub deny: Vec<String>,
     pub quota_key: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(
+    tag = "mode",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum OutputRequest {
+    Text { max_bytes: usize },
+    Json { max_bytes: usize, schema: Schema },
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(tag = "mode", content = "value", rename_all = "camelCase")]
+pub enum AgentOutput {
+    Text(String),
+    Json(Value),
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Transcript {
+    pub id: String,
+    pub complete: bool,
 }
 
 #[derive(Debug, Default, Clone, Serialize, JsonSchema)]
@@ -37,14 +65,6 @@ pub struct Cost {
     pub currency: String,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
-#[serde(tag = "type", rename_all = "camelCase")]
-pub enum Update {
-    Message { text: String },
-    Permission { kind: String, allowed: bool },
-    Usage { usage: Usage },
-}
-
 #[derive(Debug, Default, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentOutcome {
@@ -54,11 +74,97 @@ pub struct AgentOutcome {
     pub retry_after_ms: Option<u32>,
     pub usage: Usage,
     pub model: Option<String>,
-    pub events_truncated: bool,
-    pub text: String,
+    pub output: Option<AgentOutput>,
+    pub transcript: Option<Transcript>,
+    pub recording_error: bool,
+    pub cleanup_error: bool,
 }
 
 type Result<T> = std::result::Result<T, &'static str>;
+
+// Copilot starts a new message after tool activity. Require exactly one
+// identified text message in the final segment, not the last plausible JSON.
+struct Answer {
+    limit: usize,
+    validator: Option<jsonschema::Validator>,
+    message: Option<String>,
+    previous: Option<String>,
+    text: String,
+    error: Option<&'static str>,
+}
+
+impl Answer {
+    fn new(request: &OutputRequest, budget: usize) -> Result<Self> {
+        let (limit, validator) = match request {
+            OutputRequest::Text { max_bytes } => (*max_bytes, None),
+            OutputRequest::Json { max_bytes, schema } => (*max_bytes, Some(schema.compile()?)),
+        };
+        if limit == 0 || limit > budget || limit > (isize::MAX as usize - MAX_FRAME) / 6 {
+            return Err("INVALID_RESULT_LIMIT");
+        }
+        Ok(Self {
+            limit,
+            validator,
+            message: None,
+            previous: None,
+            text: String::new(),
+            error: None,
+        })
+    }
+
+    fn tool(&mut self) {
+        if self.message.is_some() {
+            self.previous = self.message.take();
+        }
+        self.text.clear();
+        self.error = None;
+    }
+
+    fn fragment(&mut self, update: &Value) {
+        if self.error.is_some() {
+            return;
+        }
+        let Some(id) = update["messageId"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+        else {
+            self.error = Some("AMBIGUOUS_RESULT");
+            return;
+        };
+        if self.previous.as_deref() == Some(id)
+            || self.message.get_or_insert_with(|| id.into()) != id
+        {
+            self.error = Some("AMBIGUOUS_RESULT");
+            return;
+        }
+        let content = &update["content"];
+        if let Some(text) = content["text"]
+            .as_str()
+            .filter(|_| content["type"] == "text")
+        {
+            if text.len() > self.limit - self.text.len() {
+                self.error = Some("RESULT_TOO_LARGE");
+            } else {
+                self.text.push_str(text);
+            }
+        } else {
+            self.error = Some("UNSUPPORTED_CONTENT");
+        }
+    }
+
+    fn finish(self) -> Result<AgentOutput> {
+        if let Some(error) = self.error {
+            return Err(error);
+        }
+        self.message.ok_or("MISSING_RESULT")?;
+        match self.validator {
+            None => Ok(AgentOutput::Text(self.text)),
+            Some(validator) => {
+                schema::decode(self.text.as_bytes(), &validator).map(AgentOutput::Json)
+            }
+        }
+    }
+}
 
 impl Usage {
     fn record(&mut self, usage: &Value, delta: bool) -> Result<()> {
@@ -92,56 +198,54 @@ struct Conversation {
     writable: bool,
     session: Option<String>,
     result: AgentOutcome,
-    events: Option<mpsc::Sender<Update>>,
-    sent: usize,
+    recording: Option<Sink>,
+    answer: Option<Answer>,
+    frame_limit: usize,
 }
 
 impl Conversation {
     async fn send(&mut self, frame: Value) -> Result<()> {
         let mut data = serde_json::to_vec(&frame).map_err(|_| "INVALID_FRAME")?;
         data.push(b'\n');
-        if data.len() > MAX_FRAME {
+        if data.len() > self.frame_limit {
             return Err("FRAME_LIMIT");
         }
-        self.input
-            .write_all(&data)
-            .await
-            .map_err(|_| "DISCONNECTED")
-    }
-
-    fn emit(&mut self, update: Update) {
-        let Some(tx) = &self.events else {
-            return;
-        };
-        if self.sent >= MAX_UPDATES
-            || serde_json::to_vec(&update).unwrap().len() > 8192
-            || tx.try_send(update).is_err()
-        {
-            self.result.events_truncated = true;
-        } else {
-            self.sent += 1;
+        let mut rest = data.as_slice();
+        while !rest.is_empty() {
+            let permit = reserve(&self.recording).await?;
+            let n = self
+                .input
+                .write(&rest[..rest.len().min(8192)])
+                .await
+                .map_err(|_| "DISCONNECTED")?;
+            if n == 0 {
+                return Err("DISCONNECTED");
+            }
+            if let Some(p) = permit {
+                p.record(1, &rest[..n]);
+            }
+            rest = &rest[n..];
         }
+        Ok(())
     }
 
     fn update(&mut self, update: &Value) -> Result<()> {
         match update["sessionUpdate"].as_str().ok_or("INVALID_UPDATE")? {
-            "agent_message_chunk" if update["content"]["type"] == "text" => {
-                let text = update["content"]["text"].as_str().ok_or("INVALID_UPDATE")?;
-                if self.result.text.len() + text.len() <= 4096 {
-                    self.result.text.push_str(text);
-                } else {
-                    self.result.events_truncated = true;
+            "agent_message_chunk" => {
+                if let Some(answer) = &mut self.answer {
+                    answer.fragment(update);
                 }
-                self.emit(Update::Message { text: text.into() });
+            }
+            "tool_call" | "tool_call_update" => {
+                if let Some(answer) = &mut self.answer {
+                    answer.tool();
+                }
             }
             "token_usage" => {
                 self.result.usage.record(&update["usage"], true)?;
                 if let Some(model) = update["model"].as_str().filter(|m| m.len() <= 128) {
                     self.result.model = Some(model.into());
                 }
-                self.emit(Update::Usage {
-                    usage: self.result.usage.clone(),
-                });
             }
             "usage_update" => {
                 // `used` is context occupancy, not billable usage.
@@ -165,9 +269,6 @@ impl Conversation {
                     }
                     self.result.usage.cost = cost;
                 }
-                self.emit(Update::Usage {
-                    usage: self.result.usage.clone(),
-                });
             }
             _ => {}
         }
@@ -187,10 +288,9 @@ impl Conversation {
             .iter()
             .find(|v| v["kind"] == desired)
             .and_then(|v| v["optionId"].as_str());
-        self.emit(Update::Permission {
-            kind: kind.into(),
-            allowed: permit && choice.is_some(),
-        });
+        if let Some(answer) = &mut self.answer {
+            answer.tool();
+        }
         Ok(match choice {
             Some(id) => json!({"outcome":{"outcome":"selected","optionId":id}}),
             None => json!({"outcome":{"outcome":"cancelled"}}),
@@ -202,16 +302,24 @@ impl Conversation {
             .await?;
         loop {
             let mut bytes = Vec::new();
-            (&mut self.output)
-                .take(MAX_FRAME as u64)
-                .read_until(b'\n', &mut bytes)
-                .await
-                .map_err(|_| "DISCONNECTED")?;
-            if bytes.is_empty() {
-                return Err("DISCONNECTED");
-            }
-            if !bytes.ends_with(b"\n") {
-                return Err("FRAME_LIMIT");
+            loop {
+                let data = self.output.fill_buf().await.map_err(|_| "DISCONNECTED")?;
+                if data.is_empty() {
+                    return Err("DISCONNECTED");
+                }
+                let end = data.iter().position(|&b| b == b'\n');
+                let n = end.map_or(data.len(), |i| i + 1);
+                if bytes.len() + n > self.frame_limit {
+                    return Err("FRAME_LIMIT");
+                }
+                if let Some(p) = reserve(&self.recording).await? {
+                    p.record(2, &data[..n]);
+                }
+                bytes.extend_from_slice(&data[..n]);
+                self.output.consume(n);
+                if end.is_some() {
+                    break;
+                }
             }
             let msg: Value = serde_json::from_slice(&bytes).map_err(|_| "MALFORMED")?;
             if msg["jsonrpc"] != "2.0" {
@@ -274,6 +382,13 @@ impl Conversation {
         {
             return Err("MISSING_CAPABILITY");
         }
+        if self.answer.is_some()
+            && !(init["agentInfo"]["name"] == "Copilot"
+                && init["agentInfo"]["version"] == "1.0.129")
+            && caps.get("cadreFinalMessage") != Some(&json!(true))
+        {
+            return Err("UNSUPPORTED_RESULT");
+        }
         let new = self
             .request(2, "session/new", json!({"cwd":"/work","mcpServers":[]}))
             .await?;
@@ -296,7 +411,34 @@ impl Conversation {
             return Err("INVALID_STOP");
         }
         self.result.stop_reason = Some(reason.into());
+        if reason == "end_turn" {
+            if let Some(answer) = self.answer.take() {
+                self.result.output = Some(answer.finish()?);
+            }
+        } else if reason != "cancelled" {
+            return Err("INCOMPLETE_TURN");
+        }
         Ok(())
+    }
+}
+
+async fn reserve(sink: &Option<Sink>) -> Result<Option<transcript::Permit<'_>>> {
+    match sink {
+        Some(sink) => sink.reserve().await.map(Some),
+        None => Ok(None),
+    }
+}
+
+async fn drain(mut pipe: impl AsyncRead + Unpin, sink: Option<Sink>, channel: u8) -> Result<()> {
+    let mut buffer = [0; 8192];
+    loop {
+        let n = pipe.read(&mut buffer).await.map_err(|_| "DRAIN_FAILED")?;
+        if n == 0 {
+            return Ok(());
+        }
+        if let Some(p) = reserve(&sink).await? {
+            p.record(channel, &buffer[..n]);
+        }
     }
 }
 
@@ -305,30 +447,99 @@ impl Sandbox {
         &self,
         launch: Launch,
         options: Agent,
-        events: Option<mpsc::Sender<Update>>,
-        cancel: Option<oneshot::Receiver<()>>,
+        mut cancel: Option<oneshot::Receiver<()>>,
     ) -> io::Result<Execution> {
         let effective = self.resolve(&launch)?;
         let deadline = Instant::now() + Duration::from_millis(effective.timeout_ms.into());
-        let (mut child, init) = self.spawn(&launch, &effective, true).await?;
-        let stderr = tokio::spawn(capture(child.stderr.take().unwrap()));
+        let mut result = AgentOutcome::default();
+        let budget = self.policy.max_result_bytes.unwrap_or(DEFAULT_RESULT_BYTES);
+        let answer = match options
+            .output
+            .as_ref()
+            .map(|r| Answer::new(r, budget))
+            .transpose()
+        {
+            Ok(answer) => answer,
+            Err(code) => {
+                result.error_code = Some(code);
+                return Ok(Execution::unlaunched(
+                    effective,
+                    Status::Failed,
+                    Some(result),
+                ));
+            }
+        };
+        let mut recorder = None;
+        if let Some(id) = options.transcript.clone() {
+            let directory = self.logs.as_ref().map(File::try_clone).transpose()?;
+            let open = tokio::task::spawn_blocking(move || {
+                Recorder::open(
+                    &directory.ok_or_else(|| denied("no transcript grant"))?,
+                    &id,
+                )
+            });
+            let Ok(Ok(Ok(writer))) = timeout(DRAIN, open).await else {
+                result.error_code = Some("TRANSCRIPT_REJECTED");
+                result.recording_error = true;
+                return Ok(Execution::unlaunched(
+                    effective,
+                    Status::Failed,
+                    Some(result),
+                ));
+            };
+            recorder = Some(writer);
+            result.transcript = options.transcript.clone().map(|id| Transcript {
+                id,
+                complete: false,
+            });
+        }
+        if cancel
+            .as_mut()
+            .is_some_and(|c| !matches!(c.try_recv(), Err(oneshot::error::TryRecvError::Empty)))
+        {
+            return Ok(Execution::unlaunched(
+                effective,
+                Status::Cancelled,
+                Some(result),
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Ok(Execution::unlaunched(
+                effective,
+                Status::TimedOut,
+                Some(result),
+            ));
+        }
+        let Ok((mut child, init)) = self.spawn(&launch, &effective, true).await else {
+            result.error_code = Some("LAUNCH_FAILED");
+            return Ok(Execution::unlaunched(
+                effective,
+                Status::Failed,
+                Some(result),
+            ));
+        };
+        result.launched = true;
+        let recording = recorder.as_ref().map(Recorder::sink);
+        let stderr = tokio::spawn(drain(child.stderr.take().unwrap(), recording.clone(), 3));
         let mut peer = Conversation {
             input: child.stdin.take().unwrap(),
-            output: BufReader::new(child.stdout.take().unwrap()),
+            output: BufReader::with_capacity(8192, child.stdout.take().unwrap()),
             options,
             writable: effective.writable,
             session: None,
-            result: AgentOutcome {
-                launched: true,
-                ..Default::default()
-            },
-            events,
-            sent: 0,
+            result,
+            recording,
+            answer,
+            frame_limit: MAX_FRAME + 6 * budget,
         };
-        let status = tokio::select! {
+        let mut status = tokio::select! {
             biased;
             ()=cancelled(cancel)=> Status::Cancelled,
             ()=sleep_until(deadline)=>Status::TimedOut,
+            ()=async { recorder.as_mut().unwrap().failed().await }, if recorder.is_some() => {
+                peer.result.recording_error = true;
+                Status::Failed
+            }
             result=peer.run()=>match result {
                 Ok(()) if peer.result.stop_reason.as_deref()==Some("cancelled")=>Status::Cancelled,
                 Ok(())=>Status::Completed,
@@ -348,20 +559,42 @@ impl Sandbox {
             })
             .await;
         }
-        let exit_code = reap(&mut child, init).await?;
-        let (stderr, stderr_truncated) = timeout(DRAIN, stderr).await???;
+        let reaped = reap(&mut child, init).await;
+        drop(peer.input);
+        let pipes = timeout(DRAIN, async {
+            tokio::join!(drain(peer.output, peer.recording, 2), stderr)
+        })
+        .await;
+        let drained = reaped.is_ok() && matches!(pipes, Ok((Ok(()), Ok(Ok(())))));
+        let mut result = peer.result;
+        result.cleanup_error = !drained;
+        if let Some(writer) = recorder {
+            let complete = writer.finish(drained).await.is_ok() && drained;
+            result.transcript.as_mut().unwrap().complete = complete;
+            result.recording_error |= !complete;
+        }
+        if result.cleanup_error || result.recording_error {
+            result.error_code.get_or_insert(if result.recording_error {
+                "RECORDING_FAILED"
+            } else {
+                "TEARDOWN_FAILED"
+            });
+            if status == Status::Completed {
+                status = Status::Failed;
+            }
+        }
         Ok(Execution {
             report: Report {
                 effective,
                 status,
-                exit_code,
+                exit_code: reaped.ok().flatten(),
                 stdout_truncated: false,
-                stderr_truncated,
+                stderr_truncated: false,
                 proof: None,
-                agent: Some(peer.result),
+                agent: Some(result),
             },
             stdout: vec![],
-            stderr,
+            stderr: vec![],
         })
     }
 }

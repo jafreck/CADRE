@@ -5,7 +5,7 @@
  * and run json-schema-to-typescript to regenerate this file.
  */
 
-export type Frame = Request | Reply;
+export type Frame = Request | Reply | Chunk;
 export type Request = (
   | {
       method: "runtime.hello";
@@ -13,6 +13,7 @@ export type Request = (
         policy?: Policy | null;
         protocolVersion: number;
         repository?: string | null;
+        snapshotBytes?: number | null;
       };
     }
   | {
@@ -54,10 +55,6 @@ export type Request = (
         agent: Agent;
         invocation?: number | null;
         launch: Launch;
-        /**
-         * @default false
-         */
-        stream?: boolean;
       };
     }
   | {
@@ -139,6 +136,23 @@ export type Operation =
       branch: string;
       expectedHead: string;
     };
+export type OutputRequest =
+  | {
+      maxBytes: number;
+      mode: "text";
+    }
+  | {
+      maxBytes: number;
+      mode: "json";
+      /**
+       * Object schemas support `type` (including unions), `const`, `enum`, `properties`,
+       * `required`, boolean `additionalProperties`, one `items` schema, and inclusive
+       * bounds for numbers, string lengths and array sizes.
+       */
+      schema: {
+        [k: string]: unknown;
+      };
+    };
 export type Recovery =
   | {
       action: "retry";
@@ -192,12 +206,6 @@ export type Reply =
       handleId: number;
       kind: "event";
       seq: number;
-    }
-  | {
-      data: Data;
-      id: number;
-      kind: "stream";
-      seq: number;
     };
 export type ResultBody =
   | {
@@ -208,12 +216,16 @@ export type ResultBody =
       execution?: never;
       handleId?: never;
       invocation?: never;
+      stderr?: never;
+      stdout?: never;
       verification?: never;
       workspace?: never;
     }
   | {
       execution: Report;
       invocation?: number | null;
+      stderr: string;
+      stdout: string;
       capabilities?: never;
       handleId?: never;
       maxFrameBytes?: never;
@@ -230,6 +242,8 @@ export type ResultBody =
       handleId?: never;
       maxFrameBytes?: never;
       protocolVersion?: never;
+      stderr?: never;
+      stdout?: never;
       streamLimits?: never;
       workspace?: never;
     }
@@ -241,6 +255,8 @@ export type ResultBody =
       invocation?: never;
       maxFrameBytes?: never;
       protocolVersion?: never;
+      stderr?: never;
+      stdout?: never;
       streamLimits?: never;
       verification?: never;
     }
@@ -251,12 +267,23 @@ export type ResultBody =
       invocation?: never;
       maxFrameBytes?: never;
       protocolVersion?: never;
+      stderr?: never;
+      stdout?: never;
       streamLimits?: never;
       verification?: never;
       workspace?: never;
     }
   | {
       [k: string]: never;
+    };
+export type AgentOutput =
+  | {
+      mode: "text";
+      value: string;
+    }
+  | {
+      mode: "json";
+      value: unknown;
     };
 export type Status = "completed" | "failed" | "cancelled" | "timedOut";
 export type Action =
@@ -327,33 +354,13 @@ export type Outcome =
   | {
       status: "cancelled";
     };
-export type Data =
-  | {
-      base64: string;
-      type: "stdout";
-    }
-  | {
-      base64: string;
-      type: "stderr";
-    }
-  | {
-      type: "agent";
-      update: Update;
-    };
-export type Update =
-  | {
-      text: string;
-      type: "message";
-    }
-  | {
-      allowed: boolean;
-      kind: string;
-      type: "permission";
-    }
-  | {
-      type: "usage";
-      usage: Usage;
-    };
+export type Chunk = {
+  base64: string;
+  kind: "chunk";
+  offset: number;
+  total: number;
+  transfer: number;
+};
 
 export interface Policy {
   /**
@@ -362,12 +369,14 @@ export interface Policy {
   environment?: {
     [k: string]: string;
   };
+  maxResultBytes?: number | null;
   /**
    * @default false
    */
   network?: boolean;
   root: string;
   tool?: string | null;
+  transcriptDirectory?: string | null;
   /**
    * @default false
    */
@@ -393,12 +402,14 @@ export interface Agent {
    * @default []
    */
   deny?: string[];
+  output?: OutputRequest | null;
   prompt: string;
   quotaKey?: string | null;
   /**
    * @default []
    */
   require?: string[];
+  transcript?: string | null;
 }
 export interface Durable {
   recovery?: Recovery | null;
@@ -442,6 +453,14 @@ export interface VerificationLoop {
 export interface Task {
   dependencies: string[];
   id: string;
+  /**
+   * Object schemas support `type` (including unions), `const`, `enum`, `properties`,
+   * `required`, boolean `additionalProperties`, one `items` schema, and inclusive
+   * bounds for numbers, string lengths and array sizes.
+   */
+  outputSchema?: {
+    [k: string]: unknown;
+  } | null;
 }
 export interface Round {
   failures: CheckFailure[];
@@ -467,7 +486,10 @@ export interface Completion {
 export interface StreamLimits {
   captureBytes: number;
   chunkBytes: number;
-  maxUpdates: number;
+  inFlightBytes: number;
+  logicalBytes: number;
+  resultBytes: number;
+  snapshotBytes: number;
 }
 export interface Report {
   agent?: AgentOutcome | null;
@@ -479,14 +501,20 @@ export interface Report {
   stdoutTruncated: boolean;
 }
 export interface AgentOutcome {
+  cleanupError: boolean;
   errorCode?: string | null;
-  eventsTruncated: boolean;
   launched: boolean;
   model?: string | null;
+  output?: AgentOutput | null;
+  recordingError: boolean;
   retryAfterMs?: number | null;
   stopReason?: string | null;
-  text: string;
+  transcript?: Transcript | null;
   usage: Usage;
+}
+export interface Transcript {
+  complete: boolean;
+  id: string;
 }
 export interface Usage {
   cost?: Cost | null;

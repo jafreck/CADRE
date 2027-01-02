@@ -1,5 +1,7 @@
 //! The graph and its transitions, independent of how progress is committed.
+use crate::schema::{self, Schema};
 use crate::{Attempt, PROCESS_LIMIT, Recovery};
+use jsonschema::Validator;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -9,10 +11,12 @@ pub(super) const MAX_TASKS: usize = 64;
 pub(super) const MAX_ITERATIONS: u8 = 8;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Task {
     pub id: String,
     pub dependencies: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Schema>,
 }
 
 impl Task {
@@ -151,6 +155,7 @@ pub(super) enum Resume {
 
 pub(super) struct Workflow {
     pub definition: Fingerprint,
+    validators: BTreeMap<String, Validator>,
     pub tails: BTreeMap<String, usize>,
     pub outputs: BTreeMap<String, Output>,
     pub rounds: Rounds,
@@ -167,9 +172,13 @@ impl Workflow {
             return Err("expected 1 to 64 tasks");
         }
         let mut ids = BTreeSet::new();
+        let mut validators = BTreeMap::new();
         for task in &tasks {
             if !(1..=64).contains(&task.id.len()) || !ids.insert(&task.id) {
                 return Err("task IDs must be unique and 1 to 64 bytes");
+            }
+            if let Some(schema) = &task.output_schema {
+                validators.insert(task.id.clone(), schema.compile()?);
             }
         }
         for task in &tasks {
@@ -221,6 +230,7 @@ impl Workflow {
                 loops,
                 replay_safe: BTreeSet::new(),
             },
+            validators,
             tails,
             outputs: BTreeMap::new(),
             rounds: Rounds::new(),
@@ -228,11 +238,24 @@ impl Workflow {
         })
     }
 
+    pub fn validate_output(&self, task: &str, value: &Value) -> Result<(), &'static str> {
+        schema::validate(value, self.validators.get(task))
+    }
+
+    pub fn expects_portable_output(&self, task: &Task) -> bool {
+        task.output_schema.is_some()
+            && !matches!(
+                self.definition.step(&task.id, &self.rounds).role,
+                Role::Repair(_)
+            )
+    }
+
     pub fn complete(
         &mut self,
         task: &str,
-        output: Output,
+        mut output: Output,
         verification: Option<Verification>,
+        durable: bool,
     ) -> Result<(), &'static str> {
         match self.definition.step(task, &self.rounds).role {
             Role::Task => {}
@@ -262,6 +285,12 @@ impl Workflow {
                     return Ok(());
                 }
             }
+        }
+        if let Some(value) = &output.value {
+            self.validate_output(task, value)?;
+        }
+        if !durable {
+            output.value = None;
         }
         self.outputs.insert(task.to_owned(), output);
         Ok(())
@@ -303,7 +332,7 @@ impl Workflow {
                     return Err("stale reconciliation attempt");
                 }
                 if let Recovery::Complete { value, .. } = decision {
-                    self.complete(&attempt.task, Output::restored(value), None)?;
+                    self.complete(&attempt.task, Output::restored(value), None, true)?;
                 } else {
                     return Ok(Resume::Continue);
                 }

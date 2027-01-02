@@ -1,13 +1,16 @@
 use cadre_runtime::{
-    Action, CheckFailure, Input, Outcome, PROCESS_LIMIT, Scheduler, Task, Verification,
+    Action, CheckFailure, Completion, Input, Outcome, PROCESS_LIMIT, Scheduler, Task, Verification,
     VerificationLoop,
+    schema::{Schema, decode},
 };
+use serde_json::json;
 use std::collections::BTreeMap;
 
 fn task(id: &str, dependencies: &[&str]) -> Task {
     Task {
         id: id.into(),
         dependencies: dependencies.iter().map(|s| s.to_string()).collect(),
+        output_schema: None,
     }
 }
 
@@ -28,6 +31,126 @@ fn done(run: u32, invocation: u32) -> Input {
         output: None,
         verification: None,
     }
+}
+
+#[test]
+fn reject_invalid_contracts_before_dispatching_even_an_unconstrained_predecessor() {
+    assert!(serde_json::from_str::<Schema>(r#"{"type":"string","type":"null"}"#).is_err());
+    let mut scheduler = Scheduler::default();
+    for (schema, expected) in [
+        (json!({"type": "unknown"}), "INVALID_SCHEMA"),
+        (json!({"minLength": -1}), "INVALID_SCHEMA"),
+        (json!({"required": [1]}), "INVALID_SCHEMA"),
+        (
+            json!({"const": {"n": 9007199254740992_u64}}),
+            "INVALID_SCHEMA",
+        ),
+        (json!({"enum": [-9007199254740992_i64]}), "INVALID_SCHEMA"),
+        (json!({"const": -0.0}), "INVALID_SCHEMA"),
+        (json!({"$ref": "#"}), "UNSUPPORTED_SCHEMA"),
+        (json!({"additionalProperties": {}}), "UNSUPPORTED_SCHEMA"),
+        (json!({"items": {"default": 1}}), "UNSUPPORTED_SCHEMA"),
+        (
+            json!({"properties": {"x": {"items": {"typo": 1}}}}),
+            "UNSUPPORTED_SCHEMA",
+        ),
+        (
+            json!({"properties": {"x": {"$ref": "https://example.org"}}}),
+            "UNSUPPORTED_SCHEMA",
+        ),
+    ] {
+        let mut last = task("last", &["first"]);
+        last.output_schema = Some(Schema(schema));
+        let input = start(0, vec![task("first", &[]), last]);
+        assert_eq!(scheduler.advance(0, input).unwrap_err(), expected);
+    }
+    assert!(scheduler.shutdown().is_empty());
+}
+
+#[test]
+fn decode_requires_one_portable_value_without_coercion_or_duplicate_keys() {
+    let schema = Schema(json!({
+        "type": ["object", "null"],
+        "properties": {
+            "items": {"type": "array", "items": {"type": "string", "minLength": 2}}
+        },
+        "required": ["items"],
+        "additionalProperties": false
+    }));
+    let validator = schema.compile().unwrap();
+    assert_eq!(decode(b" null\n", &validator), Ok(json!(null)));
+    assert_eq!(
+        decode(br#"{"items":["ok"]}"#, &validator),
+        Ok(json!({"items":["ok"]}))
+    );
+    for input in ["", "{", "null null", r#"{"items":[{"x":1,"\u0078":2}]}"#] {
+        assert_eq!(decode(input.as_bytes(), &validator), Err("INVALID_JSON"));
+    }
+    for input in [
+        "{}",
+        r#"{"items":[42]}"#,
+        r#"{"items":["x"]}"#,
+        r#"{"items":[],"x":0}"#,
+    ] {
+        assert_eq!(decode(input.as_bytes(), &validator), Err("INVALID_RESULT"));
+    }
+    let any = Schema(json!({})).compile().unwrap();
+    assert_eq!(
+        decode(b"1.8248425710452698e-127", &any),
+        Ok(json!(1.8248425710452698e-127))
+    );
+    for input in [
+        "[9007199254740992]",
+        "-9007199254740992",
+        "1e25",
+        "-0",
+        "-0.0",
+    ] {
+        assert_eq!(decode(input.as_bytes(), &any), Err("NON_PORTABLE_RESULT"));
+    }
+    let nested = format!("{}0{}", "[".repeat(49), "]".repeat(49));
+    assert_eq!(decode(nested.as_bytes(), &any), Err("NON_PORTABLE_RESULT"));
+}
+
+#[test]
+fn ephemeral_contracts_validate_values_but_bind_only_the_host_reference() {
+    let job = || {
+        let mut first = task("first", &[]);
+        first.output_schema = Some(Schema(json!({"type": "null"})));
+        start(0, vec![first, task("last", &["first"])])
+    };
+    let response = |value, changes| Input::Respond {
+        run: 1,
+        invocation: 1,
+        error: None,
+        output: Some(Completion { value, changes }),
+        verification: None,
+    };
+    let mut s = Scheduler::default();
+    s.advance(0, job()).unwrap();
+    assert!(s.advance(1, done(1, 1)).is_err());
+    let changes = BTreeMap::from([("metadata".into(), json!(1))]);
+    assert!(s.advance(1, response(json!(null), changes)).is_err());
+    let result = s
+        .advance(1, response(json!(null), BTreeMap::new()))
+        .unwrap();
+    assert!(matches!(
+        &result.actions[..],
+        [(1, Action::Invoke { callback, bindings, .. })]
+            if callback == "last" && bindings["first"] == 1
+    ));
+    s.advance(2, done(1, 2)).unwrap();
+
+    let mut s = Scheduler::default();
+    s.advance(0, job()).unwrap();
+    let result = s
+        .advance(1, response(json!("null"), BTreeMap::new()))
+        .unwrap();
+    assert!(matches!(
+        &result.actions[..],
+        [(1, Action::Finish { outcome: Outcome::Failed { invocation: Some(1), message } })]
+            if message == "INVALID_RESULT"
+    ));
 }
 
 #[test]

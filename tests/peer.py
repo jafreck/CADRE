@@ -14,19 +14,21 @@ def reply(result: dict[str, object]) -> None:
         result = {}
     if request["method"] == "sandbox.exec":
         oversized = request["params"]["launch"]["program"] == "oversized"
-        chunks = [b"x" * 4097] if oversized else [b"a", b"b", b"c"]
-        for seq, chunk in enumerate(chunks, 1):
-            print(json.dumps({"kind": "stream", "id": request["id"], "seq": seq,
-                              "data": {"type": "stdout", "base64": base64.b64encode(chunk).decode()}}))
-        result = {"execution": {"status": "completed", "exitCode": 0, "stdoutTruncated": False,
+        result = {"stdout": "YWJj", "stderr": "", "execution": {"status": "completed", "exitCode": 0, "stdoutTruncated": False,
                                 "stderrTruncated": False, "effective": {"writable": False, "network": False,
                                                                      "timeoutMs": 5000, "directory": "."}}}
-    print(json.dumps({"kind": "ok", "id": request["id"], "result": result}), flush=True)
+    data = json.dumps({"kind": "ok", "id": request["id"], "result": result})
     if request["method"] == "sandbox.exec":
+        encoded = data.ljust(65537).encode()
+        size = 4097 if oversized else 4096
+        for offset in range(0, len(encoded), size):
+            print(json.dumps({"kind": "chunk", "transfer": 1, "total": len(encoded), "offset": offset,
+                              "base64": base64.b64encode(encoded[offset:offset+size]).decode()}), flush=True)
         if not oversized:
             close = json.loads(input())
             print(json.dumps({"kind": "ok", "id": close["id"], "result": {}}))
         sys.exit(0)
+    print(data, flush=True)
     if closing:
         sys.exit(1)
 
@@ -34,7 +36,8 @@ def reply(result: dict[str, object]) -> None:
 reply({
     "protocolVersion": 2 if "CADRE_TEST_BAD_VERSION" in os.environ else 1,
     "maxFrameBytes": 65536,
-    "streamLimits": {"chunkBytes": 4096, "captureBytes": 16384, "maxUpdates": 8},
+    "streamLimits": {"chunkBytes": 4096, "captureBytes": 16384, "logicalBytes": 131072,
+                     "resultBytes": 16384, "snapshotBytes": 32768, "inFlightBytes": 65536},
     "capabilities": ["tasks"],
 })
 reply({"handleId": 1})

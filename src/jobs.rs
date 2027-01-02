@@ -2,32 +2,21 @@ use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cadre_runtime::CheckFailure;
 use cadre_runtime::admission::{Admission, Permit, Rejected, Wake};
-use cadre_runtime::execution::{AgentOutcome, Effective, Execution, Status, Update};
+use cadre_runtime::execution::{AgentOutcome, Effective, Execution, Status};
 use std::sync::Arc;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
-
-pub const OUTPUT_CHUNK: usize = 32768;
-
-#[derive(Serialize, JsonSchema)]
-#[serde(tag = "type", rename_all = "camelCase")]
-pub enum Data {
-    Stdout { base64: String },
-    Stderr { base64: String },
-    Agent { update: Update },
-}
 
 pub enum Work {
     Verify,
     Check(Vec<Launch>),
     Exec(Launch),
-    Agent(Launch, Agent, bool),
+    Agent(Launch, Agent),
 }
 
 struct Pending {
     work: Work,
     sandbox: Arc<Sandbox>,
-    tx: Writer,
     effective: Effective,
 }
 
@@ -39,7 +28,7 @@ struct Job {
 }
 
 enum Completed {
-    Process(io::Result<(Execution, u32)>),
+    Process(io::Result<Box<Execution>>),
     Checked(io::Result<Verification>),
     Workspace(Box<Workspace>, io::Result<Info>),
 }
@@ -52,6 +41,7 @@ pub struct Jobs {
     pub workspace: Option<Workspace>,
     // One aggregate per invocation. Only a completed worker can populate it.
     check: Option<(u32, Option<Verification>)>,
+    failed_agent: Option<(u32, &'static str)>,
 }
 
 impl Jobs {
@@ -95,6 +85,12 @@ impl Jobs {
         }
     }
 
+    pub fn agent_failure(&self, invocation: u32) -> Option<String> {
+        self.failed_agent
+            .filter(|(owner, _)| *owner == invocation)
+            .map(|(_, code)| code.into())
+    }
+
     pub fn cancel(
         &mut self,
         admission: &mut Admission,
@@ -120,7 +116,6 @@ impl Jobs {
         id: u32,
         invocation: Option<u32>,
         work: Work,
-        tx: Writer,
     ) -> Vec<Reply> {
         let Some(sandbox) = self
             .sandbox
@@ -147,7 +142,7 @@ impl Jobs {
             )];
         }
         let (slots, quota, effective) = match &work {
-            Work::Agent(launch, options, _) => {
+            Work::Agent(launch, options) => {
                 let Ok(effective) = sandbox.resolve(launch) else {
                     return vec![invalid(
                         id,
@@ -169,12 +164,11 @@ impl Jobs {
             ..Default::default()
         };
         match admission.request(now, id, slots, quota) {
-            Ok(Permit::Run) => job.cancel = Some(self.spawn(id, work, sandbox, tx, effective)),
+            Ok(Permit::Run) => job.cancel = Some(self.spawn(id, work, sandbox, effective)),
             Ok(Permit::Wait) => {
                 job.pending = Some(Box::new(Pending {
                     work,
                     sandbox,
-                    tx,
                     effective: effective.expect("agent quota"),
                 }));
             }
@@ -202,7 +196,6 @@ impl Jobs {
         id: u32,
         work: Work,
         sandbox: Arc<Sandbox>,
-        tx: Writer,
         effective: Option<Effective>,
     ) -> oneshot::Sender<()> {
         let (cancel, stop) = oneshot::channel();
@@ -210,7 +203,7 @@ impl Jobs {
         self.workers.spawn(async move {
             let done = match work {
                 Work::Check(commands) => Completed::Checked(check(sandbox, commands, stop).await),
-                _ => Completed::Process(execute(sandbox, work, id, stop, tx, grant).await),
+                _ => Completed::Process(execute(sandbox, work, stop, grant).await.map(Box::new)),
             };
             (id, done)
         });
@@ -244,30 +237,32 @@ impl Jobs {
             let Pending {
                 work,
                 sandbox,
-                tx,
                 mut effective,
             } = *self.live.get_mut(&id).unwrap().pending.take().unwrap();
             let status = match wake {
                 Wake::Run { remaining_ms } => {
                     effective.timeout_ms = remaining_ms;
-                    let cancel = self.spawn(id, work, sandbox, tx, Some(effective));
+                    let cancel = self.spawn(id, work, sandbox, Some(effective));
                     self.live.get_mut(&id).unwrap().cancel = Some(cancel);
                     continue;
                 }
                 Wake::Cancelled => Status::Cancelled,
                 Wake::TimedOut => Status::TimedOut,
             };
-            break (id, Completed::Process(Ok(unlaunched(effective, status))));
+            break (
+                id,
+                Completed::Process(Ok(Box::new(unlaunched(effective, status)))),
+            );
         };
         let job = self.live.remove(&id).unwrap();
         let hint = match &result {
-            Completed::Process(Ok((outcome, _))) => {
+            Completed::Process(Ok(outcome)) => {
                 outcome.report.agent.as_ref().and_then(|a| a.retry_after_ms)
             }
             _ => None,
         };
         admission.finish(clock.elapsed().as_millis() as u64, id, hint);
-        let (outcome, mut seq) = match result {
+        let outcome = match result {
             Completed::Workspace(manager, info) => {
                 self.workspace = Some(*manager);
                 return Ok(vec![match info {
@@ -305,27 +300,20 @@ impl Jobs {
                 )]);
             }
         };
-        let mut frames = Vec::new();
-        for (bytes, stdout) in [(&outcome.stdout, true), (&outcome.stderr, false)] {
-            for chunk in bytes.chunks(OUTPUT_CHUNK) {
-                let base64 = STANDARD.encode(chunk);
-                seq += 1;
-                let data = if stdout {
-                    Data::Stdout { base64 }
-                } else {
-                    Data::Stderr { base64 }
-                };
-                frames.push(Reply::Stream { id, seq, data });
-            }
+        if let (Some(owner), Some(agent)) = (job.invocation, &outcome.report.agent)
+            && outcome.report.status != Status::Completed
+        {
+            self.failed_agent = Some((owner, agent.error_code.unwrap_or("AGENT_FAILED")));
         }
-        frames.push(Reply::Ok {
+        Ok(vec![Reply::Ok {
             id,
             result: ResultBody::Executed {
                 execution: Box::new(outcome.report),
                 invocation: job.invocation,
+                stdout: STANDARD.encode(outcome.stdout),
+                stderr: STANDARD.encode(outcome.stderr),
             },
-        });
-        Ok(frames)
+        }])
     }
 }
 
@@ -392,22 +380,16 @@ async fn check(
     Ok(Verification { failures })
 }
 
-fn unlaunched(effective: Effective, status: Status) -> (Execution, u32) {
-    (
-        Execution::unlaunched(effective, status, Some(AgentOutcome::default())),
-        0,
-    )
+fn unlaunched(effective: Effective, status: Status) -> Execution {
+    Execution::unlaunched(effective, status, Some(AgentOutcome::default()))
 }
 
 async fn execute(
     sandbox: Arc<Sandbox>,
     work: Work,
-    id: u32,
     mut stop: oneshot::Receiver<()>,
-    tx: Writer,
     grant: Option<(Instant, Effective)>,
-) -> io::Result<(Execution, u32)> {
-    let mut seq = 0;
+) -> io::Result<Execution> {
     let execution = match work {
         Work::Check(_) => unreachable!(),
         Work::Verify => Execution {
@@ -416,7 +398,7 @@ async fn execute(
             stderr: vec![],
         },
         Work::Exec(launch) => sandbox.exec(launch, Some(stop)).await?,
-        Work::Agent(mut launch, agent, stream) => {
+        Work::Agent(mut launch, agent) => {
             // A grant can race a stop or expire before the worker's first poll.
             let (granted, effective) = grant.expect("agent grant");
             if !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
@@ -427,29 +409,10 @@ async fn execute(
                 return Ok(unlaunched(effective, Status::TimedOut));
             }
             launch.timeout_ms = Some(effective.timeout_ms - elapsed as u32);
-            let (events, mut updates) = tokio::sync::mpsc::channel(MAX_UPDATES);
-            let (outcome, written) = tokio::join!(
-                sandbox.agent(launch, agent, stream.then_some(events), Some(stop)),
-                async {
-                    while let Some(update) = updates.recv().await {
-                        seq += 1;
-                        write(
-                            &tx,
-                            Reply::Stream {
-                                id,
-                                seq,
-                                data: Data::Agent { update },
-                            },
-                        )?;
-                    }
-                    Ok::<_, io::Error>(())
-                }
-            );
-            written?;
-            outcome?
+            sandbox.agent(launch, agent, Some(stop)).await?
         }
     };
-    Ok((execution, seq))
+    Ok(execution)
 }
 
 #[cfg(test)]
@@ -491,7 +454,6 @@ mod tests {
         let mut admission = Admission::default();
         admission.request(0, 1, 1, Some(("a", 1000))).unwrap();
         admission.finish(0, 1, Some(100));
-        let (tx, _rx) = mpsc::sync_channel(1);
         for id in [2, 3, 4] {
             let mut launch = Launch::new("/usr/bin/true", [] as [&str; 0]);
             launch.timeout_ms = (id != 4).then_some(50);
@@ -499,14 +461,7 @@ mod tests {
                 quota_key: Some("a".into()),
                 ..Default::default()
             };
-            let replies = jobs.start(
-                &mut admission,
-                0,
-                id,
-                Some(id),
-                Work::Agent(launch, agent, false),
-                tx.clone(),
-            );
+            let replies = jobs.start(&mut admission, 0, id, Some(id), Work::Agent(launch, agent));
             assert!(replies.is_empty());
         }
         jobs.cancel(&mut admission, None, Some(2));
@@ -535,6 +490,7 @@ mod tests {
                         ResultBody::Executed {
                             execution,
                             invocation,
+                            ..
                         },
                 },
             ] = replies.as_slice()

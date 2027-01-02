@@ -1,19 +1,21 @@
 mod jobs;
-use cadre_runtime::execution::{Agent, CAPTURE, Launch, MAX_UPDATES, Policy, Report, Sandbox};
+mod transport;
+use cadre_runtime::execution::{
+    Agent, CAPTURE, DEFAULT_RESULT_BYTES, Launch, Policy, Report, Sandbox,
+};
 use cadre_runtime::workspace::{Info, Operation, Workspace};
 use cadre_runtime::{Action, Completion, Durable, Input, Scheduler, Task, Values};
 use cadre_runtime::{Verification, VerificationLoop};
-use jobs::{Data, Jobs, Work};
+use jobs::{Jobs, Work};
 use schemars::{JsonSchema, generate::SchemaSettings};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io::{self, BufRead, Read, Write};
-use std::sync::mpsc;
+use std::io::{self, BufRead, Read};
 use std::time::{Duration, Instant};
+use transport::{Chunk, Outbox, RequestBuffer};
 
 const LIMIT: usize = 64 * 1024;
 const VERSION: u32 = 1;
-type Writer = mpsc::SyncSender<Vec<u8>>;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -36,6 +38,7 @@ enum Call {
     #[serde(rename = "runtime.hello")]
     Hello {
         protocol_version: u32,
+        snapshot_bytes: Option<usize>,
         policy: Option<Policy>,
         repository: Option<std::path::PathBuf>,
     },
@@ -62,8 +65,6 @@ enum Call {
     Agent {
         launch: Launch,
         agent: Agent,
-        #[serde(default)]
-        stream: bool,
         invocation: Option<u32>,
     },
     #[serde(rename = "runtime.close")]
@@ -104,7 +105,10 @@ enum Call {
 struct StreamLimits {
     capture_bytes: usize,
     chunk_bytes: usize,
-    max_updates: usize,
+    result_bytes: usize,
+    snapshot_bytes: usize,
+    logical_bytes: usize,
+    in_flight_bytes: usize,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -119,6 +123,8 @@ enum ResultBody {
     Executed {
         execution: Box<Report>,
         invocation: Option<u32>,
+        stdout: String,
+        stderr: String,
     },
     Checked {
         verification: Verification,
@@ -160,11 +166,6 @@ enum Reply {
         seq: u32,
         event: Action,
     },
-    Stream {
-        id: u32,
-        seq: u32,
-        data: Data,
-    },
 }
 
 #[derive(JsonSchema)]
@@ -173,6 +174,7 @@ enum Reply {
 enum Frame {
     Request(Request),
     Reply(Reply),
+    Chunk(Chunk),
 }
 
 fn invalid(id: u32, code: &'static str, message: &'static str) -> Reply {
@@ -199,7 +201,7 @@ struct Session {
 }
 
 impl Session {
-    fn request(&mut self, now: u64, id: u32, call: Call, tx: &Writer) -> Vec<Reply> {
+    fn request(&mut self, now: u64, id: u32, call: Call, out: &mut Outbox) -> Vec<Reply> {
         if id <= self.last_id {
             return vec![invalid(
                 id,
@@ -210,6 +212,7 @@ impl Session {
         self.last_id = id;
         if let Call::Hello {
             protocol_version,
+            snapshot_bytes,
             policy,
             repository,
         } = call
@@ -222,6 +225,19 @@ impl Session {
                 )];
             }
             let mut capabilities = vec!["tasks", "checkpoints"];
+            let result_bytes = policy
+                .as_ref()
+                .and_then(|p| p.max_result_bytes)
+                .unwrap_or(DEFAULT_RESULT_BYTES);
+            let snapshot_bytes = snapshot_bytes.unwrap_or(cadre_runtime::DEFAULT_SNAPSHOT_BYTES);
+            if !out.configure(result_bytes, snapshot_bytes) {
+                return vec![invalid(
+                    id,
+                    "INVALID_POLICY",
+                    "invalid result or snapshot budget",
+                )];
+            }
+            self.scheduler = Scheduler::with_snapshot_budget(snapshot_bytes);
             if let Some(repo) = repository {
                 let Some(policy) = policy else {
                     return vec![invalid(
@@ -254,8 +270,11 @@ impl Session {
                     max_frame_bytes: LIMIT,
                     stream_limits: StreamLimits {
                         capture_bytes: CAPTURE,
-                        chunk_bytes: jobs::OUTPUT_CHUNK,
-                        max_updates: MAX_UPDATES,
+                        chunk_bytes: transport::CHUNK,
+                        result_bytes,
+                        snapshot_bytes,
+                        logical_bytes: out.limit,
+                        in_flight_bytes: transport::ADMISSION_BYTES,
                     },
                     capabilities,
                 },
@@ -263,6 +282,23 @@ impl Session {
         }
         if !self.hello {
             return vec![invalid(id, "HELLO_REQUIRED", "send runtime.hello first")];
+        }
+        if out.congested()
+            && matches!(
+                call,
+                Call::Start { .. }
+                    | Call::Workspace { .. }
+                    | Call::Check { .. }
+                    | Call::Exec { .. }
+                    | Call::Verify {}
+                    | Call::Agent { .. }
+            )
+        {
+            return vec![invalid(
+                id,
+                "BUSY",
+                "drain pending results before submitting work",
+            )];
         }
         let owner = match &call {
             Call::Exec { invocation, .. }
@@ -295,22 +331,12 @@ impl Session {
                     Call::Verify {} => Work::Verify,
                     Call::Check { commands, .. } => Work::Check(commands),
                     Call::Exec { launch, .. } => Work::Exec(launch),
-                    Call::Agent {
-                        launch,
-                        agent,
-                        stream,
-                        ..
-                    } => Work::Agent(launch, agent, stream),
+                    Call::Agent { launch, agent, .. } => Work::Agent(launch, agent),
                     _ => unreachable!(),
                 };
-                return self.jobs.start(
-                    &mut self.scheduler.admission,
-                    now,
-                    id,
-                    owner,
-                    work,
-                    tx.clone(),
-                );
+                return self
+                    .jobs
+                    .start(&mut self.scheduler.admission, now, id, owner, work);
             }
             Call::Start {
                 priority,
@@ -373,7 +399,7 @@ impl Session {
                 Input::Respond {
                     run: handle_id,
                     invocation,
-                    error,
+                    error: error.or_else(|| self.jobs.agent_failure(invocation)),
                     output,
                     verification: self.jobs.verification(invocation),
                 }
@@ -455,17 +481,10 @@ impl Session {
     }
 }
 
-fn write(tx: &Writer, reply: Reply) -> io::Result<()> {
-    let mut bytes = serde_json::to_vec(&reply)?;
-    bytes.push(b'\n');
-    if bytes.len() > LIMIT {
-        return Err(io::Error::other("outgoing frame too large"));
-    }
-    tx.try_send(bytes)
-        .map_err(|_| io::Error::other("output queue unavailable"))
-}
-
-async fn serve(tx: Writer) -> io::Result<()> {
+#[tokio::main(flavor = "current_thread")]
+async fn run() -> io::Result<()> {
+    let mut out = Outbox::new()?;
+    let mut input = RequestBuffer::default();
     let mut session = Session::default();
     let (sender, mut lines) = tokio::sync::mpsc::channel(16);
     std::thread::spawn(move || {
@@ -486,15 +505,24 @@ async fn serve(tx: Writer) -> io::Result<()> {
         }
     });
     let clock = Instant::now();
+    let mut failure = None;
     let mut closing = loop {
+        let can_read = out.can_read();
         let line = tokio::select! {
+            progress = out.progress(), if out.pending() => {
+                if let Err(error) = progress {
+                    failure = Some(error);
+                    break vec![];
+                }
+                continue;
+            }
             replies = session.jobs.next(&mut session.scheduler.admission, clock), if session.jobs.active() => {
                 let mut frames = replies?;
                 session.settled(clock.elapsed().as_millis() as u64, &mut frames)?;
-                for reply in frames { write(&tx, reply)?; }
+                out.enqueue(frames)?;
                 continue;
             }
-            line = lines.recv() => line.transpose()?,
+            line = lines.recv(), if can_read => line.transpose()?,
         };
         let Some(line) = line else {
             break Vec::new();
@@ -507,9 +535,17 @@ async fn serve(tx: Writer) -> io::Result<()> {
                 "expected a newline within 65536 bytes",
             )]
         } else {
+            let line = match input.accept(&line, out.limit) {
+                Ok(Some(request)) => request,
+                Ok(None) => continue,
+                Err(error) => {
+                    failure = Some(error);
+                    break vec![];
+                }
+            };
             match serde_json::from_slice(&line) {
                 Ok(Request::Request { id, call }) => {
-                    session.request(clock.elapsed().as_millis() as u64, id, call, &tx)
+                    session.request(clock.elapsed().as_millis() as u64, id, call, &mut out)
                 }
                 Err(_) => {
                     let id = serde_json::from_slice::<serde_json::Value>(&line)
@@ -523,9 +559,7 @@ async fn serve(tx: Writer) -> io::Result<()> {
         if session.closed {
             break replies;
         }
-        for reply in replies {
-            write(&tx, reply)?;
-        }
+        out.enqueue(replies)?;
     };
     session
         .jobs
@@ -536,46 +570,21 @@ async fn serve(tx: Writer) -> io::Result<()> {
             .next(&mut session.scheduler.admission, clock)
             .await?;
         if session.closed {
-            for reply in replies {
-                write(&tx, reply)?;
-            }
+            out.enqueue(replies)?;
         }
     }
     if session.closed {
         let actions = std::mem::take(&mut session.scheduler).shutdown();
         session.events(&mut closing, actions);
-        for reply in closing {
-            write(&tx, reply)?;
-        }
+        out.enqueue(closing)?;
+    }
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    while out.pending() {
+        out.progress().await?;
     }
     Ok(())
-}
-
-#[tokio::main(flavor = "current_thread")]
-async fn run() -> io::Result<()> {
-    // At most 256 frames (16 MiB). Never block the input loop on stdout.
-    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(256);
-    let (progress, watchdog) = mpsc::sync_channel(2);
-    std::thread::spawn(move || {
-        while watchdog.recv().is_ok() {
-            if watchdog.recv_timeout(Duration::from_secs(5)).is_err() {
-                eprintln!("stdout stalled");
-                std::process::exit(1);
-            }
-        }
-    });
-    let writer = std::thread::spawn(move || {
-        let mut out = io::stdout().lock();
-        for frame in rx {
-            progress.send(()).unwrap();
-            if out.write_all(&frame).and_then(|_| out.flush()).is_err() {
-                std::process::exit(1);
-            }
-            progress.send(()).unwrap();
-        }
-    });
-    serve(tx).await?;
-    writer.join().map_err(|_| io::Error::other("writer failed"))
 }
 
 fn main() -> io::Result<()> {

@@ -2,12 +2,15 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
-import { Session, task, type Update, type Verification } from "./src/cadre.ts";
+import { existsSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
+import { AgentError, Session, task, type Agent, type Verification } from "./src/cadre.ts";
 
 const root = await mkdtemp(`${tmpdir()}/cadre-`);
+const logs = await mkdtemp(`${tmpdir()}/cadre-logs-`);
 try {
   await using session = await Session.open(resolve("target/debug/cadre-runtime"), {
-    root, writable: true, tool: resolve("tests/acp_peer.py"),
+    root, writable: true, tool: resolve("tests/acp_peer.py"), transcriptDirectory: logs,
   });
   const { proof } = await session.verify();
   assert(proof?.networkDenied && proof.protectedWriteDenied && proof.workspaceWritable);
@@ -17,35 +20,41 @@ try {
   assert.deepEqual(command.stdout, Buffer.alloc(65536, "x"));
   assert.deepEqual(command.stderr, Buffer.alloc(65536));
   await assert.rejects(session.exec({ program: "/usr/bin/true", network: true }), /EXECUTION_FAILED/);
-  const events: string[] = [];
-  function observe(event: Update) {
-    if (event.type === "message") events.push(event.text);
-    if (event.type === "usage") events.push(String(event.usage.inputTokens));
-  }
   const prompt = { prompt: "test" };
+  const text: Agent = { ...prompt, output: { mode: "text", maxBytes: 8 } };
   const launch = (mode: string) => ({ program: "/tool", args: [mode] });
-  const direct = await session.agent(launch("deltas"), prompt, { onUpdate: observe });
+  const direct = await session.agent(launch("deltas"), text);
+  assert.equal(direct.output, "beginend");
   assert.equal(direct.report.agent?.usage.inputTokens, 150);
   assert.equal(direct.invocation, null);
   const work = task("work", async ctx => {
-    const result = await ctx.agent(launch("totals"), prompt, observe);
+    const result = await ctx.agent(launch("totals"), { ...text, transcript: "totals" });
+    assert.equal(result.output, direct.output);
+    assert(result.report.agent?.transcript?.complete);
     assert(result.invocation);
     return result.report.agent?.usage.inputTokens;
   });
   const run = await session.start([work]);
   assert.equal((await run.result).output(work), 150);
-  assert.deepEqual(events, ["begin", "100", "150", "end", "begin", "100", "150", "end"]);
-  console.log(events.join(" "));
+  const invalid = task("invalid", ctx => ctx.agent(launch("invalid"), { ...prompt,
+    output: { mode: "json", maxBytes: 1024, schema: { type: "object", properties: { edit: { type: "string" } } } },
+  }));
+  let consumed = false;
+  const blocked = await session.start([invalid, task("consumer", () => { consumed = true; }, [invalid])]);
+  await assert.rejects(blocked.result, e => e instanceof Error && e.cause instanceof AgentError &&
+    e.cause.execution.report.agent?.errorCode === "INVALID_RESULT");
+  assert(!consumed);
+  console.log("beginend 150; recorded 150; invalid blocked");
 
   const stop = new AbortController();
-  const entered = Promise.withResolvers<void>();
   const active = await session.start([task("stalled", ctx =>
-    ctx.agent(launch("flood"), prompt, () => entered.resolve()))], { signal: stop.signal });
-  await entered.promise;
+    ctx.agent(launch("flood"), { ...prompt, transcript: "flood" }))], { signal: stop.signal });
+  while (!existsSync(resolve(root, "ready"))) await delay(5);
   const next = task("next", ctx => ctx.exec({ program: "/usr/bin/flock", args: ["-n", "alive", "/usr/bin/true"] }));
   const waiter = await session.start([next]);
   stop.abort();
   await assert.rejects(active.result, { name: "AbortError" });
+  assert(existsSync(resolve(logs, "flood.transcript")));
   assert.equal((await waiter.result).output(next).report.exitCode, 0);
   console.log("cancelled reaped next");
   let child: Promise<Verification> | undefined;
@@ -60,8 +69,8 @@ try {
   console.log("unfinished failed; session reusable");
 
   const quota = { ...prompt, quotaKey: "shared" };
-  const limited = await session.agent(launch("long-limit"), quota);
-  assert.equal(limited.report.agent?.retryAfterMs, 60000);
+  await assert.rejects(session.agent(launch("long-limit"), quota), e =>
+    e instanceof AgentError && e.execution.report.agent?.retryAfterMs === 60000);
   const launches = async () => (await readFile(resolve(root, "log"), "utf8")).split("launch\n").length - 1;
   const before = await launches();
   const cancel = new AbortController();
@@ -71,10 +80,8 @@ try {
   const other = (await admitted.result).output(independent);
   assert.equal(other.report.agent?.usage.inputTokens, 150);
   cancel.abort();
-  for (const result of await Promise.all(waiting)) {
-    assert.equal(result.report.status, "cancelled");
-    assert.equal(result.report.agent?.launched, false);
-  }
+  await Promise.all(waiting.map(p => assert.rejects(p, e => e instanceof AgentError &&
+    e.execution.report.status === "cancelled" && e.execution.report.agent?.launched === false)));
   assert.equal(await launches(), before + 1);
   console.log("four waiting; other launched; zero waiting launches");
 
@@ -93,4 +100,5 @@ try {
   console.log("three checks; repair; one check; native output");
 } finally {
   await rm(root, { recursive: true });
+  await rm(logs, { recursive: true });
 }

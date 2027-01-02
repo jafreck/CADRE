@@ -21,15 +21,26 @@ async def qualify(tool: Path, root: str) -> None:
             assert length < 2_000_000
             body = json.loads(await reader.readexactly(length))
             requests.append(body["model"])
-            if len(requests) > 1:
+            if len(requests) > 2:
                 waiting.set()
                 await release.wait()
                 return
             writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
-            for delta, finish in [({"role": "assistant", "content": "CADRE_OK"}, None), ({}, "stop")]:
+            if len(requests) == 1:
+                deltas = [{"role": "assistant", "content": '{"edit":"early"}'},
+                          {"tool_calls": [{"index": 0, "id": "call_1", "type": "function",
+                           "function": {"name": "view", "arguments": '{"path":"/work/info"}'}}]}]
+                stop = "tool_calls"
+            else:
+                assert any(m["role"] == "tool" and "misleading" in str(m) for m in body["messages"])
+                deltas = [{"role": "assistant", "content": '{"edit":'}, {"content": '"CADRE_OK"}'}]
+                stop = "stop"
+            for delta in [*deltas, {}]:
+                finish = None if delta else stop
                 chunk = {"id": "local", "model": body["model"], "object": "chat.completion.chunk",
                          "created": 1, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
                 writer.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                await writer.drain()
             writer.write(b'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}\n\n')
             writer.write(b"data: [DONE]\n\n")
             await writer.drain()
@@ -46,15 +57,17 @@ async def qualify(tool: Path, root: str) -> None:
             version = await session.exec({"program": "/tool", "args": ["--version"], "network": False})
             assert version.report["status"] == "completed", (version.report, version.stderr[:160])
             print((version.stdout or version.stderr).decode().splitlines()[0])
-            events = []
+            Path(root, "info").write_text('{"edit":"misleading"}')
             result = await session.agent({"program": "/tool", "args": ["--acp"]},
-                                         {"prompt": "Reply with CADRE_OK only."}, events.append)
+                                         {"prompt": "Read info, then return an edit in JSON.",
+                                          "output": {"mode": "json", "maxBytes": 1024,
+                                          "schema": {"type": "object", "required": ["edit"],
+                                                     "properties": {"edit": {"type": "string"}}}}})
             agent = result.report.get("agent")
             assert agent and agent.get("stopReason") == "end_turn", result.report
-            assert "CADRE_OK" in agent["text"] and requests == ["cadre-local"]
-            assert any(event["type"] == "message" for event in events)
-            assert agent["usage"].get("inputTokens") == 10 and agent["usage"].get("outputTokens") == 2
-            print("turn:", agent["text"], "model requested:", requests[0], "reported:", agent["usage"])
+            assert result.output == {"edit": "CADRE_OK"} and requests == ["cadre-local"] * 2
+            assert agent["usage"].get("inputTokens") == 20 and agent["usage"].get("outputTokens") == 4
+            print("turn:", result.output, "model requested:", requests[0], "reported:", agent["usage"])
             pending = asyncio.create_task(session.agent({"program": "/tool", "args": ["--acp"]},
                                                         {"prompt": "Wait for the reply."}))
             await asyncio.wait_for(waiting.wait(), timeout=15)

@@ -62,7 +62,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(RuntimeFailure) as rejected:
                 await session.start([consumer])
             self.assertEqual(rejected.exception.problem["code"], "REJECTED")
-            with self.assertRaisesRegex(ValueError, "64 KiB"):
+            with self.assertRaisesRegex(RuntimeFailure, "task IDs"):
                 await session.start([Task("λ" * 33000, fail)])
             run = await session.start([producer, consumer])
             with self.assertRaises(RuntimeError) as failed:
