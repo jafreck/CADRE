@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fixtureStore } from "./fixture.ts";
 import { AgentError, expand, Recovery, Session, task, UncertainAttempt, RuntimeError,
-  type Agent, type Context, type Durability, type Execution } from "@cadre-dev/sdk";
+  type Agent, type Context, type Durability, type Execution, type Snapshot } from "@cadre-dev/sdk";
 
 const [, , root, base, scenario, phase] = process.argv;
 if (!root || !base || !scenario || !phase) throw new Error("Run make review-c");
@@ -16,10 +17,47 @@ const policy = { root: resolve(root, "branches"), writable: true, tool: resolve(
   commandDirectory: resolve(root, "commands"),
   transcriptDirectory: recording ? resolve(root, "logs") : null };
 await using session = await Session.open({ runtime: process.env.CADRE_RUNTIME, policy, repository: resolve(root, "repo") });
-const expected = saved?.metadata.lastGoodCommitSha;
-if (saved && typeof expected !== "string") throw new Error("Missing last good commit");
+
+function git(...args: string[]) {
+  return execFileSync("/usr/bin/git", ["--no-replace-objects", ...args], {
+    cwd: resolve(policy.root, "fix"), encoding: "utf8", env: { PATH: "/usr/bin:/bin", GIT_CONFIG_NOSYSTEM: "1" },
+  }).trimEnd();
+}
+
+type Attempt = Snapshot["attempts"][number];
+function message(name: string, attempt: Attempt) {
+  return `Factory ${name} ${attempt.attemptId} ${attempt.operationKey}`;
+}
+
+function expectedHead(snapshot: Snapshot) {
+  const { lastGoodCommitSha: parent, pendingCommit: intent } = snapshot.metadata;
+  if (typeof parent !== "string") throw new Error("Missing last good commit");
+  if (!intent) return parent;
+  // A commit can reach Git before either the receipt or the new head reaches SQLite.
+  const head = git("rev-parse", "refs/heads/fix");
+  if (typeof intent !== "object" || !("message" in intent) || !("blob" in intent) ||
+      !("attemptId" in intent) || typeof intent.attemptId !== "string" ||
+      git("show", "-s", "--format=%P%n%B", head) !== `${parent}\n${intent.message}` ||
+      git("diff-tree", "--no-commit-id", "--name-only", "-r", head) !== "value" ||
+      git("ls-tree", head, "value") !== `100644 blob ${intent.blob}\tvalue`) {
+    throw new Error("Unrecognized Factory commit");
+  }
+  const row = db.prepare("SELECT head FROM commits WHERE attempt=?").get(intent.attemptId);
+  if (row && row.head !== head) throw new Error("Conflicting Factory receipt");
+  return head;
+}
+
+function receipt(name: string, attempt: Attempt, head: string) {
+  db.prepare("INSERT INTO commits VALUES (?, ?, ?, ?) ON CONFLICT(attempt) DO NOTHING")
+    .run(name, head, attempt.attemptId, attempt.operationKey);
+  const row = db.prepare("SELECT * FROM commits WHERE attempt=?").get(attempt.attemptId);
+  if (!row || row.head !== head || row.name !== name || row.operation !== attempt.operationKey) {
+    throw new Error("Conflicting Factory receipt");
+  }
+}
+
 const lease = await session.workspace.checkout("fix", { base: "main",
-  baseSha: base, expectedHead: typeof expected === "string" ? expected : null });
+  baseSha: base, expectedHead: saved ? expectedHead(saved) : null });
 assert(lease.clean);
 const { proof } = await session.use(lease).verify();
 assert(proof?.networkDenied && proof.protectedWriteDenied && proof.workspaceWritable);
@@ -53,11 +91,18 @@ async function edit(ctx: Context, name: string, mode: string) {
   const cp = ctx.checkpoint;
   assert(cp);
   const head = cp.getMetadata("lastGoodCommitSha") ?? lease.head;
-  assert.equal(typeof head, "string");
+  assert(typeof head === "string");
   await agent(ctx, name, mode);
-  const commit = await ctx.use(lease).commit(name, String(head));
+  const intent = { attemptId: cp.attempt.attemptId, message: message(name, cp.attempt), blob: git("hash-object", "value") };
+  cp.setMetadata("lastGoodCommitSha", head);
+  cp.setMetadata("pendingCommit", intent);
+  await cp.flush();
+  const commit = await ctx.use(lease).commit(intent.message, head);
   assert(commit.clean);
-  db.prepare("INSERT INTO commits VALUES (?, ?, ?)").run(name, commit.head, cp.attempt.attemptId);
+  if (phase === name && scenario === "missing-receipt") process.exit(75);
+  receipt(name, cp.attempt, commit.head);
+  if (phase === name) process.exit(75);
+  cp.setMetadata("pendingCommit", null);
   cp.setMetadata("lastGoodCommitSha", commit.head);
   await cp.flush();
   return commit.head;
@@ -83,6 +128,13 @@ const verify = task("verify", async ctx => {
   assert(cp);
   const workspace = ctx.use(lease);
   const info = await workspace.diff();
+  // Recovery.complete restores the result, not the callback's unflushed metadata.
+  if (cp.getMetadata("pendingCommit")) {
+    assert(info.clean && info.head === lease.head);
+    cp.setMetadata("pendingCommit", null);
+    cp.setMetadata("lastGoodCommitSha", info.head);
+    await cp.flush();
+  }
   assert(info.clean && info.head === cp.getMetadata("lastGoodCommitSha"));
   cp.setMetadata("checkedHead", info.head);
   if (phase === "interrupt") {
@@ -117,7 +169,7 @@ const publish = task("publish", async ctx => {
 const durable: Durability = {
   workflowId: "factory", runKey: "fix", version: "1", store, replaySafe: [verify],
 };
-if (phase === "publish" && saved) {
+if (phase === "publish" && saved?.attempts[0]?.callback === "verify") {
   durable.recovery = Recovery.invalidate(verify, saved.revision);
 }
 const loops = [{ body: verify, repair, maxIterations: scenario === "no-repair" ? 1 : 2 }];
@@ -147,10 +199,28 @@ try {
   const [outputs] = await Promise.all([fix.result, scan]);
   console.log(outputs.output(publish));
 } catch (error) {
-  if (error instanceof UncertainAttempt && error.attempt.task === "publish") {
-    const row = db.prepare("SELECT head FROM publications WHERE operation=?").get(error.attempt.operationKey);
-    assert(row && row.head === lease.head);
-    durable.recovery = Recovery.complete(error, row.head);
+  if (error instanceof UncertainAttempt) {
+    const { attempt, revision, metadata } = error;
+    assert(saved && revision === saved.revision);
+    assert.deepEqual(saved.attempts, [attempt]);
+    const info = await session.use(lease).inspect();
+    assert(info.clean && info.baseSha === base);
+    const name = attempt.callback ?? attempt.task;
+    if (name === "publish") {
+      const row = db.prepare("SELECT head FROM publications WHERE operation=?").get(attempt.operationKey);
+      assert(row && row.head === info.head && saved.outputs.verify === info.head);
+    } else {
+      assert(name === "implement" || name === "repair");
+      const intent = metadata.pendingCommit;
+      if (intent) {
+        assert(typeof intent === "object" && "attemptId" in intent && intent.attemptId === attempt.attemptId &&
+          "message" in intent && intent.message === message(name, attempt));
+      } else {
+        assert(db.prepare("SELECT head FROM commits WHERE attempt=?").get(attempt.attemptId)?.head === info.head);
+      }
+      receipt(name, attempt, info.head);
+    }
+    durable.recovery = Recovery.complete(error, info.head);
     const restored = await (await start()).result;
     assert.equal(restored.output(plan).details, "x".repeat(100000));
     console.log(restored.output(publish));

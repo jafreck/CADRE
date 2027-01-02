@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -9,7 +10,7 @@ from typing import TypedDict
 
 from cadre import (Agent, AgentError, AgentResult, Checkout, Context, Durability, Execution, ExecutionCancelled,
                    Launch, Policy, Recovery, RuntimeFailure,
-                   Session, Task, UncertainAttempt, VerificationLoop, expand)
+                   Session, Snapshot, Task, UncertainAttempt, VerificationLoop, expand)
 from fixture import Store
 
 directory, base, scenario, phase = sys.argv[1:]
@@ -20,6 +21,43 @@ store = Store(db)
 
 class BudgetExhausted(Exception):
     pass
+
+
+def git(*args: str) -> str:
+    return subprocess.check_output(["/usr/bin/git", "--no-replace-objects", *args],
+                                   cwd=root / "branches/fix", text=True,
+                                   env={"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1"}).rstrip()
+
+
+def message(name: str, attempt: str, operation: str) -> str:
+    return f"Factory {name} {attempt} {operation}"
+
+
+def expected_head(snapshot: Snapshot) -> str:
+    parent = snapshot["metadata"]["lastGoodCommitSha"]
+    if not isinstance(parent, str):
+        raise RuntimeError("Missing last good commit")
+    intent = snapshot["metadata"].get("pendingCommit")
+    if not intent:
+        return parent
+    # A commit can reach Git before either the receipt or the new head reaches SQLite.
+    head = git("rev-parse", "refs/heads/fix")
+    if (git("show", "-s", "--format=%P%n%B", head) != f"{parent}\n{intent['message']}"
+            or git("diff-tree", "--no-commit-id", "--name-only", "-r", head) != "value"
+            or git("ls-tree", head, "value") != f"100644 blob {intent['blob']}\tvalue"):
+        raise RuntimeError("Unrecognized Factory commit")
+    row = db.execute("SELECT head FROM commits WHERE attempt=?", (intent["attemptId"],)).fetchone()
+    if row and row[0] != head:
+        raise RuntimeError("Conflicting Factory receipt")
+    return head
+
+
+def receipt(name: str, attempt: str, operation: str, head: str) -> None:
+    db.execute("INSERT INTO commits VALUES (?, ?, ?, ?) ON CONFLICT(attempt) DO NOTHING",
+               (name, head, attempt, operation))
+    row = db.execute("SELECT name, head, operation FROM commits WHERE attempt=?", (attempt,)).fetchone()
+    if row != (name, head, operation):
+        raise RuntimeError("Conflicting Factory receipt")
 
 
 async def agent(ctx: Context, lease: Checkout, name: str, mode: str, options: Agent | None = None) -> AgentResult:
@@ -70,9 +108,19 @@ async def edit(ctx: Context, lease: Checkout, name: str, mode: str) -> str:
     head = cp.get_metadata("lastGoodCommitSha", base)
     assert isinstance(head, str)
     await agent(ctx, lease, name, mode)
-    commit = await ctx.use(lease).commit(name, expected_head=head)
+    attempt, operation = cp.attempt["attemptId"], cp.attempt["operationKey"]
+    intent = {"attemptId": attempt, "message": message(name, attempt, operation), "blob": git("hash-object", "value")}
+    cp.set_metadata("lastGoodCommitSha", head)
+    cp.set_metadata("pendingCommit", intent)
+    await cp.flush()
+    commit = await ctx.use(lease).commit(intent["message"], expected_head=head)
     assert commit.clean
-    db.execute("INSERT INTO commits VALUES (?, ?, ?)", (name, commit.head, cp.attempt["attemptId"]))
+    if phase == name and scenario == "missing-receipt":
+        os._exit(75)
+    receipt(name, attempt, operation, commit.head)
+    if phase == name:
+        os._exit(75)
+    cp.set_metadata("pendingCommit", None)
     cp.set_metadata("lastGoodCommitSha", commit.head)
     await cp.flush()
     return commit.head
@@ -83,6 +131,12 @@ async def check(ctx: Context, lease: Checkout) -> str:
     assert cp
     workspace = ctx.use(lease)
     info = await workspace.diff()
+    # Recovery.complete restores the result, not the callback's unflushed metadata.
+    if cp.get_metadata("pendingCommit"):
+        assert info.clean and info.head == lease.head
+        cp.set_metadata("pendingCommit", None)
+        cp.set_metadata("lastGoodCommitSha", info.head)
+        await cp.flush()
     assert info.clean and info.head == cp.get_metadata("lastGoodCommitSha")
     cp.set_metadata("checkedHead", info.head)
     if phase == "interrupt":
@@ -123,7 +177,7 @@ async def publish(ctx: Context, lease: Checkout, verified_head: str) -> str:
 
 async def execute(session: Session) -> None:
     saved = await store.load("fix")
-    expected = saved["metadata"]["lastGoodCommitSha"] if saved else None
+    expected = expected_head(saved) if saved else None
     lease = await session.workspace.checkout("fix", base="main", base_sha=base, expected_head=expected)
     assert lease.clean
     proof = (await session.use(lease).verify()).get("proof")
@@ -145,7 +199,7 @@ async def execute(session: Session) -> None:
     tasks = [planned, implemented, verified, published]
     loop = VerificationLoop(verified, "repair", lambda ctx: repair(ctx, lease), 1 if scenario == "no-repair" else 2)
     durable = Durability("factory", "1", "fix", store, replay_safe=(verified,))
-    if phase == "publish" and saved:
+    if phase == "publish" and saved and saved["attempts"] and saved["attempts"][0].get("callback") == "verify":
         durable = replace(durable, recovery=Recovery.invalidate(verified, saved["revision"]))
 
     entered, release = asyncio.Event(), asyncio.Event()
@@ -187,11 +241,29 @@ async def execute(session: Session) -> None:
             await scan
         print((await fix.result()).output(published))
     except UncertainAttempt as error:
-        assert error.attempt["task"] == "publish"
-        row = db.execute("SELECT head FROM publications WHERE operation=?",
-                         (error.attempt["operationKey"],)).fetchone()
-        assert row and row[0] == lease.head
-        reconciled = replace(durable, recovery=Recovery.complete(error, row[0]))
+        attempt, operation = error.attempt["attemptId"], error.attempt["operationKey"]
+        if not saved or error.revision != saved["revision"] or saved["attempts"] != [error.attempt]:
+            raise
+        info = await session.use(lease).inspect()
+        if not info.clean or info.base_sha != base:
+            raise
+        name = error.attempt.get("callback") or error.attempt["task"]
+        if name == "publish":
+            row = db.execute("SELECT head FROM publications WHERE operation=?", (operation,)).fetchone()
+            if not row or row[0] != info.head or info.head != saved["outputs"]["verify"]:
+                raise
+        elif name in ("implement", "repair"):
+            intent = error.metadata.get("pendingCommit")
+            if intent:
+                if (not isinstance(intent, dict) or intent["attemptId"] != attempt
+                        or intent["message"] != message(name, attempt, operation)):
+                    raise
+            elif db.execute("SELECT head FROM commits WHERE attempt=?", (attempt,)).fetchone() != (info.head,):
+                raise
+            receipt(name, attempt, operation, info.head)
+        else:
+            raise
+        reconciled = replace(durable, recovery=Recovery.complete(error, info.head))
         fix = await session.start(tasks, durable=reconciled, loops=[loop], priority=10)
         restored = await fix.result()
         assert restored.output(planned)["details"] == "x" * 100000
