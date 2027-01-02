@@ -8,6 +8,43 @@ if (!binary || !path) throw new Error("Expected runtime and test database paths"
 const db = new DatabaseSync(path);
 const store = fixtureStore(db, fault);
 
+async function concurrent(runtime: string) {
+  await using session = await Session.open(runtime, undefined, undefined, { lanes: { default: 4 } });
+  let arrivals = 0;
+  const jobs = [1, 2, 3, 4].map(n => task(`job-${n}`, async ({ checkpoint }) => {
+    assert(checkpoint);
+    const { operationKey, attemptId } = checkpoint.attempt;
+    db.prepare("INSERT INTO launches VALUES (?, ?, '')").run(operationKey, attemptId);
+    checkpoint.setMetadata(`job-${n}`, n);
+    await checkpoint.flush();
+    if (n % 2 === 0 || fault === "four-resume") {
+      db.prepare("INSERT INTO effects VALUES (?, ?, ?)").run(operationKey, attemptId, n);
+    }
+    if (fault === "four-crash") {
+      if (++arrivals === 4) process.exit(75);
+      await new Promise<never>(() => {});
+    }
+    return n;
+  }));
+  let recovery: Recovery | undefined;
+  for (let i = 0; i <= jobs.length; i++) {
+    const run = await session.start(jobs, {
+      durable: { workflowId: "parallel", version: "v1", runKey: "job", store, ...(recovery && { recovery }) },
+    });
+    try {
+      const values = await run.result;
+      console.log(JSON.stringify({ result: jobs.map(t => values.output(t)) }));
+      return;
+    } catch (error) {
+      if (!(error instanceof UncertainAttempt)) throw error;
+      const receipt = db.prepare("SELECT receipt FROM effects WHERE operation=?").get(error.attempt.operationKey);
+      console.log(JSON.stringify({ uncertain: error.attempt, revision: error.revision, decision: receipt ? "complete" : "retry" }));
+      recovery = receipt ? Recovery.complete(error, receipt.receipt) : Recovery.retry(error);
+    }
+  }
+  throw new Error("Outstanding attempts did not settle");
+}
+
 const publish = task("publish", async ({ checkpoint }) => {
   assert(checkpoint);
   const { operationKey, attemptId } = checkpoint.attempt;
@@ -30,7 +67,8 @@ async function execute(runtime: string, recovery?: Recovery) {
 }
 
 try {
-  console.log(JSON.stringify({ result: await execute(binary) }));
+  if (fault?.startsWith("four-")) await concurrent(binary);
+  else console.log(JSON.stringify({ result: await execute(binary) }));
 } catch (error) {
   if (error instanceof PersistenceError) {
     console.log(JSON.stringify({ failure: error.message }));

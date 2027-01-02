@@ -101,6 +101,76 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             await next_run.result()
         self.assertEqual(order, ["settled", "next"])
 
+    async def test_direct_leaves_share_graph_ranking_and_cancellation_but_not_other_lanes(self) -> None:
+        release = asyncio.Event()
+        order: list[str] = []
+        native = object()
+
+        async def hold(_: Context) -> None:
+            await release.wait()
+
+        def record(name: str):
+            async def work(_: Context) -> None:
+                order.append(name)
+            return work
+
+        async def git(_: Context) -> object:
+            return native
+
+        async with asyncio.timeout(5), Session(BINARY, lanes={"work": 1, "git": 1}) as session:
+            held = await session.start([Task("hold", hold, lane="work")])
+            start = Task("start", record("start"), lane="work", weight=2)
+            end = Task("end", record("end"), (start,), lane="work")
+            self.assertEqual(await session.plan([end, start]),
+                             {"order": ["start", "end"], "tails": {"start": 3, "end": 1}})
+            graph = await session.start([end, start])
+            direct = asyncio.create_task(session.run_slot(record("heavy"), lane="work", weight=4))
+            urgent = asyncio.create_task(session.run_slot(record("urgent"), lane="work", priority=1))
+            dropped = asyncio.create_task(session.run_slot(record("cancelled"), lane="work"))
+            self.assertIs(await session.run_slot(git, lane="git"), native)
+            dropped.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await dropped
+            self.assertEqual(order, [])
+            release.set()
+            await asyncio.gather(held.result(), graph.result(), direct, urgent)
+            self.assertEqual(order, ["urgent", "heavy", "start", "end"])
+
+    async def test_cancellation_drains_both_siblings_without_cancelling_a_competing_handle(self) -> None:
+        entered, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        active = aborted = settled = 0
+
+        async def sibling(_: Context) -> None:
+            nonlocal active, aborted, settled
+            active += 1
+            if active == 2:
+                entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                aborted += 1
+                if aborted == 2:
+                    cleaning.set()
+                await release.wait()
+                settled += 1
+
+        async def survivor(_: Context) -> str:
+            await cleaning.wait()
+            return "unaffected"
+
+        async with asyncio.timeout(5), Session(BINARY, lanes={"default": 3}) as session:
+            run = await session.start([Task("a", sibling), Task("b", sibling)])
+            await entered.wait()
+            other = asyncio.create_task(session.run_slot(survivor))
+            cancelled = asyncio.create_task(run.cancel())
+            self.assertEqual(await other, "unaffected")
+            self.assertFalse(cancelled.done())
+            release.set()
+            await cancelled
+            self.assertEqual(settled, 2)
+            with self.assertRaises(asyncio.CancelledError):
+                await run.result()
+
     async def test_close_signals_active_and_settles_waiter(self) -> None:
         entered = asyncio.Event()
         aborted = asyncio.Event()
@@ -237,6 +307,78 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(PersistenceError) as failure:
                 await run.result()
             self.assertIsInstance(failure.exception.__cause__, OSError)
+
+    async def test_cancelled_sibling_cleanup_cannot_replace_failing_durable_callback_cause(self) -> None:
+        entered = asyncio.Event()
+        cause = ValueError("original failure")
+
+        async def fail(_: Context) -> None:
+            await entered.wait()
+            raise cause
+
+        async def sibling(_: Context) -> None:
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                raise ValueError("cleanup failed")
+
+        async with asyncio.timeout(5), Session(BINARY, lanes={"default": 2}) as session:
+            run = await session.start([Task("fail", fail), Task("sibling", sibling)],
+                                      durable=Durability("demo", "1", "key", Store()))
+            with self.assertRaises(RuntimeError) as failure:
+                await run.result()
+            self.assertIs(failure.exception.__cause__, cause)
+
+    async def test_overlapping_flushes_observe_serialized_commits_without_replaying_old_writes(self) -> None:
+        entered, saving, requested, committed = (asyncio.Event() for _ in range(4))
+
+        class BlockingStore(Store):
+            writing = False
+
+            async def save(self, run_key: str, expected_revision: int, snapshot: wire.Snapshot) -> int:
+                assert not self.writing
+                self.writing = True
+                if snapshot["metadata"].get("shared") == "a":
+                    state = snapshot["state"]
+                    assert state["status"] == "running" and len(state["attempts"]) == 2
+                    saving.set()
+                    await requested.wait()
+                revision = await super().save(run_key, expected_revision, snapshot)
+                self.writing = False
+                return revision
+
+        store = BlockingStore()
+
+        async def first(ctx: Context) -> int:
+            assert ctx.checkpoint
+            await entered.wait()
+            ctx.checkpoint.set_metadata("shared", "a")
+            await ctx.checkpoint.flush()
+            await committed.wait()
+            self.assertEqual(ctx.checkpoint.get_metadata("shared"), "a")
+            return ctx.checkpoint.revision
+
+        async def second(ctx: Context) -> int:
+            assert ctx.checkpoint
+            entered.set()
+            await saving.wait()
+            self.assertIsNone(ctx.checkpoint.get_metadata("shared"))
+            ctx.checkpoint.set_metadata("shared", "b")
+            requested.set()
+            await ctx.checkpoint.flush()
+            assert store.current
+            self.assertEqual(store.current["metadata"]["shared"], "b")
+            committed.set()
+            return ctx.checkpoint.revision
+
+        a, b = Task("a", first), Task("b", second)
+        async with asyncio.timeout(5), Session(BINARY, lanes={"default": 2}) as session:
+            run = await session.start([a, b], durable=Durability("demo", "1", "key", store))
+            outputs = await run.result()
+            self.assertLess(outputs.output(a), outputs.output(b))
+            assert store.current
+            self.assertEqual(store.current["metadata"]["shared"], "b")
 
     async def test_deep_decimal_result_round_trips_without_replay(self) -> None:
         durable = Durability("demo", "1", "job", Store())

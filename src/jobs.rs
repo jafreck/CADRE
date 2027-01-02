@@ -40,8 +40,8 @@ pub struct Jobs {
     pub sandbox: Option<Arc<Sandbox>>,
     pub workspace: Option<Workspace>,
     // One aggregate per invocation. Only a completed worker can populate it.
-    check: Option<(u32, Option<Verification>)>,
-    failed_agent: Option<(u32, &'static str)>,
+    checks: BTreeMap<u32, Option<Verification>>,
+    failed_agents: BTreeMap<u32, &'static str>,
 }
 
 impl Jobs {
@@ -77,18 +77,18 @@ impl Jobs {
     }
 
     pub fn verification(&self, invocation: u32) -> Option<Verification> {
-        let (owner, report) = self.check.as_ref()?;
-        if *owner == invocation {
-            report.clone()
-        } else {
-            None
-        }
+        self.checks.get(&invocation)?.clone()
     }
 
     pub fn agent_failure(&self, invocation: u32) -> Option<String> {
-        self.failed_agent
-            .filter(|(owner, _)| *owner == invocation)
-            .map(|(_, code)| code.into())
+        self.failed_agents
+            .get(&invocation)
+            .map(|code| (*code).into())
+    }
+
+    pub fn retire(&mut self, invocation: u32) {
+        self.checks.remove(&invocation);
+        self.failed_agents.remove(&invocation);
     }
 
     pub fn cancel(
@@ -129,12 +129,7 @@ impl Jobs {
             )];
         };
         let check = matches!(work, Work::Check(_));
-        if check
-            && self
-                .check
-                .as_ref()
-                .is_some_and(|(owner, _)| Some(*owner) == invocation)
-        {
+        if check && invocation.is_some_and(|i| self.checks.contains_key(&i)) {
             return vec![invalid(
                 id,
                 "DUPLICATE_CHECK",
@@ -185,7 +180,8 @@ impl Jobs {
             }
         }
         if check {
-            self.check = Some((invocation.expect("checked invocation"), None));
+            self.checks
+                .insert(invocation.expect("checked invocation"), None);
         }
         self.live.insert(id, job);
         Vec::new()
@@ -282,7 +278,7 @@ impl Jobs {
             }
             Completed::Checked(Ok(verification)) => {
                 let invocation = job.invocation.expect("checked invocation");
-                self.check = Some((invocation, Some(verification.clone())));
+                self.checks.insert(invocation, Some(verification.clone()));
                 return Ok(vec![Reply::Ok {
                     id,
                     result: ResultBody::Checked {
@@ -303,7 +299,9 @@ impl Jobs {
         if let (Some(owner), Some(agent)) = (job.invocation, &outcome.report.agent)
             && outcome.report.status != Status::Completed
         {
-            self.failed_agent = Some((owner, agent.error_code.unwrap_or("AGENT_FAILED")));
+            self.failed_agents
+                .entry(owner)
+                .or_insert(agent.error_code.unwrap_or("AGENT_FAILED"));
         }
         Ok(vec![Reply::Ok {
             id,

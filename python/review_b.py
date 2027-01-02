@@ -11,6 +11,48 @@ binary, path, fault = sys.argv[1:]
 db = sqlite3.connect(path, isolation_level=None)
 
 
+async def concurrent() -> None:
+    arrivals = 0
+
+    async def work(ctx: Context, n: int) -> int:
+        nonlocal arrivals
+        cp = ctx.checkpoint
+        assert cp
+        operation, attempt = cp.attempt["operationKey"], cp.attempt["attemptId"]
+        db.execute("INSERT INTO launches VALUES (?, ?, '')", (operation, attempt))
+        cp.set_metadata(f"job-{n}", n)
+        await cp.flush()
+        if n % 2 == 0 or fault == "four-resume":
+            db.execute("INSERT INTO effects VALUES (?, ?, ?)", (operation, attempt, n))
+        if fault == "four-crash":
+            arrivals += 1
+            if arrivals == 4:
+                os._exit(75)
+            await asyncio.Future()
+        return n
+
+    def job(n: int) -> Task[int]:
+        return Task(f"job-{n}", lambda ctx: work(ctx, n))
+
+    tasks = [job(i) for i in range(1, 5)]
+    recovery = None
+    async with Session(binary, lanes={"default": 4}) as session:
+        for _ in range(len(tasks) + 1):
+            config = Durability("parallel", "v1", "job", Store(db), recovery=recovery)
+            run = await session.start(tasks, durable=config)
+            try:
+                values = await run.result()
+                print(json.dumps({"result": [values.output(t) for t in tasks]}))
+                return
+            except UncertainAttempt as error:
+                receipt = db.execute("SELECT receipt FROM effects WHERE operation=?",
+                                     (error.attempt["operationKey"],)).fetchone()
+                print(json.dumps({"uncertain": error.attempt, "revision": error.revision,
+                                  "decision": "complete" if receipt else "retry"}))
+                recovery = Recovery.complete(error, receipt[0]) if receipt else Recovery.retry(error)
+    raise AssertionError("outstanding attempts did not settle")
+
+
 async def publish(ctx: Context) -> int:
     cp = ctx.checkpoint
     assert cp
@@ -53,6 +95,6 @@ async def main() -> None:
 
 
 try:
-    asyncio.run(main())
+    asyncio.run(concurrent() if fault.startswith("four-") else main())
 finally:
     db.close()

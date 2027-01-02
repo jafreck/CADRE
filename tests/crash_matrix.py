@@ -49,7 +49,7 @@ def scenario(first: str, second: str, fault: str, directory: Path) -> tuple[str,
     text = f"{fault}: {revisions(before)} -> "
     if before and before[-1]["state"]["status"] == "running":
         saved = before[-1]
-        attempt = saved["state"]["attempt"]
+        attempt, = saved["state"]["attempts"]
         decision = "complete" if initial_effects else "retry"
         assert messages == [{"uncertain": attempt, "metadata": saved["metadata"],
                              "revision": saved["revision"], "decision": decision}]
@@ -69,8 +69,8 @@ def scenario(first: str, second: str, fault: str, directory: Path) -> tuple[str,
     if fault in ("after-flush", "lost-flush-ack"):
         assert launches[-1][2] == "abc"
     for op, attempt, _ in launches:
-        assert any(s["state"].get("attempt") == {"operationKey": op, "task": "publish",
-                                                "attemptId": attempt} for s in after)
+        assert any({"operationKey": op, "task": "publish", "attemptId": attempt}
+                   in s["state"].get("attempts", []) for s in after)
     text += revisions(after[len(before):]) if after != before else "restored"
     # An identical write is safe, a competing write cannot replace even the head.
     row = db.execute("SELECT * FROM saves ORDER BY revision DESC LIMIT 1").fetchone()
@@ -91,6 +91,41 @@ def scenario(first: str, second: str, fault: str, directory: Path) -> tuple[str,
     }
 
 
+def concurrent(first: str, second: str, directory: Path) -> dict:
+    path = directory / "concurrent.db"
+    db = sqlite3.connect(path, isolation_level=None)
+    db.executescript((ROOT / "tests/store.sql").read_text())
+    assert not execute(first, path, "four-crash", 75)
+    initial = history(db)[-1]
+    attempts = initial["state"]["attempts"]
+    assert len({a["attemptId"] for a in attempts}) == len(attempts) == 4
+    expected = {f"job-{n}": n for n in range(1, 5)}
+    assert initial["metadata"] == expected and not initial["outputs"]
+    receipts = dict(db.execute("SELECT operation, receipt FROM effects"))
+    assert sorted(receipts.values()) == [2, 4]
+    messages = execute(second, path, "four-resume", 0)
+    assert messages.pop() == {"result": [1, 2, 3, 4]}
+    assert len(messages) == 4 and {m["uncertain"]["attemptId"] for m in messages} == {a["attemptId"] for a in attempts}
+    revisions = [m["revision"] for m in messages]
+    assert revisions[0] == initial["revision"] and revisions == sorted(set(revisions))
+    for message in messages:
+        assert message["uncertain"] in attempts
+        assert message["decision"] == ("complete" if message["uncertain"]["operationKey"] in receipts else "retry")
+    effects = db.execute("SELECT operation, attempt, receipt FROM effects ORDER BY receipt").fetchall()
+    assert [row[2] for row in effects] == [1, 2, 3, 4]
+    assert len(set(row[0] for row in effects)) == 4
+    launches = db.execute("SELECT operation, attempt FROM launches").fetchall()
+    assert len(launches) == len({row[1] for row in launches}) == 6
+    for op, attempt, _ in effects:
+        assert (op, attempt) in launches
+        assert sum(key == op for key, _ in launches) == (1 if op in receipts else 2)
+    final = history(db)[-1]
+    assert final["state"]["status"] == "completed" and final["outputs"] == expected
+    db.close()
+    print("four-crash: 4 outstanding -> 2 reconciled + 2 retried -> 4 effects")
+    return {"initial": initial, "recovery": messages, "effects": effects, "final": final}
+
+
 def main() -> None:
     expected = (ROOT / "tests/review-b.txt").read_text().splitlines()
     for first, second in [("node", "python"), ("python", "node")]:
@@ -103,6 +138,7 @@ def main() -> None:
                 print(line)
                 if fault in CRASHES:
                     trace.append(line)
+            records["four-crash"] = concurrent(first, second, Path(directory))
         assert trace == expected, trace
         (ROOT / f"target/{first}-to-{second}.json").write_text(json.dumps(records, indent=2) + "\n")
 

@@ -65,6 +65,35 @@ fn split_and_coalesced_requests_have_one_ordered_stream() {
 }
 
 #[test]
+fn preflight_and_dispatch_share_ranking_without_consuming_capacity() {
+    let tasks = json!([
+        {"id":"small","dependencies":[],"lane":"work","weight":2},
+        {"id":"long","dependencies":[],"lane":"work","weight":1},
+        {"id":"build","dependencies":["long"],"lane":"work","weight":9},
+        {"id":"git","dependencies":[],"lane":"git"}
+    ]);
+    let input = request(
+        1,
+        "runtime.hello",
+        json!({"protocolVersion":1,"lanes":{"work":1,"git":1}}),
+    ) + &request(2, "graph.plan", json!({"tasks":tasks}))
+        + &request(3, "graph.start", json!({"tasks":tasks,"priority":0}))
+        + &request(4, "runtime.close", json!({}));
+    let frames = exchange(&[input.as_bytes()]);
+    assert_eq!(
+        frames[1]["result"]["plan"]["tails"],
+        json!({"long":10,"build":9,"small":2,"git":1})
+    );
+    assert_eq!(frames[2]["result"]["handleId"], 1);
+    assert_eq!(frames[3]["event"]["callback"], "long");
+    assert_eq!(frames[4]["event"]["callback"], "git");
+    assert_eq!(frames[5]["id"], 4);
+    assert_eq!(frames[6]["event"]["type"], "cancel");
+    assert_eq!(frames[7]["event"]["type"], "cancel");
+    assert_eq!(frames[8]["event"]["outcome"]["status"], "cancelled");
+}
+
+#[test]
 fn handshake_validation_and_close() {
     let start = json!({"priority":0,"tasks":[{"id":"a","dependencies":[]}]});
     let input = request(1, "graph.start", start.clone())

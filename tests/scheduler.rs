@@ -10,7 +10,16 @@ fn task(id: &str, dependencies: &[&str]) -> Task {
     Task {
         id: id.into(),
         dependencies: dependencies.iter().map(|s| s.to_string()).collect(),
+        lane: "default".into(),
+        weight: 1,
         output_schema: None,
+    }
+}
+
+fn weighted(id: &str, dependencies: &[&str], weight: u32) -> Task {
+    Task {
+        weight,
+        ..task(id, dependencies)
     }
 }
 
@@ -30,6 +39,189 @@ fn done(run: u32, invocation: u32) -> Input {
         error: None,
         output: None,
         verification: None,
+    }
+}
+
+#[test]
+fn planning_and_execution_share_validation_and_checked_dag_tails() {
+    let mut s = Scheduler::default();
+    let mut separate = task("standalone", &[]);
+    separate.lane = "worker".into();
+    let jobs = vec![
+        weighted("downstream", &["middle", "left"], 100),
+        weighted("middle", &["first"], 5),
+        weighted("first", &[], 10),
+        weighted("left", &["first"], 0),
+        separate.clone(),
+    ];
+    for invalid in [
+        vec![separate],
+        vec![weighted("x", &[], u32::MAX), task("y", &["x"])],
+        vec![task("x", &["y"]), task("y", &["x"])],
+    ] {
+        let error = s.plan(invalid.clone()).unwrap_err();
+        assert_eq!(s.advance(0, start(0, invalid)).unwrap_err(), error);
+    }
+    for (name, width) in [("", 1), (" ", 1), ("default", 0), ("large", u32::MAX)] {
+        assert!(s.set_lanes([(name.to_owned(), width)].into()).is_err());
+    }
+    s.set_lanes([("worker".into(), 1)].into()).unwrap();
+    let (order, tails) = s.plan(jobs.clone()).unwrap();
+    assert_eq!(
+        order,
+        ["first", "middle", "left", "downstream", "standalone"]
+    );
+    assert_eq!(
+        (tails["first"], tails["middle"], tails["left"]),
+        (115, 105, 100)
+    );
+    let both = s.advance(0, start(0, jobs)).unwrap();
+    assert!(matches!(&both.actions[..], [
+            (1, Action::Invoke { callback: a, .. }), (1, Action::Invoke { callback: b, .. })
+        ] if a == "first" && b == "standalone"));
+    assert!(s.set_lanes([("worker".into(), 4)].into()).is_err());
+    assert!(
+        s.advance(0, start(0, vec![task("wait", &[])]))
+            .unwrap()
+            .actions
+            .is_empty()
+    );
+    assert_eq!(
+        s.shutdown()
+            .iter()
+            .filter(|(_, a)| matches!(a, Action::Cancel { .. }))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn factory_priority_and_weighted_chains_compete_with_direct_calls_at_one_and_four() {
+    for width in [1, 4] {
+        let mut s = Scheduler::default();
+        s.set_lanes([("default".into(), width)].into()).unwrap();
+        let occupy = (0..width).map(|i| task(&i.to_string(), &[])).collect();
+        assert_eq!(
+            s.advance(0, start(0, occupy)).unwrap().actions.len(),
+            width as usize
+        );
+        let direct = start(0, vec![weighted("direct", &[], 50)]);
+        let chain = start(
+            0,
+            vec![
+                weighted("first", &[], 10),
+                weighted("middle", &["first"], 5),
+                weighted("downstream", &["middle"], 100),
+            ],
+        );
+        let urgent = start(1, vec![weighted("urgent", &[], 0)]);
+        for request in [direct, chain, urgent] {
+            assert!(s.advance(0, request).unwrap().actions.is_empty());
+        }
+        let mut current = (1, 1);
+        for (run, expected) in [
+            (4, "urgent"),
+            (3, "first"),
+            (3, "middle"),
+            (3, "downstream"),
+            (2, "direct"),
+        ] {
+            let actions = s.advance(0, done(current.0, current.1)).unwrap().actions;
+            let (
+                owner,
+                Action::Invoke {
+                    callback,
+                    invocation,
+                    ..
+                },
+            ) = actions.last().unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!((*owner, callback.as_str()), (run, expected));
+            current = (run, *invocation);
+        }
+    }
+}
+
+#[test]
+fn equal_tails_break_by_weight_then_enqueue_without_regranting_live_siblings() {
+    let mut s = Scheduler::default();
+    s.set_lanes([("default".into(), 2)].into()).unwrap();
+    let jobs = vec![
+        weighted("light", &[], 1),
+        weighted("first", &[], 2),
+        weighted("second", &[], 2),
+        weighted("join", &["light", "first", "second"], 0),
+        weighted("child", &["light"], 1),
+    ];
+    let pair = s.advance(0, start(0, jobs)).unwrap().actions;
+    assert!(matches!(&pair[..], [
+            (1, Action::Invoke { callback: a, .. }), (1, Action::Invoke { callback: b, .. })
+        ] if a == "first" && b == "second"));
+    let next = s.advance(0, done(1, 2)).unwrap().actions;
+    assert!(matches!(&next[..], [(1, Action::Invoke { callback, .. })] if callback == "light"));
+    assert!(s.advance(0, done(1, 2)).is_err());
+    assert!(matches!(&s.advance(0, done(1, 3)).unwrap().actions[..],
+            [(1, Action::Invoke { callback, .. })] if callback == "child"));
+    assert!(s.advance(0, done(1, 4)).unwrap().actions.is_empty());
+    assert!(matches!(&s.advance(0, done(1, 1)).unwrap().actions[..],
+            [(1, Action::Invoke { callback, bindings, .. })] if callback == "join" && bindings.len() == 3));
+    assert!(matches!(&s.advance(0, done(1, 5)).unwrap().actions[..],
+            [(1, Action::Finish { outcome: Outcome::Completed { outputs } })] if outputs.len() == 5));
+}
+
+#[test]
+fn cancellation_and_failure_signal_all_live_siblings_and_drain_before_finishing() {
+    for failure in [false, true] {
+        let mut s = Scheduler::default();
+        s.set_lanes([("default".into(), 2)].into()).unwrap();
+        let jobs = vec![task("a", &[]), task("b", &[]), task("never", &[])];
+        s.advance(0, start(0, jobs)).unwrap();
+        s.advance(0, start(0, vec![task("other", &[])])).unwrap();
+        let mut actions = if failure {
+            s.advance(
+                0,
+                Input::Respond {
+                    run: 1,
+                    invocation: 2,
+                    output: None,
+                    verification: None,
+                    error: Some("oops".into()),
+                },
+            )
+            .unwrap()
+            .actions
+        } else {
+            let cancelled = s.advance(0, Input::Cancel(1)).unwrap().actions;
+            assert_eq!(
+                cancelled,
+                [
+                    (1, Action::Cancel { invocation: 1 }),
+                    (1, Action::Cancel { invocation: 2 })
+                ]
+            );
+            s.advance(0, done(1, 2)).unwrap().actions
+        };
+        if failure {
+            assert_eq!(actions.remove(0), (1, Action::Cancel { invocation: 1 }));
+        }
+        assert!(matches!(
+            &actions[..],
+            [(2, Action::Invoke { invocation: 3, .. })]
+        ));
+        assert!(!s.is_active(1) && s.is_active(3));
+        assert!(s.advance(0, Input::Cancel(1)).unwrap().actions.is_empty());
+        let terminal = s.advance(0, done(1, 1)).unwrap().actions;
+        let expected = if failure {
+            Outcome::Failed {
+                invocation: Some(2),
+                message: "oops".into(),
+            }
+        } else {
+            Outcome::Cancelled
+        };
+        assert_eq!(terminal, [(1, Action::Finish { outcome: expected })]);
     }
 }
 

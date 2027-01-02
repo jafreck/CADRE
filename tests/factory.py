@@ -42,14 +42,14 @@ def run(root: Path, host: str, case: str) -> dict:
         state = snapshot["state"]
         assert snapshot["outputs"]["plan"] == {"edit": "implement", "details": "x" * 100000}
         if phase == "interrupt":
-            assert state["attempt"]["task"] == "verify" and not snapshot["outputs"].get("verify")
+            assert [a["task"] for a in state["attempts"]] == ["verify"] and not snapshot["outputs"].get("verify")
             if case == "recorded":
                 log = root / "logs/planner.transcript"
                 assert log.stat().st_size > 100000
                 log.unlink()
                 log.parent.rmdir()
         if phase == "publish":
-            assert state["attempt"]["task"] == "publish"
+            assert [a["task"] for a in state["attempts"]] == ["publish"]
             assert db.execute("SELECT head FROM publications").fetchone()[0] == live
         if phase == "resume":
             assert result.stdout.strip() == live
@@ -92,7 +92,7 @@ def run(root: Path, host: str, case: str) -> dict:
     if success:
         assert terminal["state"]["status"] == "completed"
         assert terminal["outputs"]["publish"] == commits[-1]["head"]
-        assert publications == [{"operation": boundaries[1]["state"]["attempt"]["operationKey"],
+        assert publications == [{"operation": boundaries[1]["state"]["attempts"][0]["operationKey"],
                                   "head": commits[-1]["head"]}]
         revision = boundaries[0]["revision"]
         invalidated = json.loads(db.execute("SELECT snapshot FROM saves WHERE revision=?", (revision+1,)).fetchone()[0])

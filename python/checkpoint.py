@@ -122,17 +122,23 @@ class Checkpoint:
         self._flush = flush
 
     def get_metadata(self, key: str, default: object = None) -> object:
-        return deepcopy(self._changes.get(key, self._metadata.get(key, default)))
+        return deepcopy(self._metadata.get(key, default))
 
     def set_metadata(self, key: str, value: object) -> None:
         if type(key) is not str:
             raise TypeError("Expected a metadata string key")
         key.encode()
         portable(value)
-        self._changes[key] = deepcopy(value)
+        self._metadata[key] = self._changes[key] = deepcopy(value)
 
     async def flush(self) -> None:
-        self.revision = await self._flush(self._changes)
+        # Completion must not reapply flushed keys over a sibling's later writes.
+        batch, self._changes = self._changes, {}
+        try:
+            self.revision = await self._flush(batch)
+        except BaseException:
+            self._changes = batch | self._changes
+            raise
 
     def completion(self, value: object) -> wire.Completion:
         portable(value)

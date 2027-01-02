@@ -1,7 +1,7 @@
 # Cadre: simplified workflow runtime
 
-One in-memory Rust scheduler, one slot per session, two host SDKs. This is the
-post-Review C slice of the [implementation plan](docs/greenfield-rust-plan.md),
+One Rust scheduler per session, two host SDKs. This is the
+consumer integration phase of the [implementation plan](docs/greenfield-rust-plan.md),
 not a published package.
 
 ## Review C: plan, implement, verify, repair, publish
@@ -133,8 +133,8 @@ remain null. A 429 `retryAfterMs` cools the session's explicit `quotaKey` for
 up to 60 seconds; nothing implicitly retries. Direct and scheduled jobs use
 the same Rust admission policy. Up to 16 cooldown waiters retain their original
 deadlines but hold no process slots. A running process retains its slot through
-teardown. A check group must fit as a whole. This is separate from the one
-graph callback slot.
+teardown. A check group must fit as a whole. This is separate from the
+graph callback lanes.
 
 ### Agent results and recording
 
@@ -153,7 +153,7 @@ may be unknown. Never infer a refund or a retry from missing output.
 
 `result.output` is the validated portable value. `result.decode(fn)` maps it
 to a typed host value. Declare the **task's** output schema separately
-(`task(id, fn, deps, schema)` or `Task(id, fn, output_schema=schema)`) if
+(`task(id, fn, deps, { outputSchema: schema })` or `Task(id, fn, output_schema=schema)`) if
 the contract should be checked on return, reconciliation and restore. It
 may differ from the agent's schema when a callback transforms the result.
 Rust uses a reference-free JSON Schema Draft 7 subset: `type` (including
@@ -223,6 +223,17 @@ urgent wins the next grant, `verify` (0) reads `build`'s 21 and returns 42,
 then background runs. The trace logs actual callback entry and terminal results,
 not submission order or a sorted event list.
 
+### Shared scheduling
+
+Sessions start with one `default` callback slot. Set `lanes` in the fourth
+argument of `Session.open` in Node or as a keyword on `Session` in Python,
+for example `{ "default": 1, "work": 4, "git": 1 }`. Select a lane and
+weight in the fourth argument of `task` or with `Task` keyword arguments.
+Weights estimate remaining work, not the number of slots a callback needs.
+`await session.plan(tasks)` returns a topological `order` and critical-path
+`tails` without invoking callbacks. `session.runSlot` / `session.run_slot`
+runs an individual callback on that same scheduler, not a separate pool.
+
 ## Review B: interrupt and recover across languages
 
 ```sh
@@ -239,13 +250,20 @@ roll back writes and require the first run to fail. Each case runs in both
 directions.
 
 The harness checks [expected revisions](tests/review-b.txt) and writes
-`target/node-to-python.json` and `target/python-to-node.json`. Each case has
+`target/node-to-python.json` and `target/python-to-node.json`. Each single-task case has
 `beforeRestart` (the number of committed revisions), full `saves`, `launches`,
 `effects`, `recovery` and `errors`. The ledger intentionally permits duplicates.
 For `after-effect`, revision 1 records the launch, 2 adds `head=abc` while the
 callback is running, and 3 commits the receipt `42` from reconciliation. There
 is one launch and one effect. For `after-flush` the ledger is empty at restart:
 the application authorizes a second launch with a new attempt ID.
+
+`four-crash` starts four independent callbacks in one durable graph. All
+four flush distinct metadata; two write receipts and the host exits before
+any callback returns. The other SDK reconciles each outstanding attempt
+against its exact revision. It completes the two receipted operations and
+explicitly retries the other two. The final ledger must have four distinct
+effects, not six, in either language direction.
 
 ### Durable contract
 
@@ -263,7 +281,9 @@ commits intent before invocation, and outputs before reuse or success. The
 slot is reserved while launch intent commits; result saves release the slot
 for other runs. A callback's `ctx.checkpoint` provides the attempt, metadata
 and `flush()`. Metadata changes are visible locally at once and sent together
-at flush or successful return. Await one flush at a time inside the callback.
+at flush or successful return. Await one flush at a time inside each callback.
+Concurrent callbacks may have outstanding flushes, but only one save per
+run can be in flight. A snapshot records every outstanding launch intent.
 Storage failure stops dispatch; reopen against the store rather than retrying
 from memory.
 
@@ -290,8 +310,8 @@ the exact replay-safe interrupted task. IDs containing `/` are opaque.
   and repair history. Ephemeral and durable runs use the same transitions.
   The journal projects portable state at commit barriers; it never schedules.
 - [`Scheduler::advance`](src/lib.rs) takes an input and monotonic time. Rust
-  validates the graph, finds ready tasks, ranks them by run priority, longest
-  remaining unit-cost path and enqueue order, and owns the single active grant.
+  validates the graph and ranks eligible work by run priority, weighted
+  critical-path tail, node weight and stable enqueue order. It owns all grants.
   Strict priority can delay lower-priority work indefinitely. Cancellation removes
   waiters; running callbacks keep the grant until they settle or the session ends.
   [Process admission](src/admission.rs) owns capacity, cooldowns and deadlines;
@@ -318,7 +338,7 @@ explicitly schema-constrained values also cross the pipe for validation.
 Durable values are plain JSON, up to 48 nested containers, with finite numbers,
 safe integers, no negative zero, and no lossy conversions. Budget for
 the full snapshot including the definition and all retained values.
-The default is 8 MiB, adjustable via the fourth `Session.open` argument
+The default is 8 MiB, adjustable via `snapshotBytes` in the fourth `Session.open` argument
 in Node or `snapshot_bytes` in Python. Exceeding the budget fails the
 save before dispatch. Restart with the same or larger budget. For data
 not suited to in-memory JSON, persist it in application storage and return

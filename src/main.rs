@@ -38,6 +38,7 @@ enum Call {
     #[serde(rename = "runtime.hello")]
     Hello {
         protocol_version: u32,
+        lanes: Option<BTreeMap<String, u32>>,
         snapshot_bytes: Option<usize>,
         policy: Option<Policy>,
         repository: Option<std::path::PathBuf>,
@@ -71,6 +72,8 @@ enum Call {
     Close {},
     #[serde(rename = "runtime.cancel")]
     Cancel { handle_id: u32 },
+    #[serde(rename = "graph.plan")]
+    Plan { tasks: Vec<Task> },
     #[serde(rename = "graph.start")]
     Start {
         priority: i32,
@@ -112,6 +115,12 @@ struct StreamLimits {
 }
 
 #[derive(Serialize, JsonSchema)]
+struct GraphPlan {
+    order: Vec<String>,
+    tails: BTreeMap<String, u32>,
+}
+
+#[derive(Serialize, JsonSchema)]
 #[serde(untagged, rename_all_fields = "camelCase", deny_unknown_fields)]
 enum ResultBody {
     Hello {
@@ -135,6 +144,9 @@ enum ResultBody {
     },
     Started {
         handle_id: u32,
+    },
+    Planned {
+        plan: GraphPlan,
     },
     Accepted {},
 }
@@ -197,7 +209,7 @@ struct Session {
     sequences: BTreeMap<u32, u32>,
     jobs: Jobs,
     // A callback can return before its last runtime operation has settled.
-    draining: Option<(u32, u32)>,
+    draining: BTreeMap<u32, u32>,
 }
 
 impl Session {
@@ -212,6 +224,7 @@ impl Session {
         self.last_id = id;
         if let Call::Hello {
             protocol_version,
+            lanes,
             snapshot_bytes,
             policy,
             repository,
@@ -224,7 +237,7 @@ impl Session {
                     "expected a single protocol v1 hello",
                 )];
             }
-            let mut capabilities = vec!["tasks", "checkpoints"];
+            let mut capabilities = vec!["tasks", "checkpoints", "lanes"];
             let result_bytes = policy
                 .as_ref()
                 .and_then(|p| p.max_result_bytes)
@@ -238,6 +251,11 @@ impl Session {
                 )];
             }
             self.scheduler = Scheduler::with_snapshot_budget(snapshot_bytes);
+            if let Some(lanes) = lanes
+                && let Err(message) = self.scheduler.set_lanes(lanes)
+            {
+                return vec![invalid(id, "INVALID_LANES", message)];
+            }
             if let Some(repo) = repository {
                 let Some(policy) = policy else {
                     return vec![invalid(
@@ -287,6 +305,7 @@ impl Session {
             && matches!(
                 call,
                 Call::Start { .. }
+                    | Call::Plan { .. }
                     | Call::Workspace { .. }
                     | Call::Check { .. }
                     | Call::Exec { .. }
@@ -307,11 +326,26 @@ impl Session {
             Call::Check { invocation, .. } => Some(*invocation),
             _ => None,
         };
-        if owner.is_some_and(|i| !self.scheduler.is_active(i) || self.draining.is_some()) {
+        if owner.is_some_and(|i| !self.scheduler.is_active(i) || self.draining.contains_key(&i)) {
             return vec![invalid(id, "STALE_INVOCATION", "invocation is not active")];
         }
         let starting = matches!(call, Call::Start { .. });
+        let responding = match &call {
+            Call::Respond { invocation, .. } => Some(*invocation),
+            _ => None,
+        };
         let input = match call {
+            Call::Plan { tasks } => {
+                return vec![match self.scheduler.plan(tasks) {
+                    Ok((order, tails)) => Reply::Ok {
+                        id,
+                        result: ResultBody::Planned {
+                            plan: GraphPlan { order, tails },
+                        },
+                    },
+                    Err(message) => invalid(id, "INVALID_GRAPH", message),
+                }];
+            }
             Call::Stop { request_id } => {
                 if request_id == 0 || request_id >= id {
                     return vec![invalid(id, "REQUEST_ID", "unknown stop target")];
@@ -349,7 +383,9 @@ impl Session {
                 loops,
                 durable,
             },
-            Call::Respond { .. } | Call::Flush { .. } if self.draining.is_some() => {
+            Call::Respond { invocation, .. } | Call::Flush { invocation, .. }
+                if self.draining.contains_key(&invocation) =>
+            {
                 return vec![invalid(id, "STALE_INVOCATION", "callback already returned")];
             }
             Call::Flush {
@@ -388,7 +424,7 @@ impl Session {
                     if let Err(message) = self.scheduler.check_active(handle_id, invocation) {
                         return vec![invalid(id, "STALE_INVOCATION", message)];
                     }
-                    self.draining = Some((handle_id, invocation));
+                    self.draining.insert(invocation, handle_id);
                     self.jobs
                         .cancel(&mut self.scheduler.admission, None, Some(invocation));
                     return vec![Reply::Ok {
@@ -415,6 +451,9 @@ impl Session {
         };
         match self.scheduler.advance(now, input) {
             Ok(t) => {
+                if let Some(invocation) = responding {
+                    self.jobs.retire(invocation);
+                }
                 let result = if starting {
                     ResultBody::Started { handle_id: t.run }
                 } else {
@@ -436,10 +475,11 @@ impl Session {
     }
 
     fn settled(&mut self, now: u64, frames: &mut Vec<Reply>) -> io::Result<()> {
-        if let Some((run, invocation)) = self.draining
-            && !self.jobs.owns(invocation)
+        while let Some((&invocation, &run)) =
+            self.draining.iter().find(|(id, _)| !self.jobs.owns(**id))
         {
-            self.draining = None;
+            self.draining.remove(&invocation);
+            self.jobs.retire(invocation);
             let input = Input::Respond {
                 run,
                 invocation,
@@ -460,7 +500,7 @@ impl Session {
         for (handle_id, event) in actions {
             if let Action::Cancel { invocation } = &event {
                 // A return was already acknowledged. Only its Rust jobs remain.
-                if self.draining == Some((handle_id, *invocation)) {
+                if self.draining.get(invocation) == Some(&handle_id) {
                     continue;
                 }
                 self.jobs

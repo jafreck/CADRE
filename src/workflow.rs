@@ -10,11 +10,23 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) const MAX_TASKS: usize = 64;
 pub(super) const MAX_ITERATIONS: u8 = 8;
 
+fn default_lane() -> String {
+    "default".into()
+}
+
+fn default_weight() -> u32 {
+    1
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Task {
     pub id: String,
     pub dependencies: Vec<String>,
+    #[serde(default = "default_lane")]
+    pub lane: String,
+    #[serde(default = "default_weight")]
+    pub weight: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<Schema>,
 }
@@ -150,24 +162,24 @@ pub(super) struct Failure {
 pub(super) enum Resume {
     Continue,
     Commit,
-    Uncertain(Attempt),
 }
 
 pub(super) struct Workflow {
     pub definition: Fingerprint,
     validators: BTreeMap<String, Validator>,
-    pub tails: BTreeMap<String, usize>,
+    pub tails: BTreeMap<String, u32>,
     pub outputs: BTreeMap<String, Output>,
     pub rounds: Rounds,
     pub failure: Option<Failure>,
 }
 
 impl Workflow {
-    pub fn new(
+    pub fn analyze(
         priority: i32,
         tasks: Vec<Task>,
         loops: Vec<VerificationLoop>,
-    ) -> Result<Self, &'static str> {
+        lanes: &BTreeMap<String, u32>,
+    ) -> Result<(Self, Vec<String>), &'static str> {
         if !(1..=MAX_TASKS).contains(&tasks.len()) {
             return Err("expected 1 to 64 tasks");
         }
@@ -176,6 +188,9 @@ impl Workflow {
         for task in &tasks {
             if !(1..=64).contains(&task.id.len()) || !ids.insert(&task.id) {
                 return Err("task IDs must be unique and 1 to 64 bytes");
+            }
+            if task.lane != "default" && !lanes.contains_key(&task.lane) {
+                return Err("unknown task lane");
             }
             if let Some(schema) = &task.output_schema {
                 validators.insert(task.id.clone(), schema.compile()?);
@@ -203,39 +218,46 @@ impl Workflow {
             }
         }
 
-        // Reverse topological order gives the longest remaining unit-cost path.
+        // Break topological ties by declaration order. In reverse, each task
+        // contributes its full tail to the maximum of each predecessor.
+        let mut order = Vec::with_capacity(tasks.len());
         let mut tails = BTreeMap::new();
-        while tails.len() < tasks.len() {
-            let before = tails.len();
-            for task in &tasks {
-                if tails.contains_key(&task.id) {
-                    continue;
-                }
-                let children = tasks.iter().filter(|t| t.dependencies.contains(&task.id));
-                let tail = children
-                    .map(|t| tails.get(&t.id).copied())
-                    .try_fold(0, |n, length| Some(n.max(length?)));
-                if let Some(length) = tail {
-                    tails.insert(task.id.clone(), length + 1);
-                }
-            }
-            if tails.len() == before {
-                return Err("dependency cycle");
+        while order.len() < tasks.len() {
+            let task = tasks
+                .iter()
+                .find(|t| !tails.contains_key(&t.id) && t.ready(&tails))
+                .ok_or("dependency cycle")?;
+            order.push(task);
+            tails.insert(task.id.clone(), 0);
+        }
+        for task in order.iter().rev() {
+            let tail = task
+                .weight
+                .checked_add(tails[&task.id])
+                .ok_or("critical path weight overflow")?;
+            tails.insert(task.id.clone(), tail);
+            for dep in &task.dependencies {
+                let longest = tails.get_mut(dep).unwrap();
+                *longest = (*longest).max(tail);
             }
         }
-        Ok(Self {
-            definition: Fingerprint {
-                tasks,
-                priority,
-                loops,
-                replay_safe: BTreeSet::new(),
+        let order = order.into_iter().map(|t| t.id.clone()).collect();
+        Ok((
+            Self {
+                definition: Fingerprint {
+                    tasks,
+                    priority,
+                    loops,
+                    replay_safe: BTreeSet::new(),
+                },
+                validators,
+                tails,
+                outputs: BTreeMap::new(),
+                rounds: Rounds::new(),
+                failure: None,
             },
-            validators,
-            tails,
-            outputs: BTreeMap::new(),
-            rounds: Rounds::new(),
-            failure: None,
-        })
+            order,
+        ))
     }
 
     pub fn validate_output(&self, task: &str, value: &Value) -> Result<(), &'static str> {
@@ -300,21 +322,25 @@ impl Workflow {
         self.outputs.len() == self.definition.tasks.len()
     }
 
+    pub fn uncertain(&self, attempts: &[Attempt]) -> Option<usize> {
+        attempts.iter().position(|attempt| {
+            let callback = attempt.callback.as_ref().unwrap_or(&attempt.task);
+            !self.definition.replay_safe.contains(callback)
+        })
+    }
+
     pub fn resume(
         &mut self,
-        interrupted: Option<Attempt>,
+        interrupted: &mut Vec<Attempt>,
         decision: Option<Recovery>,
         committed: u32,
     ) -> Result<Resume, &'static str> {
-        let replay_safe = |attempt: &Attempt| {
-            let callback = attempt.callback.as_ref().unwrap_or(&attempt.task);
-            self.definition.replay_safe.contains(callback)
-        };
+        let uncertain = self.uncertain(interrupted);
         let Some(decision) = decision else {
-            return Ok(match interrupted {
-                Some(attempt) if !replay_safe(&attempt) => Resume::Uncertain(attempt),
-                _ => Resume::Continue,
-            });
+            if uncertain.is_none() {
+                interrupted.clear();
+            }
+            return Ok(Resume::Continue);
         };
         let revision = match &decision {
             Recovery::Retry { revision, .. }
@@ -327,26 +353,34 @@ impl Workflow {
         }
         match decision {
             Recovery::Complete { ref attempt_id, .. } | Recovery::Retry { ref attempt_id, .. } => {
-                let attempt = interrupted.ok_or("no outstanding attempt")?;
+                let index = uncertain.ok_or("no outstanding uncertain attempt")?;
+                let attempt = &interrupted[index];
                 if &attempt.attempt_id != attempt_id {
                     return Err("stale reconciliation attempt");
                 }
+                let attempt = interrupted.remove(index);
+                // A retry without further uncertainties commits the decision
+                // together with the next launch, as in a single-slot run.
+                if self.uncertain(interrupted).is_none() {
+                    interrupted.clear();
+                }
                 if let Recovery::Complete { value, .. } = decision {
                     self.complete(&attempt.task, Output::restored(value), None, true)?;
-                } else {
+                } else if interrupted.is_empty() {
                     return Ok(Resume::Continue);
                 }
             }
             Recovery::Invalidate { task, .. } => {
-                if let Some(attempt) = &interrupted
-                    && (attempt.task != task || !replay_safe(attempt))
+                if uncertain.is_some()
+                    || (!interrupted.is_empty() && !interrupted.iter().any(|a| a.task == task))
                 {
                     return Err("reconcile outstanding attempt before invalidation");
                 }
-                self.invalidate(task, interrupted.is_some())?;
+                self.invalidate(task, !interrupted.is_empty())?;
+                interrupted.clear();
             }
             Recovery::Reset { .. } => {
-                if interrupted.is_some() {
+                if !interrupted.is_empty() {
                     return Err("reconcile outstanding attempt before reset");
                 }
                 self.outputs.clear();

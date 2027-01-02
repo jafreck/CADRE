@@ -10,6 +10,9 @@ export type Request = (
   | {
       method: "runtime.hello";
       params: {
+        lanes?: {
+          [k: string]: number;
+        } | null;
         policy?: Policy | null;
         protocolVersion: number;
         repository?: string | null;
@@ -67,6 +70,12 @@ export type Request = (
       method: "runtime.cancel";
       params: {
         handleId: number;
+      };
+    }
+  | {
+      method: "graph.plan";
+      params: {
+        tasks: Task[];
       };
     }
   | {
@@ -179,7 +188,7 @@ export type State =
       status: "ready";
     }
   | {
-      attempt: Attempt;
+      attempts: Attempt[];
       status: "running";
     }
   | {
@@ -215,9 +224,7 @@ export type ResultBody =
       streamLimits: StreamLimits;
       execution?: never;
       handleId?: never;
-      invocation?: never;
-      stderr?: never;
-      stdout?: never;
+      plan?: never;
       verification?: never;
       workspace?: never;
     }
@@ -226,50 +233,42 @@ export type ResultBody =
       invocation?: number | null;
       stderr: string;
       stdout: string;
-      capabilities?: never;
       handleId?: never;
-      maxFrameBytes?: never;
+      plan?: never;
       protocolVersion?: never;
-      streamLimits?: never;
       verification?: never;
       workspace?: never;
     }
   | {
       invocation: number;
       verification: Verification;
-      capabilities?: never;
       execution?: never;
       handleId?: never;
-      maxFrameBytes?: never;
+      plan?: never;
       protocolVersion?: never;
-      stderr?: never;
-      stdout?: never;
-      streamLimits?: never;
       workspace?: never;
     }
   | {
       workspace: Info;
-      capabilities?: never;
       execution?: never;
       handleId?: never;
-      invocation?: never;
-      maxFrameBytes?: never;
+      plan?: never;
       protocolVersion?: never;
-      stderr?: never;
-      stdout?: never;
-      streamLimits?: never;
       verification?: never;
     }
   | {
       handleId: number;
-      capabilities?: never;
       execution?: never;
-      invocation?: never;
-      maxFrameBytes?: never;
+      plan?: never;
       protocolVersion?: never;
-      stderr?: never;
-      stdout?: never;
-      streamLimits?: never;
+      verification?: never;
+      workspace?: never;
+    }
+  | {
+      plan: GraphPlan;
+      execution?: never;
+      handleId?: never;
+      protocolVersion?: never;
       verification?: never;
       workspace?: never;
     }
@@ -411,6 +410,26 @@ export interface Agent {
   require?: string[];
   transcript?: string | null;
 }
+export interface Task {
+  dependencies: string[];
+  id: string;
+  /**
+   * @default "default"
+   */
+  lane?: string;
+  /**
+   * Object schemas support `type` (including unions), `const`, `enum`, `properties`,
+   * `required`, boolean `additionalProperties`, one `items` schema, and inclusive
+   * bounds for numbers, string lengths and array sizes.
+   */
+  outputSchema?: {
+    [k: string]: unknown;
+  } | null;
+  /**
+   * @default 1
+   */
+  weight?: number;
+}
 export interface Durable {
   recovery?: Recovery | null;
   replaySafe: string[];
@@ -449,18 +468,6 @@ export interface VerificationLoop {
   body: string;
   maxIterations: number;
   repair: string;
-}
-export interface Task {
-  dependencies: string[];
-  id: string;
-  /**
-   * Object schemas support `type` (including unions), `const`, `enum`, `properties`,
-   * `required`, boolean `additionalProperties`, one `items` schema, and inclusive
-   * bounds for numbers, string lengths and array sizes.
-   */
-  outputSchema?: {
-    [k: string]: unknown;
-  } | null;
 }
 export interface Round {
   failures: CheckFailure[];
@@ -545,6 +552,12 @@ export interface Info {
   branch: string;
   clean: boolean;
   head: string;
+}
+export interface GraphPlan {
+  order: string[];
+  tails: {
+    [k: string]: number;
+  };
 }
 export interface Problem {
   code: string;

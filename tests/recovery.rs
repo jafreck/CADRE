@@ -1,6 +1,6 @@
 use cadre_runtime::{
-    Action, CheckFailure, Completion, Durable, Input, Outcome, Recovery, Scheduler, Snapshot,
-    State, Task, Verification, VerificationLoop, schema::Schema,
+    Action, Attempt, CheckFailure, Completion, Durable, Input, Outcome, Recovery, Scheduler,
+    Snapshot, State, Task, Verification, VerificationLoop, schema::Schema,
 };
 use serde_json::{Value, json};
 
@@ -14,6 +14,8 @@ fn graph() -> Vec<Task> {
     .map(|(id, deps)| Task {
         id: id.into(),
         dependencies: deps.into_iter().map(String::from).collect(),
+        lane: "default".into(),
+        weight: 1,
         output_schema: None,
     })
     .collect()
@@ -70,9 +72,10 @@ fn only_the_body_is_replay_safe_and_the_final_failure_cannot_schedule_another_re
     ));
     // Changing both the name and key cannot turn the interrupted repair into a safe retry.
     let mut forged = d.clone();
-    let State::Running { attempt } = &mut forged.snapshot.as_mut().unwrap().state else {
+    let State::Running { attempts } = &mut forged.snapshot.as_mut().unwrap().state else {
         panic!()
     };
+    let attempt = &mut attempts[0];
     attempt.callback = Some("publish".into());
     attempt.operation_key = r#"["release","key","publish","publish",1]"#.into();
     assert!(Scheduler::default().advance(0, looping(forged)).is_err());
@@ -452,17 +455,17 @@ fn replay_safe_attempt_gets_a_new_identity_but_keeps_its_operation_key() {
     let mut d = config(None);
     d.replay_safe.push("publish".into());
     let snapshot = save(&mut Scheduler::default(), start(d.clone()));
-    let State::Running { attempt: original } = snapshot.state.clone() else {
+    let State::Running { attempts: original } = snapshot.state.clone() else {
         panic!()
     };
     d.snapshot = Some(snapshot);
     d.writer = "replacement".into();
     let next = save(&mut Scheduler::default(), start(d));
-    let State::Running { attempt } = next.state else {
+    let State::Running { attempts } = next.state else {
         panic!()
     };
-    assert_ne!(original.attempt_id, attempt.attempt_id);
-    assert_eq!(original.operation_key, attempt.operation_key);
+    assert_ne!(original[0].attempt_id, attempts[0].attempt_id);
+    assert_eq!(original[0].operation_key, attempts[0].operation_key);
 }
 
 #[test]
@@ -551,4 +554,268 @@ fn invalidate_only_transitive_consumers_and_commit_before_resuming() {
     restore.recovery = Some(Recovery::Reset { revision: 6 });
     let reset = save(&mut Scheduler::default(), start(restore));
     assert!(reset.outputs.is_empty() && reset.metadata.is_empty());
+}
+
+fn attempts(snapshot: &Snapshot) -> &[Attempt] {
+    let State::Running { attempts } = &snapshot.state else {
+        panic!("expected running snapshot: {snapshot:?}")
+    };
+    attempts
+}
+
+fn siblings(d: Durable) -> (Scheduler, Snapshot) {
+    let mut s = Scheduler::default();
+    s.set_lanes([("default".into(), 2)].into()).unwrap();
+    let first = save(&mut s, start(d));
+    let actions = step(&mut s, saved(1));
+    let [
+        (1, Action::Invoke { invocation: 1, .. }),
+        (1, Action::SaveCheckpoint { snapshot, .. }),
+    ] = &actions[..]
+    else {
+        panic!("expected first launch and second intent: {actions:?}")
+    };
+    let both = attempts(snapshot);
+    assert_eq!(both.len(), 2);
+    assert_eq!(both[0], attempts(&first)[0]);
+    assert_ne!(both[0].attempt_id, both[1].attempt_id);
+    assert!(s.is_active(1) && !s.is_active(2));
+    assert!(s.advance(0, respond(2, json!(null))).is_err());
+    (s, *snapshot.clone())
+}
+
+fn flush(invocation: u32) -> Input {
+    Input::Flush {
+        run: 1,
+        invocation,
+        changes: [("last".into(), json!(invocation))].into(),
+    }
+}
+
+#[test]
+fn sibling_flushes_and_responses_wait_for_their_own_commit_in_arrival_order() {
+    let (mut s, launch) = siblings(config(None));
+    assert!(step(&mut s, flush(1)).is_empty());
+    let mut actions = step(&mut s, saved(2));
+    assert!(matches!(&actions[..], [
+        (1, Action::Invoke { invocation: 2, durable: Some(ctx), .. }),
+        (1, Action::SaveCheckpoint { snapshot, .. })
+    ] if ctx.metadata.is_empty() && snapshot.metadata["last"] == 1 && attempts(snapshot) == attempts(&launch)));
+    assert!(step(&mut s, flush(2)).is_empty());
+    assert!(s.advance(0, flush(2)).is_err());
+    actions = step(&mut s, saved(3));
+    assert!(matches!(&actions[..], [
+        (1, Action::Flushed { invocation: 1, revision: 3, committed: true }),
+        (1, Action::SaveCheckpoint { snapshot, .. })
+    ] if snapshot.metadata["last"] == 2 && snapshot.outputs.is_empty()));
+    assert!(step(&mut s, respond(1, json!(41))).is_empty());
+    assert!(s.advance(0, respond(1, json!(42))).is_err());
+    actions = step(&mut s, saved(4));
+    assert!(matches!(&actions[..], [
+        (1, Action::Flushed { invocation: 2, revision: 4, committed: true }),
+        (1, Action::SaveCheckpoint { snapshot, .. })
+    ] if snapshot.outputs["publish"] == 41 && attempts(snapshot) == &attempts(&launch)[1..]));
+    assert!(step(&mut s, respond(2, json!(null))).is_empty());
+    let results = save(&mut s, saved(5));
+    assert_eq!(results.state, State::Ready);
+    assert_eq!(results.outputs.len(), 2);
+    assert_eq!(attempts(&save(&mut s, saved(6)))[0].task, "use");
+    assert!(matches!(&step(&mut s, saved(7))[..],
+        [(1, Action::Invoke { bindings, .. })] if bindings["publish"] == 1));
+    assert_eq!(save(&mut s, respond(3, json!(42))).state, State::Completed);
+    assert!(matches!(&step(&mut s, saved(8))[..],
+        [(1, Action::Finish { outcome: Outcome::Completed { outputs } })] if outputs.len() == 3));
+}
+
+#[test]
+fn failed_save_rejects_both_flushes_and_only_finishes_when_both_callbacks_settle() {
+    let (mut s, _) = siblings(config(None));
+    step(&mut s, saved(2));
+    save(&mut s, flush(1));
+    assert!(step(&mut s, flush(2)).is_empty());
+    let failure = Input::Saved {
+        run: 1,
+        revision: 3,
+        committed: None,
+    };
+    assert!(matches!(
+        &step(&mut s, failure)[..],
+        [
+            (
+                1,
+                Action::Flushed {
+                    invocation: 1,
+                    committed: false,
+                    ..
+                }
+            ),
+            (
+                1,
+                Action::Flushed {
+                    invocation: 2,
+                    committed: false,
+                    ..
+                }
+            ),
+            (1, Action::Cancel { invocation: 1 }),
+            (1, Action::Cancel { invocation: 2 })
+        ]
+    ));
+    assert!(step(&mut s, respond(2, json!(null))).is_empty());
+    assert!(matches!(
+        &step(&mut s, respond(1, json!(null)))[..],
+        [(
+            1,
+            Action::Finish {
+                outcome: Outcome::PersistenceError { .. }
+            }
+        )]
+    ));
+}
+
+#[test]
+fn failed_sibling_stops_reserved_or_live_work_and_only_local_errors_reference_invocations() {
+    for launched in [false, true] {
+        let (mut s, _) = siblings(config(None));
+        if launched {
+            step(&mut s, saved(2));
+        }
+        let error = Input::Respond {
+            run: 1,
+            invocation: 1,
+            error: Some("failed".into()),
+            output: None,
+            verification: None,
+        };
+        let actions = step(&mut s, error);
+        let failed = if launched {
+            assert_eq!(actions, [(1, Action::Cancel { invocation: 2 })]);
+            save(&mut s, respond(2, json!(null)))
+        } else {
+            assert!(actions.is_empty());
+            save(&mut s, saved(2))
+        };
+        assert!(matches!(failed.state, State::Failed { .. }));
+        assert!(matches!(
+            &step(&mut s, saved(3))[..],
+            [(
+                1,
+                Action::Finish {
+                    outcome: Outcome::Failed {
+                        invocation: Some(1),
+                        ..
+                    }
+                }
+            )]
+        ));
+        assert!(matches!(
+            &step(&mut Scheduler::default(), start(config(Some(failed))))[..],
+            [(
+                1,
+                Action::Finish {
+                    outcome: Outcome::Failed {
+                        invocation: None,
+                        ..
+                    }
+                }
+            )]
+        ));
+    }
+}
+
+#[test]
+fn reconcile_each_interruption_once_before_an_authorized_retry_or_dependent_can_launch() {
+    let (_, head) = siblings(config(None));
+    let original = attempts(&head);
+    let mut d = config(Some(head.clone()));
+    d.writer = "second".into();
+    assert!(
+        matches!(&step(&mut Scheduler::default(), start(d.clone()))[..],
+        [(1, Action::Finish { outcome: Outcome::Uncertain { attempt, revision: 2, .. } })]
+        if attempt == &original[0])
+    );
+    for decision in [
+        Recovery::Retry {
+            revision: 2,
+            attempt_id: original[1].attempt_id.clone(),
+        },
+        Recovery::Invalidate {
+            revision: 2,
+            task: original[0].task.clone(),
+        },
+        Recovery::Reset { revision: 2 },
+    ] {
+        d.recovery = Some(decision);
+        assert!(Scheduler::default().advance(0, start(d.clone())).is_err());
+    }
+    d.recovery = Some(Recovery::Retry {
+        revision: 2,
+        attempt_id: original[0].attempt_id.clone(),
+    });
+    let mut s = Scheduler::default();
+    let partial = save(&mut s, start(d));
+    assert_eq!(partial.writer, "second");
+    assert_eq!(attempts(&partial), &original[1..]);
+    let uncertain = step(&mut s, saved(3));
+    assert!(matches!(&uncertain[..],
+        [(1, Action::Finish { outcome: Outcome::Uncertain { attempt, revision: 3, .. } })]
+        if attempt == &original[1]));
+    let mut d = config(Some(partial));
+    d.writer = "third".into();
+    assert_eq!(step(&mut Scheduler::default(), start(d.clone())), uncertain);
+    let reconcile = |revision, index: usize| {
+        let mut d = d.clone();
+        d.recovery = Some(Recovery::Complete {
+            revision,
+            attempt_id: original[index].attempt_id.clone(),
+            value: json!(5),
+        });
+        start(d)
+    };
+    let mut s = Scheduler::default();
+    assert!(s.advance(0, reconcile(2, 1)).is_err());
+    assert!(s.advance(0, reconcile(3, 0)).is_err());
+    let reconciled = save(&mut s, reconcile(3, 1));
+    assert_eq!(reconciled.outputs[&original[1].task], 5);
+    let actions = step(&mut s, saved(4));
+    let [
+        (1, Action::Restore { .. }),
+        (1, Action::SaveCheckpoint { snapshot, .. }),
+    ] = &actions[..]
+    else {
+        panic!("unexpected actions: {actions:?}")
+    };
+    let next = &attempts(snapshot)[0];
+    assert_eq!(next.operation_key, original[0].operation_key);
+    assert_ne!(next.attempt_id, original[0].attempt_id);
+}
+
+#[test]
+fn safe_sibling_cannot_hide_an_uncertain_effect_or_make_a_corrupt_snapshot_valid() {
+    let mut d = config(None);
+    d.replay_safe.push("publish".into());
+    let (_, snapshot) = siblings(d.clone());
+    d.snapshot = Some(snapshot);
+    assert!(
+        matches!(&step(&mut Scheduler::default(), start(d.clone()))[..],
+        [(1, Action::Finish { outcome: Outcome::Uncertain { attempt, .. } })] if attempt.task == "publish/other")
+    );
+    for corrupt in [
+        |a: &mut Vec<Attempt>| a.clear(),
+        |a: &mut Vec<Attempt>| a[1].attempt_id = a[0].attempt_id.clone(),
+        |a: &mut Vec<Attempt>| a.swap(0, 1),
+        |a: &mut Vec<Attempt>| a[1].operation_key = a[0].operation_key.clone(),
+    ] {
+        let mut broken = d.clone();
+        let State::Running { attempts } = &mut broken.snapshot.as_mut().unwrap().state else {
+            panic!()
+        };
+        corrupt(attempts);
+        assert!(Scheduler::default().advance(0, start(broken)).is_err());
+    }
+    d.recovery = Some(Recovery::Invalidate {
+        task: "publish".into(),
+        revision: 2,
+    });
+    assert!(Scheduler::default().advance(0, start(d)).is_err());
 }

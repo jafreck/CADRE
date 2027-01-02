@@ -74,7 +74,7 @@ const plan = task("plan", async ctx => {
     transcript: recording ? "planner" : null,
   });
   return result.decode(decodePlan);
-}, [], workPlan);
+}, [], { outputSchema: workPlan });
 const implement = task("implement", ctx => edit(ctx, "implement", ctx.output(plan).edit), [plan]);
 const verify = task("verify", async ctx => {
   const cp = ctx.checkpoint;

@@ -1,4 +1,4 @@
-//! Deterministic, single-slot scheduler. Native values stay on the host;
+//! Deterministic, session-wide scheduler. Native values stay on the host;
 //! durable runs additionally commit portable copies before exposing results.
 pub mod admission;
 mod checkpoint;
@@ -11,12 +11,13 @@ pub use checkpoint::{Attempt, Durable, Recovery, Snapshot, State, Values};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 pub use workflow::{CheckFailure, Task, Verification, VerificationLoop};
 use workflow::{Failure, MAX_ITERATIONS, MAX_TASKS, Output, Resume, Workflow};
 
 pub const PROCESS_LIMIT: usize = 4;
 pub const DEFAULT_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_GRANTS: u32 = 64;
 pub type Bindings = BTreeMap<String, u32>;
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
@@ -138,23 +139,149 @@ pub struct Transition {
 #[derive(Clone, Copy, PartialEq)]
 enum Barrier {
     Launch,
-    Flush,
     Progress,
+    Flush(u32),
+    Failure,
+}
+
+// At most one uncommitted change per grant. Keep changes, not queued
+// snapshots, so a sibling's save cannot expose a later mutation.
+enum Change {
+    Flush(u32, Values),
+    Return {
+        invocation: u32,
+        task: usize,
+        error: Option<String>,
+        output: Option<Completion>,
+        verification: Option<Verification>,
+    },
 }
 
 struct Run {
     workflow: Workflow,
     journal: Option<Journal>,
+    grants: BTreeMap<u32, usize>,
+    launching: Option<u32>,
     saving: Option<Barrier>,
+    pending: VecDeque<Change>,
     cancelled: bool,
     persistence_error: Option<String>,
 }
 
-struct Grant {
-    run: u32,
-    invocation: u32,
-    task: usize,
-    attempt: Option<Attempt>,
+impl Run {
+    fn stopping(&self) -> bool {
+        self.cancelled || self.persistence_error.is_some() || self.workflow.failure.is_some()
+    }
+
+    fn invoked(&self, invocation: u32) -> bool {
+        self.grants.contains_key(&invocation) && self.launching != Some(invocation)
+    }
+
+    fn apply(&mut self, change: Change) -> Barrier {
+        match change {
+            Change::Flush(invocation, changes) => {
+                self.journal.as_mut().unwrap().metadata.extend(changes);
+                Barrier::Flush(invocation)
+            }
+            Change::Return {
+                invocation,
+                task,
+                error,
+                output,
+                verification,
+            } => self.respond(invocation, task, error, output, verification),
+        }
+    }
+
+    fn respond(
+        &mut self,
+        invocation: u32,
+        task: usize,
+        error: Option<String>,
+        output: Option<Completion>,
+        verification: Option<Verification>,
+    ) -> Barrier {
+        let task = self.workflow.definition.tasks[task].id.clone();
+        if let Some(journal) = &mut self.journal {
+            journal.attempts.retain(|a| a.task != task);
+        }
+        let result = if let Some(message) = error {
+            Err(message)
+        } else {
+            let value = output.map(|completion| {
+                if let Some(journal) = &mut self.journal {
+                    journal.metadata.extend(completion.changes);
+                }
+                completion.value
+            });
+            self.workflow
+                .complete(
+                    &task,
+                    Output {
+                        reference: Some(invocation),
+                        value,
+                    },
+                    verification,
+                    self.journal.is_some(),
+                )
+                .map_err(str::to_owned)
+        };
+        if let Err(message) = result {
+            self.workflow.failure = Some(Failure {
+                task,
+                message,
+                invocation: Some(invocation),
+            });
+            return Barrier::Failure;
+        }
+        Barrier::Progress
+    }
+
+    fn stop(&mut self, run: u32, actions: &mut Vec<(u32, Action)>) {
+        for change in self.pending.drain(..) {
+            if let Change::Flush(invocation, _) = change {
+                let revision = self.journal.as_ref().unwrap().revision;
+                actions.push((
+                    run,
+                    Action::Flushed {
+                        invocation,
+                        revision,
+                        committed: false,
+                    },
+                ));
+            }
+        }
+        if let Some(invocation) = self.launching.take() {
+            self.grants.remove(&invocation);
+        }
+        for &invocation in self.grants.keys() {
+            actions.push((run, Action::Cancel { invocation }));
+        }
+    }
+
+    fn invoke(&self, invocation: u32) -> Action {
+        let workflow = &self.workflow;
+        let task = &workflow.definition.tasks[self.grants[&invocation]];
+        let step = workflow.definition.step(&task.id, &workflow.rounds);
+        let bindings = task
+            .dependencies
+            .iter()
+            .map(|id| (id.clone(), workflow.outputs[id].reference.unwrap()))
+            .collect();
+        let durable = self.journal.as_ref().map(|journal| Context {
+            attempt: journal.attempts.last().unwrap().clone(),
+            revision: journal.revision,
+            metadata: journal.metadata.clone(),
+        });
+        Action::Invoke {
+            callback: step.callback.to_owned(),
+            invocation,
+            bindings,
+            iteration: step.iteration.unwrap_or_else(initial_iteration),
+            failures: step.failures(),
+            durable,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -166,10 +293,35 @@ pub struct Scheduler {
     last_invocation: u32,
     runs: BTreeMap<u32, Run>,
     ready: Vec<(u32, usize)>,
-    active: Option<Grant>,
+    lanes: BTreeMap<String, u32>,
 }
 
 impl Scheduler {
+    /// Configure the session once, before starting any runs.
+    pub fn set_lanes(&mut self, mut lanes: BTreeMap<String, u32>) -> Result<(), &'static str> {
+        if self.last_run != 0 || !self.lanes.is_empty() {
+            return Err("scheduler lanes already initialized");
+        }
+        lanes.entry("default".into()).or_insert(1);
+        let mut remaining = MAX_GRANTS;
+        for (name, &capacity) in &lanes {
+            if !workflow::valid_id(name) || capacity == 0 || capacity > remaining {
+                return Err("expected named lanes with positive capacities totaling at most 64");
+            }
+            remaining -= capacity;
+        }
+        self.lanes = lanes;
+        Ok(())
+    }
+
+    pub fn plan(
+        &self,
+        tasks: Vec<Task>,
+    ) -> Result<(Vec<String>, BTreeMap<String, u32>), &'static str> {
+        let (workflow, order) = Workflow::analyze(0, tasks, vec![], &self.lanes)?;
+        Ok((order, workflow.tails))
+    }
+
     pub fn with_snapshot_budget(bytes: usize) -> Self {
         Self {
             snapshot_bytes: Some(bytes),
@@ -178,27 +330,20 @@ impl Scheduler {
     }
 
     pub fn is_active(&self, invocation: u32) -> bool {
-        self.active.as_ref().is_some_and(|grant| {
-            let state = &self.runs[&grant.run];
-            grant.invocation == invocation
-                && !state.cancelled
-                && state.saving != Some(Barrier::Launch)
-        })
+        self.runs
+            .values()
+            .any(|s| s.invoked(invocation) && !s.stopping())
     }
 
-    /// Session teardown retires the entire lane; no further grants are possible.
+    /// Session teardown retires all grants; no further launches are possible.
     pub fn shutdown(self) -> Vec<(u32, Action)> {
         let mut actions = Vec::new();
-        if let Some(grant) = self.active.filter(|g| {
-            let state = &self.runs[&g.run];
-            !state.cancelled && state.saving != Some(Barrier::Launch)
-        }) {
-            actions.push((
-                grant.run,
-                Action::Cancel {
-                    invocation: grant.invocation,
-                },
-            ));
+        for (&run, state) in &self.runs {
+            if !state.stopping() {
+                for &invocation in state.grants.keys().filter(|&&i| state.invoked(i)) {
+                    actions.push((run, Action::Cancel { invocation }));
+                }
+            }
         }
         for run in self.runs.into_keys() {
             actions.push((
@@ -228,7 +373,7 @@ impl Scheduler {
                 if self.runs.len() >= 64 || self.last_run >= u32::MAX / max_invocations {
                     return Err("scheduler run limit reached");
                 }
-                let mut workflow = Workflow::new(priority, tasks, loops)?;
+                let (mut workflow, _) = Workflow::analyze(priority, tasks, loops, &self.lanes)?;
                 let (journal, resume) = match durable {
                     Some(options) => {
                         let (journal, resume) = Journal::open(
@@ -247,21 +392,15 @@ impl Scheduler {
                     Run {
                         workflow,
                         journal,
+                        grants: BTreeMap::new(),
+                        launching: None,
                         saving: None,
+                        pending: VecDeque::new(),
                         cancelled: false,
                         persistence_error: None,
                     },
                 );
                 match resume {
-                    Resume::Uncertain(attempt) => {
-                        let journal = self.runs[&run].journal.as_ref().unwrap();
-                        let outcome = Outcome::Uncertain {
-                            attempt,
-                            revision: journal.revision,
-                            metadata: journal.metadata.clone(),
-                        };
-                        actions.push(self.finish(run, outcome));
-                    }
                     Resume::Commit => self.save(run, Barrier::Progress, &mut actions),
                     Resume::Continue => self.progress(run, &mut actions),
                 }
@@ -272,21 +411,11 @@ impl Scheduler {
                     return Err("unknown run");
                 }
                 if let Some(state) = self.runs.get_mut(&run)
-                    && !state.cancelled
+                    && !state.stopping()
                 {
                     state.cancelled = true;
-                    if let Some(grant) = self.active.as_ref().filter(|g| g.run == run) {
-                        if state.saving != Some(Barrier::Launch) {
-                            actions.push((
-                                run,
-                                Action::Cancel {
-                                    invocation: grant.invocation,
-                                },
-                            ));
-                        }
-                    } else if state.saving.is_none() {
-                        actions.push(self.finish(run, Outcome::Cancelled));
-                    }
+                    state.stop(run, &mut actions);
+                    self.progress(run, &mut actions);
                 }
                 run
             }
@@ -303,21 +432,20 @@ impl Scheduler {
                 if committed != Some(revision) {
                     self.save_failed(run, barrier, "checkpoint not committed", &mut actions);
                 } else {
-                    match barrier {
-                        Barrier::Launch if state.cancelled => {
-                            self.active = None;
-                            actions.push(self.finish(run, Outcome::Cancelled));
-                        }
-                        Barrier::Launch => actions.push(self.invoke()),
-                        Barrier::Flush => actions.push((
+                    if let Barrier::Flush(invocation) = barrier {
+                        actions.push((
                             run,
                             Action::Flushed {
-                                invocation: self.active.as_ref().unwrap().invocation,
+                                invocation,
                                 revision,
                                 committed: true,
                             },
-                        )),
-                        Barrier::Progress => self.progress(run, &mut actions),
+                        ));
+                    }
+                    if barrier == Barrier::Failure {
+                        self.failed(run, &mut actions);
+                    } else {
+                        self.progress(run, &mut actions);
                     }
                 }
                 run
@@ -329,15 +457,14 @@ impl Scheduler {
             } => {
                 self.check_active(run, invocation)?;
                 let state = self.runs.get_mut(&run).unwrap();
-                if state.persistence_error.is_some() || state.cancelled {
+                if state.stopping() {
                     return Err("invocation stopping");
                 }
-                let journal = state
-                    .journal
-                    .as_mut()
-                    .ok_or("flush requires a durable run")?;
-                journal.metadata.extend(changes);
-                self.save(run, Barrier::Flush, &mut actions);
+                if state.journal.is_none() {
+                    return Err("flush requires a durable run");
+                }
+                state.pending.push_back(Change::Flush(invocation, changes));
+                self.progress(run, &mut actions);
                 run
             }
             Input::Respond {
@@ -349,11 +476,11 @@ impl Scheduler {
             } => {
                 self.check_active(run, invocation)?;
                 let state = self.runs.get_mut(&run).unwrap();
-                let granted = self.active.as_ref().unwrap().task;
-                let workflow = &mut state.workflow;
+                let granted = state.grants[&invocation];
+                let workflow = &state.workflow;
                 let task = &workflow.definition.tasks[granted];
                 let durable = state.journal.is_some();
-                if error.is_none() && !state.cancelled {
+                if error.is_none() && !state.stopping() {
                     let needs_output = durable || workflow.expects_portable_output(task);
                     if needs_output != output.is_some()
                         || (!durable && output.as_ref().is_some_and(|out| !out.changes.is_empty()))
@@ -361,66 +488,34 @@ impl Scheduler {
                         return Err("INVALID_OUTPUT_MODE");
                     }
                 }
-                self.active = None;
-                if let Some(message) = state.persistence_error.take() {
-                    actions.push(self.finish(run, Outcome::PersistenceError { message }));
-                } else if state.cancelled {
-                    actions.push(self.finish(run, Outcome::Cancelled));
-                } else {
-                    let task = task.id.clone();
-                    let result = if let Some(message) = error {
-                        Err(message)
-                    } else {
-                        let value = output.map(|completion| {
-                            if let Some(journal) = &mut state.journal {
-                                journal.metadata.extend(completion.changes);
-                            }
-                            completion.value
-                        });
-                        workflow
-                            .complete(
-                                &task,
-                                Output {
-                                    reference: Some(invocation),
-                                    value,
-                                },
-                                verification,
-                                durable,
-                            )
-                            .map_err(str::to_owned)
-                    };
-                    if let Err(message) = result {
-                        workflow.failure = Some(Failure {
-                            task,
-                            message,
-                            invocation: (!durable).then_some(invocation),
-                        });
-                    }
-                    if durable {
-                        self.save(run, Barrier::Progress, &mut actions);
-                    } else {
-                        self.progress(run, &mut actions);
-                    }
+                state.grants.remove(&invocation);
+                if !state.stopping() {
+                    state.pending.push_back(Change::Return {
+                        invocation,
+                        task: granted,
+                        error,
+                        output,
+                        verification,
+                    });
                 }
+                self.progress(run, &mut actions);
                 run
             }
         };
-        while self.active.is_none() && !self.ready.is_empty() {
-            if !self.grant(&mut actions) {
-                break;
-            }
-        }
+        while !self.ready.is_empty() && self.grant(&mut actions) {}
         Ok(Transition { run, actions })
     }
 
     /// A cancelled callback still owns its grant until it responds.
     pub fn check_active(&self, run: u32, invocation: u32) -> Result<(), &'static str> {
-        if !self
-            .active
-            .as_ref()
-            .is_some_and(|g| (g.run, g.invocation) == (run, invocation))
-            || self.runs[&run].saving.is_some()
-        {
+        if !self.runs.get(&run).is_some_and(|s| {
+            s.invoked(invocation)
+                && s.saving != Some(Barrier::Flush(invocation))
+                && !s
+                    .pending
+                    .iter()
+                    .any(|c| matches!(c, Change::Flush(i, _) if *i == invocation))
+        }) {
             return Err("unknown, uncommitted or settled invocation");
         }
         Ok(())
@@ -436,24 +531,19 @@ impl Scheduler {
         };
         journal.revision = next;
         if barrier == Barrier::Launch {
-            let grant = self.active.as_mut().unwrap();
             let definition = &state.workflow.definition;
-            let task = &definition.tasks[grant.task].id;
-            grant.attempt = Some(Attempt::new(
+            let index = state.grants[&state.launching.unwrap()];
+            let id = &definition.tasks[index].id;
+            journal.attempts.push(Attempt::new(
                 &journal.workflow_id,
                 &journal.run_key,
-                task,
-                definition.step(task, &state.workflow.rounds),
+                id,
+                definition.step(id, &state.workflow.rounds),
                 &journal.writer,
                 next,
             ));
         }
-        let attempt = self
-            .active
-            .as_ref()
-            .filter(|g| g.run == run)
-            .and_then(|g| g.attempt.as_ref());
-        let snapshot = journal.snapshot(&state.workflow, attempt);
+        let snapshot = journal.snapshot(&state.workflow);
         if let Err(message) = snapshot.check_size(journal.budget) {
             self.save_failed(run, barrier, message, actions);
             return;
@@ -475,42 +565,98 @@ impl Scheduler {
         message: &str,
         actions: &mut Vec<(u32, Action)>,
     ) {
-        if barrier == Barrier::Flush {
-            let state = self.runs.get_mut(&run).unwrap();
-            state.persistence_error = Some(message.into());
-            let invocation = self.active.as_ref().unwrap().invocation;
+        let state = self.runs.get_mut(&run).unwrap();
+        if let Barrier::Flush(invocation) = barrier {
+            let revision = state.journal.as_ref().unwrap().revision;
             actions.push((
                 run,
                 Action::Flushed {
                     invocation,
-                    revision: state.journal.as_ref().unwrap().revision,
+                    revision,
                     committed: false,
                 },
             ));
-            if !state.cancelled {
-                state.cancelled = true;
-                actions.push((run, Action::Cancel { invocation }));
-            }
-        } else {
-            if barrier == Barrier::Launch {
-                self.active = None;
-            }
-            actions.push(self.finish(
-                run,
-                Outcome::PersistenceError {
-                    message: message.into(),
-                },
-            ));
         }
+        let stopping = state.stopping();
+        state.persistence_error = Some(message.into());
+        if !stopping {
+            state.stop(run, actions);
+        }
+        self.progress(run, actions);
+    }
+
+    fn failed(&mut self, run: u32, actions: &mut Vec<(u32, Action)>) {
+        let failure = self
+            .runs
+            .get_mut(&run)
+            .unwrap()
+            .workflow
+            .failure
+            .take()
+            .unwrap();
+        let outcome = Outcome::Failed {
+            invocation: failure.invocation,
+            message: failure.message,
+        };
+        actions.push(self.finish(run, outcome));
     }
 
     fn progress(&mut self, run: u32, actions: &mut Vec<(u32, Action)>) {
         let state = self.runs.get_mut(&run).unwrap();
+        if state.saving.is_some() {
+            return;
+        }
+        // Process already returned siblings before invoking a reserved grant:
+        // a failed sibling must be able to stop that launch.
+        if state.launching.is_some()
+            && !state
+                .pending
+                .iter()
+                .any(|c| matches!(c, Change::Return { .. }))
+        {
+            let invocation = state.launching.take().unwrap();
+            actions.push((run, state.invoke(invocation)));
+        }
+        if let Some(change) = state.pending.pop_front() {
+            let barrier = state.apply(change);
+            if barrier == Barrier::Failure {
+                state.stop(run, actions);
+            } else if state.journal.is_some() {
+                self.save(run, barrier, actions);
+                return;
+            }
+        }
+        if state.stopping() && !state.grants.is_empty() {
+            return;
+        }
+        if let Some(message) = state.persistence_error.take() {
+            actions.push(self.finish(run, Outcome::PersistenceError { message }));
+            return;
+        }
+        if let Some(failure) = &state.workflow.failure {
+            if let Some(journal) = &mut state.journal
+                && failure.invocation.is_some()
+            {
+                journal.attempts.clear();
+                self.save(run, Barrier::Failure, actions);
+            } else {
+                self.failed(run, actions);
+            }
+            return;
+        }
+        if state.cancelled && !state.workflow.completed() {
+            actions.push(self.finish(run, Outcome::Cancelled));
+            return;
+        }
         let workflow = &mut state.workflow;
-        if let Some(failure) = workflow.failure.take() {
-            let outcome = Outcome::Failed {
-                invocation: failure.invocation,
-                message: failure.message,
+        if state.grants.is_empty()
+            && let Some(journal) = &state.journal
+            && let Some(index) = workflow.uncertain(&journal.attempts)
+        {
+            let outcome = Outcome::Uncertain {
+                attempt: journal.attempts[index].clone(),
+                revision: journal.revision,
+                metadata: journal.metadata.clone(),
             };
             actions.push(self.finish(run, outcome));
             return;
@@ -532,8 +678,6 @@ impl Scheduler {
                 .map(|(id, output)| (id, output.reference.unwrap()))
                 .collect();
             actions.push(self.finish(run, Outcome::Completed { outputs }));
-        } else if state.cancelled {
-            actions.push(self.finish(run, Outcome::Cancelled));
         } else {
             self.enqueue(run);
         }
@@ -546,8 +690,12 @@ impl Scheduler {
     }
 
     fn enqueue(&mut self, run: u32) {
-        let workflow = &self.runs[&run].workflow;
+        let state = &self.runs[&run];
+        let workflow = &state.workflow;
         let mut queued = [false; MAX_TASKS];
+        for &task in state.grants.values() {
+            queued[task] = true;
+        }
         for &(owner, task) in &self.ready {
             if owner == run {
                 queued[task] = true;
@@ -564,67 +712,46 @@ impl Scheduler {
     }
 
     fn grant(&mut self, actions: &mut Vec<(u32, Action)>) -> bool {
+        let mut available = self.lanes.clone();
+        available.entry("default".into()).or_insert(1);
+        for state in self.runs.values() {
+            for &index in state.grants.values() {
+                let lane = &state.workflow.definition.tasks[index].lane;
+                *available.get_mut(lane).unwrap() -= 1;
+            }
+        }
         // max_by_key takes the last tie, so traverse newest first.
         let Some((index, _)) = self
             .ready
             .iter()
             .enumerate()
             .rev()
-            .filter(|(_, (id, _))| self.runs[id].saving.is_none())
+            .filter(|(_, (id, index))| {
+                let state = &self.runs[id];
+                !state.stopping()
+                    && state.saving.is_none()
+                    && available[&state.workflow.definition.tasks[*index].lane] > 0
+            })
             .max_by_key(|(_, (id, task))| {
                 let workflow = &self.runs[id].workflow;
                 let definition = &workflow.definition;
-                (
-                    definition.priority,
-                    workflow.tails[&definition.tasks[*task].id],
-                )
+                let task = &definition.tasks[*task];
+                (definition.priority, workflow.tails[&task.id], task.weight)
             })
         else {
             return false;
         };
         let (run, task) = self.ready.remove(index);
         self.last_invocation += 1;
-        self.active = Some(Grant {
-            run,
-            invocation: self.last_invocation,
-            task,
-            attempt: None,
-        });
-        if self.runs[&run].journal.is_some() {
+        let invocation = self.last_invocation;
+        let state = self.runs.get_mut(&run).unwrap();
+        state.grants.insert(invocation, task);
+        if state.journal.is_some() {
+            state.launching = Some(invocation);
             self.save(run, Barrier::Launch, actions);
         } else {
-            actions.push(self.invoke());
+            actions.push((run, state.invoke(invocation)));
         }
         true
-    }
-
-    fn invoke(&self) -> (u32, Action) {
-        let grant = self.active.as_ref().unwrap();
-        let run = grant.run;
-        let state = &self.runs[&run];
-        let workflow = &state.workflow;
-        let task = &workflow.definition.tasks[grant.task];
-        let step = workflow.definition.step(&task.id, &workflow.rounds);
-        let bindings = task
-            .dependencies
-            .iter()
-            .map(|id| (id.clone(), workflow.outputs[id].reference.unwrap()))
-            .collect();
-        let durable = state.journal.as_ref().map(|journal| Context {
-            attempt: grant.attempt.clone().unwrap(),
-            revision: journal.revision,
-            metadata: journal.metadata.clone(),
-        });
-        (
-            run,
-            Action::Invoke {
-                callback: step.callback.to_owned(),
-                invocation: grant.invocation,
-                bindings,
-                iteration: step.iteration.unwrap_or_else(initial_iteration),
-                failures: step.failures(),
-                durable,
-            },
-        )
     }
 }

@@ -6,10 +6,10 @@ use crate::workflow::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub type Values = BTreeMap<String, Value>;
-const SCHEMA: u32 = 1;
+const SCHEMA: u32 = 2;
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -91,7 +91,7 @@ impl Attempt {
 #[serde(tag = "status", rename_all = "camelCase", deny_unknown_fields)]
 pub enum State {
     Ready,
-    Running { attempt: Attempt },
+    Running { attempts: Vec<Attempt> },
     Completed,
     Failed { task: String, message: String },
 }
@@ -122,6 +122,7 @@ pub(super) struct Journal {
     pub revision: u32,
     pub writer: String,
     pub metadata: Values,
+    pub attempts: Vec<Attempt>,
 }
 
 impl Journal {
@@ -160,12 +161,13 @@ impl Journal {
             writer,
             revision: 0,
             metadata: Values::new(),
+            attempts: Vec::new(),
         };
         let Some(saved) = snapshot else {
             if recovery.is_some() {
                 return Err("recovery requires a committed checkpoint");
             }
-            journal.snapshot(workflow, None).check_size(budget)?;
+            journal.snapshot(workflow).check_size(budget)?;
             return Ok((journal, Resume::Continue));
         };
         if saved.schema_version != SCHEMA {
@@ -191,29 +193,28 @@ impl Journal {
             .into_iter()
             .map(|(id, value)| (id, Output::restored(value)))
             .collect();
-        let interrupted = match saved.state {
+        match saved.state {
             State::Failed { task, message } => {
                 workflow.failure = Some(Failure {
                     task,
                     message,
                     invocation: None,
                 });
-                None
             }
-            State::Running { attempt } => Some(attempt),
-            _ => None,
-        };
-        let action = workflow.resume(interrupted, recovery, journal.revision)?;
+            State::Running { attempts } => journal.attempts = attempts,
+            _ => {}
+        }
+        let action = workflow.resume(&mut journal.attempts, recovery, journal.revision)?;
         if matches!(action, Resume::Commit) {
-            journal.snapshot(workflow, None).check_size(budget)?;
+            journal.snapshot(workflow).check_size(budget)?;
         }
         Ok((journal, action))
     }
 
-    pub fn snapshot(&self, workflow: &Workflow, attempt: Option<&Attempt>) -> Snapshot {
-        let state = if let Some(attempt) = attempt {
+    pub fn snapshot(&self, workflow: &Workflow) -> Snapshot {
+        let state = if !self.attempts.is_empty() {
             State::Running {
-                attempt: attempt.clone(),
+                attempts: self.attempts.clone(),
             }
         } else if let Some(failure) = &workflow.failure {
             State::Failed {
@@ -286,26 +287,42 @@ impl Snapshot {
             return Err("inconsistent checkpoint completion");
         }
         match &self.state {
-            State::Running { attempt } => {
-                let launch = attempt
-                    .attempt_id
-                    .rsplit_once(':')
-                    .and_then(|(_, n)| n.parse::<u32>().ok())
-                    .filter(|n| (1..=self.revision).contains(n))
-                    .ok_or("invalid outstanding attempt")?;
-                if !ready(&attempt.task)
-                    || self.outputs.contains_key(&attempt.task)
-                    || *attempt
-                        != Attempt::new(
-                            &self.workflow_id,
-                            &self.run_key,
-                            &attempt.task,
-                            self.fingerprint.step(&attempt.task, &self.rounds),
-                            &self.writer,
-                            launch,
-                        )
-                {
-                    return Err("invalid outstanding attempt");
+            State::Running { attempts } => {
+                if attempts.is_empty() || attempts.len() > tasks.len() {
+                    return Err("invalid outstanding attempts");
+                }
+                let mut seen = BTreeSet::new();
+                let mut previous = 0;
+                for attempt in attempts {
+                    // A later reconciliation can have a different writer from
+                    // the original launch. Launch revisions are unique and ordered.
+                    let (writer, revision) = attempt
+                        .attempt_id
+                        .rsplit_once(':')
+                        .ok_or("invalid outstanding attempt")?;
+                    let launch = revision
+                        .parse::<u32>()
+                        .map_err(|_| "invalid outstanding attempt")?;
+                    if !valid_id(writer)
+                        || launch <= previous
+                        || launch > self.revision
+                        || (launch == self.revision && writer != self.writer)
+                        || !seen.insert(&attempt.task)
+                        || !ready(&attempt.task)
+                        || self.outputs.contains_key(&attempt.task)
+                        || *attempt
+                            != Attempt::new(
+                                &self.workflow_id,
+                                &self.run_key,
+                                &attempt.task,
+                                self.fingerprint.step(&attempt.task, &self.rounds),
+                                writer,
+                                launch,
+                            )
+                    {
+                        return Err("invalid outstanding attempt");
+                    }
+                    previous = launch;
                 }
             }
             State::Failed { task, .. } if !ready(task) || self.outputs.contains_key(task) => {

@@ -83,6 +83,11 @@ class Effective(TypedDict):
     writable: bool
 
 
+class GraphPlan(TypedDict):
+    order: list[str]
+    tails: dict[str, int]
+
+
 class Info(TypedDict):
     baseSha: str
     branch: str
@@ -230,6 +235,7 @@ class Reply2(TypedDict):
 
 
 class Params(TypedDict):
+    lanes: NotRequired[dict[str, Any] | None]
     policy: NotRequired[Policy | None]
     protocolVersion: int
     repository: NotRequired[str | None]
@@ -315,44 +321,44 @@ class Request9(TypedDict):
     params: Params6
 
 
-class Params8(TypedDict):
+class Params9(TypedDict):
     error: NotRequired[str | None]
     handleId: int
     invocation: int
     output: NotRequired[Completion | None]
 
 
-class Request11(TypedDict):
+class Request12(TypedDict):
     id: int
     kind: Literal['request']
     method: Literal['graph.respond']
-    params: Params8
+    params: Params9
 
 
-class Params9(TypedDict):
+class Params10(TypedDict):
     changes: dict[str, Any]
     handleId: int
     invocation: int
 
 
-class Request12(TypedDict):
+class Request13(TypedDict):
     id: int
     kind: Literal['request']
     method: Literal['graph.flush']
-    params: Params9
+    params: Params10
 
 
-class Params10(TypedDict):
+class Params11(TypedDict):
     committed: NotRequired[int | None]
     handleId: int
     revision: int
 
 
-class Request13(TypedDict):
+class Request14(TypedDict):
     id: int
     kind: Literal['request']
     method: Literal['graph.saved']
-    params: Params10
+    params: Params11
 
 
 class ResultBody4(TypedDict):
@@ -361,6 +367,10 @@ class ResultBody4(TypedDict):
 
 class ResultBody5(TypedDict):
     handleId: int
+
+
+class ResultBody6(TypedDict):
+    plan: GraphPlan
 
 
 class Round(TypedDict):
@@ -373,7 +383,7 @@ class State1(TypedDict):
 
 
 class State2(TypedDict):
-    attempt: Attempt
+    attempts: list[Attempt]
     status: Literal['running']
 
 
@@ -405,7 +415,9 @@ class StreamLimits(TypedDict):
 class Task(TypedDict):
     dependencies: list[str]
     id: str
+    lane: NotRequired[str]
     outputSchema: NotRequired[dict[str, Any] | None]
+    weight: NotRequired[int]
 
 
 class Transcript(TypedDict):
@@ -498,6 +510,17 @@ class Request7(TypedDict):
     params: Params5
 
 
+class Params7(TypedDict):
+    tasks: list[Task]
+
+
+class Request10(TypedDict):
+    id: int
+    kind: Literal['request']
+    method: Literal['graph.plan']
+    params: Params7
+
+
 class ResultBody1(TypedDict):
     capabilities: list[str]
     maxFrameBytes: int
@@ -517,7 +540,7 @@ class ResultBody3(TypedDict):
     verification: Verification
 
 
-type ResultBody = ResultBody1 | ResultBody2 | ResultBody3 | ResultBody4 | ResultBody5 | dict[
+type ResultBody = ResultBody1 | ResultBody2 | ResultBody3 | ResultBody4 | ResultBody5 | ResultBody6 | dict[
     str, Any
 ]
 
@@ -571,21 +594,21 @@ class Reply3(TypedDict):
 type Reply = Reply1 | Reply2 | Reply3
 
 
-class Params7(TypedDict):
+class Params8(TypedDict):
     durable: NotRequired[Durable | None]
     loops: NotRequired[list[VerificationLoop]]
     priority: int
     tasks: list[Task]
 
 
-class Request10(TypedDict):
+class Request11(TypedDict):
     id: int
     kind: Literal['request']
     method: Literal['graph.start']
-    params: Params7
+    params: Params8
 
 
-type Request = Request1 | Request2 | Request3 | Request4 | Request5 | Request6 | Request7 | Request8 | Request9 | Request10 | Request11 | Request12 | Request13
+type Request = Request1 | Request2 | Request3 | Request4 | Request5 | Request6 | Request7 | Request8 | Request9 | Request10 | Request11 | Request12 | Request13 | Request14
 
 
 type Frame = Request | Reply | Chunk

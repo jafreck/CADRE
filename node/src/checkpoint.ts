@@ -111,22 +111,32 @@ export interface Checkpoint {
 }
 
 export function checkpointView(data: Context, flush: (changes: Record<string, unknown>) => Promise<number>) {
-  const changes: Record<string, unknown> = Object.create(null);
+  const metadata = new Map(Object.entries(data.metadata));
+  let changes: Record<string, unknown> = Object.create(null);
   const view: Checkpoint = {
     attempt: data.attempt,
     get revision() { return data.revision; },
     getMetadata(key) {
-      return structuredClone(Object.hasOwn(changes, key) ? changes[key] :
-        Object.hasOwn(data.metadata, key) ? data.metadata[key] : undefined);
+      return structuredClone(metadata.get(key));
     },
     setMetadata(key, value) {
       if (typeof key !== "string" || !key.isWellFormed()) throw new TypeError("Invalid metadata key");
       portable(value);
       changes[key] = structuredClone(value);
+      metadata.set(key, changes[key]);
     },
     async flush() {
-      data.revision = await flush(changes);
+      // Completion must not reapply flushed keys over a sibling's later writes.
+      const batch = changes;
+      const committed = flush(batch);
+      changes = Object.create(null);
+      try {
+        data.revision = await committed;
+      } catch (error) {
+        changes = Object.assign(batch, changes);
+        throw error;
+      }
     },
   };
-  return { view, changes };
+  return { view, get changes() { return changes; } };
 }

@@ -119,6 +119,46 @@ def check(root: Path, logs: Path, mode: str) -> dict:
                     "descendantLockReleased": True}
 
 
+def overlapping_checks(root: Path, logs: Path) -> None:
+    with subprocess.Popen(["target/debug/cadre-runtime", "serve"], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, text=True) as child:
+        assert child.stdin and child.stdout
+
+        stdout = child.stdout
+
+        def read() -> dict:
+            return json.loads(stdout.readline())
+
+        request(child, 1, "runtime.hello", protocolVersion=1, policy=policy(root, logs), lanes={"default": 2})
+        assert read()["kind"] == "ok"
+        active = []
+        for i in (2, 3):
+            request(child, i, "graph.start", priority=0, tasks=[{"id": "verify", "dependencies": []}],
+                    loops=[{"body": "verify", "repair": "repair", "maxIterations": 2}])
+            handle = read()["result"]["handleId"]
+            event = read()
+            assert event["handleId"] == handle and event["event"]["callback"] == "verify"
+            active.append((handle, event["event"]["invocation"]))
+        for i, ((_, invocation), program) in enumerate(zip(active, ("true", "false")), 4):
+            request(child, i, "sandbox.check", invocation=invocation, commands=[{"program": f"/usr/bin/{program}"}])
+        outcomes = {r["id"]: r["result"]["verification"] for r in (read(), read())}
+        assert outcomes[4]["failures"] == [] and outcomes[5]["failures"][0]["reason"] == "exit 1"
+        request(child, 6, "sandbox.check", invocation=active[0][1], commands=[{"program": "/usr/bin/true"}])
+        assert read()["error"]["code"] == "DUPLICATE_CHECK"
+        for i, (handle, invocation) in enumerate(active, 7):
+            request(child, i, "graph.respond", handleId=handle, invocation=invocation)
+            assert read()["kind"] == "ok"
+            event = read()
+            assert event["handleId"] == handle
+            if i == 7:
+                assert event["event"]["outcome"]["status"] == "completed"
+            else:
+                assert event["event"]["callback"] == "repair"
+                assert event["event"]["failures"] == outcomes[5]["failures"]
+        child.stdin.close()
+        assert child.wait(timeout=5) == 0
+
+
 def storage_limit() -> None:
     signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
     resource.setrlimit(resource.RLIMIT_FSIZE, (65536, 65536))
@@ -163,6 +203,8 @@ def recording(root: Path, logs: Path, disk_full: bool) -> None:
 
 
 records = []
+with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as logs:
+    overlapping_checks(Path(directory), Path(logs))
 for scenario in ("cancel", "stdin-eof", "runtime-death", "pressure", "stall"):
     with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as logs:
         records.append(check(Path(directory), Path(logs), scenario))

@@ -58,6 +58,57 @@ test("abort holds the slot through callback cleanup and drains settlement", asyn
   assert.deepEqual(order, ["settled", "next"]);
 });
 
+test("direct leaves share priority, weight and cancellation with graphs but not other lanes", async () => {
+  await using session = await Session.open(binary, undefined, undefined, { lanes: { work: 1, git: 1 } });
+  const release = Promise.withResolvers<void>();
+  const held = await session.start([task("hold", () => release.promise, [], { lane: "work" })]);
+  const order: string[] = [];
+  const start = task("start", () => order.push("start"), [], { lane: "work", weight: 2 });
+  const end = task("end", () => order.push("end"), [start], { lane: "work" });
+  assert.deepEqual(await session.plan([end, start]), { order: ["start", "end"], tails: { start: 3, end: 1 } });
+  const graph = await session.start([end, start]);
+  const direct = session.runSlot(() => order.push("heavy"), { lane: "work", weight: 4 });
+  const urgent = session.runSlot(() => order.push("urgent"), { lane: "work", priority: 1 });
+  const stop = new AbortController();
+  const dropped = assert.rejects(session.runSlot(() => order.push("cancelled"),
+    { lane: "work", signal: stop.signal }), { name: "AbortError" });
+  const native = new Map();
+  assert.equal(await session.runSlot(() => native, { lane: "git" }), native);
+  stop.abort();
+  await dropped;
+  assert.deepEqual(order, []);
+  release.resolve();
+  await Promise.all([held.result, graph.result, direct, urgent]);
+  assert.deepEqual(order, ["urgent", "heavy", "start", "end"]);
+});
+
+test("cancellation drains both siblings without aborting a competing handle", async () => {
+  await using session = await Session.open(binary, undefined, undefined, { lanes: { default: 3 } });
+  const stop = new AbortController();
+  const release = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const cleaning = Promise.withResolvers<void>();
+  let active = 0, aborted = 0, settled = 0;
+  const siblings = ["a", "b"].map(id => task(id, async ({ signal }) => {
+    signal.addEventListener("abort", () => { if (++aborted === 2) cleaning.resolve(); }, { once: true });
+    if (++active === 2) entered.resolve();
+    await release.promise;
+    settled++;
+  }));
+  const run = await session.start(siblings, { signal: stop.signal });
+  const cancelled = assert.rejects(run.result, { name: "AbortError" }).then(() => assert.equal(settled, 2));
+  await entered.promise;
+  const survivor = session.runSlot(async ({ signal }) => {
+    await cleaning.promise;
+    assert.equal(signal.aborted, false);
+    return "unaffected";
+  });
+  stop.abort();
+  assert.equal(await survivor, "unaffected");
+  release.resolve();
+  await cancelled;
+});
+
 test("close signals running work, cancels waiters and stops admission", async () => {
   const session = await Session.open(binary);
   const entered = Promise.withResolvers<void>();
@@ -126,6 +177,70 @@ function memoryStore(): CheckpointStore {
 }
 
 const identity = { workflowId: "example", version: "1", runKey: "key" };
+
+test("a cancelled sibling's cleanup cannot replace the failing durable callback's cause", async () => {
+  await using session = await Session.open(binary, undefined, undefined, { lanes: { default: 2 } });
+  const entered = Promise.withResolvers<void>();
+  const cause = new Error("original failure");
+  const fail = task("fail", async () => { await entered.promise; throw cause; });
+  const sibling = task("sibling", async ({ signal }) => {
+    const aborted = Promise.withResolvers<void>();
+    signal.addEventListener("abort", () => aborted.resolve(), { once: true });
+    entered.resolve();
+    await aborted.promise;
+    throw new Error("cleanup failed");
+  });
+  const run = await session.start([fail, sibling], { durable: { ...identity, store: memoryStore() } });
+  await assert.rejects(run.result, (error: unknown) => error instanceof Error && error.cause === cause);
+});
+
+test("overlapping sibling flushes observe their own serialized commits and never replay old writes", async () => {
+  await using session = await Session.open(binary, undefined, undefined, { lanes: { default: 2 } });
+  const entered = Promise.withResolvers<void>();
+  const saving = Promise.withResolvers<void>();
+  const requested = Promise.withResolvers<void>();
+  const committed = Promise.withResolvers<void>();
+  const store = memoryStore();
+  const save = store.save;
+  let writing = false;
+  store.save = async (key, expected, snapshot) => {
+    assert(!writing);
+    writing = true;
+    if (snapshot.metadata.shared === "a") {
+      assert(snapshot.state.status === "running" && snapshot.state.attempts.length === 2);
+      saving.resolve();
+      await requested.promise;
+    }
+    const revision = await save(key, expected, snapshot);
+    writing = false;
+    return revision;
+  };
+  const a = task("a", async ({ checkpoint }) => {
+    assert(checkpoint);
+    await entered.promise;
+    checkpoint.setMetadata("shared", "a");
+    await checkpoint.flush();
+    await committed.promise;
+    assert.equal(checkpoint.getMetadata("shared"), "a");
+    return checkpoint.revision;
+  });
+  const b = task("b", async ({ checkpoint }) => {
+    assert(checkpoint);
+    entered.resolve();
+    await saving.promise;
+    assert.equal(checkpoint.getMetadata("shared"), undefined);
+    checkpoint.setMetadata("shared", "b");
+    requested.resolve();
+    await checkpoint.flush();
+    assert.equal((await store.load("key"))?.metadata.shared, "b");
+    committed.resolve();
+    return checkpoint.revision;
+  });
+  const run = await session.start([a, b], { durable: { ...identity, store } });
+  const outputs = await run.result;
+  assert(outputs.output(a) < outputs.output(b));
+  assert.equal((await store.load("key"))?.metadata.shared, "b");
+});
 
 test("a durable flush waits for commit, including inside an unfinished callback", async () => {
   await using session = await Session.open(binary);
