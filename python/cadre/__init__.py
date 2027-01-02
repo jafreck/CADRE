@@ -196,7 +196,7 @@ class Session(Transport):
             "params": {"tasks": definitions, "priority": priority, "awaitCompletion": self._completed is not None,
                        "loops": policies},
         }
-        if self._settled is not None or (loops and self._settlements):
+        if self._settlements:
             request["params"]["observeAttempts"] = True
         started = await self._admit(request, run)
         _, cancelled = await _shield(started)

@@ -540,6 +540,8 @@ class Run:
             self._hooks.add(hook)
             hook.add_done_callback(self._hook_done)
         elif event["type"] == "attemptSettled":
+            if event["status"] != "failed":
+                self._causes.pop(event["invocation"], None)
             self._completions.pop(event["invocation"], None)
             if event["status"] != "success":
                 self._values.pop(event["invocation"], None)
@@ -575,6 +577,8 @@ class Run:
             self._values.clear()
             self._tasks.clear()
             self._causes.clear()
+            self._repairs.clear()
+            self._context = None
             self._iterations.clear()
             self._selected.clear()
             if outcome["status"] == "cancelled" and self._hooks:
@@ -622,12 +626,14 @@ class Run:
             recover = control.recover
             if recover is None or event["atLimit"]:
                 raise RuntimeError("Unexpected recovery")
-            cause = self._causes.get(failure, RuntimeError("Loop body failed"))
             name, suffix = "recover", 0
             while name in bindings:
                 suffix += 1
                 name = f"recover{suffix}"
-            return "recover", (Task(name, lambda ctx: recover(ctx, cause), parent.dependencies),)
+            def repair(ctx: Context) -> Awaitable[object]:
+                return recover(ctx, self._causes.pop(failure, RuntimeError("Loop body failed")))
+
+            return "recover", (Task(name, repair, parent.dependencies),)
 
         iteration = event["iteration"]
         previous = event.get("previous")

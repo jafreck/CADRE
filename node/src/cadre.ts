@@ -283,7 +283,7 @@ export class Session implements AsyncDisposable {
     const { handleId } = await this.#transport.send({
       ...this.#transport.header(), method: "graph.start",
       params: { priority, awaitCompletion: Boolean(this.#options.onAttemptCompleted), ...graph,
-        ...((this.#options.onAttemptSettled || (graph.loops.length && this.#settlements)) && { observeAttempts: true }) },
+        ...(this.#settlements && { observeAttempts: true }) },
     }, run, signal);
     if (handleId === undefined) throw new Error("Missing run handle");
     if (signal && this.#transport.runs.has(handleId)) {
@@ -300,7 +300,8 @@ export class Session implements AsyncDisposable {
     const control = async (method: "graph.pause" | "graph.resume") => {
       await this.#transport.send({ ...this.#transport.header(), method, params: { handleId } });
     };
-    return { result: run.done.promise, get hookErrors(): readonly unknown[] { return run.hookErrors; },
+    const hookErrors: readonly unknown[] = run.hookErrors;
+    return { result: run.done.promise, hookErrors,
       pause: () => control("graph.pause"), resume: () => control("graph.resume") };
   }
 

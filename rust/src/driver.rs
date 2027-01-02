@@ -68,7 +68,7 @@ impl State {
 
     fn build(&mut self, handle_id: u32, event: Action) -> Command {
         let built = catch_unwind(AssertUnwindSafe(|| {
-            self.scopes.build(&event, &self.values, &self.causes)
+            self.scopes.build(&event, &self.values, &mut self.causes)
         }))
         .unwrap_or_else(|_| Err(Error::Callback("Graph builder panicked".into())));
         let (decision, tasks, error) = match built {
@@ -549,6 +549,9 @@ impl Driver {
                 status,
                 message,
             } => {
+                if status != AttemptStatus::Failed {
+                    state.causes.remove(&invocation);
+                }
                 if status != AttemptStatus::Success {
                     state.values.remove(&invocation);
                 }

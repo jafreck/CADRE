@@ -164,6 +164,7 @@ export class Callbacks {
         break;
       }
       case "attemptSettled": {
+        if (event.status !== "failed") this.causes.delete(event.invocation);
         this.completions.delete(event.invocation);
         if (event.status !== "success") this.values.delete(event.invocation);
         if (!this.#options.onAttemptSettled) break;
@@ -198,6 +199,8 @@ export class Callbacks {
           else this.cancelled();
         } else throw new Error("Unknown outcome");
         this.completions.clear();
+        this.causes.clear();
+        this.repairs.clear();
         this.values.clear();
         this.#scopes.clear();
         this.#transport.runs.delete(handleId);
@@ -227,10 +230,13 @@ export class Callbacks {
     if (failure != null) {
       const { recover } = options;
       if (!recover || event.atLimit) throw new Error("Unexpected recovery request");
-      const cause = this.causes.has(failure) ? this.causes.get(failure) : new Error("Loop body failed");
       let id = "recover";
       for (let i = 1; Object.hasOwn(event.bindings, id); i++) id = `recover${i}`;
-      return { decision: "recover", children: [task(id, ctx => recover(ctx, cause), dependencies)] };
+      return { decision: "recover", children: [task(id, ctx => {
+        const cause = this.causes.has(failure) ? this.causes.get(failure) : new Error("Loop body failed");
+        this.causes.delete(failure);
+        return recover(ctx, cause);
+      }, dependencies)] };
     }
     if (event.previous) {
       const previous = this.#entries(event.previous);

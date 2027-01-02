@@ -121,7 +121,7 @@ impl Scopes {
         &mut self,
         event: &Action,
         values: &Values,
-        causes: &BTreeMap<u32, Error>,
+        causes: &mut BTreeMap<u32, Error>,
     ) -> Result<(Option<Decision>, Vec<Task>)> {
         let mut children = Graph::new();
         let mut imports = BTreeMap::new();
@@ -164,6 +164,9 @@ impl Scopes {
                     .as_ref()
                     .map(|refs| self.view(last_scope, refs, values))
                     .transpose()?;
+                if last_scope != 0 {
+                    self.scopes.remove(&last_scope);
+                }
                 let entry = self.entry_mut(*scope, task)?;
                 entry.child_scope = *child_scope;
                 let decision = match &entry.node.kind {
@@ -186,8 +189,7 @@ impl Scopes {
                             .filter(|_| !at_limit)
                             .ok_or_else(|| Error::Graph("unexpected recovery request".into()))?;
                         let cause = failure
-                            .and_then(|id| causes.get(&id))
-                            .cloned()
+                            .and_then(|id| causes.remove(&id))
                             .unwrap_or_else(|| Error::Callback("loop body failed".into()));
                         let mut name = "recover".to_owned();
                         let mut i = 1;
