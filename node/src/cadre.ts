@@ -249,6 +249,7 @@ export class Session implements AsyncDisposable {
   readonly #before: SessionOptions["onBeforeAttempt"];
   readonly #completed: SessionOptions["onAttemptCompleted"];
   readonly #settled: SessionOptions["onAttemptSettled"];
+  #settlements = false;
   #limits!: StreamLimits;
   #tail = Buffer.alloc(0);
 
@@ -322,6 +323,7 @@ export class Session implements AsyncDisposable {
         throw new Error("Incompatible runtime");
       }
       session.#limits = validateLimits(hello.streamLimits);
+      session.#settlements = hello.capabilities.includes("attemptSettled");
       return session;
     } catch (error) {
       session.#child.kill("SIGKILL");
@@ -469,7 +471,7 @@ export class Session implements AsyncDisposable {
     const { handleId } = await this.#send({
       ...this.#header(), method: "graph.start",
       params: { priority, awaitCompletion: Boolean(this.#completed), loops, tasks: lower(tasks),
-        ...(this.#settled && { observeAttempts: true }) },
+        ...((this.#settled || (loops.length && this.#settlements)) && { observeAttempts: true }) },
     }, run);
     if (handleId === undefined) throw new Error("Missing run handle");
     if (signal && this.#runs.has(handleId)) {
@@ -626,8 +628,11 @@ export class Session implements AsyncDisposable {
         break;
       }
       case "attemptSettled": {
+        run.completions.delete(event.invocation);
+        if (event.status !== "success") run.values.delete(event.invocation);
+        if (!this.#settled) break;
         const attempt = run.attempts.get(event.invocation);
-        if (!attempt || !this.#settled) throw new Error("Unexpected attempt settlement");
+        if (!attempt) throw new Error("Unexpected attempt settlement");
         run.attempts.delete(event.invocation);
         const warn = (cause: unknown) => process.emitWarning(new Error("Attempt observer failed", { cause }));
         try {
@@ -656,6 +661,8 @@ export class Session implements AsyncDisposable {
           if (run.hooks.size) this.#draining.add(run);
           else run.cancelled();
         } else throw new Error("Unknown outcome");
+        run.completions.clear();
+        run.values.clear();
         this.#runs.delete(handleId);
         break;
       }

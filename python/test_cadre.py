@@ -1,6 +1,7 @@
 import asyncio
 import os
 import unittest
+import weakref
 from pathlib import Path
 from unittest.mock import patch
 
@@ -508,6 +509,30 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
                 await failed.result()
             self.assertIs(error.exception.__cause__, cause)
             self.assertEqual(await session.run_slot(reusable), "ok")
+
+    async def test_discarded_verification_output_is_released_before_repair(self) -> None:
+        class Candidate:
+            pass
+
+        refs: list[weakref.ReferenceType[Candidate]] = []
+
+        async def verify(ctx: Context) -> Candidate:
+            await ctx.check([], policies=[{"name": "check", "failure": None if refs else "retry"}])
+            value = Candidate()
+            refs.append(weakref.ref(value))
+            return value
+
+        async def repair(_: Context) -> None:
+            self.assertIsNone(refs[0]())
+
+        async def completed(_: CompletedAttempt) -> None:
+            pass
+
+        async with Session(runtime=BINARY, policy={"root": str(ROOT / "tests")},
+                           on_attempt_completed=completed) as session:
+            body = Task("verify", verify)
+            run = await session.start([body], loops=[VerificationLoop(body, "repair", repair, 2)])
+            self.assertIs((await run.result()).output(body), refs[1]())
 
     async def test_bad_values_fail_before_consumers(self) -> None:
         cycle: list[object] = []

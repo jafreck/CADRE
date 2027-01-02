@@ -398,9 +398,12 @@ class Run:
             self._hooks.add(hook)
             hook.add_done_callback(self._hook_done)
         elif event["type"] == "attemptSettled":
+            self._completions.pop(event["invocation"], None)
+            if event["status"] != "success":
+                self._values.pop(event["invocation"], None)
             observer = self._session._settled
             if observer is None:
-                raise RuntimeError("Unexpected attempt settlement")
+                return
             attempt = self._attempts.pop(event["invocation"])
             notification = SettledAttempt(**vars(attempt), status=event["status"], message=event.get("message"))
             try:
@@ -413,6 +416,7 @@ class Run:
                 raise RuntimeError("Unknown invocation")
             asyncio.get_running_loop().call_soon(active.cancel)
         elif event["type"] == "finish":
+            self._completions.clear()
             outcome = event["outcome"]
             if outcome["status"] == "completed":
                 self._result = Outputs(self._tasks, outcome["outputs"], self._values)
@@ -423,11 +427,13 @@ class Run:
                     self._error.__cause__ = self._causes.get(origin)
             elif outcome["status"] == "cancelled":
                 if self._hooks:
+                    self._values.clear()
                     self._session._draining.add(self)
                     return
                 self._cancelled()
             else:
                 raise RuntimeError("Unknown outcome")
+            self._values.clear()
             self._finished.set()
         else:
             raise RuntimeError("Unknown runtime action")
@@ -539,6 +545,7 @@ class Session:
         self._before = on_before_attempt
         self._completed = on_attempt_completed
         self._settled = on_attempt_settled
+        self._settlements = False
         self.workspace = Workspace(self, None)
         self._limits: wire.StreamLimits
         self._ids = itertools.count(1)
@@ -582,6 +589,7 @@ class Session:
                     or (self._repository and "workspace" not in hello.get("capabilities", []))):
                 raise RuntimeError("Incompatible runtime")
             bounds = hello.get("streamLimits")
+            self._settlements = "attemptSettled" in hello.get("capabilities", [])
             if not bounds or not (0 < bounds["chunkBytes"] <= _LIMIT // 2 and 0 < bounds["captureBytes"] <= _LIMIT
                                   and _LIMIT <= bounds["logicalBytes"] <= 0xffffffff and 0 < bounds["inFlightBytes"] <= 0xffffffff
                                   and bounds["resultBytes"] > 0
@@ -711,7 +719,7 @@ class Session:
                        "loops": [{"body": loop.body.id, "repair": loop.repair_id,
                                   "maxIterations": loop.max_iterations} for loop in loops]},
         }
-        if self._settled is not None:
+        if self._settled is not None or (loops and self._settlements):
             request["params"]["observeAttempts"] = True
         started = self._send(request, run)
         _, cancelled = await _shield(started)
