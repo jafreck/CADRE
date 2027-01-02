@@ -36,6 +36,7 @@ check: review-a review-b scheduling
 native-check: build
 	cargo test --locked --test confinement
 	timeout 40s env PYTHONPATH=python python3 tests/workspace.py
+	timeout 45s env PYTHONPATH=python python3 tests/leases.py
 	timeout 30s python3 tests/native_pipe.py
 	timeout 30s node node/native.ts > target/native-node.trace
 	timeout 30s python3 python/native.py > target/native-python.trace

@@ -54,14 +54,22 @@ async def check(root: Path) -> None:
 
         await refused(resume())
         async with Session(BINARY, policy, str(repo)) as first:
-            assert (await first.workspace.checkout("fix", base="main", base_sha=base)).head == base
+            lease = await first.workspace.checkout("fix", base="main", base_sha=base)
+            assert lease.lease_id and lease.head == base and lease.clean
+            assert await first.use(lease).inspect() == lease
+            await refused(second.use(lease).inspect())
             await refused(resume())
             await refused(workspace.prune("fix", expected_head=base))
-            await refused(first.workspace.commit("no", expected_head="stale"))
+            await refused(first.use(lease).commit("no", expected_head="stale"))
         assert path.is_dir()
         await refused(workspace.checkout("fix", base="main", base_sha=base))
-        assert (await resume()).clean
-        await workspace.release()
+        resumed = await resume()
+        assert resumed.clean and resumed.head == base and resumed.lease_id != lease.lease_id
+        await refused(second.use(lease).inspect())
+        active = second.use(resumed)
+        assert await active.inspect() == resumed
+        await active.release()
+        await refused(active.inspect())
         await refused(workspace.prune("fix", expected_head="stale"))
         await workspace.prune("fix", expected_head=base)
         assert not path.exists()
@@ -71,12 +79,12 @@ async def check(root: Path) -> None:
         (interrupted / ".git").write_text("incomplete")
         await refused(workspace.checkout("incomplete", base="main", base_sha=base, expected_head=base))
         assert interrupted.is_dir()
-        other = await workspace.checkout("other", base="main", base_sha=base)
-        assert other.head == base
+        other = second.use(await workspace.checkout("other", base="main", base_sha=base))
+        assert (await other.inspect()).head == base
         git(repo, "commit", "--allow-empty", "-qm", "Advance the base")
-        await refused(workspace.inspect())
-        await refused(workspace.commit("stale", expected_head=base))
-        await refused(workspace.release())
+        await refused(other.inspect())
+        await refused(other.commit("stale", expected_head=base))
+        await refused(other.release())
 
 
 if __name__ == "__main__":

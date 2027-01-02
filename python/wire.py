@@ -105,6 +105,7 @@ class Info(TypedDict):
     branch: str
     clean: bool
     head: str
+    leaseId: str
 
 
 class Launch(TypedDict):
@@ -125,26 +126,38 @@ class Operation1(TypedDict):
 
 
 class Operation2(TypedDict):
+    action: Literal['private']
+    revision: str
+    writable: bool
+
+
+class Operation3(TypedDict):
     action: Literal['commit']
     expectedHead: str
     message: str
 
 
-class Operation3(TypedDict):
+class Operation4(TypedDict):
     action: Literal['inspect']
 
 
-class Operation4(TypedDict):
+class Operation5(TypedDict):
+    action: Literal['publish']
+    branch: str
+    expectedHead: str
+
+
+class Operation6(TypedDict):
     action: Literal['release']
 
 
-class Operation5(TypedDict):
+class Operation7(TypedDict):
     action: Literal['prune']
     branch: str
     expectedHead: str
 
 
-type Operation = Operation1 | Operation2 | Operation3 | Operation4 | Operation5
+type Operation = Operation1 | Operation2 | Operation3 | Operation4 | Operation5 | Operation6 | Operation7
 
 
 class Outcome1(TypedDict):
@@ -263,6 +276,7 @@ class Request1(TypedDict):
 
 class Params1(TypedDict):
     invocation: NotRequired[int | None]
+    leaseId: NotRequired[str | None]
     operation: Operation
 
 
@@ -276,6 +290,7 @@ class Request2(TypedDict):
 class Params2(TypedDict):
     commands: list[Launch]
     invocation: int
+    leaseId: NotRequired[str | None]
 
 
 class Request3(TypedDict):
@@ -296,23 +311,29 @@ class Request4(TypedDict):
     params: Params3
 
 
+class Params4(TypedDict):
+    invocation: NotRequired[int | None]
+    leaseId: NotRequired[str | None]
+
+
 class Request5(TypedDict):
     id: int
     kind: Literal['request']
     method: Literal['sandbox.verify']
-    params: dict[str, Any]
+    params: Params4
 
 
-class Params4(TypedDict):
+class Params5(TypedDict):
     invocation: NotRequired[int | None]
     launch: Launch
+    leaseId: NotRequired[str | None]
 
 
 class Request6(TypedDict):
     id: int
     kind: Literal['request']
     method: Literal['sandbox.exec']
-    params: Params4
+    params: Params5
 
 
 class Request8(TypedDict):
@@ -322,7 +343,7 @@ class Request8(TypedDict):
     params: dict[str, Any]
 
 
-class Params6(TypedDict):
+class Params7(TypedDict):
     handleId: int
 
 
@@ -330,24 +351,24 @@ class Request9(TypedDict):
     id: int
     kind: Literal['request']
     method: Literal['runtime.cancel']
-    params: Params6
+    params: Params7
 
 
 class Request12(TypedDict):
     id: int
     kind: Literal['request']
     method: Literal['graph.pause']
-    params: Params6
+    params: Params7
 
 
 class Request13(TypedDict):
     id: int
     kind: Literal['request']
     method: Literal['graph.resume']
-    params: Params6
+    params: Params7
 
 
-class Params12(TypedDict):
+class Params13(TypedDict):
     error: NotRequired[str | None]
     handleId: int
     invocation: int
@@ -358,10 +379,10 @@ class Request15(TypedDict):
     id: int
     kind: Literal['request']
     method: Literal['graph.respond']
-    params: Params12
+    params: Params13
 
 
-class Params13(TypedDict):
+class Params14(TypedDict):
     changes: dict[str, Any]
     handleId: int
     invocation: int
@@ -371,10 +392,10 @@ class Request16(TypedDict):
     id: int
     kind: Literal['request']
     method: Literal['graph.flush']
-    params: Params13
+    params: Params14
 
 
-class Params14(TypedDict):
+class Params15(TypedDict):
     committed: NotRequired[int | None]
     handleId: int
     revision: int
@@ -384,7 +405,7 @@ class Request17(TypedDict):
     id: int
     kind: Literal['request']
     method: Literal['graph.saved']
-    params: Params14
+    params: Params15
 
 
 class ResultBody4(TypedDict):
@@ -529,20 +550,21 @@ class Report(TypedDict):
     stdoutTruncated: bool
 
 
-class Params5(TypedDict):
+class Params6(TypedDict):
     agent: Agent
     invocation: NotRequired[int | None]
     launch: Launch
+    leaseId: NotRequired[str | None]
 
 
 class Request7(TypedDict):
     id: int
     kind: Literal['request']
     method: Literal['agent.run']
-    params: Params5
+    params: Params6
 
 
-class Params7(TypedDict):
+class Params8(TypedDict):
     tasks: list[Task]
 
 
@@ -550,10 +572,10 @@ class Request10(TypedDict):
     id: int
     kind: Literal['request']
     method: Literal['graph.plan']
-    params: Params7
+    params: Params8
 
 
-class Params8(TypedDict):
+class Params9(TypedDict):
     error: NotRequired[str | None]
     expansion: str
     handleId: int
@@ -564,7 +586,7 @@ class Request11(TypedDict):
     id: int
     kind: Literal['request']
     method: Literal['graph.built']
-    params: Params8
+    params: Params9
 
 
 class ResultBody1(TypedDict):
@@ -641,7 +663,7 @@ class Reply3(TypedDict):
 type Reply = Reply1 | Reply2 | Reply3
 
 
-class Params11(TypedDict):
+class Params12(TypedDict):
     durable: NotRequired[Durable | None]
     loops: NotRequired[list[VerificationLoop]]
     priority: int
@@ -652,7 +674,7 @@ class Request14(TypedDict):
     id: int
     kind: Literal['request']
     method: Literal['graph.start']
-    params: Params11
+    params: Params12
 
 
 type Request = Request1 | Request2 | Request3 | Request4 | Request5 | Request6 | Request7 | Request8 | Request9 | Request10 | Request11 | Request12 | Request13 | Request14 | Request15 | Request16 | Request17

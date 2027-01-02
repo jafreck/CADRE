@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fixtureStore } from "./fixture.ts";
-import { AgentError, Recovery, Session, task, UncertainAttempt, RuntimeError,
+import { AgentError, expand, Recovery, Session, task, UncertainAttempt, RuntimeError,
   type Agent, type Context, type Durability, type Execution } from "./src/cadre.ts";
 
 const [, , root, base, scenario, phase] = process.argv;
@@ -20,11 +20,11 @@ if (saved && typeof expected !== "string") throw new Error("Missing last good co
 const lease = await session.workspace.checkout("fix", { base: "main",
   baseSha: base, expectedHead: typeof expected === "string" ? expected : null });
 assert(lease.clean);
-const { proof } = await session.verify();
+const { proof } = await session.use(lease).verify();
 assert(proof?.networkDenied && proof.protectedWriteDenied && proof.workspaceWritable);
 db.prepare("INSERT INTO openings VALUES (?, ?, ?)").run(phase, lease.head, JSON.stringify(proof));
 
-async function agent(ctx: Context, name: string, mode: string, options: Agent = { prompt: name }) {
+async function agent(ctx: Context, name: string, mode: string, options: Agent = { prompt: name }, checkout = lease) {
   const attempt = ctx.checkpoint?.attempt.attemptId ?? name;
   const reservation = db.prepare("INSERT INTO budget(attempt,name) SELECT ?,? WHERE (SELECT count(*) FROM budget WHERE state!='released') < ?")
     .run(attempt, name, scenario === "budget" ? 4 : 5);
@@ -36,7 +36,7 @@ async function agent(ctx: Context, name: string, mode: string, options: Agent = 
       .run(state, execution?.invocation ?? null, outcome?.usage.totalTokens ?? null, attempt);
     assert.equal(row.changes, 1);
   }
-  const result = await ctx.agent({ program: "/tool", args: [mode], writable: !["scan", "plan"].includes(mode),
+  const result = await ctx.use(checkout).agent({ program: "/tool", args: [mode], writable: !["scan", "plan"].includes(mode),
     network: scenario === "denied" && name === "repair" }, options).catch(error => {
     settle(error instanceof AgentError ? error.execution : undefined,
       error instanceof RuntimeError && error.problem.code === "LAUNCH_REJECTED");
@@ -53,7 +53,7 @@ async function edit(ctx: Context, name: string, mode: string) {
   const head = cp.getMetadata("lastGoodCommitSha") ?? lease.head;
   assert.equal(typeof head, "string");
   await agent(ctx, name, mode);
-  const commit = await ctx.workspace.commit(name, String(head));
+  const commit = await ctx.use(lease).commit(name, String(head));
   assert(commit.clean);
   db.prepare("INSERT INTO commits VALUES (?, ?, ?)").run(name, commit.head, cp.attempt.attemptId);
   cp.setMetadata("lastGoodCommitSha", commit.head);
@@ -79,7 +79,8 @@ const implement = task("implement", ctx => edit(ctx, "implement", ctx.output(pla
 const verify = task("verify", async ctx => {
   const cp = ctx.checkpoint;
   assert(cp);
-  const info = await ctx.workspace.inspect();
+  const workspace = ctx.use(lease);
+  const info = await workspace.inspect();
   assert(info.clean && info.head === cp.getMetadata("lastGoodCommitSha"));
   cp.setMetadata("checkedHead", info.head);
   if (phase === "interrupt") {
@@ -87,7 +88,7 @@ const verify = task("verify", async ctx => {
     process.exit(75);
   }
   const command = (side: string) => ({ program: "/usr/bin/python3", args: ["-I", "check.py", side] });
-  const checks = await ctx.check([command("left"), command("right")]);
+  const checks = await workspace.check([command("left"), command("right")]);
   db.prepare("INSERT INTO checks VALUES (?, ?, ?)").run(ctx.iteration, info.head, JSON.stringify(checks));
   return info.head;
 }, [implement]);
@@ -98,7 +99,7 @@ const repair = task("repair", ctx => {
 const publish = task("publish", async ctx => {
   const cp = ctx.checkpoint;
   assert(cp);
-  const info = await ctx.workspace.inspect();
+  const info = await ctx.use(lease).inspect();
   assert(info.clean && info.baseSha === base && info.head === ctx.output(verify));
   db.prepare("INSERT INTO publications VALUES (?, ?) ON CONFLICT DO NOTHING").run(cp.attempt.operationKey, info.head);
   assert.equal(db.prepare("SELECT head FROM publications WHERE operation=?").get(cp.attempt.operationKey)?.head, info.head);
@@ -118,19 +119,25 @@ const entered = Promise.withResolvers<void>();
 const release = Promise.withResolvers<void>();
 let scan;
 if (!saved) {
+  const snapshot = await session.workspace.privateCheckout(base);
   const first = task("scan", async ctx => {
-    await agent(ctx, "scan", "scan");
+    await agent(ctx, "scan", "scan", undefined, snapshot);
     entered.resolve();
     await release.promise;
+    return ["scan-next"];
   });
-  const next = task("scan-next", ctx => agent(ctx, "scan-next", "scan"), [first]);
-  scan = await session.start([first, next], { priority: -1 });
-  await Promise.race([entered.promise, scan.result]);
+  const next = expand("units", first, ids => ids.map(id =>
+    task(id, ctx => agent(ctx, id, "scan", undefined, snapshot))));
+  const run = await session.start([first, next], { priority: -1 });
+  scan = run.result.then(outputs => {
+    assert(outputs.output(next)["scan-next"]);
+  }).finally(() => session.use(snapshot).release());
+  await Promise.race([entered.promise, scan]);
 }
 try {
   const fix = await start();
   release.resolve();
-  const [outputs] = await Promise.all([fix.result, scan?.result]);
+  const [outputs] = await Promise.all([fix.result, scan]);
   console.log(outputs.output(publish));
 } catch (error) {
   if (error instanceof UncertainAttempt && error.attempt.task === "publish") {
@@ -149,6 +156,6 @@ try {
 } finally {
   const free = task("free", () => true);
   assert.equal((await (await session.start([free])).result).output(free), true);
-  await session.workspace.release();
+  await session.use(lease).release();
   db.close();
 }

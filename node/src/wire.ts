@@ -23,6 +23,7 @@ export type Request = (
       method: "workspace.apply";
       params: {
         invocation?: number | null;
+        leaseId?: string | null;
         operation: Operation;
       };
     }
@@ -31,6 +32,7 @@ export type Request = (
       params: {
         commands: Launch[];
         invocation: number;
+        leaseId?: string | null;
       };
     }
   | {
@@ -42,7 +44,8 @@ export type Request = (
   | {
       method: "sandbox.verify";
       params: {
-        [k: string]: never;
+        invocation?: number | null;
+        leaseId?: string | null;
       };
     }
   | {
@@ -50,6 +53,7 @@ export type Request = (
       params: {
         invocation?: number | null;
         launch: Launch;
+        leaseId?: string | null;
       };
     }
   | {
@@ -58,6 +62,7 @@ export type Request = (
         agent: Agent;
         invocation?: number | null;
         launch: Launch;
+        leaseId?: string | null;
       };
     }
   | {
@@ -151,12 +156,22 @@ export type Operation =
       expectedHead?: string | null;
     }
   | {
+      action: "private";
+      revision: string;
+      writable: boolean;
+    }
+  | {
       action: "commit";
       expectedHead: string;
       message: string;
     }
   | {
       action: "inspect";
+    }
+  | {
+      action: "publish";
+      branch: string;
+      expectedHead: string;
     }
   | {
       action: "release";
@@ -594,6 +609,7 @@ export interface Info {
   branch: string;
   clean: boolean;
   head: string;
+  leaseId: string;
 }
 export interface GraphPlan {
   order: string[];

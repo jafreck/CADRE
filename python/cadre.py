@@ -94,38 +94,69 @@ class Checkout:
     head: str
     base_sha: str
     clean: bool
+    lease_id: str
 
 
-class Workspace:
-    def __init__(self, session: Session, invocation: int | None = None):
-        self._session = session
-        self._invocation = invocation
+@dataclass(frozen=True)
+class _Workspace:
+    _session: Session
+    _invocation: int | None
 
-    async def _apply(self, operation: wire.Operation) -> Checkout:
+    async def _apply(self, operation: wire.Operation, lease_id: str | None = None) -> Checkout:
         response = await self._session._settle({
             "kind": "request", "id": next(self._session._ids), "method": "workspace.apply",
-            "params": {"operation": operation, "invocation": self._invocation},
+            "params": {"operation": operation, "invocation": self._invocation, "leaseId": lease_id},
         })
         info = response.get("workspace")
         if not info:
             raise RuntimeError("Missing workspace result")
-        return Checkout(info["branch"], info["head"], info["baseSha"], info["clean"])
+        return Checkout(info["branch"], info["head"], info["baseSha"], info["clean"], info["leaseId"])
 
+
+class Workspace(_Workspace):
     async def checkout(self, branch: str, *, base: str, base_sha: str, expected_head: str | None = None) -> Checkout:
         return await self._apply({"action": "checkout", "branch": branch, "base": base,
                                   "baseSha": base_sha, "expectedHead": expected_head})
 
-    async def inspect(self) -> Checkout:
-        return await self._apply({"action": "inspect"})
-
-    async def commit(self, message: str, *, expected_head: str) -> Checkout:
-        return await self._apply({"action": "commit", "message": message, "expectedHead": expected_head})
-
-    async def release(self) -> None:
-        await self._apply({"action": "release"})
+    async def private_checkout(self, revision: str, writable: bool = False) -> Checkout:
+        return await self._apply({"action": "private", "revision": revision, "writable": writable})
 
     async def prune(self, branch: str, *, expected_head: str) -> None:
         await self._apply({"action": "prune", "branch": branch, "expectedHead": expected_head})
+
+
+@dataclass(frozen=True)
+class Leased(_Workspace):
+    _lease_id: str
+
+    async def verify(self) -> wire.Report:
+        return await self._session._verify(self._invocation, self._lease_id)
+
+    async def exec(self, launch: Launch) -> Execution:
+        return await self._session._process(launch, None, self._invocation, self._lease_id)
+
+    async def agent(self, launch: Launch, agent: Agent) -> AgentResult:
+        return await self._session._agent(launch, agent, self._invocation, self._lease_id)
+
+    async def inspect(self) -> Checkout:
+        return await self._apply({"action": "inspect"}, self._lease_id)
+
+    async def commit(self, message: str, *, expected_head: str) -> Checkout:
+        return await self._apply({"action": "commit", "message": message, "expectedHead": expected_head}, self._lease_id)
+
+    async def publish(self, branch: str, *, expected_head: str) -> Checkout:
+        return await self._apply({"action": "publish", "branch": branch, "expectedHead": expected_head}, self._lease_id)
+
+    async def release(self) -> None:
+        await self._apply({"action": "release"}, self._lease_id)
+
+
+@dataclass(frozen=True)
+class LeasedContext(Leased):
+    _invocation: int
+
+    async def check(self, commands: Sequence[Launch]) -> Verification:
+        return await self._session._check(commands, self._invocation, self._lease_id)
 
 
 class Context(Outputs):
@@ -141,6 +172,9 @@ class Context(Outputs):
         self.iteration = iteration
         self.failures = failures
 
+    def use(self, lease: Checkout) -> LeasedContext:
+        return LeasedContext(self._session, self._invocation, lease.lease_id)
+
     async def exec(self, launch: Launch) -> Execution:
         return await self._session._process(launch, None, self._invocation)
 
@@ -148,14 +182,7 @@ class Context(Outputs):
         return await self._session._agent(launch, agent, self._invocation)
 
     async def check(self, commands: Sequence[Launch]) -> Verification:
-        response = await self._session._settle({
-            "kind": "request", "id": next(self._session._ids), "method": "sandbox.check",
-            "params": {"commands": list(commands), "invocation": self._invocation},
-        })
-        verification = response.get("verification")
-        if not verification or response.get("invocation") != self._invocation:
-            raise RuntimeError("Unexpected verification result")
-        return verification
+        return await self._session._check(commands, self._invocation)
 
 
 class RuntimeFailure(RuntimeError):
@@ -391,7 +418,7 @@ class Session:
         self._repository = repository
         self._snapshot_bytes = snapshot_bytes
         self._lanes = lanes
-        self.workspace = Workspace(self)
+        self.workspace = Workspace(self, None)
         self._limits: wire.StreamLimits
         self._ids = itertools.count(1)
         self._pending: dict[int, tuple[asyncio.Future[wire.ResultBody], Run | None]] = {}
@@ -439,13 +466,31 @@ class Session:
             await self._stop()
             raise
 
+    def use(self, lease: Checkout) -> Leased:
+        return Leased(self, None, lease.lease_id)
+
     async def verify(self) -> wire.Report:
-        response = await self._settle({"kind": "request", "id": next(self._ids),
-                                       "method": "sandbox.verify", "params": {}})
+        return await self._verify(None, None)
+
+    async def _verify(self, invocation: int | None, lease_id: str | None) -> wire.Report:
+        response = await self._settle({
+            "kind": "request", "id": next(self._ids), "method": "sandbox.verify",
+            "params": {"invocation": invocation, "leaseId": lease_id},
+        })
         report = response.get("execution")
-        if not report or not report.get("proof"):
+        if not report or not report.get("proof") or response.get("invocation") != invocation:
             raise RuntimeError("Missing confinement proof")
         return report
+
+    async def _check(self, commands: Sequence[Launch], invocation: int, lease_id: str | None = None) -> Verification:
+        response = await self._settle({
+            "kind": "request", "id": next(self._ids), "method": "sandbox.check",
+            "params": {"commands": list(commands), "invocation": invocation, "leaseId": lease_id},
+        })
+        verification = response.get("verification")
+        if not verification or response.get("invocation") != invocation:
+            raise RuntimeError("Unexpected verification result")
+        return verification
 
     async def _settle(self, request: wire.Request) -> wire.ResultBody:
         pending = self._send(request)
@@ -462,10 +507,11 @@ class Session:
     async def agent(self, launch: Launch, agent: Agent) -> AgentResult:
         return await self._agent(launch, agent, None)
 
-    async def _agent(self, launch: Launch, agent: Agent, invocation: int | None) -> AgentResult:
+    async def _agent(self, launch: Launch, agent: Agent, invocation: int | None,
+                     lease_id: str | None = None) -> AgentResult:
         requested = agent.get("output")
         portable(requested, max_depth=49)
-        execution = await self._process(launch, agent, invocation)
+        execution = await self._process(launch, agent, invocation, lease_id)
         outcome = execution.report.get("agent")
         if not outcome or execution.report["status"] != "completed":
             raise AgentError(execution)
@@ -482,15 +528,16 @@ class Session:
         self._control({"kind": "request", "id": next(self._ids), "method": "runtime.stop",
                        "params": {"requestId": request_id}})
 
-    async def _process(self, launch: Launch, agent: Agent | None, invocation: int | None) -> Execution:
+    async def _process(self, launch: Launch, agent: Agent | None, invocation: int | None,
+                       lease_id: str | None = None) -> Execution:
         request_id = next(self._ids)
         request: wire.Request
         if agent is None:
             request = {"kind": "request", "id": request_id, "method": "sandbox.exec",
-                       "params": {"launch": launch, "invocation": invocation}}
+                       "params": {"launch": launch, "invocation": invocation, "leaseId": lease_id}}
         else:
             request = {"kind": "request", "id": request_id, "method": "agent.run",
-                       "params": {"launch": launch, "agent": agent, "invocation": invocation}}
+                       "params": {"launch": launch, "agent": agent, "invocation": invocation, "leaseId": lease_id}}
         response = self._send(request)
         cancelled = False
         try:

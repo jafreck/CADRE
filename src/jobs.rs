@@ -4,7 +4,7 @@ use cadre_runtime::CheckFailure;
 use cadre_runtime::admission::{Admission, Permit, Rejected, Wake};
 use cadre_runtime::execution::{AgentOutcome, Effective, Execution, Status};
 use std::sync::Arc;
-use tokio::sync::oneshot;
+use tokio::sync::{Mutex, OwnedRwLockReadGuard, RwLock, oneshot};
 use tokio::task::JoinSet;
 
 pub enum Work {
@@ -25,12 +25,13 @@ struct Job {
     invocation: Option<u32>,
     cancel: Option<oneshot::Sender<()>>,
     pending: Option<Box<Pending>>,
+    _lease: Option<OwnedRwLockReadGuard<Arc<Sandbox>>>,
 }
 
 enum Completed {
     Process(io::Result<Box<Execution>>),
     Checked(io::Result<Verification>),
-    Workspace(Box<Workspace>, io::Result<Info>),
+    Workspace(io::Result<Info>, Option<Arc<Sandbox>>),
 }
 
 #[derive(Default)]
@@ -38,19 +39,39 @@ pub struct Jobs {
     live: BTreeMap<u32, Job>,
     workers: JoinSet<(u32, Completed)>,
     pub sandbox: Option<Arc<Sandbox>>,
-    pub workspace: Option<Workspace>,
+    pub workspace: Option<Arc<Mutex<Workspace>>>,
+    leases: BTreeMap<String, Arc<RwLock<Arc<Sandbox>>>>,
     // One aggregate per invocation. Only a completed worker can populate it.
     checks: BTreeMap<u32, Option<Verification>>,
     failed_agents: BTreeMap<u32, &'static str>,
 }
 
 impl Jobs {
-    pub fn manage(&mut self, id: u32, operation: Operation, invocation: Option<u32>) -> Vec<Reply> {
-        if self.active() {
-            return vec![invalid(id, "BUSY", "workspace in use")];
+    pub fn manage(
+        &mut self,
+        id: u32,
+        operation: Operation,
+        invocation: Option<u32>,
+        lease_id: Option<String>,
+    ) -> Vec<Reply> {
+        if self.live.len() >= 64 {
+            return vec![invalid(id, "BUSY", "too many pending operations")];
         }
-        let Some(mut workspace) = self.workspace.take() else {
+        let Some(workspace) = self.workspace.clone() else {
             return vec![invalid(id, "NOT_AUTHORIZED", "no workspace grant")];
+        };
+        let access = if let Some(key) = &lease_id {
+            let lock = if matches!(operation, Operation::Release {}) {
+                self.leases.remove(key)
+            } else {
+                self.leases.get(key).cloned()
+            };
+            let Some(lock) = lock else {
+                return vec![invalid(id, "WORKSPACE_FAILED", "unknown or released lease")];
+            };
+            Some(lock)
+        } else {
+            None
         };
         self.live.insert(
             id,
@@ -59,10 +80,21 @@ impl Jobs {
                 ..Default::default()
             },
         );
-        // Keep exclusive ownership through the Git operation, even on cancellation.
+        // Drain this lease before taking the short Git mutation lock. Jobs
+        // using other leases keep running, even while release is waiting.
         self.workers.spawn(async move {
-            let result = workspace.apply(operation).await;
-            (id, Completed::Workspace(Box::new(workspace), result))
+            let _exclusive = match access {
+                Some(lock) => Some(lock.write_owned().await),
+                None => None,
+            };
+            let mut manager = workspace.lock().await;
+            let result = manager.apply(operation, lease_id.as_deref()).await;
+            let sandbox = result
+                .as_ref()
+                .ok()
+                .filter(|_| lease_id.is_none())
+                .and_then(|info| manager.sandbox(&info.lease_id));
+            (id, Completed::Workspace(result, sandbox))
         });
         vec![]
     }
@@ -116,12 +148,20 @@ impl Jobs {
         id: u32,
         invocation: Option<u32>,
         work: Work,
+        lease_id: Option<&str>,
     ) -> Vec<Reply> {
-        let Some(sandbox) = self
-            .sandbox
-            .clone()
-            .or_else(|| self.workspace.as_ref().and_then(Workspace::sandbox))
-        else {
+        let access = if let Some(key) = lease_id {
+            let Some(lock) = self.leases.get(key) else {
+                return vec![invalid(id, "WORKSPACE_FAILED", "unknown or released lease")];
+            };
+            let Ok(guard) = lock.clone().try_read_owned() else {
+                return vec![invalid(id, "BUSY", "workspace mutation pending")];
+            };
+            Some(guard)
+        } else {
+            None
+        };
+        let Some(sandbox) = access.as_deref().cloned().or_else(|| self.sandbox.clone()) else {
             return vec![invalid(
                 id,
                 "NOT_AUTHORIZED",
@@ -156,6 +196,7 @@ impl Jobs {
         };
         let mut job = Job {
             invocation,
+            _lease: access,
             ..Default::default()
         };
         match admission.request(now, id, slots, quota) {
@@ -259,8 +300,11 @@ impl Jobs {
         };
         admission.finish(clock.elapsed().as_millis() as u64, id, hint);
         let outcome = match result {
-            Completed::Workspace(manager, info) => {
-                self.workspace = Some(*manager);
+            Completed::Workspace(info, sandbox) => {
+                if let (Ok(lease), Some(sandbox)) = (&info, sandbox) {
+                    self.leases
+                        .insert(lease.lease_id.clone(), Arc::new(RwLock::new(sandbox)));
+                }
                 return Ok(vec![match info {
                     Ok(workspace) => Reply::Ok {
                         id,
@@ -459,7 +503,14 @@ mod tests {
                 quota_key: Some("a".into()),
                 ..Default::default()
             };
-            let replies = jobs.start(&mut admission, 0, id, Some(id), Work::Agent(launch, agent));
+            let replies = jobs.start(
+                &mut admission,
+                0,
+                id,
+                Some(id),
+                Work::Agent(launch, agent),
+                None,
+            );
             assert!(replies.is_empty());
         }
         jobs.cancel(&mut admission, None, Some(2));

@@ -2,7 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { isAbsolute } from "node:path";
 import type { Action, Agent, Chunk, Completion, Launch, Policy, Problem, Reply, Report, Request, ResultBody } from "./wire.ts";
 import type { CheckFailure, Info, Operation, StreamLimits, Task as TaskDefinition, Verification } from "./wire.ts";
-export type { Agent, Launch, Policy, Verification, Snapshot } from "./wire.ts";
+export type { Agent, Info, Launch, Policy, Verification, Snapshot } from "./wire.ts";
 import { checkpointView, load, PersistenceError, portable, UncertainAttempt,
   type Checkpoint, type CheckpointStore, type Durability } from "./checkpoint.ts";
 export { PersistenceError, Recovery, UncertainAttempt, type CheckpointStore, type Durability } from "./checkpoint.ts";
@@ -64,9 +64,7 @@ function workspace(apply: (operation: Operation) => Promise<Info>) {
   return {
     checkout: (branch: string, base: { base: string; baseSha: string; expectedHead?: string | null }) =>
       apply({ ...base, action: "checkout", branch }),
-    inspect: () => apply({ action: "inspect" }),
-    commit: (message: string, expectedHead: string) => apply({ action: "commit", expectedHead, message }),
-    release: () => apply({ action: "release" }),
+    privateCheckout: (revision: string, writable = false) => apply({ action: "private", revision, writable }),
     prune: (branch: string, expectedHead: string) => apply({ action: "prune", branch, expectedHead }),
   };
 }
@@ -80,6 +78,7 @@ export interface Context extends Outputs {
   readonly failures: readonly CheckFailure[];
   check(commands: readonly Launch[]): Promise<Verification>;
   readonly workspace: ReturnType<typeof workspace>;
+  use(lease: Info): ReturnType<Session["use"]> & Pick<Context, "check">;
 }
 
 export interface Execution {
@@ -248,22 +247,45 @@ export class Session implements AsyncDisposable {
     }
   }
 
-  async verify() {
-    const { execution } = await this.#send({ ...this.#header(), method: "sandbox.verify", params: {} });
-    if (!execution?.proof) throw new Error("Missing confinement proof");
-    return execution;
+  use(lease: Info) {
+    return this.#use(lease.leaseId, null);
   }
 
-  async #workspace(operation: Operation, invocation: number | null) {
+  #use(leaseId: string, invocation: number | null) {
+    if (!leaseId) throw new Error("Missing workspace lease");
+    const apply = (operation: Operation) => this.#workspace(operation, invocation, leaseId);
+    return {
+      verify: () => this.#verify(invocation, leaseId),
+      exec: (launch: Launch, signal?: AbortSignal) => this.#process(launch, null, invocation, signal, leaseId),
+      agent: (launch: Launch, agent: Agent, options: { signal?: AbortSignal } = {}) =>
+        this.#agent(launch, agent, invocation, options.signal, leaseId),
+      inspect: () => apply({ action: "inspect" }),
+      commit: (message: string, expectedHead: string) => apply({ action: "commit", expectedHead, message }),
+      publish: (branch: string, expectedHead: string) => apply({ action: "publish", branch, expectedHead }),
+      release: () => apply({ action: "release" }),
+    };
+  }
+
+  verify() {
+    return this.#verify(null, null);
+  }
+
+  async #verify(invocation: number | null, leaseId: string | null) {
+    const result = await this.#send({ ...this.#header(), method: "sandbox.verify", params: { invocation, leaseId } });
+    if (!result.execution?.proof || (result.invocation ?? null) !== invocation) throw new Error("Missing confinement proof");
+    return result.execution;
+  }
+
+  async #workspace(operation: Operation, invocation: number | null, leaseId: string | null = null) {
     const { workspace } = await this.#send({ ...this.#header(), method: "workspace.apply",
-      params: { operation, invocation } });
+      params: { operation, invocation, leaseId } });
     if (!workspace) throw new Error("Missing workspace result");
-    return workspace;
+    return Object.freeze(workspace);
   }
 
-  async #check(commands: readonly Launch[], invocation: number) {
+  async #check(commands: readonly Launch[], invocation: number, leaseId: string | null = null) {
     const result = await this.#send({ ...this.#header(), method: "sandbox.check",
-      params: { commands: [...commands], invocation } });
+      params: { commands: [...commands], invocation, leaseId } });
     if (!result.verification || result.invocation !== invocation) throw new Error("Unexpected verification result");
     return result.verification;
   }
@@ -276,9 +298,10 @@ export class Session implements AsyncDisposable {
     return this.#agent(launch, agent, null, options.signal);
   }
 
-  async #agent(launch: Launch, agent: Agent, invocation: number | null, signal?: AbortSignal): Promise<AgentResult> {
+  async #agent(launch: Launch, agent: Agent, invocation: number | null, signal?: AbortSignal,
+               leaseId: string | null = null): Promise<AgentResult> {
     if (agent.output) portable(agent.output, 49);
-    const execution = await this.#process(launch, agent, invocation, signal);
+    const execution = await this.#process(launch, agent, invocation, signal, leaseId);
     const outcome = execution.report.agent;
     if (!outcome || execution.report.status !== "completed" || outcome.output?.mode !== agent.output?.mode ||
         (agent.transcript != null && (!outcome.transcript?.complete || outcome.transcript.id !== agent.transcript))) {
@@ -292,12 +315,12 @@ export class Session implements AsyncDisposable {
   }
 
   async #process(launch: Launch, agent: Agent | null, invocation: number | null,
-                 signal?: AbortSignal): Promise<Execution> {
+                 signal?: AbortSignal, leaseId: string | null = null): Promise<Execution> {
     signal?.throwIfAborted();
     const header = this.#header();
     const request: Request = agent
-      ? { ...header, method: "agent.run", params: { launch, agent, invocation } }
-      : { ...header, method: "sandbox.exec", params: { launch, invocation } };
+      ? { ...header, method: "agent.run", params: { launch, agent, invocation, leaseId } }
+      : { ...header, method: "sandbox.exec", params: { launch, invocation, leaseId } };
     const abort = () => {
       if (!this.#closing && this.#pending.has(header.id)) {
         this.#send({ ...this.#header(), method: "runtime.stop", params: { requestId: header.id } })
@@ -562,6 +585,10 @@ export class Session implements AsyncDisposable {
       agent: (launch, agent) => this.#agent(launch, agent, invocation),
       check: commands => this.#check(commands, invocation),
       workspace: workspace(operation => this.#workspace(operation, invocation)),
+      use: ({ leaseId }) => ({
+        ...this.#use(leaseId, invocation),
+        check: commands => this.#check(commands, invocation, leaseId),
+      }),
     };
     let error: string | null = null;
     let output: Completion | null = null;

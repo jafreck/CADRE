@@ -47,26 +47,33 @@ enum Call {
     Workspace {
         operation: Operation,
         invocation: Option<u32>,
+        lease_id: Option<String>,
     },
     #[serde(rename = "sandbox.check")]
     Check {
         commands: Vec<Launch>,
         invocation: u32,
+        lease_id: Option<String>,
     },
     #[serde(rename = "runtime.stop")]
     Stop { request_id: u32 },
     #[serde(rename = "sandbox.verify")]
-    Verify {},
+    Verify {
+        invocation: Option<u32>,
+        lease_id: Option<String>,
+    },
     #[serde(rename = "sandbox.exec")]
     Exec {
         launch: Launch,
         invocation: Option<u32>,
+        lease_id: Option<String>,
     },
     #[serde(rename = "agent.run")]
     Agent {
         launch: Launch,
         agent: Agent,
         invocation: Option<u32>,
+        lease_id: Option<String>,
     },
     #[serde(rename = "runtime.close")]
     Close {},
@@ -278,7 +285,7 @@ impl Session {
                 let Ok(workspace) = Workspace::new(repo, policy) else {
                     return vec![invalid(id, "INVALID_POLICY", "invalid workspace grant")];
                 };
-                self.jobs.workspace = Some(workspace);
+                self.jobs.workspace = Some(std::sync::Arc::new(tokio::sync::Mutex::new(workspace)));
                 capabilities.extend(["workspace", "sandbox", "acp"]);
             } else if let Some(policy) = policy {
                 let Ok(sandbox) = Sandbox::new(policy) else {
@@ -320,7 +327,7 @@ impl Session {
                     | Call::Workspace { .. }
                     | Call::Check { .. }
                     | Call::Exec { .. }
-                    | Call::Verify {}
+                    | Call::Verify { .. }
                     | Call::Agent { .. }
             )
         {
@@ -332,6 +339,7 @@ impl Session {
         }
         let owner = match &call {
             Call::Exec { invocation, .. }
+            | Call::Verify { invocation, .. }
             | Call::Agent { invocation, .. }
             | Call::Workspace { invocation, .. } => *invocation,
             Call::Check { invocation, .. } => Some(*invocation),
@@ -368,20 +376,38 @@ impl Session {
                     result: ResultBody::Accepted {},
                 }];
             }
-            Call::Workspace { operation, .. } => {
-                return self.jobs.manage(id, operation, owner);
+            Call::Workspace {
+                operation,
+                lease_id,
+                ..
+            } => {
+                return self.jobs.manage(id, operation, owner, lease_id);
             }
-            Call::Verify {} | Call::Exec { .. } | Call::Agent { .. } | Call::Check { .. } => {
-                let work = match call {
-                    Call::Verify {} => Work::Verify,
-                    Call::Check { commands, .. } => Work::Check(commands),
-                    Call::Exec { launch, .. } => Work::Exec(launch),
-                    Call::Agent { launch, agent, .. } => Work::Agent(launch, agent),
+            Call::Verify { .. } | Call::Exec { .. } | Call::Agent { .. } | Call::Check { .. } => {
+                let (work, lease) = match call {
+                    Call::Verify { lease_id, .. } => (Work::Verify, lease_id),
+                    Call::Check {
+                        commands, lease_id, ..
+                    } => (Work::Check(commands), lease_id),
+                    Call::Exec {
+                        launch, lease_id, ..
+                    } => (Work::Exec(launch), lease_id),
+                    Call::Agent {
+                        launch,
+                        agent,
+                        lease_id,
+                        ..
+                    } => (Work::Agent(launch, agent), lease_id),
                     _ => unreachable!(),
                 };
-                return self
-                    .jobs
-                    .start(&mut self.scheduler.admission, now, id, owner, work);
+                return self.jobs.start(
+                    &mut self.scheduler.admission,
+                    now,
+                    id,
+                    owner,
+                    work,
+                    lease.as_deref(),
+                );
             }
             Call::Start {
                 priority,
@@ -643,6 +669,9 @@ async fn run() -> io::Result<()> {
         if session.closed {
             out.enqueue(replies)?;
         }
+    }
+    if let Some(manager) = session.jobs.workspace.take() {
+        manager.lock().await.close().await?;
     }
     if session.closed {
         let actions = std::mem::take(&mut session.scheduler).shutdown();

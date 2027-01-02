@@ -54,19 +54,24 @@ removed after validation; their commit IDs in these reports are not Cadre commit
 Pass an optional third `repository` argument to the SDK session alongside a
 writable policy with a dedicated, separate checkout parent. Use trusted local
 Git repositories, not arbitrary uploaded Git metadata or configuration.
-Use `session.workspace.checkout`, `inspect`, `commit`, `release` and `prune`.
-Inside a callback, use `ctx.workspace` to bind operations to that invocation:
-`await ctx.workspace.commit(message, head)` in Node and
-`await ctx.workspace.commit(message, expected_head=head)` in Python.
-One session owns one persistent linked checkout. The Linux
-advisory lock covers the entire common Git directory, not just one branch;
-other Git users are not forced to honor it. Short branch names use ASCII
-letters, digits, hyphens and underscores. Resume requires the expected head.
-Checkout validates the repository, branch, original base and ancestry.
-Inspect again before publication. Git operations are exclusive and finish
-before graceful teardown; after abrupt loss, reconcile the actual checkout.
-Release, cancellation and EOF do not remove worktrees. Prune requires a
-matching inactive checkout and uses Git's non-forced removal, retaining the branch.
+Use `session.workspace.checkout` for a persistent branch, including a name
+such as `cadre/issue-42`. Resume with the expected head. For an isolated
+copy of an authorized commit, use `session.workspace.privateCheckout`
+in Node or `session.workspace.private_checkout` in Python. These copies
+are read-only unless explicitly granted writes.
+
+Use `session.use(lease)` for direct calls or `ctx.use(lease)` inside a
+callback. The latter binds commands, agents, checks and Git operations to
+the invocation. There is no implicit current checkout. Distinct checkouts
+can run concurrently on one scheduler. A mutation waits for users of its
+lease, not for unrelated commands. Advisory exclusion is for cooperating
+sessions; it does not stop other Git users.
+
+`commit` checks the expected head. `publish` updates a local, unchecked-out
+branch only if its expected head still matches. It does not push. Release
+or graceful shutdown removes private worktrees and preserves persistent
+branches. `workspace.prune` requires a matching inactive checkout.
+After abrupt loss, reconcile the actual checkout before resuming.
 
 Pass `loops` to `session.start` independently of durability. A verification
 body calls `await ctx.check(commands)` once per iteration. The group contains

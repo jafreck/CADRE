@@ -7,9 +7,9 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TypedDict
 
-from cadre import (Agent, AgentError, AgentResult, Context, Durability, Execution, ExecutionCancelled,
+from cadre import (Agent, AgentError, AgentResult, Checkout, Context, Durability, Execution, ExecutionCancelled,
                    Launch, Policy, Recovery, RuntimeFailure,
-                   Session, Task, UncertainAttempt, VerificationLoop)
+                   Session, Task, UncertainAttempt, VerificationLoop, expand)
 from fixture import Store
 
 directory, base, scenario, phase = sys.argv[1:]
@@ -22,7 +22,7 @@ class BudgetExhausted(Exception):
     pass
 
 
-async def agent(ctx: Context, name: str, mode: str, options: Agent | None = None) -> AgentResult:
+async def agent(ctx: Context, lease: Checkout, name: str, mode: str, options: Agent | None = None) -> AgentResult:
     attempt = ctx.checkpoint.attempt["attemptId"] if ctx.checkpoint else name
     reservation = db.execute("INSERT INTO budget(attempt,name) SELECT ?,? WHERE (SELECT count(*) FROM budget WHERE state!='released') < ?",
                              (attempt, name, 4 if scenario == "budget" else 5))
@@ -37,8 +37,10 @@ async def agent(ctx: Context, name: str, mode: str, options: Agent | None = None
         assert row.rowcount == 1
 
     try:
-        result = await ctx.agent({"program": "/tool", "args": [mode], "writable": mode not in ("scan", "plan"),
-                                  "network": scenario == "denied" and name == "repair"}, options or {"prompt": name})
+        result = await ctx.use(lease).agent({
+            "program": "/tool", "args": [mode], "writable": mode not in ("scan", "plan"),
+            "network": scenario == "denied" and name == "repair",
+        }, options or {"prompt": name})
     except (AgentError, ExecutionCancelled) as error:
         settle(error.execution)
         raise
@@ -61,13 +63,13 @@ def decode_plan(value: object) -> WorkPlan:
     return {"edit": value["edit"], "details": value["details"]}
 
 
-async def edit(ctx: Context, name: str, mode: str) -> str:
+async def edit(ctx: Context, lease: Checkout, name: str, mode: str) -> str:
     cp = ctx.checkpoint
     assert cp
     head = cp.get_metadata("lastGoodCommitSha", base)
     assert isinstance(head, str)
-    await agent(ctx, name, mode)
-    commit = await ctx.workspace.commit(name, expected_head=head)
+    await agent(ctx, lease, name, mode)
+    commit = await ctx.use(lease).commit(name, expected_head=head)
     assert commit.clean
     db.execute("INSERT INTO commits VALUES (?, ?, ?)", (name, commit.head, cp.attempt["attemptId"]))
     cp.set_metadata("lastGoodCommitSha", commit.head)
@@ -75,10 +77,11 @@ async def edit(ctx: Context, name: str, mode: str) -> str:
     return commit.head
 
 
-async def check(ctx: Context) -> str:
+async def check(ctx: Context, lease: Checkout) -> str:
     cp = ctx.checkpoint
     assert cp
-    info = await ctx.workspace.inspect()
+    workspace = ctx.use(lease)
+    info = await workspace.inspect()
     assert info.clean and info.head == cp.get_metadata("lastGoodCommitSha")
     cp.set_metadata("checkedHead", info.head)
     if phase == "interrupt":
@@ -88,20 +91,20 @@ async def check(ctx: Context) -> str:
     def command(side: str) -> Launch:
         return {"program": "/usr/bin/python3", "args": ["-I", "check.py", side]}
 
-    report = await ctx.check((command("left"), command("right")))
+    report = await workspace.check((command("left"), command("right")))
     db.execute("INSERT INTO checks VALUES (?, ?, ?)", (ctx.iteration, info.head, json.dumps(report)))
     return info.head
 
 
-async def repair(ctx: Context) -> str:
+async def repair(ctx: Context, lease: Checkout) -> str:
     assert len(ctx.failures) == 2
-    return await edit(ctx, "repair", "bad-repair" if scenario == "exhausted" else "repair")
+    return await edit(ctx, lease, "repair", "bad-repair" if scenario == "exhausted" else "repair")
 
 
-async def publish(ctx: Context, verified_head: str) -> str:
+async def publish(ctx: Context, lease: Checkout, verified_head: str) -> str:
     cp = ctx.checkpoint
     assert cp
-    info = await ctx.workspace.inspect()
+    info = await ctx.use(lease).inspect()
     assert info.clean and info.base_sha == base and info.head == verified_head
     db.execute("INSERT INTO publications VALUES (?, ?) ON CONFLICT DO NOTHING",
                (cp.attempt["operationKey"], info.head))
@@ -117,48 +120,65 @@ async def execute(session: Session) -> None:
     expected = saved["metadata"]["lastGoodCommitSha"] if saved else None
     lease = await session.workspace.checkout("fix", base="main", base_sha=base, expected_head=expected)
     assert lease.clean
-    proof = (await session.verify()).get("proof")
+    proof = (await session.use(lease).verify()).get("proof")
     assert proof and proof["networkDenied"] and proof["protectedWriteDenied"] and proof["workspaceWritable"]
     db.execute("INSERT INTO openings VALUES (?, ?, ?)", (phase, lease.head, json.dumps(proof)))
     schema = json.loads(Path("tests/work-plan.json").read_text())
 
     async def plan(ctx: Context) -> WorkPlan:
         assert not saved, "planner unavailable after restart"
-        result = await agent(ctx, "plan", "plan", {
+        result = await agent(ctx, lease, "plan", "plan", {
             "prompt": "Return a WorkPlan", "output": {"mode": "json", "schema": schema, "maxBytes": 150000},
             "transcript": "planner" if scenario == "recorded" else None})
         return result.decode(decode_plan)
 
     planned = Task("plan", plan, output_schema=schema)
-    implemented = Task("implement", lambda ctx: edit(ctx, "implement", ctx.output(planned)["edit"]), (planned,))
-    verified = Task("verify", check, (implemented,))
-    published = Task("publish", lambda ctx: publish(ctx, ctx.output(verified)), (verified,))
+    implemented = Task("implement", lambda ctx: edit(ctx, lease, "implement", ctx.output(planned)["edit"]), (planned,))
+    verified = Task("verify", lambda ctx: check(ctx, lease), (implemented,))
+    published = Task("publish", lambda ctx: publish(ctx, lease, ctx.output(verified)), (verified,))
     tasks = [planned, implemented, verified, published]
-    loop = VerificationLoop(verified, Task("repair", repair), 1 if scenario == "no-repair" else 2)
+    loop = VerificationLoop(verified, Task("repair", lambda ctx: repair(ctx, lease)), 1 if scenario == "no-repair" else 2)
     durable = Durability("factory", "1", "fix", store, replay_safe=(verified,))
     if phase == "publish" and saved:
         durable = replace(durable, recovery=Recovery.invalidate(verified, saved["revision"]))
 
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def begin(ctx: Context) -> None:
+    async def background() -> None:
+        snapshot = await session.workspace.private_checkout(base)
+
+        async def begin(ctx: Context) -> list[str]:
+            try:
+                await agent(ctx, snapshot, "scan", "scan")
+            finally:
+                entered.set()
+            await release.wait()
+            return ["scan-next"]
+
+        def unit(name: str) -> Task[AgentResult]:
+            return Task(name, lambda ctx: agent(ctx, snapshot, name, "scan"))
+
+        first = Task("scan", begin)
+        following = expand("units", first, lambda ids: [unit(i) for i in ids])
         try:
-            await agent(ctx, "scan", "scan")
+            run = await session.start([first, following], priority=-1)
+            results = await run.result()
+            assert "scan-next" in results.output(following)
         finally:
-            entered.set()
-        await release.wait()
+            await session.use(snapshot).release()
 
     scan = None
     if not saved:
-        first = Task("scan", begin)
-        following = Task("scan-next", lambda ctx: agent(ctx, "scan-next", "scan"), (first,))
-        scan = await session.start([first, following], priority=-1)
+        scan = asyncio.create_task(background())
+        scan.add_done_callback(lambda _: entered.set())
         await entered.wait()
+        if scan.done():
+            await scan
     try:
         fix = await session.start(tasks, durable=durable, loops=[loop], priority=10)
         release.set()
         if scan:
-            await scan.result()
+            await scan
         print((await fix.result()).output(published))
     except UncertainAttempt as error:
         assert error.attempt["task"] == "publish"
@@ -182,7 +202,7 @@ async def execute(session: Session) -> None:
 
         probe = Task("free", free)
         assert (await (await session.start([probe])).result()).output(probe)
-        await session.workspace.release()
+        await session.use(lease).release()
 
 
 async def main() -> None:
