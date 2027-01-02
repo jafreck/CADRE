@@ -84,9 +84,12 @@ try {
   assert(!consumed);
   console.log("beginend 150; recorded 150; invalid blocked");
 
-  const roles: Record<string, { schema: Record<string, unknown>; valid: unknown; invalid: unknown }> =
+  const roles: Record<string, { schema?: Record<string, unknown>; schemaFrom?: string; valid: unknown; invalid: unknown }> =
     JSON.parse(await readFile("tests/role-schemas.json", "utf8"));
-  for (const { schema, valid, invalid } of Object.values(roles)) {
+  for (const [name, { schemaFrom, valid, invalid }] of Object.entries(roles)) {
+    const source = roles[schemaFrom ?? name]?.schema;
+    assert(source);
+    const schema = { ...source };
     Object.defineProperty(schema, "~standard", { value: { validate: () => assert.fail("host validation") } });
     const output = { mode: "json" as const, schema, maxBytes: 8192 };
     const role = await session.agent(launch("role"), { prompt: JSON.stringify(valid), output });

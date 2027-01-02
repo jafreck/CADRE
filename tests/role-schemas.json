@@ -85,14 +85,7 @@
     "invalid": {"status": "failed", "planPatch": ["Unexpected patch"]}
   },
   "scaffold": {
-    "schema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "type": "object", "required": ["status"],
-      "oneOf": [
-        {"properties": {"status": {"const": "pass"}}, "additionalProperties": false},
-        {"properties": {"status": {"const": "failed"}, "replanReason": {"type": "string"}}, "additionalProperties": false}
-      ]
-    },
+    "schemaFrom": "task",
     "valid": {"status": "pass"},
     "invalid": {"status": "pending"}
   },
@@ -109,26 +102,12 @@
     "invalid": {"status": "pass", "replanReason": "Contradictory request"}
   },
   "repair": {
-    "schema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "type": "object", "required": ["status"],
-      "oneOf": [
-        {"properties": {"status": {"const": "pass"}}, "additionalProperties": false},
-        {"properties": {"status": {"const": "failed"}, "replanReason": {"type": "string"}}, "additionalProperties": false}
-      ]
-    },
+    "schemaFrom": "task",
     "valid": {"status": "failed"},
     "invalid": {"status": "failed", "replanReason": 42}
   },
   "conflict": {
-    "schema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "type": "object", "required": ["status"],
-      "oneOf": [
-        {"properties": {"status": {"const": "pass"}}, "additionalProperties": false},
-        {"properties": {"status": {"const": "failed"}, "replanReason": {"type": "string"}}, "additionalProperties": false}
-      ]
-    },
+    "schemaFrom": "task",
     "valid": {"status": "pass"},
     "invalid": {"replanReason": "No status"}
   },

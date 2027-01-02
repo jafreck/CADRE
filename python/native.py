@@ -113,9 +113,10 @@ async def main(root: str, logs: str, commands: str) -> None:
         print("beginend 150; recorded 150; invalid blocked")
 
         roles = json.loads(Path("tests/role-schemas.json").read_text())
-        for case in roles.values():
+        for name, case in roles.items():
+            schema = roles[case.get("schemaFrom", name)]["schema"]
             request: Agent = {"prompt": json.dumps(case["valid"]),
-                              "output": {"mode": "json", "maxBytes": 8192, "schema": case["schema"]}}
+                              "output": {"mode": "json", "maxBytes": 8192, "schema": schema}}
             result = await session.agent(launch("role"), request)
             assert result.output == case["valid"]
             request["prompt"] = json.dumps(case["invalid"])
