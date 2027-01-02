@@ -19,7 +19,7 @@ __all__ = [
     "Agent", "AgentError", "AgentResult", "Checkpoint", "CheckpointStore", "Checkout", "Context",
     "Durability", "Execution", "ExecutionCancelled", "Launch", "Leased", "LeasedContext", "Outputs",
     "PersistenceError", "Policy", "Recovery", "Run", "RuntimeFailure", "Session", "Snapshot", "Task",
-    "UncertainAttempt", "Verification", "VerificationError", "VerificationLoop", "Workspace", "expand",
+    "UncertainAttempt", "Verification", "VerificationError", "VerificationLoop", "Workspace", "WorkspaceCancelled", "expand",
 ]
 
 _LIMIT = 64 * 1024
@@ -144,22 +144,42 @@ class Checkout:
     changed_paths: tuple[str, ...] | None = None
 
 
+class WorkspaceCancelled(asyncio.CancelledError):
+    """A Git mutation completed before cancellation could withdraw it."""
+
+    def __init__(self, checkout: Checkout) -> None:
+        self.checkout = checkout
+        super().__init__("Workspace mutation completed during cancellation")
+
+
 @dataclass(frozen=True)
 class _Workspace:
     _session: Session
     _invocation: int | None
 
     async def _apply(self, operation: wire.Operation, lease_id: str | None = None) -> Checkout:
-        response = await self._session._settle({
-            "kind": "request", "id": next(self._session._ids), "method": "workspace.apply",
-            "params": {"operation": operation, "invocation": self._invocation, "leaseId": lease_id},
-        })
+        try:
+            response, cancelled = await self._session._wait_reply({
+                "kind": "request", "id": next(self._session._ids), "method": "workspace.apply",
+                "params": {"operation": operation, "invocation": self._invocation, "leaseId": lease_id},
+            })
+        except RuntimeFailure as exc:
+            if exc.problem["code"] == "CANCELLED":
+                raise asyncio.CancelledError() from exc
+            raise
         info = response.get("workspace")
         if not info:
             raise RuntimeError("Missing workspace result")
         changes = info.get("changedPaths")
-        return Checkout(info["branch"], info["head"], info["baseSha"], info["clean"], info["leaseId"],
-                        tuple(changes) if changes is not None else None)
+        checkout = Checkout(info["branch"], info["head"], info["baseSha"], info["clean"], info["leaseId"],
+                            tuple(changes) if changes is not None else None)
+        if cancelled:
+            if operation["action"] in ("checkout", "private"):
+                await self._session.use(checkout).release()
+            elif operation["action"] in ("commit", "publish", "prune"):
+                raise WorkspaceCancelled(checkout) from cancelled
+            raise cancelled
+        return checkout
 
 
 class Workspace(_Workspace):
@@ -588,11 +608,6 @@ class Session:
     async def _settle(self, request: wire.Request) -> wire.ResultBody:
         result, cancelled = await self._wait_reply(request)
         if cancelled:
-            if (request["method"] == "workspace.apply"
-                    and request["params"]["operation"]["action"] in ("checkout", "private")
-                    and (info := result.get("workspace"))):
-                # The cancelled invocation cannot submit cleanup work. Release only an undelivered lease.
-                await Leased(self, None, info["leaseId"]).release()
             raise cancelled
         return result
 

@@ -5,8 +5,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from cadre import wire
-from cadre import (Context, Durability, PersistenceError, Recovery, RuntimeFailure, Session, Task, UncertainAttempt,
-                   VerificationLoop, expand)
+from cadre import (Checkout, Context, Durability, PersistenceError, Recovery, RuntimeFailure, Session, Task,
+                   UncertainAttempt, VerificationLoop, WorkspaceCancelled, expand)
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = str(ROOT / "target/debug/cadre-runtime")
@@ -416,6 +416,16 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "Runtime exited"):
             async with Session(runtime=PEER):
                 pass
+
+    async def test_cancellation_after_git_mutation_preserves_the_committed_head(self) -> None:
+        async with asyncio.timeout(5), Session(runtime=PEER) as session:
+            lease = Checkout("fix", "abc", "abc", False, "held")
+            commit = asyncio.create_task(session.use(lease).commit("edit", expected_head="abc"))
+            await asyncio.sleep(0)
+            commit.cancel()
+            with self.assertRaises(WorkspaceCancelled) as interrupted:
+                await commit
+            self.assertEqual(interrupted.exception.checkout.head, "def")
 
     async def test_typed_verification_ignores_repair_returns_and_preserves_causes(self) -> None:
         calls: list[str] = []

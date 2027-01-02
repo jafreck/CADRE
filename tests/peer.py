@@ -73,6 +73,13 @@ def reply(result: dict[str, object]) -> None:
         slow_reader(request)
     if request["method"] == "graph.start" and request["params"]["tasks"][0]["id"] == "acquire":
         cancel_checkout(request)
+    if request["method"] == "workspace.apply" and request["params"]["operation"]["action"] == "commit":
+        stop = json.loads(input())
+        assert stop["method"] == "runtime.stop" and stop["params"]["requestId"] == request["id"]
+        ok(stop)
+        ok(request, workspace={"baseSha": "abc", "branch": "fix", "head": "def", "clean": True,
+                               "leaseId": request["params"]["leaseId"]})
+        close_after(stop["id"])
     closing = request["method"] == "runtime.close"
     oversized = False
     if closing:
