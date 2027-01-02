@@ -260,8 +260,9 @@ The [Rust migration](../tests/integration/migration/migration.rs),
 [Node migration](../tests/integration/migration/migration.ts) and [Python migration](../tests/integration/migration/migration.py)
 alternate hosts after a replan and again for selective undo. They verify
 the merged candidate privately before advancing the integration branch.
-A verified receipt lets the next host reconcile an interruption on either
-side of the branch update. A retained header and tokenizer survive replacing
+The shared Python application owns the integration branch update and uses
+a verified receipt to reconcile interruptions on either side of that update
+without loading another SDK worker. A retained header and tokenizer survive replacing
 the word counter. `target/migration.json`
 contains the normalized grants and receipts; `target/scheduling-*.trace`
 records the width, weighted tails and joins. The source harness compares all

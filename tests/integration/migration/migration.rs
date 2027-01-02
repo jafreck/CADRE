@@ -1,4 +1,4 @@
-//! The application owns the migration ledger, private history and integration CAS.
+//! Rust worker for the migration application's private graph.
 #[path = "../ledger.rs"]
 mod ledger;
 
@@ -14,10 +14,9 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
-const BRANCH: &str = "refs/heads/migration";
-
 struct Migration {
     root: PathBuf,
+    pin: String,
     db: Ledger,
     prior: BTreeMap<String, String>,
     roles: Value,
@@ -63,14 +62,6 @@ impl Migration {
         !self.prior.contains_key("reason")
     }
 
-    fn pin(&self) -> &str {
-        if self.undo {
-            &self.prior["T-3"]
-        } else {
-            self.prior.get("header").unwrap_or(&self.prior["base"])
-        }
-    }
-
     async fn role(&self, ctx: &Context, name: &str) -> Result<Value> {
         let answers: Value =
             serde_json::from_slice(&std::fs::read(self.root.join("answers.json"))?)?;
@@ -90,7 +81,7 @@ impl Migration {
             }),
             ..Agent::default()
         };
-        let lease = ctx.workspace().private_checkout(self.pin(), false).await?;
+        let lease = ctx.workspace().private_checkout(&self.pin, false).await?;
         let target = ctx.use_lease(&lease);
         let result = target.agent(launch, agent).await;
         target.release().await?;
@@ -164,7 +155,7 @@ impl Migration {
         } else if key == "T-6" {
             self.prior["T-3"].clone()
         } else {
-            self.pin().into()
+            self.pin.clone()
         };
         let lease = ctx.workspace().private_checkout(&base, true).await?;
         let target = ctx.use_lease(&lease);
@@ -195,7 +186,7 @@ impl Migration {
     }
 
     fn merge(&self, ids: &[String], children: &Outputs) -> Result<String> {
-        let mut head = self.pin().to_owned();
+        let mut head = self.pin.clone();
         for key in ids {
             let candidate = match self.prior.get(key) {
                 Some(head) => head.clone(),
@@ -207,7 +198,7 @@ impl Migration {
                 continue;
             }
             // Only the validated T-3/T-4 plan can produce disjoint siblings.
-            if key != "T-4" || parent != self.pin() {
+            if key != "T-4" || parent != self.pin {
                 return Err(Error::Callback("unexpected candidate ancestry".into()));
             }
             if let Some(stale) = self.prior.get("stale") {
@@ -330,31 +321,7 @@ impl Migration {
         Ok(None)
     }
 
-    async fn prepare(
-        self: &Arc<Self>,
-        expected: &str,
-        verified: &str,
-        grants: Arc<Mutex<Vec<String>>>,
-    ) -> Result<Option<String>> {
-        if let Some(head) = self.prior.get(verified) {
-            return Ok(Some(head.clone()));
-        }
-        if self.git(&["rev-parse", BRANCH])? != expected {
-            return Err(Error::Callback("stale integration ref".into()));
-        }
-        if self.prior.contains_key("spent") && !self.prior.contains_key("header") {
-            return Err(Error::Callback("unsettled header repair".into()));
-        }
-        if !self.initial()
-            && (!self.prior.contains_key("header")
-                || self.prior["T-2"] != "drained"
-                || self.prior["spent"] != "1")
-        {
-            return Err(Error::Callback("incomplete migration receipts".into()));
-        }
-        if self.undo && !self.prior.contains_key("undo") {
-            self.record("undo", self.pin())?;
-        }
+    async fn run(self: &Arc<Self>, grants: Arc<Mutex<Vec<String>>>) -> Result<Option<String>> {
         let policy = Policy {
             root: self.root.join("branches"),
             writable: true,
@@ -376,12 +343,7 @@ impl Migration {
             .await?;
         let result = self.migrate(&session).await;
         session.close().await?;
-        let head = result?;
-        if let Some(head) = &head {
-            self.git(&["update-ref", &format!("refs/migration/{verified}"), head])?;
-            self.record(verified, head)?;
-        }
-        Ok(head)
+        result
     }
 }
 
@@ -397,42 +359,22 @@ async fn main() -> Result<()> {
             row["value"].as_str().unwrap().to_owned(),
         );
     }
-    let undo = args[2] == "undo" || prior.contains_key("undo");
+    let undo = prior.contains_key("undo");
     let roles = serde_json::from_str(include_str!("../../fixtures/role-schemas.json"))?;
     let app = Arc::new(Migration {
         root,
+        pin: args[2].clone(),
         db,
         prior,
         roles,
         undo,
     });
-    let (expected, verified, integrated) = if undo {
-        assert_eq!(app.prior["integrated"], app.prior["verified"]);
-        (&app.prior["integrated"], "reverified", "reintegrated")
-    } else {
-        (&app.prior["base"], "verified", "integrated")
-    };
     let grants = Arc::new(Mutex::new(Vec::new()));
-    let result = app.prepare(expected, verified, grants.clone()).await;
-    println!("{}", json!(*grants.lock().unwrap()));
-    let Some(head) = result? else { return Ok(()) };
-
-    // A verified receipt is durable CAS intent, even across a change of SDK.
-    if args[3] == "before-cas" {
-        std::process::exit(75);
-    }
-    let current = app.git(&["rev-parse", BRANCH])?;
-    if current != head {
-        if app.prior.contains_key(integrated) || &current != expected {
-            return Err(Error::Callback("stale integration ref".into()));
-        }
-        app.git(&["update-ref", BRANCH, &head, expected])?;
-    }
-    if args[3] == "after-cas" {
-        std::process::exit(75);
-    }
-    if !app.prior.contains_key(integrated) {
-        app.record(integrated, &head)?;
-    }
+    let result = app.run(grants.clone()).await;
+    println!(
+        "{}",
+        json!({"grants": *grants.lock().unwrap(), "head": result.as_ref().ok()})
+    );
+    result?;
     Ok(())
 }
