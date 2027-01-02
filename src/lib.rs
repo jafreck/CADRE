@@ -823,7 +823,8 @@ impl Scheduler {
             }
             return;
         }
-        if state.cancelled && !state.workflow.completed() {
+        let rebuilding = state.registered < state.workflow.expansions.len();
+        if state.cancelled && (!state.workflow.completed() || rebuilding) {
             actions.push(self.finish(run, Outcome::Cancelled));
             return;
         }
@@ -851,7 +852,7 @@ impl Scheduler {
         if !values.is_empty() {
             actions.push((run, Action::Restore { values }));
         }
-        if state.building.is_some() {
+        if state.building.is_some() || (state.paused && rebuilding) {
             return;
         }
         if !state.paused {

@@ -335,6 +335,78 @@ fn save(s: &mut Scheduler, input: Input) -> Snapshot {
     *snapshot.clone()
 }
 
+#[test]
+fn restoring_a_complete_graph_waits_for_every_builder_even_when_paused() {
+    let start_run = |snapshot| {
+        let mut tasks = graph();
+        for task in &mut tasks[1..] {
+            task.expand = true;
+            task.dependencies = vec!["publish".into()];
+        }
+        Input::Start {
+            priority: 0,
+            tasks,
+            loops: vec![],
+            durable: Some(Box::new(config(snapshot))),
+        }
+    };
+    let built = |id: &str| Input::Built {
+        run: 1,
+        expansion: id.into(),
+        tasks: vec![],
+        error: None,
+    };
+    let mut s = Scheduler::default();
+    save(&mut s, start_run(None));
+    step(&mut s, saved(1));
+    save(&mut s, respond(1, json!([])));
+    step(&mut s, saved(2));
+    step(&mut s, built("use"));
+    let actions = step(&mut s, built("publish/other"));
+    let Some((_, Action::SaveCheckpoint { snapshot, .. })) = actions.last() else {
+        panic!("missing joined snapshot")
+    };
+    assert_eq!(snapshot.state, State::Completed);
+
+    let mut fresh = Scheduler::default();
+    step(&mut fresh, start_run(Some(*snapshot.clone())));
+    step(&mut fresh, Input::Pause(1));
+    assert!(step(&mut fresh, built("use")).is_empty());
+    assert!(matches!(&step(&mut fresh, Input::Resume(1))[..],
+        [(1,Action::Build{expansion,..})] if expansion == "publish/other"));
+    assert!(matches!(
+        &step(&mut fresh, Input::Cancel(1))[..],
+        [(
+            1,
+            Action::Finish {
+                outcome: Outcome::Cancelled
+            }
+        )]
+    ));
+    assert!(step(&mut fresh, built("publish/other")).is_empty());
+
+    let mut changed = Scheduler::default();
+    step(&mut changed, start_run(Some(*snapshot.clone())));
+    let different = Input::Built {
+        run: 1,
+        expansion: "use".into(),
+        tasks: vec![Task {
+            id: "different".into(),
+            ..graph().remove(0)
+        }],
+        error: None,
+    };
+    assert!(matches!(
+        &step(&mut changed, different)[..],
+        [(
+            1,
+            Action::Finish {
+                outcome: Outcome::Failed { .. }
+            }
+        )]
+    ));
+}
+
 fn retrying(d: Durable) -> Input {
     let mut tasks = graph();
     tasks.truncate(2);
