@@ -40,7 +40,7 @@ async def scenario(width: int) -> None:
     analysis = cadre.map("analysis", discover, analyze)
     edit = cadre.task("edit", change)
     check = cadre.task("check", check_edit)
-    fix = cadre.loop("fix", cadre.chain(edit, check), max_iterations=2, require_convergence=True,
+    fix = cadre.loop("fix", cadre.chain(edit, check), max_iterations=100_000, require_convergence=True,
                      until=lambda state: state.previous is not None and state.previous["check"] is True)
     select = cadre.branch("select", lambda outputs: "edit" if outputs.output(analysis) else None,
                           {"edit": [fix], "unused": [cadre.task("unused", unused)]}, [analysis])

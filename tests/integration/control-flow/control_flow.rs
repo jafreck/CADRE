@@ -33,7 +33,7 @@ async fn main() -> Result<()> {
         let mut edits = Graph::new();
         let fix = edits.loop_until(
             "fix",
-            2,
+            100_000,
             |_, children| {
                 let edit = children.task("edit", |ctx| async move { Ok(ctx.attempt().iteration) });
                 let check =
@@ -66,7 +66,7 @@ async fn main() -> Result<()> {
             let result = choice.outputs.output(fix)?;
             assert_eq!(result.iterations.len(), 2);
             for (outputs, (edit, check)) in result.iterations.iter().zip([(1, false), (2, true)]) {
-                assert_eq!(*outputs.get::<u8>("edit")?, edit);
+                assert_eq!(*outputs.get::<u32>("edit")?, edit);
                 assert_eq!(*outputs.get::<bool>("check")?, check);
             }
             assert_eq!(result.reason, Reason::Until);

@@ -12,7 +12,7 @@ for (const width of [1, 3]) {
   const edit = task("edit", ctx => ctx.attempt.iteration);
   const check = task("check", ctx => ctx.output(edit) === 2);
   const fix = loop("fix", chain(edit, check), {
-    maxIterations: 2, requireConvergence: true, until: state => state.previous?.check === true,
+    maxIterations: 100_000, requireConvergence: true, until: state => state.previous?.check === true,
   });
   const select = branch("select", outputs => outputs.output(analysis).length ? "edit" : null,
     { edit: [fix], unused: [task("unused", () => assert.fail())] }, [analysis]);

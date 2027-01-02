@@ -17,7 +17,7 @@ pub struct LoopResult {
 }
 
 pub struct LoopState<'a> {
-    pub iteration: u8,
+    pub iteration: u32,
     pub previous: Option<&'a Outputs>,
     pub outputs: &'a Outputs,
 }
@@ -45,7 +45,7 @@ pub(super) enum Kind {
 
 #[derive(Clone)]
 pub(super) struct Loop {
-    max_iterations: u8,
+    max_iterations: u32,
     require_convergence: bool,
     body: Body,
     until: Predicate,
@@ -204,7 +204,7 @@ impl Graph {
     pub fn loop_until<B, P>(
         &mut self,
         id: impl Into<String>,
-        max_iterations: u8,
+        max_iterations: u32,
         body: B,
         until: P,
     ) -> Task<LoopResult>

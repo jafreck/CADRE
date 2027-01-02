@@ -274,8 +274,8 @@ retry-safe agent call, opt in on the **task** with `retry` set to e.g.
 `{ "infrastructure": 1, "corrections": 1, "delayMs": 100 }`. Let the
 settled `AgentError` propagate after recording usage. Rust releases
 the grant during backoff and supplies `ctx.attempt.retry` with the previous
-code and separate counters on the next attempt. Each counter is limited
-to eight retries. A rate limit consumes infrastructure budget; missing,
+code and separate counters on the next attempt. Each budget is an
+application-selected nonnegative 32-bit count. A rate limit consumes infrastructure budget; missing,
 malformed or schema-invalid results consume correction budget. Counters and
 backoff apply only to the live run. Applications enforce budgets across runs.
 Choose a new prompt if needed and a fresh transcript ID per attempt. Do not opt in for a callback

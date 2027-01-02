@@ -590,9 +590,8 @@ export interface Task {
   weight?: number;
 }
 /**
- * Authorizes fresh callback grants, not implicit agent launches. Each budget
- * permits up to eight retries. The delay plus any rate-limit hint is capped
- * at 60 seconds.
+ * Authorizes fresh callback grants, not implicit agent launches. The delay
+ * plus any rate-limit hint is capped at 60 seconds.
  */
 export interface RetryPolicy {
   corrections: number;

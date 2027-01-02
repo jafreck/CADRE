@@ -27,7 +27,7 @@ pub struct Attempt {
     pub callback: String,
     pub parent_expansion: Option<String>,
     pub scope: u32,
-    pub iteration: u8,
+    pub iteration: u32,
     pub retry: Option<Retry>,
     pub(crate) context: Option<Value>,
 }

@@ -249,7 +249,7 @@ impl Graph {
         &mut self,
         body: Task<T>,
         repair_id: impl Into<String>,
-        max_iterations: u8,
+        max_iterations: u32,
         repair: F,
     ) -> &mut Self
     where

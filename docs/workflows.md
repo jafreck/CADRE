@@ -136,7 +136,8 @@ checks are application predicates, not proof of a verified Git revision.
   `selected` null and empty `outputs`. A selected empty graph retains its name.
   No callback or hook runs for unselected cases.
 - `loop` takes a fixed task list or a synchronous factory receiving `state`.
-  Set `maxIterations`/`max_iterations` from 1 to 8. `while`/`while_` can stop
+  Set `maxIterations`/`max_iterations` from 1 to 4,294,967,294. The final
+  decision needs one more iteration number. `while`/`while_` can stop
   before the first body. `until` tests each successful body, including the
   last, before the next precondition. `state.iteration` starts at 1 and
   `state.previous` holds the latest successful outputs, including the current
@@ -258,7 +259,8 @@ You can return the verified Git head and read it via `ctx.output(verify)`;
 returning `{"failures":[]}` without running a check fails the body.
 
 Rust selects the next callback and exposes `ctx.attempt.iteration` and `ctx.failures`
-in both languages. A loop has one repair callback and 1 to 8 iterations. Pass
+in both languages. A loop has one repair callback and an application-selected
+positive iteration bound, as for general loops. Pass
 `{ body: verify, repair: { id: "repair", run: fix }, maxIterations: 2 }` in Node
 or `VerificationLoop(verify, "repair", fix, 2)` in Python. A repair is not a
 task. Its return value is ignored; successful repair authorizes a new check.

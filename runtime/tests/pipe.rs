@@ -187,7 +187,7 @@ fn malformed_generated_tasks_fail_only_the_building_run() {
         json!({"weight":-1}),
         json!({"weight":1.5}),
         json!({"weight":4294967296_u64}),
-        json!({"retry":{"infrastructure":256,"corrections":0,"delayMs":0}}),
+        json!({"retry":{"infrastructure":4294967296_u64,"corrections":0,"delayMs":0}}),
         json!({"retry":{"infrastructure":0,"corrections":-1,"delayMs":0}}),
         json!({"retry":{"infrastructure":0,"corrections":0,"delayMs":0.5}}),
     ] {

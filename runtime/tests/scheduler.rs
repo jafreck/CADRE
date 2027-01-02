@@ -645,20 +645,63 @@ fn cancellation_during_backoff_and_pause_never_launch_replacements() {
 }
 
 #[test]
+fn application_budgets_preserve_counts_past_the_old_byte_boundary() {
+    let mut s = Scheduler::default();
+    let mut plan = planner();
+    plan.retry = Some(RetryPolicy {
+        infrastructure: 0,
+        corrections: 300,
+        delay_ms: 0,
+    });
+    s.advance(0, start(0, vec![plan])).unwrap();
+    for n in 1..=300 {
+        let t = s.advance(0, agent_failed(n, "INVALID_JSON", None)).unwrap();
+        assert!(
+            matches!(&t.actions[..], [(_, Action::Invoke { retry: Some(retry), .. })] if retry.corrections == n)
+        );
+    }
+    assert!(matches!(
+        &s.advance(0, agent_failed(301, "INVALID_JSON", None))
+            .unwrap()
+            .actions[..],
+        [(
+            _,
+            Action::Finish {
+                outcome: Outcome::Failed { .. }
+            }
+        )]
+    ));
+
+    let mut s = Scheduler::default();
+    s.advance(0, looping("verify", "edit", 301)).unwrap();
+    for n in 1..=300 {
+        let failure = CheckFailure {
+            index: 0,
+            reason: "lint".into(),
+            log: None,
+            policy: None,
+        };
+        s.advance(0, checked(2 * n - 1, vec![failure])).unwrap();
+        let t = s.advance(0, done(1, 2 * n)).unwrap();
+        assert!(
+            matches!(&t.actions[..], [(_, Action::Invoke { iteration, .. })] if *iteration == n + 1)
+        );
+    }
+    assert!(
+        matches!(&s.advance(0, checked(601, vec![])).unwrap().actions[..],
+        [(_, Action::Invoke { callback, .. })] if callback == "publish")
+    );
+}
+
+#[test]
 fn retry_policies_are_bounded_and_only_valid_for_callbacks_outside_loops() {
     let mut s = Scheduler::default();
     let wire = json!({"id":"plan", "dependencies":[], "retry":{
             "infrastructure":1, "corrections":1, "delayMs":10}});
     assert_eq!(serde_json::from_value::<Task>(wire).unwrap(), planner());
-    for (infrastructure, corrections, delay_ms) in [(9, 0, 0), (0, 9, 0), (1, 1, 60_001)] {
-        let mut t = planner();
-        t.retry = Some(RetryPolicy {
-            infrastructure,
-            corrections,
-            delay_ms,
-        });
-        assert!(s.plan(vec![t]).is_err());
-    }
+    let mut t = planner();
+    t.retry.as_mut().unwrap().delay_ms = 60_001;
+    assert!(s.plan(vec![t]).is_err());
     let mut group = planner();
     group.expand = true;
     group.dependencies.push("manifest".into());
@@ -1224,7 +1267,7 @@ fn validate_before_dispatch_and_fail_without_running_dependents() {
     ));
 }
 
-fn looping(body: &str, repair: &str, max_iterations: u8) -> Input {
+fn looping(body: &str, repair: &str, max_iterations: u32) -> Input {
     Input::Start {
         priority: 0,
         tasks: vec![task("verify", &[]), task("publish", &["verify"])],
@@ -1359,7 +1402,7 @@ fn invalid_loops_are_rejected_and_missing_or_invalid_checks_fail_only_the_run() 
         looping("verify", "publish", 2),
         looping("verify", "verify", 2),
         looping("verify", "edit", 0),
-        looping("verify", "edit", 9),
+        looping("verify", "edit", u32::MAX),
     ] {
         assert!(s.advance(0, input).is_err());
     }

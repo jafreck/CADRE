@@ -239,7 +239,7 @@ enum Reply {
     },
     Event {
         handle_id: u32,
-        seq: u32,
+        seq: u64,
         event: Action,
     },
 }
@@ -265,7 +265,7 @@ struct Session {
     engine: Option<Engine>,
     closed: bool,
     last_id: u32,
-    sequences: BTreeMap<u32, u32>,
+    sequences: BTreeMap<u32, u64>,
 }
 
 impl Session {

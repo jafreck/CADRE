@@ -9,9 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Includes generated tasks and discarded rounds.
 pub const MAX_TASKS: usize = 1024;
 /// Maximum body executions, including the initial verification.
-pub const MAX_ITERATIONS: u8 = 8;
+pub const MAX_ITERATIONS: u32 = u32::MAX - 1; // Final decision uses completed + 1.
 /// Per retry category, not a combined budget.
-pub const MAX_RETRIES: u8 = 8;
+pub const MAX_RETRIES: u32 = u32::MAX;
 /// Commands and policy checks combined, independent of process capacity.
 pub const MAX_CHECKS: usize = 16;
 const MAX_DELAY_MS: u32 = 60_000;
@@ -55,7 +55,7 @@ pub struct Task {
 pub enum Control {
     Branch,
     Loop {
-        max_iterations: u8,
+        max_iterations: u32,
         require_convergence: bool,
         recover: bool,
     },
@@ -82,14 +82,13 @@ pub enum Reason {
     Exhausted,
 }
 
-/// Authorizes fresh callback grants, not implicit agent launches. Each budget
-/// permits up to eight retries. The delay plus any rate-limit hint is capped
-/// at 60 seconds.
+/// Authorizes fresh callback grants, not implicit agent launches. The delay
+/// plus any rate-limit hint is capped at 60 seconds.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RetryPolicy {
-    pub infrastructure: u8,
-    pub corrections: u8,
+    pub infrastructure: u32,
+    pub corrections: u32,
     pub delay_ms: u32,
 }
 
@@ -98,8 +97,8 @@ pub struct RetryPolicy {
 #[serde(deny_unknown_fields)]
 pub struct Retry {
     pub code: String,
-    pub infrastructure: u8,
-    pub corrections: u8,
+    pub infrastructure: u32,
+    pub corrections: u32,
 }
 
 enum RetryKind {
@@ -124,7 +123,7 @@ pub struct VerificationLoop {
     pub repair: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repair_lane: Option<String>,
-    pub max_iterations: u8,
+    pub max_iterations: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
@@ -162,7 +161,7 @@ pub struct Verification {
 
 #[derive(Default)]
 struct Round {
-    completed: u8,
+    completed: u32,
     recovery: Option<Recovery>,
     previous: Option<Bindings>,
 }
@@ -173,11 +172,11 @@ enum Recovery {
 }
 
 impl Round {
-    fn iteration(&self) -> u8 {
+    fn iteration(&self) -> u32 {
         self.completed + 1
     }
 
-    fn recover(&mut self, bound: u8, cause: Recovery) -> bool {
+    fn recover(&mut self, bound: u32, cause: Recovery) -> bool {
         if self.recovery.is_some() || self.iteration() >= bound {
             return false;
         }
@@ -226,13 +225,13 @@ pub(super) fn valid_failures(failures: &[CheckFailure]) -> bool {
 
 pub(super) struct Step<'a> {
     pub callback: &'a str,
-    pub iteration: u8,
+    pub iteration: u32,
     role: Role<'a>,
 }
 
 enum Role<'a> {
     Task,
-    Verify(u8),
+    Verify(u32),
     Repair(&'a [CheckFailure]),
 }
 
@@ -325,7 +324,7 @@ struct Node {
     kind: Kind,
     parent: Option<usize>,
     scope: u32,
-    iteration: u8,
+    iteration: u32,
     round: Round,
     retry: Option<Retry>,
     output: Option<u32>,
@@ -478,8 +477,6 @@ impl Workflow {
                 && (task.expand
                     || task.control.is_some()
                     || verification
-                    || policy.infrastructure > MAX_RETRIES
-                    || policy.corrections > MAX_RETRIES
                     || policy.delay_ms > MAX_DELAY_MS)
             {
                 return Err("invalid callback retry policy or bound");
@@ -860,7 +857,7 @@ impl Workflow {
         last_ref: &mut u32,
         run: u32,
         actions: &mut Vec<(u32, Action)>,
-    ) {
+    ) -> Result<(), &'static str> {
         while let Some(i) = self.changed.iter().copied().find(|&i| {
             matches!(self.nodes[i].kind, Kind::Join(_) | Kind::Resolve(_)) && self.ready(i)
         }) {
@@ -879,7 +876,9 @@ impl Workflow {
                 }
                 _ => unreachable!(),
             };
-            *last_ref += 1;
+            *last_ref = last_ref
+                .checked_add(1)
+                .ok_or("session invocation IDs exhausted")?;
             let action = if let Some(reason) = reason {
                 Action::Resolved {
                     task: task.id.clone(),
@@ -906,12 +905,15 @@ impl Workflow {
             .copied()
             .find(|&i| matches!(self.nodes[i].kind, Kind::Builder) && self.ready(i))
         else {
-            return;
+            return Ok(());
         };
         self.building = Some(i);
         let task = &self.definition.tasks[i];
         if task.scoped || task.control.is_some() {
-            self.last_scope += 1;
+            self.last_scope = self
+                .last_scope
+                .checked_add(1)
+                .ok_or("run scope IDs exhausted")?;
         }
         let node = &mut self.nodes[i];
         if node.round.completed == 0 && node.round.recovery.is_none() {
@@ -941,6 +943,7 @@ impl Workflow {
             }
         };
         actions.push((run, action));
+        Ok(())
     }
 
     pub fn enqueue(&mut self, run: u32, ready: &mut Vec<(u32, usize)>) {

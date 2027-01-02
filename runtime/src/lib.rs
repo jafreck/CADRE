@@ -91,11 +91,11 @@ pub enum Outcome {
     Cancelled,
 }
 
-fn initial_iteration() -> u8 {
+fn initial_iteration() -> u32 {
     1
 }
 
-fn first_iteration(iteration: &u8) -> bool {
+fn first_iteration(iteration: &u32) -> bool {
     *iteration == initial_iteration()
 }
 
@@ -135,7 +135,7 @@ pub enum Action {
         task: String,
         scope: u32,
         child_scope: u32,
-        iteration: u8,
+        iteration: u32,
         bindings: Bindings,
         #[serde(skip_serializing_if = "Option::is_none")]
         previous: Option<Bindings>,
@@ -161,7 +161,7 @@ pub enum Action {
         completion: CompletionMode,
         bindings: Bindings,
         #[serde(default = "initial_iteration", skip_serializing_if = "first_iteration")]
-        iteration: u8,
+        iteration: u32,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         failures: Vec<CheckFailure>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -379,11 +379,7 @@ impl Scheduler {
                 await_completion,
                 observe_attempts,
             } => {
-                // Each repeated body and recovery consumes fresh nodes from
-                // the same run-wide budget. Joins consume one reference each.
-                let max_invocations = MAX_TASKS as u32
-                    * (2 * u32::from(MAX_ITERATIONS)).max(1 + 2 * u32::from(MAX_RETRIES));
-                if self.runs.len() >= 64 || self.last_run >= u32::MAX / max_invocations {
+                if self.runs.len() >= 64 || self.last_run == u32::MAX {
                     return Err("scheduler run limit reached");
                 }
                 let (workflow, _) = Workflow::analyze(priority, tasks, loops, &self.lanes)?;
@@ -649,22 +645,31 @@ impl Scheduler {
 
     fn progress(&mut self, run: u32, actions: &mut Vec<(u32, Action)>) {
         let state = self.runs.get_mut(&run).unwrap();
+        if state.can_grant() {
+            if let Err(message) =
+                state
+                    .workflow
+                    .advance_controls(&mut self.last_invocation, run, actions)
+            {
+                state.stop(
+                    run,
+                    Outcome::Failed {
+                        invocation: None,
+                        builder: None,
+                        message: message.into(),
+                    },
+                    actions,
+                );
+            } else if state.workflow.pending_build().is_none() {
+                state.workflow.enqueue(run, &mut self.ready);
+            }
+        }
         if state.stopping() {
             if !state.grants.is_empty() {
                 return;
             }
-        } else {
-            if state.can_grant() {
-                state
-                    .workflow
-                    .advance_controls(&mut self.last_invocation, run, actions);
-                if state.workflow.pending_build().is_none() {
-                    state.workflow.enqueue(run, &mut self.ready);
-                }
-            }
-            if !state.workflow.completed() {
-                return;
-            }
+        } else if !state.workflow.completed() {
+            return;
         }
         let state = self.runs.remove(&run).unwrap();
         self.ready.retain(|(id, _)| *id != run);
@@ -704,9 +709,21 @@ impl Scheduler {
             return false;
         };
         let (run, task) = self.ready.remove(index);
-        self.last_invocation += 1;
-        let invocation = self.last_invocation;
         let state = self.runs.get_mut(&run).unwrap();
+        let Some(invocation) = self.last_invocation.checked_add(1) else {
+            state.stop(
+                run,
+                Outcome::Failed {
+                    invocation: None,
+                    builder: None,
+                    message: "session invocation IDs exhausted".into(),
+                },
+                actions,
+            );
+            self.progress(run, actions);
+            return true;
+        };
+        self.last_invocation = invocation;
         let lane = state.workflow.lane(task).to_owned();
         *self.lanes.get_mut(&lane).unwrap() -= 1;
         state.grants.insert(
