@@ -88,6 +88,8 @@ async fn usage_protocol_errors_and_permissions_never_relaunch() {
 async fn only_one_complete_validated_final_message_can_succeed() {
     for (mode, error) in [
         ("large-frame", None),
+        ("agy", None),
+        ("unknown-agy", Some("UNSUPPORTED_RESULT")),
         ("nullable", None),
         ("unsupported", Some("UNSUPPORTED_RESULT")),
         ("missing-result", Some("MISSING_RESULT")),
@@ -123,7 +125,7 @@ async fn only_one_complete_validated_final_message_can_succeed() {
         }
         let trace = fs::read_to_string(dir.path().join("log")).unwrap();
         assert_eq!(trace.matches("launch").count(), 1);
-        if mode == "unsupported" {
+        if error == Some("UNSUPPORTED_RESULT") {
             assert!(!trace.contains("new"));
             continue;
         }

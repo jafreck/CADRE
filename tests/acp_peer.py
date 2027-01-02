@@ -35,8 +35,11 @@ for raw in sys.stdin:
     request = json.loads(raw)
     method = request.get("method")
     if method == "initialize":
+        agy = mode in ("agy", "unknown-agy")
         send(id=request["id"], result={"protocolVersion": 99 if mode == "version" else 1,
-             "agentCapabilities": {"loadSession": True, "cadreFinalMessage": mode != "unsupported"}})
+             "agentInfo": {"name": "Antigravity ACP Server" if agy else "fixture",
+                           "version": "1.6.7" if mode == "agy" else "unknown"},
+             "agentCapabilities": {"loadSession": True, "cadreFinalMessage": not agy and mode != "unsupported"}})
     elif method == "session/new":
         record("new")
         assert request["params"]["cwd"] == "/work"
@@ -47,7 +50,7 @@ for raw in sys.stdin:
             text = request["params"]["prompt"][0]["text"]
             update("agent_message_chunk", messageId="answer", content={"type": "text", "text": text})
             send(id=request["id"], result={"stopReason": "end_turn", "usage": {"totalTokens": 12}})
-        elif mode in ("plan", "audit", "duplicate", "missing-result", "nullable", "oversize", "refusal",
+        elif mode in ("plan", "agy", "audit", "duplicate", "missing-result", "nullable", "oversize", "refusal",
                     "invalid", "bad-json", "max_tokens", "unidentified", "large-frame"):
             if mode == "audit":
                 sys.stderr.buffer.write(bytes(range(256)) * 2048)
@@ -59,7 +62,11 @@ for raw in sys.stdin:
             update("agent_message_chunk", messageId="early", content={"type": "text", "text": '{"edit":"wrong"}'})
             update("tool_call", toolCallId="t", title='{"edit":"wrong"}')
             update("tool_call_update", toolCallId="t", status="completed", rawOutput={"edit": "wrong"})
-            update("token_usage", usage={"inputTokens": 10, "outputTokens": 2, "totalTokens": 12})
+            if mode == "agy":
+                for count in [6, 12]:
+                    update("usage_update", used=4096, _meta={"antigravity": {"turnUsage": {"totalTokens": count}}})
+            else:
+                update("token_usage", usage={"inputTokens": 10, "outputTokens": 2, "totalTokens": 12})
             value = {"nullable": "null", "bad-json": '{"edit":', "invalid": '{"edit":3}',
                      "missing-result": ""}.get(mode, json.dumps({"edit": "implement", "details": "x" * 100000}))
             size = len(value) if mode == "large-frame" else 4096

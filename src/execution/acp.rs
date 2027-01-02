@@ -82,7 +82,7 @@ pub struct AgentOutcome {
 
 type Result<T> = std::result::Result<T, &'static str>;
 
-// Copilot starts a new message after tool activity. Require exactly one
+// Qualified peers start a new message after tool activity. Require exactly one
 // identified text message in the final segment, not the last plausible JSON.
 struct Answer {
     limit: usize,
@@ -249,7 +249,12 @@ impl Conversation {
             }
             "usage_update" => {
                 // `used` is context occupancy, not billable usage.
-                if let Some(total) = update.get("cumulativeUsage") {
+                // agy reports cumulative turn usage here before the terminal
+                // reply. A cancellation can arrive between model calls.
+                if let Some(total) = update
+                    .get("cumulativeUsage")
+                    .or_else(|| update.pointer("/_meta/antigravity/turnUsage"))
+                {
                     self.result.usage = Usage {
                         cost: self.result.usage.cost.take(),
                         ..Usage::default()
@@ -382,11 +387,13 @@ impl Conversation {
         {
             return Err("MISSING_CAPABILITY");
         }
-        if self.answer.is_some()
-            && !(init["agentInfo"]["name"] == "Copilot"
-                && init["agentInfo"]["version"] == "1.0.129")
-            && caps.get("cadreFinalMessage") != Some(&json!(true))
-        {
+        let info = &init["agentInfo"];
+        let identified_answers = matches!(
+            (info["name"].as_str(), info["version"].as_str()),
+            (Some("Copilot"), Some("1.0.129")) | (Some("Antigravity ACP Server"), Some("1.6.7"))
+        ) || caps.get("cadreFinalMessage").and_then(Value::as_bool)
+            == Some(true);
+        if self.answer.is_some() && !identified_answers {
             return Err("UNSUPPORTED_RESULT");
         }
         let new = self
