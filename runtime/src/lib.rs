@@ -295,7 +295,7 @@ impl Run {
             completion: workflow.mode(index),
             bindings: workflow.bindings(index),
             iteration: step.iteration,
-            failures: step.failures(),
+            failures: step.failures.to_vec(),
             retry: workflow.feedback(index),
         }
     }
@@ -366,7 +366,7 @@ impl Scheduler {
         tasks: Vec<Task>,
         loops: Vec<VerificationLoop>,
     ) -> Result<(Vec<String>, BTreeMap<String, u32>), &'static str> {
-        let (workflow, order) = Workflow::analyze(0, tasks, loops, &self.lanes, self.limits)?;
+        let workflow = Workflow::analyze(0, tasks, loops, &self.lanes, self.limits)?;
         let tails = workflow
             .definition
             .tasks
@@ -374,7 +374,7 @@ impl Scheduler {
             .enumerate()
             .map(|(index, task)| (task.id.clone(), workflow.tail(index)))
             .collect();
-        Ok((order, tails))
+        Ok((workflow.order(), tails))
     }
 
     pub fn is_active(&self, invocation: u32) -> bool {
@@ -448,8 +448,7 @@ impl Scheduler {
                 if self.last_run == u32::MAX {
                     return Err("scheduler run limit reached");
                 }
-                let (workflow, _) =
-                    Workflow::analyze(priority, tasks, loops, &self.lanes, self.limits)?;
+                let workflow = Workflow::analyze(priority, tasks, loops, &self.lanes, self.limits)?;
                 self.last_run += 1;
                 let run = self.last_run;
                 self.runs.insert(

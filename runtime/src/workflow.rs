@@ -199,7 +199,6 @@ impl Round {
 pub(super) struct Definition {
     pub(super) tasks: Vec<Task>,
     pub(super) priority: i32,
-    pub(super) loops: Vec<VerificationLoop>,
 }
 
 pub(super) fn valid_id(s: &str) -> bool {
@@ -226,69 +225,43 @@ fn valid_failures(failures: &[CheckFailure], processes: u32) -> bool {
 pub(super) struct Step<'a> {
     pub callback: &'a str,
     pub iteration: u32,
-    role: Role<'a>,
-}
-
-enum Role<'a> {
-    Task,
-    Verify(u32),
-    Repair(&'a [CheckFailure]),
-}
-
-impl Step<'_> {
-    pub fn failures(&self) -> Vec<CheckFailure> {
-        match self.role {
-            Role::Repair(failures) => failures.to_vec(),
-            _ => vec![],
-        }
-    }
+    pub failures: &'a [CheckFailure],
 }
 
 impl Workflow {
     pub(super) fn lane(&self, index: usize) -> &str {
-        let task = &self.definition.tasks[index];
-        if matches!(
-            self.nodes[index].round.recovery,
-            Some(Recovery::Verification(_))
-        ) && let Some(lane) = self
-            .definition
-            .loops
-            .iter()
-            .find(|policy| policy.body == task.id)
-            .and_then(|policy| policy.repair_lane.as_deref())
+        let node = &self.nodes[index];
+        if let Some(lane) = node
+            .verification
+            .as_ref()
+            .and_then(|v| v.repair_lane.as_deref())
+            && node.round.recovery.is_some()
         {
             return lane;
         }
-        &task.lane
+        &self.definition.tasks[index].lane
     }
 
     pub(super) fn step(&self, index: usize) -> Step<'_> {
         let node = &self.nodes[index];
         let task = &self.definition.tasks[index].id;
-        let Some(policy) = self
-            .definition
-            .loops
-            .iter()
-            .find(|p| node.scope == 0 && p.body == *task)
-        else {
-            return Step {
-                callback: task,
-                iteration: node.iteration,
-                role: Role::Task,
-            };
-        };
-        let round = &node.round;
-        if let Some(Recovery::Verification(failures)) = &round.recovery {
+        if let (Some(policy), Some(Recovery::Verification(failures))) =
+            (&node.verification, &node.round.recovery)
+        {
             Step {
                 callback: &policy.repair,
-                iteration: round.iteration(),
-                role: Role::Repair(failures),
+                iteration: node.round.iteration(),
+                failures,
             }
         } else {
             Step {
                 callback: task,
-                iteration: round.iteration(),
-                role: Role::Verify(policy.max_iterations),
+                iteration: if node.verification.is_some() {
+                    node.round.iteration()
+                } else {
+                    node.iteration
+                },
+                failures: &[],
             }
         }
     }
@@ -309,6 +282,7 @@ pub(super) struct Workflow {
     nodes: Vec<Node>,
     unfinished: usize,
     order: Vec<usize>,
+    total_weight: u64,
     changed: BTreeSet<usize>,
     building: Option<usize>,
     last_scope: u32,
@@ -328,6 +302,7 @@ struct Node {
     scope: u32,
     iteration: u32,
     round: Round,
+    verification: Option<Box<VerificationLoop>>,
     retry: Option<Retry>,
     output: Option<u32>,
     retired: bool,
@@ -347,7 +322,7 @@ impl Workflow {
         loops: Vec<VerificationLoop>,
         lanes: &BTreeMap<String, u32>,
         limits: Limits,
-    ) -> Result<(Self, Vec<String>), &'static str> {
+    ) -> Result<Self, &'static str> {
         if tasks.is_empty() || tasks.len() > limits.max_tasks as usize {
             return Err("expected a nonempty graph within maxTasks");
         }
@@ -356,20 +331,29 @@ impl Workflow {
             definition: Definition {
                 tasks: vec![],
                 priority,
-                loops,
             },
             nodes: vec![],
             unfinished: 0,
             ids: BTreeSet::new(),
             order: vec![],
+            total_weight: 0,
             changed: BTreeSet::new(),
             building: None,
             last_scope: 0,
         };
         workflow.append(tasks, None, lanes)?;
-        let mut bodies = BTreeSet::new();
-        let mut repairs = BTreeSet::new();
-        for policy in &workflow.definition.loops {
+        if loops.is_empty() {
+            return Ok(workflow);
+        }
+        let mut bodies: BTreeMap<_, _> = workflow
+            .definition
+            .tasks
+            .iter()
+            .enumerate()
+            .filter(|(_, task)| !task.expand && task.control.is_none() && task.retry.is_none())
+            .map(|(index, task)| (task.id.as_str(), index))
+            .collect();
+        for policy in loops {
             if policy
                 .repair_lane
                 .as_ref()
@@ -378,33 +362,30 @@ impl Workflow {
                 return Err("unknown repair lane");
             }
             if !(1..=MAX_ITERATIONS).contains(&policy.max_iterations)
-                || !workflow.ids.contains(&(0, policy.body.clone()))
-                || !bodies.insert(&policy.body)
-                || workflow.ids.contains(&(0, policy.repair.clone()))
-                || !repairs.insert(&policy.repair)
                 || !valid_id(&policy.repair)
+                || !workflow.ids.insert((0, policy.repair.clone()))
             {
                 return Err("invalid verification loop, bound or callback identity");
             }
+            let index = bodies
+                .remove(policy.body.as_str())
+                .ok_or("invalid or duplicate verification body")?;
+            workflow.nodes[index].verification = Some(Box::new(policy));
         }
-        let order = workflow
-            .order
+        Ok(workflow)
+    }
+
+    pub fn order(&self) -> Vec<String> {
+        self.order
             .iter()
-            .map(|&i| workflow.definition.tasks[i].id.clone())
-            .collect();
-        Ok((workflow, order))
+            .map(|&i| self.definition.tasks[i].id.clone())
+            .collect()
     }
 
     // Only the new segment competes for grants. Its manifest and ancestors
     // have completed, but the full path through them must still fit in u32.
     fn check_expanded_path(&self, parent: usize, tail: u32) -> Result<(), &'static str> {
-        let upper = self
-            .definition
-            .tasks
-            .iter()
-            .map(|t| u64::from(t.weight))
-            .sum::<u64>();
-        if upper + u64::from(tail) <= u64::from(u32::MAX) {
+        if self.total_weight + u64::from(tail) <= u64::from(u32::MAX) {
             return Ok(());
         }
         let mut prefix = vec![0_u64; self.nodes.len()];
@@ -468,7 +449,6 @@ impl Workflow {
                 .copied()
                 .find(|&i| self.definition.tasks[i].id == id)
         };
-        let loops = &self.definition.loops;
         let mut ids = BTreeMap::new();
         let mut nodes = Vec::with_capacity(tasks.len());
         for (pos, task) in tasks.iter().enumerate() {
@@ -476,7 +456,6 @@ impl Workflow {
                 || self.ids.contains(&(scope, task.id.clone()))
                 || inherited(&task.id).is_some()
                 || ids.insert(task.id.clone(), start + pos).is_some()
-                || (scope == 0 && loops.iter().any(|l| l.repair == task.id))
             {
                 return Err("task IDs must be unique and 1 to 64 bytes");
             }
@@ -486,10 +465,8 @@ impl Workflow {
             if (task.expand || task.control.is_some()) && !task.scoped && task.lane != "default" {
                 return Err("assign lanes to callbacks, not builders");
             }
-            let verification = scope == 0 && loops.iter().any(|l| l.body == task.id);
             if task.scoped && !task.expand
-                || task.control.is_some()
-                    && (task.expand || task.output_schema.is_some() || verification)
+                || task.control.is_some() && (task.expand || task.output_schema.is_some())
                 || matches!(task.control, Some(Control::Loop { max_iterations, .. }) if !(1..=MAX_ITERATIONS).contains(&max_iterations))
             {
                 return Err("invalid control task or iteration bound");
@@ -497,14 +474,11 @@ impl Workflow {
             if let Some(policy) = task.retry
                 && (task.expand && !task.scoped
                     || task.control.is_some()
-                    || verification
                     || policy.delay_ms > MAX_DELAY_MS)
             {
                 return Err("invalid callback retry policy or bound");
             }
-            if task.expand
-                && (task.dependencies.is_empty() || task.output_schema.is_some() || verification)
-            {
+            if task.expand && (task.dependencies.is_empty() || task.output_schema.is_some()) {
                 return Err("an expansion requires a manifest task");
             }
             nodes.push(Node {
@@ -512,6 +486,7 @@ impl Workflow {
                 scope,
                 iteration,
                 round: Round::default(),
+                verification: None,
                 retry: None,
                 output: None,
                 retired: false,
@@ -597,7 +572,7 @@ impl Workflow {
                 parent,
                 nodes.iter().map(|n| n.tail).max().unwrap_or(downstream),
             )?;
-            let at = self.order.iter().position(|&i| i == parent).unwrap();
+            let at = self.order.iter().rposition(|&i| i == parent).unwrap();
             for node in &mut nodes {
                 node.next.push(parent);
             }
@@ -616,6 +591,7 @@ impl Workflow {
         self.changed.extend(start..end);
         self.ids.extend(imports);
         self.ids.extend(ids.into_keys().map(|id| (scope, id)));
+        self.total_weight += tasks.iter().map(|task| u64::from(task.weight)).sum::<u64>();
         self.definition.tasks.extend(tasks);
         self.unfinished += nodes.len();
         self.nodes.extend(nodes);
@@ -624,7 +600,10 @@ impl Workflow {
 
     pub fn mode(&self, index: usize) -> CompletionMode {
         let task = &self.definition.tasks[index];
-        if matches!(self.step(index).role, Role::Repair(_)) {
+        if matches!(
+            self.nodes[index].round.recovery,
+            Some(Recovery::Verification(_))
+        ) {
             CompletionMode::Ignore
         } else if task.output_schema.is_some() {
             CompletionMode::Portable
@@ -664,7 +643,10 @@ impl Workflow {
         output: Option<&Completion>,
         verification: Option<Verification>,
     ) -> Result<bool, &'static str> {
-        if let Role::Verify(bound) = self.step(index).role {
+        let node = &mut self.nodes[index];
+        if let Some(policy) = &node.verification
+            && node.round.recovery.is_none()
+        {
             let Verification {
                 failures,
                 advisories,
@@ -680,8 +662,10 @@ impl Workflow {
                 return Err("invalid check failures");
             }
             if !failures.is_empty() {
-                let round = &mut self.nodes[index].round;
-                if !round.recover(bound, Recovery::Verification(failures)) {
+                if !node
+                    .round
+                    .recover(policy.max_iterations, Recovery::Verification(failures))
+                {
                     return Err("verification exhausted");
                 }
                 self.changed.insert(index);
