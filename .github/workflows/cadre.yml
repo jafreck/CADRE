@@ -30,5 +30,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: sudo apt-get update -qq && sudo apt-get install -y bubblewrap
+      - name: Enable confined bubblewrap on Ubuntu
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y bubblewrap apparmor-profiles
+          if [[ $(sysctl -n kernel.apparmor_restrict_unprivileged_userns) == 1 ]]; then
+            sudo apparmor_parser -r /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+          fi
+          bwrap --unshare-all --unshare-user --disable-userns --cap-drop ALL \
+            --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 -- /usr/bin/true
       - run: make review-c

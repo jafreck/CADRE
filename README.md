@@ -82,6 +82,12 @@ merged `/usr`. This gate fails if confinement is unavailable. It exercises
 [one test peer](tests/acp_peer.py) through the Rust library, raw pipe,
 [Node](node/native.ts) and [Python](python/native.py).
 
+On Ubuntu 24.04 with restricted unprivileged user namespaces, CI loads
+`/usr/share/apparmor/extra-profiles/bwrap-userns-restrict` from
+`apparmor-profiles` with `sudo apparmor_parser -r`. This allows bubblewrap
+to set up the private loopback interface without disabling the host restriction
+or granting capabilities to the sandboxed program.
+
 Pass a `policy` to `Session.open(binary, policy)` or `Session(binary, policy)`.
 `root` must be a dedicated canonical directory. No policy means no execution.
 The defaults are read-only and offline. Relative `directory` selects a
