@@ -14,13 +14,12 @@ repo = root / "repo"
 ref = "refs/heads/migration"
 roles = json.loads(Path("tests/role-schemas.json").read_text())
 db = sqlite3.connect(root / "migration.db", isolation_level=None)
-prior = dict(db.execute("SELECT name, value FROM receipts"))
+prior: dict[str, str] = dict(db.execute("SELECT name, value FROM receipts"))
 grants: list[str] = []
 
 
-def record(name: str, value: str) -> str:
+def record(name: str, value: str) -> None:
     db.execute("INSERT INTO receipts VALUES (?, ?)", (name, value))
-    return value
 
 
 def git(*args: str) -> str:
@@ -28,37 +27,38 @@ def git(*args: str) -> str:
                                    env={"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1"}).strip()
 
 
-def advance(head: str, expected: str) -> None:
-    git("update-ref", ref, head, expected)
+initial = "reason" not in prior
+undo = sys.argv[2:3] == ["undo"] or "undo" in prior
+expected = prior["integrated"] if undo else prior["base"]
+verified = "reverified" if undo else "verified"
+integrated = "reintegrated" if undo else "integrated"
+if undo and expected != prior["verified"]:
+    raise ValueError("unverified undo base")
 
 
-# The planner can select work, not shell commands or arbitrary target paths.
-edits = {
-    "header": ("left", "cp /inputs/attachment left"),
-    "T-2": ("right", "echo draft > right"),
-    "T-3": ("value", "tr ' ' '\\n' < /inputs/source > value"),
-    "T-4": ("right", "wc -w < /inputs/source > right"),
-    "T-5": ("right", 'echo "tokens:$(wc -l < value)" > right'),
-}
+def validate(ids: list[str]) -> list[str]:
+    # Only trusted fixture data supplies scripts and ownership, never an agent response.
+    paths = [roles["task"]["edits"][key][0] for key in ids if key != "T-1"]
+    if len(set(paths)) != len(paths):
+        raise ValueError("overlapping writers")
+    # Both rendezvous partners are mandatory and only run in the initial graph.
+    supported = ([["T-1", "T-2"]] if initial else [["T-5"]] if undo else
+                 [["T-3", "T-4"], ["T-3", "T-6"]])
+    if ids not in supported:
+        raise ValueError("unsupported migration plan")
+    return ids
 
 
-async def migrate(session: Session) -> None:
-    undo = sys.argv[2:] == ["undo"]
-    initial = "reason" not in prior
-    pin = prior.get("header", git("rev-parse", "main"))
-    if undo:
-        # Drop only the count merge. The tokenizer and header are still valid.
-        pin = prior["T-3"]
-        advance(pin, prior["verified"])
-        record("undo", pin)
-    elif not initial:
-        assert prior["reason"] and prior["T-2"] == "drained" and prior["spent"] == "1"
-    assert git("rev-parse", ref) == pin
+async def migrate(session: Session, pin: str) -> str | None:
+    answers = json.loads((root / "answers.json").read_text())
     header_done, draft = asyncio.Event(), asyncio.Event()
+    if "header" in prior:
+        header_done.set()
     replan = asyncio.get_running_loop().create_future()
+    drained = False
 
     async def role(ctx: Context, name: str, answer: dict) -> dict:
-        lease = await session.workspace.private_checkout(pin)
+        lease = await ctx.workspace.private_checkout(pin)
         try:
             result = await ctx.use(lease).agent({"program": "/tool", "args": ["role"], "writable": False}, {
                 "prompt": json.dumps(answer),
@@ -66,128 +66,186 @@ async def migrate(session: Session) -> None:
             assert isinstance(result.output, dict)
             return result.output
         finally:
-            await session.use(lease).release()
+            await ctx.use(lease).release()
 
     async def discover(ctx: Context) -> list[str]:
         grants.append("plan")
         if initial or undo:
-            answer = {"status": "pass", "tasks": ["T-5"]} if undo else roles["plan-unit"]["valid"]
-            plan = await role(ctx, "plan-unit", answer)
-            ids = plan["tasks"]
-        else:
-            plan = await role(ctx, "replan", {"status": "pass", "planPatch": ["T-3", "T-4"]})
-            ids = plan["planPatch"]
-        assert plan["status"] == "pass"
-        paths = [edits[key][0] for key in ids if key != "T-1"]
-        if len(set(paths)) != len(paths):
-            raise ValueError("overlapping writers")
+            plan = await role(ctx, "plan-unit", answers["undo" if undo else "initial"])
+            if plan["status"] != "pass":
+                raise ValueError("unit planning failed")
+            return validate(plan["tasks"])
+        if "patch" in prior:
+            return validate(json.loads(prior["patch"]))
+        # The controlled peer echoes the response selected by the recorded failure.
+        plan = await role(ctx, "replan", answers["patches"][prior["reason"]])
+        if plan["status"] != "pass":
+            raise ValueError("replanning failed")
+        ids = validate(plan["planPatch"])
+        record("patch", json.dumps(ids, separators=(",", ":")))
         return ids
 
-    async def work(ctx: Context, key: str) -> str:
+    async def work(ctx: Context, key: str, tokenizer: Task[str] | None) -> str:
+        nonlocal drained
         grants.append(key)
         if key == "T-1":
-            # A schema-valid semantic failure is not an infrastructure retry.
-            reply = await role(ctx, "task", roles["task"]["valid"])
-            assert reply["status"] == "failed" and reply["replanReason"]
+            reply = await role(ctx, "task", answers["failure"])
+            if reply["status"] != "failed" or not reply.get("replanReason"):
+                raise ValueError("expected a replan reason")
             await header_done.wait()
             await draft.wait()
             replan.set_result(reply["replanReason"])
             return reply["replanReason"]
 
-        path, script = edits[key]
-        lease = await session.workspace.private_checkout(pin, True)
+        path, script = roles["task"]["edits"][key]
+        base = pin
+        if key == "T-6":
+            base = ctx.output(tokenizer) if tokenizer else prior["T-3"]
+        lease = await ctx.workspace.private_checkout(base, True)
         target = ctx.use(lease)
         try:
             if key == "header":
                 probe = await target.exec({"program": "/usr/bin/cmp", "args": ["-s", "left", "/inputs/attachment"],
                                            "inputs": ["attachment"]})
                 assert probe.report.get("exitCode") == 1
-                record("spent", "1")  # One repair allowed; the receipt is unique.
+                record("spent", "1")  # Never replenish the unique repair allowance on restart.
             result = await target.exec({"program": "/usr/bin/sh", "args": ["-ec", script],
                                         "inputs": ["source", "attachment"]})
             assert result.report.get("exitCode") == 0
             if key == "T-2":
                 draft.set()
                 await asyncio.Future()
-            head = (await target.commit(key, expected_head=pin)).head
+            head = (await target.commit(key, expected_head=base)).head
             diff = await target.diff()
-            assert diff.clean and diff.changed_paths == (path,)
+            if not diff.clean or diff.changed_paths != (path,):
+                raise ValueError("unexpected migration diff")
         finally:
-            await session.use(lease).release()
+            await target.release()
             if key == "T-2":
-                record(key, "drained")
-        if key == "header":
-            advance(head, pin)
+                drained = True
         record(key, head)
         if key == "header":
             header_done.set()
         return head
 
-    def worker(key: str) -> Task[str]:
-        return Task(key, lambda ctx: work(ctx, key), weight=50 if key == "header" else 5)
+    def worker(key: str, tokenizer: Task[str] | None = None) -> Task[str]:
+        return Task(key, lambda ctx: work(ctx, key, tokenizer), (tokenizer,) if tokenizer else (),
+                    weight=50 if key == "header" else 5)
 
+    def remaining(ids: list[str]) -> list[Task[str]]:
+        tasks = {}
+        for key in ids:
+            if key not in prior:
+                tasks[key] = worker(key, tasks.get("T-3") if key == "T-6" else None)
+        return list(tasks.values())
+
+    units = [worker("header")] if initial and "header" not in prior else []
     planner = Task("plan", discover, weight=10)
-    children = expand("reader", planner, lambda ids: [worker(key) for key in ids])
+    children = expand("reader", planner, remaining)
 
     async def merge(ctx: Context) -> str:
         grants.append("merge")
-        candidates = ctx.output(children)
+        candidates = prior | ctx.output(children)
         head = pin
         for key in ctx.output(planner):
             candidate = candidates[key]
-            if git("rev-parse", ref) != pin:
-                # Refuse the stale fast-forward. Only merge our own disjoint edits.
-                assert git("rev-parse", ref) == head == candidates["T-3"]
-                record("stale", candidate)
+            parent = git("rev-parse", candidate + "^")
+            if parent == head:
+                head = candidate
+            else:
+                # Refuse a stale fast-forward; reconcile only our own disjoint siblings.
+                if parent != pin or head != candidates["T-3"] or key != "T-4":
+                    raise ValueError("unexpected candidate ancestry")
+                if "stale" not in prior:
+                    record("stale", candidate)
+                elif prior["stale"] != candidate:
+                    raise ValueError("changed stale candidate")
                 tree = git("merge-tree", "--write-tree", head, candidate)
-                candidate = git("commit-tree", tree, "-p", head, "-p", candidate, "-m", "Combine reader")
-            advance(candidate, head)
-            head = candidate
+                head = git("commit-tree", tree, "-p", head, "-p", candidate, "-m", "Combine reader")
         return head
 
-    units = [worker("header")] if initial else []
     merged = Task("merge", merge, (planner, children, *units))
 
     async def verify(ctx: Context) -> str:
         grants.append("verify")
         head = ctx.output(merged)
-        lease = await session.workspace.private_checkout(head)
+        lease = await ctx.workspace.private_checkout(head)
         try:
-            expected = "tokens:2" if undo else "2"
-            script = ('cmp left /inputs/attachment; test "$(paste -sd " " value)" = "$(cat /inputs/source)"; '
-                      'test "$(wc -l < value)" = 2; test "$(cat right)" = "$1"')
-            report = await ctx.use(lease).check([{"program": "/usr/bin/sh", "args": ["-ec", script, "check", expected],
-                                                  "inputs": ["source", "attachment"]}])
-            assert not report["failures"] and report.get("revision") == git("rev-parse", ref) == head
-            return record("reverified" if undo else "verified", head)
+            script = "\n".join(roles["task"]["verify"])
+            report = await ctx.use(lease).check([{
+                "program": "/usr/bin/sh", "args": ["-ec", script, "check", "tokens:" if undo else ""],
+                "inputs": ["source", "attachment"]}])
+            if report["failures"] or report.get("revision") != head:
+                raise ValueError("candidate verification failed")
+            return head
         finally:
-            await session.use(lease).release()
+            await ctx.use(lease).release()
 
-    verified = Task("verify", verify, (merged,), weight=100)
-    graph = [*units, planner, children, merged, verified]
+    check = Task("verify", verify, (merged,), weight=100)
+    graph = [*units, planner, children, merged, check]
     await session.plan(graph)
     run = await session.start(graph)
-    if initial:
-        result = asyncio.create_task(run.result())
-        await asyncio.wait([result, replan], return_when=asyncio.FIRST_COMPLETED)
-        if result.done():
-            await result
-            raise AssertionError("missing replan")
-        await run.cancel()
+    if not initial:
+        return (await run.result()).output(check)
+    result = asyncio.create_task(run.result())
+    await asyncio.wait([result, replan], return_when=asyncio.FIRST_COMPLETED)
+    if result.done():
+        await result
+        raise AssertionError("missing replan")
+    await run.cancel()
+    if not drained:
+        raise ValueError("unfinished draft checkout")
+    with db:
+        db.execute("BEGIN")
+        record("T-2", "drained")
         record("reason", replan.result())
-    else:
-        await run.result()
+    return None
 
 
-async def main() -> None:
-    async with Session(runtime=os.environ.get("CADRE_RUNTIME"), policy={
-        "root": str(root / "branches"), "writable": True, "tool": str(Path("tests/acp_peer.py").resolve()),
-        "inputs": {key: str(root / key) for key in ("source", "attachment")},
-    }, repository=str(repo), lanes={"default": 2}) as session:
-        await migrate(session)
-    print(json.dumps(grants))
+async def prepare() -> str | None:
+    if verified in prior:
+        return prior[verified]
+    if git("rev-parse", ref) != expected:
+        raise ValueError("stale integration ref")
+    if "spent" in prior and "header" not in prior:
+        raise ValueError("unsettled header repair")
+    if not initial and (not prior["header"] or prior["T-2"] != "drained" or prior["spent"] != "1"):
+        raise ValueError("incomplete migration receipts")
+    # Selective undo changes the private base, never the public ref.
+    pin = prior["T-3"] if undo else prior.get("header", expected)
+    if undo and "undo" not in prior:
+        record("undo", pin)
+    async with Session(runtime=os.environ.get("CADRE_RUNTIME"), repository=str(repo), lanes={"default": 2},
+                       policy={"root": str(root / "branches"), "writable": True,
+                               "tool": str(Path("tests/acp_peer.py").resolve()),
+                               "inputs": {key: str(root / key) for key in ("source", "attachment")}}) as session:
+        head = await migrate(session, pin)
+    if head:
+        git("update-ref", f"refs/migration/{verified}", head)
+        record(verified, head)
+    return head
+
+
+def integrate(head: str) -> None:
+    # The verified receipt is also the durable CAS intent. Never replay a completed CAS.
+    if sys.argv[3:] == ["before-cas"]:
+        os._exit(75)
+    current = git("rev-parse", ref)
+    if current != head:
+        if integrated in prior or current != expected:
+            raise ValueError("stale integration ref")
+        git("update-ref", ref, head, expected)
+    if sys.argv[3:] == ["after-cas"]:
+        os._exit(75)
+    if integrated not in prior:
+        record(integrated, head)
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        candidate = asyncio.run(prepare())
+    finally:
+        print(json.dumps(grants), flush=True)
+    if candidate:
+        integrate(candidate)
     db.close()

@@ -58,6 +58,7 @@
       ]
     },
     "valid": {"status": "pass", "tasks": ["T-1", "T-2"]},
+    "undo": {"status": "pass", "tasks": ["T-5"]},
     "invalid": {"status": "pass", "tasks": ["T-1", "two"]}
   },
   "replan": {
@@ -81,6 +82,10 @@
         }
       ]
     },
+    "byReason": {
+      "Reader needs a tokenizer first": {"status": "pass", "planPatch": ["T-3", "T-4"]},
+      "Count the tokenizer output": {"status": "pass", "planPatch": ["T-3", "T-6"]}
+    },
     "valid": {"status": "pass", "planPatch": ["Split reader into two tasks"], "findings": []},
     "invalid": {"status": "failed", "planPatch": ["Unexpected patch"]}
   },
@@ -99,6 +104,22 @@
       ]
     },
     "valid": {"status": "failed", "replanReason": "Reader needs a tokenizer first"},
+    "alternate": {"status": "failed", "replanReason": "Count the tokenizer output"},
+    "edits": {
+      "header": ["left", "cp /inputs/attachment left"],
+      "T-2": ["right", "echo draft > right"],
+      "T-3": ["value", "tr ' ' '\\n' < /inputs/source > value"],
+      "T-4": ["right", "wc -w < /inputs/source > right"],
+      "T-5": ["right", "echo \"tokens:$(wc -l < value)\" > right"],
+      "T-6": ["right", "wc -l < value > right"]
+    },
+    "verify": [
+      "cmp left /inputs/attachment",
+      "test \"$(paste -sd ' ' value)\" = \"$(cat /inputs/source)\"",
+      "words=$(wc -w < /inputs/source)",
+      "test \"$(wc -l < value)\" = \"$words\"",
+      "test \"$(cat right)\" = \"$1$words\""
+    ],
     "invalid": {"status": "pass", "replanReason": "Contradictory request"}
   },
   "repair": {
