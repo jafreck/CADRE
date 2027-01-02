@@ -30,6 +30,67 @@ fn request(id: u32, method: &str, params: Value) -> String {
 }
 
 #[test]
+fn host_only_sessions_do_not_authorize_native_operations() {
+    let input = request(1, "runtime.hello", json!({"protocolVersion":4}))
+        + &request(2, "sandbox.verify", json!({}))
+        + &request(3, "sandbox.exec", json!({"launch":{"program":"ungranted"}}))
+        + &request(
+            4,
+            "workspace.apply",
+            json!({"operation":{"action":"inspect"}}),
+        )
+        + &request(5, "runtime.close", json!({}));
+    let frames = exchange(&[input.as_bytes()]);
+    let capabilities = frames[0]["result"]["capabilities"].as_array().unwrap();
+    assert!(capabilities.contains(&json!("tasks")));
+    for capability in ["workspace", "sandbox", "acp"] {
+        assert!(!capabilities.contains(&json!(capability)));
+    }
+    for frame in &frames[1..4] {
+        assert_eq!(frame["error"]["code"], "NOT_AUTHORIZED");
+    }
+    assert_eq!(frames[4]["kind"], "ok");
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn unavailable_confinement_is_rejected_before_accepting_a_host_only_hello() {
+    use cadre_runtime::execution::{Policy, Sandbox};
+    use cadre_runtime::workspace::Workspace;
+    use std::io::ErrorKind;
+
+    let root = std::env::current_dir().unwrap();
+    let policy = Policy {
+        root: root.clone(),
+        writable: true,
+        ..Policy::default()
+    };
+    assert_eq!(
+        Sandbox::new(policy.clone()).err().unwrap().kind(),
+        ErrorKind::Unsupported
+    );
+    assert_eq!(
+        Workspace::new(root.clone(), policy).err().unwrap().kind(),
+        ErrorKind::Unsupported
+    );
+
+    let input = request(
+        1,
+        "runtime.hello",
+        json!({"protocolVersion":4,"policy":{"root":root}}),
+    ) + &request(
+        2,
+        "runtime.hello",
+        json!({"protocolVersion":4,"repository":root}),
+    ) + &request(3, "runtime.hello", json!({"protocolVersion":4}))
+        + &request(4, "runtime.close", json!({}));
+    let frames = exchange(&[input.as_bytes()]);
+    assert_eq!(frames[0]["error"]["code"], "UNSUPPORTED_PLATFORM");
+    assert_eq!(frames[1]["error"]["code"], "UNSUPPORTED_PLATFORM");
+    assert_eq!(frames[2]["kind"], "ok");
+}
+
+#[test]
 fn split_and_coalesced_requests_have_one_ordered_stream() {
     let hello = request(1, "runtime.hello", json!({"protocolVersion":4}));
     let start = request(

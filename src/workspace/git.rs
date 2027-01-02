@@ -1,54 +1,10 @@
 //! Git commands and their identity, ancestry and compare-and-swap checks.
 //! Lease registration and cleanup belong to the workspace, not the Git driver.
+use super::platform::run;
 use super::{Info, Lease, Origin, Stop, Tree, Workspace, component, metadata_text, text};
-use crate::execution::capture;
 use std::fs::File;
 use std::io;
 use std::path::Path;
-use std::process::Stdio;
-use std::time::Duration;
-use tokio::process::Command;
-use tokio::time::timeout;
-
-pub(super) async fn run(cwd: &Path, args: &[&str]) -> io::Result<String> {
-    let mut child = Command::new("/usr/bin/git")
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .current_dir(cwd)
-        .args([
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "protocol.allow=never",
-        ])
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
-    let stdout = child.stdout.take().unwrap();
-    let result = timeout(Duration::from_secs(10), async {
-        tokio::try_join!(child.wait(), capture(stdout))
-    })
-    .await;
-    if result.is_err() {
-        let _ = child.kill().await;
-    }
-    let (exit, (bytes, truncated)) = result??;
-    if !exit.success() || truncated {
-        return Err(io::Error::other("Git operation failed or output too large"));
-    }
-    String::from_utf8(bytes)
-        .map(|s| s.trim_end_matches('\n').to_owned())
-        .map_err(io::Error::other)
-}
 
 impl Tree {
     pub(super) async fn verify(&self, repo: &Path, branch: &str, head: &str) -> io::Result<()> {

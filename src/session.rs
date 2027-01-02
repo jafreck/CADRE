@@ -275,6 +275,15 @@ impl Session {
                     "expected a single protocol v4 hello",
                 )];
             }
+            if (policy.is_some() || repository.is_some())
+                && !crate::execution::CONFINEMENT_SUPPORTED
+            {
+                return vec![invalid(
+                    id,
+                    "UNSUPPORTED_PLATFORM",
+                    "confinement and Git workspaces are unavailable on this platform; omit policy and repository for host callbacks",
+                )];
+            }
             let mut capabilities = vec![
                 "tasks",
                 "attemptHooks",

@@ -1,16 +1,21 @@
 //! Independently leased Git worktrees. An access guard pins a lease through
 //! process settlement; branch locks also cover other processes.
 mod git;
+#[cfg(target_os = "linux")]
+#[path = "workspace/linux.rs"]
+mod platform;
+#[cfg(not(target_os = "linux"))]
+#[path = "workspace/unsupported.rs"]
+mod platform;
 
 use crate::execution::{Policy, Sandbox};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use rustix::fs::{Mode, OFlags, openat};
+use platform::{token, verify_dir};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -172,12 +177,6 @@ impl Stop {
     }
 }
 
-fn token() -> io::Result<String> {
-    let mut bytes = [0; 24];
-    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(URL_SAFE_NO_PAD.encode(bytes))
-}
-
 fn component(branch: &str) -> String {
     // Keep the original simple names, with a disjoint namespace for encoded refs.
     if branch
@@ -201,19 +200,6 @@ fn metadata_text(path: &Path) -> io::Result<String> {
         return Err(io::Error::other("invalid worktree metadata"));
     }
     fs::read_to_string(path)
-}
-
-fn verify_dir(path: &Path, fd: &File) -> io::Result<()> {
-    let pinned = fd.metadata()?;
-    let now = path.metadata()?;
-    if path.canonicalize()? != path
-        || !now.is_dir()
-        || now.ino() != pinned.ino()
-        || now.dev() != pinned.dev()
-    {
-        return Err(io::Error::other("workspace directory changed"));
-    }
-    Ok(())
 }
 
 impl Tree {
@@ -262,6 +248,12 @@ impl Tree {
 
 impl Workspace {
     pub fn new(repo: PathBuf, policy: Policy) -> io::Result<Self> {
+        if !crate::execution::CONFINEMENT_SUPPORTED {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Git workspaces require platform confinement",
+            ));
+        }
         if !policy.writable
             || !policy.root.is_absolute()
             || !repo.is_absolute()
@@ -375,12 +367,8 @@ impl Workspace {
         self.check_branch(branch).await?;
         stop.check()?;
         // Never unlink a lock file: a waiter could still have its inode open.
-        let lock = File::from(openat(
-            &self.common,
-            format!("cadre-branch-{}", component(branch)),
-            OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        )?);
+        let lock =
+            platform::branch_lock(&self.common, &format!("cadre-branch-{}", component(branch)))?;
         CheckoutLock::acquire(lock, "branch in use")
     }
 
@@ -443,7 +431,7 @@ impl Workspace {
         } else {
             let _guard = stop.wait(self.metadata_lock()).await??;
             stop.check()?;
-            fs::DirBuilder::new().mode(0o700).create(&path)?;
+            platform::create_private(&path)?;
             let dir = File::open(&path)?;
             *state = State::Creating {
                 path: path.clone(),
@@ -637,9 +625,9 @@ impl Workspace {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::git::run as git;
+    use super::platform::run as git;
     use super::*;
     use crate::execution::Launch;
     use tempfile::TempDir;
@@ -721,7 +709,7 @@ mod tests {
     async fn transcript_grant_must_be_separate_from_all_worktrees() -> io::Result<()> {
         let (_dir, ws, _) = fixture().await?;
         for logs in [ws.repo.join("logs"), ws.policy.root.join("logs")] {
-            fs::DirBuilder::new().mode(0o700).create(&logs)?;
+            platform::create_private(&logs)?;
             let policy = Policy {
                 transcript_directory: Some(logs),
                 ..ws.policy.clone()
