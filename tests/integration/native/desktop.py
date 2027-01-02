@@ -62,7 +62,7 @@ async def exercise(root: Path, peer: Path) -> None:
         timeout = await checkout.exec({"program": "/tool", "args": ["tree"], "timeoutMs": 2000, "log": "tree"})
         assert timeout.report["status"] == "timedOut" and int(timeout.stdout) > 0, timeout
         # The descendant holds both pipes. Publication requires teardown and EOF on both.
-        assert timeout.report.get("log") == {"id": "tree", "complete": True}
+        assert timeout.report.get("log") == {"id": "tree", "complete": True}, timeout.report
         edited = await checkout.exec({"program": "/tool", "args": ["edit"]})
         assert edited.report["status"] == "completed", edited
         candidate = await checkout.commit("python", expected_head=base)

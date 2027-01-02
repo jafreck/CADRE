@@ -177,6 +177,15 @@ it sees `<CADRE_EVIDENCE>/<id>/{stdout,stderr}`, not the parent or agent transcr
 The deadline defaults to 30 seconds (maximum one hour), followed by at
 most 250 ms of ACP cancellation grace and bounded teardown.
 
+When teardown or recording fails, the execution report and individual
+verification command reports include `settlementErrors` (`settlement_errors`
+in Rust). Each entry identifies the failing `stage`, I/O `kind` and, when
+available, numeric `osCode`. For example, `waitProcessGroup` with `TimedOut`
+means the macOS process group did not disappear before the teardown deadline.
+`drainStdout` and `drainStderr` distinguish pipe failures from `recordStream`,
+`finishRecording` and `publishRecording`. A command can retain its original
+`timedOut` status and still have a cleanup error. Never use an incomplete log.
+
 ## Local verification services
 
 Declare a service by name under `policy.services` with its `program` and

@@ -147,7 +147,9 @@ mod tests {
         assert!(!dir.path().join("swap.command").exists());
         let recorder = open(&pin, "late").await.unwrap();
         fs::create_dir(dir.path().join("late.command")).unwrap();
-        assert!(recorder.finish(true).await.is_err());
+        let error = recorder.finish(true).await.unwrap_err();
+        assert_eq!(error.stage, "publishRecording");
+        assert!(error.os_code.is_some());
         assert!(dir.path().join("late.partial").exists());
     }
 }

@@ -69,7 +69,8 @@ impl Prepared {
     }
 
     pub(super) async fn discard(self) -> io::Result<()> {
-        self.process.reap().await?;
+        let mut stage = "terminate";
+        self.process.reap(&mut stage).await?;
         Ok(())
     }
 }
@@ -227,12 +228,17 @@ async fn namespace(info: tokio::net::UnixStream) -> io::Result<(Pid, OwnedFd)> {
 }
 
 impl Guard {
-    pub(super) async fn stop(&mut self, child: &mut Child) -> io::Result<Option<i32>> {
+    pub(super) async fn stop(
+        &mut self,
+        child: &mut Child,
+        stage: &mut &'static str,
+    ) -> io::Result<Option<i32>> {
         // The outer monitor's exit alone does not prove PID 1 is gone.
         match pidfd_send_signal(&self.0, Signal::KILL) {
             Ok(()) | Err(Errno::SRCH) => {}
             Err(error) => return Err(error.into()),
         }
+        *stage = "waitChild";
         Ok(child.wait().await?.code())
     }
 }

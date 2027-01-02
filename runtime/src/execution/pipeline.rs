@@ -31,10 +31,13 @@ pub(super) struct Process {
 }
 
 impl Process {
-    pub(super) async fn reap(mut self) -> io::Result<Option<i32>> {
-        let status = tokio::time::timeout(DRAIN, self.guard.stop(&mut self.child)).await??;
+    pub(super) async fn reap(mut self, stage: &mut &'static str) -> io::Result<Option<i32>> {
+        let status = tokio::time::timeout(DRAIN, self.guard.stop(&mut self.child, stage)).await??;
         #[cfg(not(target_os = "linux"))]
-        tokio::task::spawn_blocking(move || self.staging.finish(&self.cwd)).await??;
+        {
+            *stage = "finishStaging";
+            tokio::task::spawn_blocking(move || self.staging.finish(&self.cwd)).await??;
+        }
         Ok(status)
     }
 }

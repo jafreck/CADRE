@@ -477,10 +477,16 @@ impl Guard {
         Ok((self, child, info.dwProcessId))
     }
 
-    pub(super) async fn stop(&mut self, child: &mut Child) -> io::Result<Option<i32>> {
+    pub(super) async fn stop(
+        &mut self,
+        child: &mut Child,
+        stage: &mut &'static str,
+    ) -> io::Result<Option<i32>> {
         // SAFETY: the job stays owned until every member has exited.
         check(unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) })?;
+        *stage = "waitChild";
         let code = child.wait().await?.code();
+        *stage = "waitJob";
         loop {
             let mut stats = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
             // SAFETY: stats is a writable buffer for the selected query class.
@@ -498,6 +504,7 @@ impl Guard {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        *stage = "deleteProfile";
         self.profile.delete()?;
         Ok(code)
     }

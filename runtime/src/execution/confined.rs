@@ -17,7 +17,7 @@ mod storage;
 mod transcript;
 use super::{
     AgentOutcome, CAPTURE, CommandLog, DEFAULT_RESULT_BYTES, Effective, Execution, Launch, Policy,
-    Proof, Report, Service, Status, Tool, agent,
+    Proof, Report, Service, SettlementError, Status, Tool, agent,
 };
 use pipeline::{Role, Startup};
 use services::Group;
@@ -140,11 +140,11 @@ impl Sandbox {
             exit = process.child.wait() => if exit.is_ok_and(|code| code.success()) {Status::Completed} else {Status::Failed},
         };
         group.stop();
-        let settled = process.settle(stdout, stderr).await;
+        let mut settled = process.settle(stdout, stderr).await;
         let log = if let Some(writer) = recorder {
             Some(CommandLog {
                 id: log_id.unwrap(),
-                complete: writer.finish(settled.recorded()).await.is_ok(),
+                complete: settled.finish_recording(writer).await,
             })
         } else {
             None

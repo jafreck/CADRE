@@ -144,6 +144,8 @@ pub struct CommandSettlement {
     pub exit_code: Option<i32>,
     pub log: Option<crate::execution::CommandLog>,
     pub service_error: Option<&'static str>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settlement_errors: Vec<crate::execution::SettlementError>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, JsonSchema)]
