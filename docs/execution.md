@@ -114,6 +114,35 @@ cancellation. Await every scoped call. If a callback returns early, Rust
 cancels and drains outstanding work before releasing the slot. That run fails;
 the session remains usable.
 
+### Offline dependencies in a leased check
+
+Prepare a dedicated, credential-free package cache outside the checkout.
+For example, grant it as `policy.inputs["cache"]` and grant a `node`
+toolchain containing `bin/node` and `npm/bin/npm-cli.js`. On Linux, run
+the install and its dependent tests in **one** offline scratch command:
+
+```rust
+let mut test = Launch::new("/usr/bin/sh", ["-ec", r#"
+    cp -R "$CADRE_INPUTS/cache" /tmp/npm-cache
+    export npm_config_cache=/tmp/npm-cache npm_config_offline=true
+    node "$CADRE_TOOLS/node/npm/bin/npm-cli.js" ci --ignore-scripts --no-audit --no-fund
+    node "$CADRE_TOOLS/node/npm/bin/npm-cli.js" test
+"#]);
+test.scratch = true;
+test.inputs.push("cache".into());
+test.toolchains.push("node".into());
+let report = ctx.use_lease(&checkout).check([test]).await?;
+```
+
+Use a writable copy because npm updates cache metadata. This example
+assumes dependencies do not require install scripts. Missing cache entries
+or a lockfile requiring a different integrity hash fail the check rather
+than going online. Neither ignored `node_modules` nor earlier scratch
+outputs enter the verification checkout. Keep the granted inputs stable
+and record their identities alongside the report when reusing evidence:
+the Git revision does not identify the cache or toolchain. Size both the
+cache copy and expanded dependencies for the scratch limits above.
+
 ## Process capacity
 
 Direct and callback-scoped work share four process slots per session, separate
