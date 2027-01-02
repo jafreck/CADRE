@@ -139,9 +139,9 @@ fn invalid_dynamic_graphs_fail_before_dispatch_or_partial_admission() {
             [(
                 1,
                 Action::Finish {
-                    outcome: Outcome::Failed { .. }
+                    outcome: Outcome::Failed { builder: Some(id), .. }
                 }
-            )]
+            )] if id == "group"
         ));
     }
 }
@@ -312,6 +312,7 @@ fn agent_failure_exhausts_only_its_own_budget_and_never_retries_an_ordinary_erro
                 Action::Finish {
                     outcome: Outcome::Failed {
                         invocation: Some(last),
+                        builder: None,
                         message: code.into()
                     }
                 }
@@ -576,6 +577,7 @@ fn cancellation_and_failure_signal_all_live_siblings_and_drain_before_finishing(
         let expected = if failure {
             Outcome::Failed {
                 invocation: Some(2),
+                builder: None,
                 message: "oops".into(),
             }
         } else {
@@ -700,7 +702,7 @@ fn ephemeral_contracts_validate_values_but_bind_only_the_host_reference() {
         .unwrap();
     assert!(matches!(
         &result.actions[..],
-        [(1, Action::Finish { outcome: Outcome::Failed { invocation: Some(1), message } })]
+        [(1, Action::Finish { outcome: Outcome::Failed { invocation: Some(1), builder: None, message } })]
             if message == "INVALID_RESULT"
     ));
 }

@@ -384,6 +384,7 @@ export type Outcome =
       status: "completed";
     }
   | {
+      builder?: string | null;
       invocation?: number | null;
       message: string;
       status: "failed";

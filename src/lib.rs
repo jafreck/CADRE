@@ -13,11 +13,13 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, VecDeque};
+use workflow::{
+    Acceptance, Expansion, MAX_ITERATIONS, MAX_RETRIES, MAX_TASKS, Output, Resume, Workflow,
+};
 pub use workflow::{
     CheckFailure, CommandSettlement, CompletionMode, Failure, Retry, RetryPolicy, RetryState, Task,
     Verification, VerificationLoop,
 };
-use workflow::{Expansion, MAX_ITERATIONS, MAX_RETRIES, MAX_TASKS, Output, Resume, Workflow};
 
 pub const PROCESS_LIMIT: usize = 4;
 pub const DEFAULT_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
@@ -85,6 +87,8 @@ pub enum Outcome {
     },
     Failed {
         invocation: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        builder: Option<String>,
         message: String,
     },
     PersistenceError {
@@ -176,6 +180,14 @@ enum Barrier {
     Stop,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Running,
+    Paused,
+    Draining,
+    Unwritable(&'static str),
+}
+
 // At most one uncommitted change per grant. Keep changes, not queued
 // snapshots, so a sibling's save cannot expose a later mutation.
 enum Change {
@@ -211,25 +223,85 @@ struct Run {
     building: Option<String>,
     registered: usize,
     dirty: bool,
-    paused: bool,
-    cancelled: bool,
-    persistence_error: Option<String>,
+    phase: Phase,
 }
 
 impl Run {
+    fn new(workflow: Workflow, journal: Option<Journal>, deadlines: BTreeMap<usize, u64>) -> Self {
+        let phase = if workflow.failure.is_some() {
+            Phase::Draining
+        } else {
+            Phase::Running
+        };
+        Self {
+            workflow,
+            journal,
+            deadlines,
+            grants: BTreeMap::new(),
+            launching: None,
+            saving: None,
+            pending: VecDeque::new(),
+            building: None,
+            registered: 0,
+            dirty: false,
+            phase,
+        }
+    }
+
     fn can_grant(&self) -> bool {
-        !self.stopping() && !self.paused && self.building.is_none() && self.saving.is_none()
+        self.phase == Phase::Running && self.building.is_none() && self.saving.is_none()
     }
 
     fn stopping(&self) -> bool {
-        self.cancelled || self.persistence_error.is_some() || self.workflow.failure.is_some()
+        matches!(self.phase, Phase::Draining | Phase::Unwritable(_))
     }
 
     fn invoked(&self, invocation: u32) -> bool {
         self.grants.contains_key(&invocation) && self.launching != Some(invocation)
     }
 
-    fn apply(&mut self, change: Change) -> Barrier {
+    fn built(
+        &mut self,
+        shape: Expansion,
+        failed: bool,
+        lanes: &BTreeMap<String, u32>,
+    ) -> Result<(), &'static str> {
+        if self.building.as_ref() != Some(&shape.id) {
+            return Err("unexpected expansion");
+        }
+        let task = self.building.take().unwrap();
+        if self.stopping() {
+            return Ok(());
+        }
+        let registering = self.registered < self.workflow.expansion_count();
+        // A new builder decision belongs to this run. Rejecting a changed
+        // registration must not overwrite a valid checkpoint.
+        self.dirty |= !registering;
+        let result = if failed {
+            Err("expansion builder failed")
+        } else if registering {
+            self.workflow
+                .matches_expansion(self.registered, &shape)
+                .then_some(())
+                .ok_or("expansion changed since checkpoint")
+        } else {
+            self.workflow.install(shape, lanes)
+        };
+        match result {
+            Ok(()) => self.registered += 1,
+            Err(message) => {
+                self.workflow.failure = Some(Failure {
+                    task,
+                    message: message.into(),
+                    invocation: None,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_pending(&mut self) -> Barrier {
+        let change = self.pending.pop_front().unwrap();
         match change {
             Change::Flush(invocation, changes) => {
                 self.journal.as_mut().unwrap().metadata.extend(changes);
@@ -239,15 +311,51 @@ impl Run {
                 invocation,
                 task,
                 result,
-            } => self.respond(invocation, task, result),
+            } => {
+                self.accept(invocation, task, result);
+                if self.workflow.failure.is_some() {
+                    return Barrier::Stop;
+                }
+                Barrier::Progress
+            }
         }
     }
 
-    fn respond(&mut self, invocation: u32, index: usize, result: Returned) -> Barrier {
+    fn valid_output(&self, index: usize, output: Option<&Completion>) -> bool {
+        let durable = self.journal.is_some();
+        let mode = self.workflow.mode(index, durable);
+        (durable || mode == CompletionMode::Portable) == output.is_some()
+            && output.is_none_or(|out| {
+                (durable || out.changes.is_empty())
+                    && (mode != CompletionMode::Metadata || out.value.is_null())
+            })
+    }
+
+    fn accept(&mut self, invocation: u32, index: usize, result: Returned) {
+        let acceptance = match self.phase {
+            Phase::Unwritable(_) => return,
+            Phase::Draining => {
+                let Returned::Success {
+                    output: Some(completion),
+                    verification,
+                } = &result
+                else {
+                    return;
+                };
+                if self.journal.is_none()
+                    || !completion.changes.values().all(schema::portable)
+                    || verification
+                        .as_ref()
+                        .is_some_and(|v| v.error_code.is_some())
+                {
+                    return;
+                }
+                Acceptance::Receipt
+            }
+            _ if self.journal.is_some() => Acceptance::Durable,
+            _ => Acceptance::Ephemeral,
+        };
         let task = self.workflow.definition.tasks[index].id.clone();
-        if let Some(journal) = &mut self.journal {
-            journal.attempts.retain(|a| a.task != task);
-        }
         let result = match result {
             Returned::Error(message) => Err(message),
             Returned::AgentFailed {
@@ -258,20 +366,16 @@ impl Run {
                 if let Some(delay) = self.workflow.retry(index, &code, retry_after_ms) {
                     self.deadlines
                         .insert(index, at.saturating_add(delay.into()));
-                    return Barrier::Progress;
+                    Ok(None)
+                } else {
+                    Err(code)
                 }
-                Err(code)
             }
             Returned::Success {
                 output,
                 verification,
             } => {
-                let value = output.map(|completion| {
-                    if let Some(journal) = &mut self.journal {
-                        journal.metadata.extend(completion.changes);
-                    }
-                    completion.value
-                });
+                let (value, changes) = output.map(|out| (out.value, out.changes)).unzip();
                 self.workflow
                     .complete(
                         &task,
@@ -280,65 +384,34 @@ impl Run {
                             value,
                         },
                         verification,
-                        self.journal.is_some(),
+                        acceptance,
                     )
+                    .map(|()| changes)
                     .map_err(str::to_owned)
             }
         };
-        if let Err(message) = result {
-            self.workflow.failure = Some(Failure {
-                task,
-                message,
-                invocation: Some(invocation),
-            });
-            return Barrier::Stop;
-        }
-        Barrier::Progress
-    }
-
-    fn keep_receipt(&mut self, invocation: u32, index: usize, result: Returned) {
-        let Some(journal) = &mut self.journal else {
-            return;
+        let changes = match result {
+            Ok(changes) => changes,
+            Err(_) if acceptance == Acceptance::Receipt => return,
+            Err(message) => {
+                self.workflow.failure = Some(Failure {
+                    task: task.clone(),
+                    message,
+                    invocation: Some(invocation),
+                });
+                None
+            }
         };
-        let Returned::Success {
-            output: Some(completion),
-            verification,
-        } = result
-        else {
-            return;
-        };
-        let id = self.workflow.definition.tasks[index].id.clone();
-        // Only a valid completion can retire an intent while stopping. Do
-        // not start a new verification round or accept a value for a repair.
-        if (self.workflow.mode(index, true) == CompletionMode::Metadata
-            && !completion.value.is_null())
-            || verification
-                .as_ref()
-                .is_some_and(|v| v.error_code.is_some() || !v.failures.is_empty())
-        {
-            return;
-        }
-        let output = Output {
-            reference: Some(invocation),
-            value: Some(completion.value),
-        };
-        if self
-            .workflow
-            .complete(&id, output, verification, true)
-            .is_ok()
-        {
-            journal.attempts.retain(|a| a.task != id);
-            journal.metadata.extend(completion.changes);
+        if let Some(journal) = &mut self.journal {
+            journal.attempts.retain(|a| a.task != task);
+            if let Some(changes) = changes {
+                journal.metadata.extend(changes);
+            }
             self.dirty = true;
         }
     }
 
-    fn stop(
-        &mut self,
-        run: u32,
-        actions: &mut Vec<(u32, Action)>,
-        lanes: &mut BTreeMap<String, u32>,
-    ) {
+    fn drain(&mut self, run: u32, actions: &mut Vec<(u32, Action)>) -> Option<usize> {
         for change in std::mem::take(&mut self.pending) {
             match change {
                 Change::Flush(invocation, _) => {
@@ -356,23 +429,55 @@ impl Run {
                     invocation,
                     task,
                     result,
-                } => self.keep_receipt(invocation, task, result),
+                } => self.accept(invocation, task, result),
             }
         }
-        if let Some(invocation) = self.launching.take() {
+        let revoked = self.launching.take().map(|invocation| {
             let index = self.grants.remove(&invocation).unwrap();
             let task = &self.workflow.definition.tasks[index];
-            *lanes.get_mut(&task.lane).unwrap() += 1;
             self.journal
                 .as_mut()
                 .unwrap()
                 .attempts
                 .retain(|a| a.task != task.id);
             self.dirty = true;
-        }
+            index
+        });
         for &invocation in self.grants.keys() {
             actions.push((run, Action::Cancel { invocation }));
         }
+        revoked
+    }
+
+    fn checkpoint(&mut self, barrier: Barrier) -> Result<Action, &'static str> {
+        let journal = self.journal.as_mut().unwrap();
+        let expected_revision = journal.revision;
+        journal.revision = expected_revision
+            .checked_add(1)
+            .ok_or("revision exhausted")?;
+        if barrier == Barrier::Launch {
+            // Exactly one intent per launch revision: writer:revision is
+            // the attempt identity, even when sibling receipts are batched.
+            let definition = &self.workflow.definition;
+            let index = self.grants[&self.launching.unwrap()];
+            let id = &definition.tasks[index].id;
+            journal.attempts.push(Attempt::new(
+                &journal.workflow_id,
+                &journal.run_key,
+                id,
+                definition.step(id, &self.workflow.rounds),
+                &journal.writer,
+                journal.revision,
+            ));
+        }
+        let snapshot = journal.snapshot(&self.workflow);
+        snapshot.check_size(journal.budget)?;
+        self.saving = Some(barrier);
+        self.dirty = false;
+        Ok(Action::SaveCheckpoint {
+            expected_revision,
+            snapshot: Box::new(snapshot),
+        })
     }
 
     fn invoke(&self, invocation: u32) -> Action {
@@ -535,35 +640,27 @@ impl Scheduler {
                         }
                     }
                 }
-                self.last_run += 1;
-                let run = self.last_run;
-                self.runs.insert(
-                    run,
-                    Run {
-                        workflow,
-                        journal,
-                        deadlines,
-                        grants: BTreeMap::new(),
-                        launching: None,
-                        saving: None,
-                        pending: VecDeque::new(),
-                        building: None,
-                        registered: 0,
-                        dirty: false,
-                        paused: false,
-                        cancelled: false,
-                        persistence_error: None,
-                    },
-                );
-                match resume {
-                    Resume::Commit => self.save(run, Barrier::Progress, &mut actions),
-                    Resume::Continue => self.progress(run, &mut actions),
+                let run = self.last_run + 1;
+                let mut state = Run::new(workflow, journal, deadlines);
+                if matches!(resume, Resume::Commit) {
+                    actions.push((run, state.checkpoint(Barrier::Progress)?));
+                }
+                self.last_run = run;
+                self.runs.insert(run, state);
+                if matches!(resume, Resume::Continue) {
+                    self.progress(run, &mut actions);
                 }
                 run
             }
             Input::Pause(run) | Input::Resume(run) => {
                 let state = self.runs.get_mut(&run).ok_or("unknown run")?;
-                state.paused = matches!(input, Input::Pause(_));
+                if !state.stopping() {
+                    state.phase = if matches!(input, Input::Pause(_)) {
+                        Phase::Paused
+                    } else {
+                        Phase::Running
+                    };
+                }
                 self.progress(run, &mut actions);
                 run
             }
@@ -580,38 +677,16 @@ impl Scheduler {
                 error,
             } => {
                 let state = self.runs.get_mut(&run).ok_or("unknown run")?;
-                if state.building.as_ref() != Some(&expansion) {
-                    return Err("unexpected expansion");
-                }
-                state.building = None;
-                if !state.stopping() {
-                    let shape = Expansion {
-                        id: expansion.clone(),
+                state.built(
+                    Expansion {
+                        id: expansion,
                         tasks,
-                    };
-                    let result = if error.is_some() {
-                        Err("expansion builder failed")
-                    } else if state.registered < state.workflow.expansion_count() {
-                        if state.workflow.matches_expansion(state.registered, &shape) {
-                            Ok(())
-                        } else {
-                            Err("expansion changed since checkpoint")
-                        }
-                    } else {
-                        state.dirty = true;
-                        state.workflow.install(shape, &self.lanes)
-                    };
-                    match result {
-                        Ok(()) => state.registered += 1,
-                        Err(message) => {
-                            state.workflow.failure = Some(Failure {
-                                task: expansion,
-                                message: message.into(),
-                                invocation: None,
-                            });
-                            state.stop(run, &mut actions, &mut self.lanes);
-                        }
-                    }
+                    },
+                    error.is_some(),
+                    &self.lanes,
+                )?;
+                if !state.stopping() && state.workflow.failure.is_some() {
+                    self.stop(run, Phase::Draining, &mut actions);
                 }
                 self.progress(run, &mut actions);
                 run
@@ -620,11 +695,8 @@ impl Scheduler {
                 if run == 0 || run > self.last_run {
                     return Err("unknown run");
                 }
-                if let Some(state) = self.runs.get_mut(&run)
-                    && !state.stopping()
-                {
-                    state.cancelled = true;
-                    state.stop(run, &mut actions, &mut self.lanes);
+                if self.runs.get(&run).is_some_and(|s| !s.stopping()) {
+                    self.stop(run, Phase::Draining, &mut actions);
                     self.progress(run, &mut actions);
                 }
                 run
@@ -673,8 +745,7 @@ impl Scheduler {
                 if state.journal.is_none() {
                     return Err("flush requires a durable run");
                 }
-                state.pending.push_back(Change::Flush(invocation, changes));
-                self.progress(run, &mut actions);
+                self.queue(run, Change::Flush(invocation, changes), &mut actions);
                 run
             }
             Input::Respond {
@@ -726,37 +797,52 @@ impl Scheduler {
         self.check_active(run, invocation)?;
         let state = self.runs.get_mut(&run).unwrap();
         let task = state.grants[&invocation];
-        if let Returned::Success { output, .. } = &result
-            && !state.stopping()
-        {
-            let workflow = &state.workflow;
-            let durable = state.journal.is_some();
-            let mode = workflow.mode(task, durable);
-            let needs_output = durable || mode == CompletionMode::Portable;
-            if needs_output != output.is_some()
-                || (!durable && output.as_ref().is_some_and(|out| !out.changes.is_empty()))
-                || (mode == CompletionMode::Metadata
-                    && output.as_ref().is_some_and(|out| !out.value.is_null()))
-            {
-                return Err("INVALID_OUTPUT_MODE");
-            }
+        let valid = match &result {
+            Returned::Success { output, .. } => state.valid_output(task, output.as_ref()),
+            _ => true,
+        };
+        if !valid && !state.stopping() {
+            return Err("INVALID_OUTPUT_MODE");
         }
         state.grants.remove(&invocation);
         *self
             .lanes
             .get_mut(&state.workflow.definition.tasks[task].lane)
             .unwrap() += 1;
-        if !state.stopping() {
-            state.pending.push_back(Change::Return {
-                invocation,
-                task,
-                result,
-            });
-        } else if state.persistence_error.is_none() {
-            state.keep_receipt(invocation, task, result);
+        if state.stopping() {
+            if valid {
+                state.accept(invocation, task, result);
+            }
+            self.progress(run, actions);
+        } else {
+            self.queue(
+                run,
+                Change::Return {
+                    invocation,
+                    task,
+                    result,
+                },
+                actions,
+            );
         }
-        self.progress(run, actions);
         Ok(())
+    }
+
+    fn stop(&mut self, run: u32, phase: Phase, actions: &mut Vec<(u32, Action)>) {
+        let state = self.runs.get_mut(&run).unwrap();
+        let stopping = state.stopping();
+        state.phase = phase;
+        if !stopping && let Some(task) = state.drain(run, actions) {
+            *self
+                .lanes
+                .get_mut(&state.workflow.definition.tasks[task].lane)
+                .unwrap() += 1;
+        }
+    }
+
+    fn queue(&mut self, run: u32, change: Change, actions: &mut Vec<(u32, Action)>) {
+        self.runs.get_mut(&run).unwrap().pending.push_back(change);
+        self.progress(run, actions);
     }
 
     /// A cancelled callback still owns its grant until it responds.
@@ -775,47 +861,17 @@ impl Scheduler {
     }
 
     fn save(&mut self, run: u32, barrier: Barrier, actions: &mut Vec<(u32, Action)>) {
-        let state = self.runs.get_mut(&run).unwrap();
-        let journal = state.journal.as_mut().unwrap();
-        let expected_revision = journal.revision;
-        let Some(next) = expected_revision.checked_add(1) else {
-            self.save_failed(run, barrier, "revision exhausted", actions);
-            return;
-        };
-        journal.revision = next;
-        if barrier == Barrier::Launch {
-            let definition = &state.workflow.definition;
-            let index = state.grants[&state.launching.unwrap()];
-            let id = &definition.tasks[index].id;
-            journal.attempts.push(Attempt::new(
-                &journal.workflow_id,
-                &journal.run_key,
-                id,
-                definition.step(id, &state.workflow.rounds),
-                &journal.writer,
-                next,
-            ));
+        match self.runs.get_mut(&run).unwrap().checkpoint(barrier) {
+            Ok(action) => actions.push((run, action)),
+            Err(message) => self.save_failed(run, barrier, message, actions),
         }
-        let snapshot = journal.snapshot(&state.workflow);
-        if let Err(message) = snapshot.check_size(journal.budget) {
-            self.save_failed(run, barrier, message, actions);
-            return;
-        }
-        state.saving = Some(barrier);
-        actions.push((
-            run,
-            Action::SaveCheckpoint {
-                expected_revision,
-                snapshot: Box::new(snapshot),
-            },
-        ));
     }
 
     fn save_failed(
         &mut self,
         run: u32,
         barrier: Barrier,
-        message: &str,
+        message: &'static str,
         actions: &mut Vec<(u32, Action)>,
     ) {
         let state = self.runs.get_mut(&run).unwrap();
@@ -830,18 +886,16 @@ impl Scheduler {
                 },
             ));
         }
-        let stopping = state.stopping();
-        state.persistence_error = Some(message.into());
-        if !stopping {
-            state.stop(run, actions, &mut self.lanes);
-        }
+        self.stop(run, Phase::Unwritable(message), actions);
         self.progress(run, actions);
     }
 
     fn stopped(&mut self, run: u32, actions: &mut Vec<(u32, Action)>) {
-        let outcome = match self.runs.get_mut(&run).unwrap().workflow.failure.take() {
+        let workflow = &mut self.runs.get_mut(&run).unwrap().workflow;
+        let outcome = match workflow.failure.take() {
             Some(failure) => Outcome::Failed {
                 invocation: failure.invocation,
+                builder: workflow.is_expansion(&failure.task).then_some(failure.task),
                 message: failure.message,
             },
             None => Outcome::Cancelled,
@@ -865,47 +919,49 @@ impl Scheduler {
             let invocation = state.launching.take().unwrap();
             actions.push((run, state.invoke(invocation)));
         }
-        if let Some(change) = state.pending.pop_front() {
-            let barrier = state.apply(change);
+        if !state.pending.is_empty() {
+            let barrier = state.apply_pending();
             if barrier == Barrier::Stop {
-                state.stop(run, actions, &mut self.lanes);
+                self.stop(run, Phase::Draining, actions);
             } else if state.journal.is_some() {
                 self.save(run, barrier, actions);
                 return;
             }
         }
+        let state = self.runs.get_mut(&run).unwrap();
         if state.stopping() && !state.grants.is_empty() {
             return;
         }
-        if let Some(message) = state.persistence_error.take() {
-            actions.push(self.finish(run, Outcome::PersistenceError { message }));
+        if let Phase::Unwritable(message) = state.phase {
+            actions.push(self.finish(
+                run,
+                Outcome::PersistenceError {
+                    message: message.into(),
+                },
+            ));
             return;
         }
-        if state.journal.is_some()
-            && ((state.cancelled && state.dirty)
-                || state
-                    .workflow
-                    .failure
-                    .as_ref()
-                    .is_some_and(|f| f.invocation.is_some()))
-        {
+        if state.stopping() && state.dirty && state.journal.is_some() {
             self.save(run, Barrier::Stop, actions);
             return;
         }
         let rebuilding = state.registered < state.workflow.expansion_count();
-        if state.cancelled && (!state.workflow.completed() || rebuilding) {
+        if state.stopping()
+            && state.workflow.failure.is_none()
+            && (!state.workflow.completed() || rebuilding)
+        {
             actions.push(self.finish(run, Outcome::Cancelled));
             return;
         }
         let workflow = &mut state.workflow;
         if state.grants.is_empty()
-            && let Some(journal) = &state.journal
+            && let Some(journal) = &mut state.journal
             && let Some(index) = workflow.uncertain(&journal.attempts)
         {
             let outcome = Outcome::Uncertain {
-                attempt: journal.attempts[index].clone(),
+                attempt: journal.attempts.remove(index),
                 revision: journal.revision,
-                metadata: journal.metadata.clone(),
+                metadata: std::mem::take(&mut journal.metadata),
             };
             actions.push(self.finish(run, outcome));
             return;
@@ -925,10 +981,10 @@ impl Scheduler {
         if !values.is_empty() {
             actions.push((run, Action::Restore { values }));
         }
-        if state.building.is_some() || (state.paused && rebuilding) {
+        if state.building.is_some() || (state.phase == Phase::Paused && rebuilding) {
             return;
         }
-        if !state.paused {
+        if state.phase == Phase::Running {
             state.building = workflow.advance_controls(
                 state.registered,
                 &mut self.last_invocation,
@@ -938,7 +994,7 @@ impl Scheduler {
             if state.building.is_some() {
                 return;
             }
-            if std::mem::take(&mut state.dirty) && state.journal.is_some() {
+            if state.dirty && state.journal.is_some() {
                 self.save(run, Barrier::Progress, actions);
                 return;
             }
@@ -949,7 +1005,7 @@ impl Scheduler {
                 .map(|(id, output)| (id, output.reference.unwrap()))
                 .collect();
             actions.push(self.finish(run, Outcome::Completed { outputs }));
-        } else if !state.paused {
+        } else if state.phase == Phase::Running {
             workflow.enqueue(run, &mut self.ready);
         }
     }

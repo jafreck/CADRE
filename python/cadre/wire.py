@@ -190,6 +190,7 @@ class Outcome1(TypedDict):
 
 
 class Outcome2(TypedDict):
+    builder: NotRequired[str | None]
     invocation: NotRequired[int | None]
     message: str
     status: Literal['failed']

@@ -190,8 +190,9 @@ fn invalid_declared_outputs_commit_failure_not_the_result() {
         let mut s = Scheduler::default();
         save(&mut s, declared(config(None)));
         step(&mut s, saved(1));
-        let failed = save(&mut s, respond(1, value));
+        let failed = save(&mut s, receipt(1, value));
         assert!(failed.outputs.is_empty());
+        assert!(failed.metadata.is_empty());
         assert!(
             failed
                 .failure
@@ -289,6 +290,18 @@ fn respond(invocation: u32, value: Value) -> Input {
     response(invocation, value, None)
 }
 
+fn receipt(invocation: u32, value: Value) -> Input {
+    let mut input = respond(invocation, value);
+    if let Input::Respond {
+        output: Some(out), ..
+    } = &mut input
+    {
+        out.changes
+            .insert(format!("receipt-{invocation}"), json!(true));
+    }
+    input
+}
+
 fn checked(invocation: u32, value: Value, failures: Vec<CheckFailure>) -> Input {
     response(
         invocation,
@@ -369,6 +382,18 @@ fn restoring_a_complete_graph_waits_for_every_builder_even_when_paused() {
     assert_eq!(snapshot.outputs.len(), 1);
     assert_eq!(snapshot.expansions.len(), 2);
 
+    let mut forged = *snapshot.clone();
+    forged.failure = Some(cadre_runtime::Failure {
+        task: "use".into(),
+        message: "already installed".into(),
+        invocation: None,
+    });
+    assert!(
+        Scheduler::default()
+            .advance(0, start_run(Some(forged)))
+            .is_err()
+    );
+
     let mut fresh = Scheduler::default();
     step(&mut fresh, start_run(Some(*snapshot.clone())));
     step(&mut fresh, Input::Pause(1));
@@ -386,8 +411,6 @@ fn restoring_a_complete_graph_waits_for_every_builder_even_when_paused() {
     ));
     assert!(step(&mut fresh, built("publish/other")).is_empty());
 
-    let mut changed = Scheduler::default();
-    step(&mut changed, start_run(Some(*snapshot.clone())));
     let different = Input::Built {
         run: 1,
         expansion: "use".into(),
@@ -397,15 +420,126 @@ fn restoring_a_complete_graph_waits_for_every_builder_even_when_paused() {
         }],
         error: None,
     };
+    let error = Input::Built {
+        run: 1,
+        expansion: "use".into(),
+        tasks: vec![],
+        error: Some("local cause".into()),
+    };
+    for rejected in [different, error] {
+        let mut changed = Scheduler::default();
+        step(&mut changed, start_run(Some(*snapshot.clone())));
+        assert!(matches!(&step(&mut changed, rejected)[..],
+            [(1, Action::Finish { outcome: Outcome::Failed { builder: Some(id), .. } })]
+            if id == "use"));
+    }
+}
+
+fn expanding(d: Durable) -> Input {
+    let mut input = start(d);
+    if let Input::Start { tasks, .. } = &mut input {
+        tasks[1].expand = true;
+        for id in ["queued", "unconfirmed"] {
+            tasks.push(Task {
+                id: id.into(),
+                ..graph().remove(0)
+            });
+        }
+    }
+    input
+}
+
+#[test]
+fn builder_failure_commits_queued_and_late_receipts_and_reloads_after_reconciliation() {
+    let mut s = Scheduler::default();
+    s.set_lanes([("default".into(), 4)].into()).unwrap();
+    save(&mut s, expanding(config(None)));
+    for revision in 1..=4 {
+        step(&mut s, saved(revision));
+    }
+    save(&mut s, respond(1, json!([])));
+    assert!(matches!(&step(&mut s, saved(5))[..],
+        [(1, Action::Build { expansion, .. })] if expansion == "use"));
+    save(&mut s, flush(2));
+    assert!(step(&mut s, receipt(3, json!(3))).is_empty());
+    let failed = Input::Built {
+        run: 1,
+        expansion: "use".into(),
+        tasks: vec![],
+        error: Some("local cause".into()),
+    };
+    assert_eq!(
+        step(&mut s, failed),
+        [
+            (1, Action::Cancel { invocation: 2 }),
+            (1, Action::Cancel { invocation: 4 }),
+        ]
+    );
     assert!(matches!(
-        &step(&mut changed, different)[..],
+        &step(&mut s, saved(6))[..],
         [(
             1,
-            Action::Finish {
-                outcome: Outcome::Failed { .. }
+            Action::Flushed {
+                invocation: 2,
+                committed: true,
+                ..
             }
         )]
     ));
+    assert!(step(&mut s, receipt(2, json!(2))).is_empty());
+    let checkpoint = save(&mut s, limited(4));
+    assert_eq!(checkpoint.failure.as_ref().unwrap().task, "use");
+    assert_eq!(checkpoint.outputs["publish/other"], 2);
+    assert_eq!(checkpoint.outputs["queued"], 3);
+    assert_eq!(checkpoint.metadata["receipt-2"], true);
+    assert_eq!(checkpoint.metadata["receipt-3"], true);
+    assert!(matches!(&checkpoint.attempts[..], [a] if a.task == "unconfirmed"));
+    let terminal = step(&mut s, saved(7));
+    assert!(matches!(&terminal[..],
+        [(1, Action::Finish { outcome: Outcome::Failed { invocation: None, builder: Some(id), .. } })]
+        if id == "use"));
+
+    let wire = serde_json::to_vec(&checkpoint).unwrap();
+    let mut d = config(Some(serde_json::from_slice(&wire).unwrap()));
+    assert!(
+        matches!(&step(&mut Scheduler::default(), expanding(d.clone()))[..],
+        [(1, Action::Finish { outcome: Outcome::Uncertain { revision: 7, attempt, .. } })]
+        if attempt == &checkpoint.attempts[0])
+    );
+    d.recovery = Some(Recovery::Complete {
+        attempt_id: checkpoint.attempts[0].attempt_id.clone(),
+        revision: 7,
+        value: json!(4),
+    });
+    let mut restart = Scheduler::default();
+    let settled = save(&mut restart, expanding(d));
+    assert_eq!(step(&mut restart, saved(8)), terminal);
+    assert_eq!(
+        step(
+            &mut Scheduler::default(),
+            expanding(config(Some(settled.clone())))
+        ),
+        terminal
+    );
+
+    let mut missing = settled.clone();
+    missing.outputs.remove("publish");
+    assert!(
+        Scheduler::default()
+            .advance(0, expanding(config(Some(missing))))
+            .is_err()
+    );
+    let mut retry = config(Some(settled));
+    retry.recovery = Some(Recovery::Invalidate {
+        task: "use".into(),
+        revision: 8,
+    });
+    let mut restart = Scheduler::default();
+    let snapshot = save(&mut restart, expanding(retry));
+    assert!(snapshot.failure.is_none());
+    assert!(matches!(&step(&mut restart, saved(9))[..], [
+        (1, Action::Restore { .. }), (1, Action::Build { expansion, .. })
+    ] if expansion == "use"));
 }
 
 fn retrying(d: Durable) -> Input {
@@ -484,7 +618,7 @@ fn restart_rearms_the_full_delay_and_never_replays_an_uncertain_retry() {
         if snapshot.outputs.is_empty() && snapshot.failure.as_ref().is_some_and(|f| f.message == "RATE_LIMITED"))
     );
     assert!(matches!(&s.advance(133, saved(4)).unwrap().actions[..],
-        [(1, Action::Finish {outcome: Outcome::Failed {invocation: Some(1), message}})]
+        [(1, Action::Finish {outcome: Outcome::Failed {invocation: Some(1), builder: None, message}})]
         if message == "RATE_LIMITED"));
     assert_eq!(s.wake_at(), None);
 }
@@ -889,6 +1023,33 @@ fn flush(invocation: u32) -> Input {
 }
 
 #[test]
+fn draining_accepts_ordinary_reports_but_never_starts_a_repair_round() {
+    let mut s = Scheduler::default();
+    s.set_lanes([("default".into(), 2)].into()).unwrap();
+    save(&mut s, looping(config(None)));
+    step(&mut s, saved(1));
+    step(&mut s, saved(2));
+    step(&mut s, Input::Cancel(1));
+    let report = |invocation| {
+        checked(
+            invocation,
+            json!(invocation),
+            vec![CheckFailure {
+                index: 0,
+                reason: "lint".into(),
+                log: None,
+                policy: None,
+            }],
+        )
+    };
+    assert!(step(&mut s, report(1)).is_empty());
+    let snapshot = save(&mut s, report(2));
+    assert!(snapshot.rounds.is_empty());
+    assert_eq!(snapshot.outputs["publish/other"], 2);
+    assert!(matches!(&snapshot.attempts[..], [a] if a.task == "publish"));
+}
+
+#[test]
 fn sibling_flushes_and_responses_wait_for_their_own_commit_in_arrival_order() {
     let (mut s, launch) = siblings(config(None));
     assert!(step(&mut s, flush(1)).is_empty());
@@ -1076,7 +1237,7 @@ fn an_unsettled_sibling_requires_reconciliation_even_when_the_run_failed() {
     assert!(reconciled.attempts.is_empty() && reconciled.failure.is_some());
     assert_eq!(reconciled.outputs["publish/other"], 42);
     assert!(matches!(&step(&mut restart, saved(4))[..],
-        [(1, Action::Finish { outcome: Outcome::Failed { invocation: None, message } })]
+        [(1, Action::Finish { outcome: Outcome::Failed { invocation: None, builder: None, message } })]
         if message == "stopped"));
 }
 

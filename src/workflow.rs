@@ -262,6 +262,13 @@ pub(super) enum Resume {
     Commit,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Acceptance {
+    Ephemeral,
+    Durable,
+    Receipt,
+}
+
 pub(super) struct Workflow {
     pub definition: Fingerprint,
     roots: usize,
@@ -563,9 +570,18 @@ impl Workflow {
         task: &str,
         mut output: Output,
         verification: Option<Verification>,
-        durable: bool,
+        acceptance: Acceptance,
     ) -> Result<(), &'static str> {
-        match self.definition.step(task, &self.rounds).role {
+        let role = self.definition.step(task, &self.rounds).role;
+        if acceptance == Acceptance::Receipt
+            && !matches!(role, Role::Task)
+            && verification
+                .as_ref()
+                .is_some_and(|v| !v.failures.is_empty())
+        {
+            return Err("verification not complete");
+        }
+        match role {
             Role::Task => {}
             Role::Repair(_) => {
                 self.rounds
@@ -606,7 +622,7 @@ impl Workflow {
         if let Some(value) = &output.value {
             self.validate_output(task, value)?;
         }
-        if !durable {
+        if acceptance == Acceptance::Ephemeral {
             output.value = None;
         }
         self.outputs.insert(task.to_owned(), output);
@@ -660,7 +676,12 @@ impl Workflow {
                     interrupted.clear();
                 }
                 if let Recovery::Complete { value, .. } = decision {
-                    self.complete(&attempt.task, Output::restored(value), None, true)?;
+                    self.complete(
+                        &attempt.task,
+                        Output::restored(value),
+                        None,
+                        Acceptance::Durable,
+                    )?;
                 } else if interrupted.is_empty() && self.failure.is_none() {
                     return Ok(Resume::Continue);
                 }
@@ -727,6 +748,10 @@ impl Workflow {
 
     pub fn expansion_count(&self) -> usize {
         self.expansions.len()
+    }
+
+    pub fn is_expansion(&self, id: &str) -> bool {
+        self.definition.tasks[self.ids[id]].expand
     }
 
     pub fn matches_expansion(&self, index: usize, expansion: &Expansion) -> bool {
@@ -827,13 +852,14 @@ impl Workflow {
         })
     }
 
-    pub fn manifest_ready(&self, id: &str, outputs: &Values) -> bool {
+    pub fn ready_builder(&self, id: &str, done: &BTreeSet<usize>) -> bool {
         self.ids.get(id).is_some_and(|&i| {
-            matches!(self.nodes[i].kind, Kind::Builder)
-                && self
-                    .completed_indices(outputs)
-                    .contains(&self.nodes[i].deps[0])
+            matches!(self.nodes[i].kind, Kind::Builder) && done.contains(&self.nodes[i].deps[0])
         })
+    }
+
+    pub fn manifest_ready(&self, id: &str, outputs: &Values) -> bool {
+        self.ready_builder(id, &self.completed_indices(outputs))
     }
 
     fn ready(&self, i: usize) -> bool {

@@ -204,9 +204,6 @@ impl Journal {
         if pruning {
             workflow.prune_expansions(lanes)?;
         }
-        if matches!(action, Resume::Commit) {
-            journal.snapshot(workflow).check_size(budget)?;
-        }
         Ok((journal, action))
     }
 
@@ -298,7 +295,8 @@ impl Snapshot {
             }
         }
         if let Some(failure) = &self.failure
-            && (!ready(&failure.task) || self.outputs.contains_key(&failure.task))
+            && (self.outputs.contains_key(&failure.task)
+                || (!ready(&failure.task) && !workflow.ready_builder(&failure.task, &done)))
         {
             return Err("invalid failed task");
         }
