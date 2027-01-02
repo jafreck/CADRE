@@ -7,7 +7,9 @@ pub(super) use super::staging::prepare;
 use crate::windows::{Local, check, status, system, wide};
 use base64::{Engine, engine::general_purpose::STANDARD};
 pub(super) use edits::Edits;
+use std::fs::{File, OpenOptions};
 use std::io;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -132,6 +134,13 @@ impl Drop for Profile {
 
 type Sid = [u32; 17];
 
+enum Access {
+    Read,
+    Write,
+    Protect,
+    Connect,
+}
+
 pub(super) struct Guard {
     job: OwnedHandle,
     profile: Profile,
@@ -182,72 +191,60 @@ impl Guard {
             sid,
             online: plan.network,
         };
-        guard.grant(base, false)?;
+        guard.grant(base, Access::Read)?;
         let git = work.join(".git");
         if git.try_exists()? {
             // Keep the read-only ACL even when work receives inheritable write access.
-            let name = wide(git);
-            let mut descriptor = Local::default();
-            let mut acl = null_mut();
-            // SAFETY: the ACL is owned by the descriptor until the update completes.
-            unsafe {
-                status(GetNamedSecurityInfoW(
-                    name.as_ptr(),
-                    SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION,
-                    null_mut(),
-                    null_mut(),
-                    &mut acl,
-                    null_mut(),
-                    &mut descriptor.0,
-                ))?;
-                if acl.is_null() {
-                    return Err(io::ErrorKind::PermissionDenied.into());
-                }
-                status(SetNamedSecurityInfoW(
-                    name.as_ptr(),
-                    SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                    null_mut(),
-                    null_mut(),
-                    acl,
-                    null_mut(),
-                ))?;
-            }
+            guard.grant(&git, Access::Protect)?;
         }
-        guard.grant(&base.join("home"), true)?;
-        guard.grant(&base.join("tmp"), true)?;
+        guard.grant(&base.join("home"), Access::Write)?;
+        guard.grant(&base.join("tmp"), Access::Write)?;
         if plan.scratch || plan.writable {
-            guard.grant(work, true)?;
+            guard.grant(work, Access::Write)?;
         }
         for socket in &plan.sockets {
-            guard.grant(socket.directory.path(), plan.server)?;
-            if !plan.server {
+            if plan.server {
+                guard.grant(socket.directory.path(), Access::Write)?;
+            } else {
+                guard.grant(socket.directory.path(), Access::Read)?;
                 // Winsock requires write access to connect. Grant it only on
                 // the verified AF_UNIX endpoint, never on its parent directory.
                 let endpoint = socket
                     .open_endpoint(FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC)?
                     .ok_or(io::ErrorKind::PermissionDenied)?;
-                guard.allow_connect(&endpoint)?;
+                guard.set_access(&endpoint, Access::Connect)?;
             }
         }
         Ok(guard)
     }
 
-    fn allow_connect(&mut self, endpoint: &std::fs::File) -> io::Result<()> {
+    // Only disposable staging paths. Socket endpoints must use their tag-checked handle.
+    fn grant(&mut self, path: &Path, access: Access) -> io::Result<()> {
+        let mut rights = READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES;
+        if matches!(access, Access::Write) {
+            rights |= WRITE_OWNER; // Required for the low integrity label.
+        }
+        let file = OpenOptions::new()
+            .access_mode(rights)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        crate::windows::identity(&file)?;
+        self.set_access(&file, access)
+    }
+
+    fn set_access(&mut self, file: &File, access: Access) -> io::Result<()> {
+        let handle = file.as_raw_handle();
         let mut descriptor = Local::default();
         let mut updated = Local::default();
+        let mut label = Local::default();
         let mut acl = null_mut();
-        let mut entry = EXPLICIT_ACCESS_W {
-            grfAccessPermissions: FILE_GENERIC_READ | FILE_GENERIC_WRITE,
-            grfAccessMode: GRANT_ACCESS,
-            ..Default::default()
-        };
-        // SAFETY: use the same open, tag-checked handle throughout. The old
-        // descriptor, new ACL and profile SID live through SetSecurityInfo.
+        let mut sacl = null_mut();
+        let mut info = DACL_SECURITY_INFORMATION;
+        // SAFETY: the handle, SID, original descriptor and allocated ACLs
+        // remain alive until SetSecurityInfo returns, including for sockets.
         unsafe {
             status(GetSecurityInfo(
-                endpoint.as_raw_handle(),
+                handle,
                 SE_FILE_OBJECT,
                 DACL_SECURITY_INFORMATION,
                 null_mut(),
@@ -259,68 +256,33 @@ impl Guard {
             if acl.is_null() {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
-            BuildTrusteeWithSidW(&mut entry.Trustee, self.sid.as_mut_ptr().cast());
-            status(SetEntriesInAclW(
-                1,
-                &entry,
-                acl,
-                (&raw mut updated.0).cast(),
-            ))?;
-            status(SetSecurityInfo(
-                endpoint.as_raw_handle(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                null_mut(),
-                null_mut(),
-                updated.0.cast(),
-                null_mut(),
-            ))
-        }
-    }
-
-    // ACLs and low integrity labels are applied only to disposable staging
-    // directories. Never relabel the host checkout, logs or authorized tools.
-    fn grant(&mut self, directory: &Path, writable: bool) -> io::Result<()> {
-        let name = wide(directory);
-        let mut descriptor = Local::default();
-        let mut updated = Local::default();
-        let mut label = Local::default();
-        let mut acl = null_mut();
-        let mut sacl = null_mut();
-        let mut entry = EXPLICIT_ACCESS_W {
-            grfAccessPermissions: FILE_GENERIC_READ
-                | FILE_GENERIC_EXECUTE
-                | if writable {
-                    FILE_GENERIC_WRITE | DELETE
-                } else {
-                    0
-                },
-            grfAccessMode: GRANT_ACCESS,
-            grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-            ..Default::default()
-        };
-        let mut info = DACL_SECURITY_INFORMATION;
-        // SAFETY: the descriptor and SID outlive the ACL update. Every returned
-        // descriptor or allocated ACL is released by Local, including on error.
-        unsafe {
-            status(GetNamedSecurityInfoW(
-                name.as_ptr(),
-                SE_FILE_OBJECT,
-                info,
-                null_mut(),
-                null_mut(),
-                &mut acl,
-                null_mut(),
-                &mut descriptor.0,
-            ))?;
-            BuildTrusteeWithSidW(&mut entry.Trustee, self.sid.as_mut_ptr().cast());
-            status(SetEntriesInAclW(
-                1,
-                &entry,
-                acl,
-                (&raw mut updated.0).cast(),
-            ))?;
-            if writable {
+            let read = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+            let inherit = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
+            let grant = match access {
+                Access::Protect => None,
+                Access::Read => Some((read, inherit)),
+                Access::Write => Some((read | FILE_GENERIC_WRITE | DELETE, inherit)),
+                Access::Connect => Some((FILE_GENERIC_READ | FILE_GENERIC_WRITE, NO_INHERITANCE)),
+            };
+            if let Some((permissions, inheritance)) = grant {
+                let mut entry = EXPLICIT_ACCESS_W {
+                    grfAccessPermissions: permissions,
+                    grfAccessMode: GRANT_ACCESS,
+                    grfInheritance: inheritance,
+                    ..Default::default()
+                };
+                BuildTrusteeWithSidW(&mut entry.Trustee, self.sid.as_mut_ptr().cast());
+                status(SetEntriesInAclW(
+                    1,
+                    &entry,
+                    acl,
+                    (&raw mut updated.0).cast(),
+                ))?;
+                acl = updated.0.cast();
+            } else {
+                info |= PROTECTED_DACL_SECURITY_INFORMATION;
+            }
+            if matches!(access, Access::Write) {
                 let mut present = 0;
                 let mut defaulted = 0;
                 check(ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -340,13 +302,13 @@ impl Guard {
                 }
                 info |= LABEL_SECURITY_INFORMATION;
             }
-            status(SetNamedSecurityInfoW(
-                name.as_ptr(),
+            status(SetSecurityInfo(
+                handle,
                 SE_FILE_OBJECT,
                 info,
                 null_mut(),
                 null_mut(),
-                updated.0.cast(),
+                acl,
                 sacl,
             ))
         }
