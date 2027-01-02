@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import { Session, task, UncertainAttempt, PersistenceError } from "./src/cadre.ts";
+import { Recovery, Session, task, UncertainAttempt, PersistenceError } from "./src/cadre.ts";
 import { fixtureStore } from "./fixture.ts";
-import type { Recovery } from "./src/wire.ts";
 
 const [, , binary, path, fault] = process.argv;
 if (!binary || !path) throw new Error("Expected runtime and test database paths");
@@ -39,10 +38,8 @@ try {
   } else if (error instanceof UncertainAttempt) {
     const { attempt, revision, metadata } = error;
     const record = db.prepare("SELECT receipt FROM effects WHERE operation=?").get(attempt.operationKey);
-    const attemptId = attempt.attemptId;
-    const decision: Recovery = record ? { action: "complete", attemptId, revision, value: record.receipt }
-      : { action: "retry", attemptId, revision };
-    console.log(JSON.stringify({ uncertain: attempt, revision, metadata, decision: decision.action }));
+    const decision = record ? Recovery.complete(error, record.receipt) : Recovery.retry(error);
+    console.log(JSON.stringify({ uncertain: attempt, revision, metadata, decision: record ? "complete" : "retry" }));
     console.log(JSON.stringify({ result: await execute(binary, decision) }));
   } else throw error;
 } finally {

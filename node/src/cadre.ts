@@ -1,11 +1,11 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { isAbsolute } from "node:path";
 import type { Action, Agent, Completion, Data, Launch, Policy, Problem, Reply, Report, Request, ResultBody, Update } from "./wire.ts";
-import type { Info, Operation, Verification } from "./wire.ts";
-export type { Agent, Launch, Policy, Update } from "./wire.ts";
+import type { CheckFailure, Info, Operation, StreamLimits, Verification } from "./wire.ts";
+export type { Agent, Launch, Policy, Update, Verification, Snapshot } from "./wire.ts";
 import { checkpointView, load, PersistenceError, portable, UncertainAttempt,
   type Checkpoint, type CheckpointStore, type Durability } from "./checkpoint.ts";
-export { PersistenceError, UncertainAttempt, type CheckpointStore, type Durability } from "./checkpoint.ts";
+export { PersistenceError, Recovery, UncertainAttempt, type CheckpointStore, type Durability } from "./checkpoint.ts";
 
 const limit = 64 * 1024;
 
@@ -27,13 +27,32 @@ export interface Outputs {
   output<T>(task: Task<T>): T;
 }
 
+export interface VerificationLoop {
+  body: Task<unknown>;
+  repair: Task<unknown>;
+  maxIterations: number;
+}
+
+function workspace(apply: (operation: Operation) => Promise<Info>) {
+  return {
+    checkout: (branch: string, base: { base: string; baseSha: string; expectedHead?: string | null }) =>
+      apply({ ...base, action: "checkout", branch }),
+    inspect: () => apply({ action: "inspect" }),
+    commit: (message: string, expectedHead: string) => apply({ action: "commit", expectedHead, message }),
+    release: () => apply({ action: "release" }),
+    prune: (branch: string, expectedHead: string) => apply({ action: "prune", branch, expectedHead }),
+  };
+}
+
 export interface Context extends Outputs {
   readonly signal: AbortSignal;
   readonly checkpoint: Checkpoint | undefined;
   exec(launch: Launch): Promise<Execution>;
   agent(launch: Launch, agent: Agent, onUpdate?: Observer): Promise<Execution>;
-  check(commands: [Launch, Launch]): Promise<Verification>;
-  workspace(operation: Operation): Promise<Info>;
+  readonly iteration: number;
+  readonly failures: readonly CheckFailure[];
+  check(commands: readonly Launch[]): Promise<Verification>;
+  readonly workspace: ReturnType<typeof workspace>;
 }
 
 type Observer = (event: Update) => void | Promise<void>;
@@ -46,19 +65,29 @@ export interface Execution {
 
 class Stream {
   seq = 0;
-  stdout: Buffer[] = [];
-  stderr: Buffer[] = [];
+  updates = 0;
+  stdout = Buffer.alloc(0);
+  stderr = Buffer.alloc(0);
+  limits: StreamLimits;
   observer: Observer | undefined;
 
+  constructor(limits: StreamLimits, observer?: Observer) {
+    this.limits = limits;
+    this.observer = observer;
+  }
+
   consume(seq: number, data: Data) {
-    if (seq !== ++this.seq || seq > 36) throw new Error("Invalid execution stream");
+    if (seq !== ++this.seq) throw new Error("Invalid execution stream");
     if (data.type === "agent") {
+      if (++this.updates > this.limits.maxUpdates) throw new Error("Agent update limit exceeded");
       Promise.resolve().then(() => this.observer?.(data.update)).catch(() =>
         process.emitWarning("Agent observer failed", { code: "CADRE_OBSERVER" }));
     } else {
       const bytes = Buffer.from(data.base64, "base64");
-      if (bytes.length > 32768 || this[data.type].length >= 2) throw new Error("Invalid output chunk");
-      this[data.type].push(bytes);
+      const current = this[data.type];
+      if (!bytes.length || bytes.length > this.limits.chunkBytes ||
+          current.length + bytes.length > this.limits.captureBytes) throw new Error("Invalid output chunk");
+      this[data.type] = Buffer.concat([current, bytes]);
     }
   }
 }
@@ -108,6 +137,7 @@ class Callbacks {
 type Pending = PromiseWithResolvers<ResultBody> & { run?: Callbacks; stream?: Stream };
 
 export class Session implements AsyncDisposable {
+  readonly workspace = workspace(operation => this.#workspace(operation, null));
   readonly #child: ChildProcessWithoutNullStreams;
   readonly #pending = new Map<number, Pending>();
   readonly #runs = new Map<number, Callbacks>();
@@ -116,6 +146,7 @@ export class Session implements AsyncDisposable {
   #closing?: Promise<void>;
   #failure?: Error;
   #checkpoints = false;
+  #limits!: StreamLimits;
   #tail = Buffer.alloc(0);
 
   private constructor(binary: string) {
@@ -169,6 +200,13 @@ export class Session implements AsyncDisposable {
           (repository && !hello.capabilities.includes("workspace"))) {
         throw new Error("Incompatible runtime");
       }
+      const bounds = hello.streamLimits;
+      if (!bounds || ![bounds.chunkBytes, bounds.captureBytes, bounds.maxUpdates].every(
+        n => Number.isSafeInteger(n) && n > 0 && n <= limit) ||
+        bounds.chunkBytes > bounds.captureBytes || bounds.maxUpdates > 256) {
+        throw new Error("Incompatible stream limits");
+      }
+      session.#limits = bounds;
       session.#checkpoints = hello.capabilities.includes("checkpoints");
       return session;
     } catch (error) {
@@ -186,24 +224,18 @@ export class Session implements AsyncDisposable {
     return execution;
   }
 
-  workspace(operation: Operation) {
-    return this.#workspace(operation, null);
-  }
-
   async #workspace(operation: Operation, invocation: number | null) {
-    if (this.#closing) throw new Error("Session is closing");
     const { workspace } = await this.#send({ ...this.#header(), method: "workspace.apply",
       params: { operation, invocation } });
     if (!workspace) throw new Error("Missing workspace result");
     return workspace;
   }
 
-  async #check(commands: [Launch, Launch], invocation: number) {
-    if (this.#closing) throw new Error("Session is closing");
-    const { verification } = await this.#send({ ...this.#header(), method: "sandbox.check",
-      params: { commands, invocation } });
-    if (!verification) throw new Error("Missing verification result");
-    return verification;
+  async #check(commands: readonly Launch[], invocation: number) {
+    const result = await this.#send({ ...this.#header(), method: "sandbox.check",
+      params: { commands: [...commands], invocation } });
+    if (!result.verification || result.invocation !== invocation) throw new Error("Unexpected verification result");
+    return result.verification;
   }
 
   exec(launch: Launch, signal?: AbortSignal) {
@@ -216,11 +248,9 @@ export class Session implements AsyncDisposable {
 
   async #process(launch: Launch, agent: Agent | null, invocation: number | null,
                  signal?: AbortSignal, observer?: Observer): Promise<Execution> {
-    if (this.#closing) throw new Error("Session is closing");
     signal?.throwIfAborted();
     const header = this.#header();
-    const stream = new Stream();
-    stream.observer = observer;
+    const stream = new Stream(this.#limits, observer);
     const request: Request = agent
       ? { ...header, method: "agent.run", params: { launch, agent, invocation, stream: !!observer } }
       : { ...header, method: "sandbox.exec", params: { launch, invocation } };
@@ -234,28 +264,30 @@ export class Session implements AsyncDisposable {
     try {
       const result = await this.#send(request, undefined, stream);
       if (!result.execution || (result.invocation ?? null) !== invocation) throw new Error("Unexpected process result");
-      return { report: result.execution, invocation,
-        stdout: Buffer.concat(stream.stdout), stderr: Buffer.concat(stream.stderr) };
+      return { report: result.execution, invocation, stdout: stream.stdout, stderr: stream.stderr };
     } finally {
       signal?.removeEventListener("abort", abort);
     }
   }
 
   async start(tasks: readonly Task<unknown>[], options: {
-    priority?: number; signal?: AbortSignal; durable?: Durability;
+    priority?: number; signal?: AbortSignal; durable?: Durability; loops?: readonly VerificationLoop[];
   } = {}) {
     if (this.#closing) throw new Error("Session is closing");
     const { priority = 0, signal } = options;
     signal?.throwIfAborted();
     if (options.durable && !this.#checkpoints) throw new Error("Runtime lacks checkpoint support");
     const durable = options.durable ? await load(options.durable) : null;
-    if (this.#closing) throw new Error("Session is closing");
     signal?.throwIfAborted();
-    const repairs = options.durable?.loops?.map(loop => loop.repair) ?? [];
-    const run = new Callbacks([...tasks, ...repairs], options.durable?.store);
+    const definitions = options.loops ?? [];
+    const loops = definitions.map(({ body, repair, maxIterations }) => {
+      if (repair.dependencies.length) throw new Error("Repair callbacks inherit the body's dependencies");
+      return { body: body.id, repair: repair.id, maxIterations };
+    });
+    const run = new Callbacks([...tasks, ...definitions.map(loop => loop.repair)], options.durable?.store);
     const { handleId } = await this.#send({
       ...this.#header(), method: "graph.start",
-      params: { priority, durable, tasks: tasks.map(t => ({ id: t.id, dependencies: t.dependencies.map(d => d.id) })) },
+      params: { priority, durable, loops, tasks: tasks.map(t => ({ id: t.id, dependencies: t.dependencies.map(d => d.id) })) },
     }, run);
     if (signal && handleId !== undefined && this.#runs.has(handleId)) {
       const abort = () => {
@@ -277,6 +309,7 @@ export class Session implements AsyncDisposable {
 
   async #send(request: Request, run?: Callbacks, stream?: Stream): Promise<ResultBody> {
     if (this.#failure) throw this.#failure;
+    if (this.#closing && request.method !== "runtime.close") throw new Error("Session is closing");
     const frame = Buffer.from(JSON.stringify(request) + "\n");
     if (frame.length > limit) throw new Error("Request exceeds 64 KiB");
     // Bound queued starts; leave room for responses, cancellation and close.
@@ -394,19 +427,12 @@ export class Session implements AsyncDisposable {
         });
       return pending.promise;
     });
-    const children = new Set<Promise<unknown>>();
-    const track = <T>(job: Promise<T>) => {
-      children.add(job);
-      const settled = () => children.delete(job);
-      job.then(settled, settled);
-      return job;
-    };
-    const signal = controller.signal;
-    const ctx: Context = { ...run.view(event.bindings), signal, checkpoint: checkpoint?.view,
-      exec: launch => track(this.#process(launch, null, invocation, signal)),
-      agent: (launch, agent, observe) => track(this.#process(launch, agent, invocation, signal, observe)),
-      check: commands => track(this.#check(commands, invocation)),
-      workspace: operation => track(this.#workspace(operation, invocation)),
+    const ctx: Context = { ...run.view(event.bindings), signal: controller.signal, checkpoint: checkpoint?.view,
+      iteration: event.iteration ?? 1, failures: event.failures ?? [],
+      exec: launch => this.#process(launch, null, invocation),
+      agent: (launch, agent, observe) => this.#process(launch, agent, invocation, undefined, observe),
+      check: commands => this.#check(commands, invocation),
+      workspace: workspace(operation => this.#workspace(operation, invocation)),
     };
     let error: string | null = null;
     let output: Completion | null = null;
@@ -422,12 +448,6 @@ export class Session implements AsyncDisposable {
       run.cause = cause;
       output = null;
       error = `Callback ${task.id} failed`;
-    }
-    if (children.size) {
-      controller.abort();
-      await Promise.allSettled(children);
-      error = "Callback returned with unfinished processes";
-      output = null;
     }
     if (run.flush) await Promise.allSettled([run.flush.promise]);
     if (!this.#closing && !this.#failure) {

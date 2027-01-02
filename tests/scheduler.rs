@@ -1,4 +1,7 @@
-use cadre_runtime::{Action, Input, Outcome, Scheduler, Task};
+use cadre_runtime::{
+    Action, CheckFailure, Input, Outcome, PROCESS_LIMIT, Scheduler, Task, Verification,
+    VerificationLoop,
+};
 use std::collections::BTreeMap;
 
 fn task(id: &str, dependencies: &[&str]) -> Task {
@@ -12,6 +15,7 @@ fn start(priority: i32, tasks: Vec<Task>) -> Input {
     Input::Start {
         priority,
         tasks,
+        loops: vec![],
         durable: None,
     }
 }
@@ -22,6 +26,7 @@ fn done(run: u32, invocation: u32) -> Input {
         invocation,
         error: None,
         output: None,
+        verification: None,
     }
 }
 
@@ -43,6 +48,7 @@ fn review_a() {
                     invocation,
                     bindings,
                     durable: None,
+                    ..
                 } => {
                     let mut line = format!("invoke {callback}");
                     let value = match callback.as_str() {
@@ -112,6 +118,8 @@ fn equal_priority_prefers_longer_tails_then_enqueue_order_not_run_age() {
                     callback: callback.into(),
                     invocation: tick + 1,
                     bindings,
+                    iteration: 1,
+                    failures: vec![],
                     durable: None,
                 }
             ))
@@ -138,6 +146,8 @@ fn cancellation_retains_the_grant_until_settlement_and_rejects_stale_responses()
         [(first, Action::Cancel { invocation: 1 })]
     );
     assert!(s.advance(2, cancel.clone()).unwrap().actions.is_empty());
+    assert!(!s.is_active(1));
+    assert!(s.check_active(first, 1).is_ok());
     assert!(s.advance(3, job()).unwrap().actions.is_empty());
     assert!(s.advance(4, done(2, 1)).is_err());
     let actions = s.advance(5, done(first, 1)).unwrap().actions;
@@ -196,6 +206,7 @@ fn validate_before_dispatch_and_fail_without_running_dependents() {
                 invocation: 1,
                 error: Some("oops".into()),
                 output: None,
+                verification: None,
             },
         )
         .unwrap();
@@ -208,4 +219,113 @@ fn validate_before_dispatch_and_fail_without_running_dependents() {
             }
         )]
     ));
+}
+
+fn looping(body: &str, repair: &str, max_iterations: u8) -> Input {
+    Input::Start {
+        priority: 0,
+        tasks: vec![task("verify", &[]), task("publish", &["verify"])],
+        loops: vec![VerificationLoop {
+            body: body.into(),
+            repair: repair.into(),
+            max_iterations,
+        }],
+        durable: None,
+    }
+}
+
+fn checked(invocation: u32, failures: Vec<CheckFailure>) -> Input {
+    Input::Respond {
+        run: 1,
+        invocation,
+        error: None,
+        output: None,
+        verification: Some(Verification { failures }),
+    }
+}
+
+#[test]
+fn native_values_follow_the_verified_body_not_the_repair_or_ordinary_checks() {
+    let mut s = Scheduler::default();
+    let start = s.advance(0, looping("verify", "edit", 2)).unwrap();
+    assert!(matches!(
+        &start.actions[..],
+        [(1, Action::Invoke { callback, iteration: 1, .. })] if callback == "verify"
+    ));
+    let failures: Vec<_> = [0, 2, 3]
+        .into_iter()
+        .map(|index| CheckFailure {
+            index,
+            reason: format!("exit {index}"),
+        })
+        .collect();
+    let repair = s.advance(1, checked(1, failures.clone())).unwrap();
+    assert!(matches!(
+        &repair.actions[..],
+        [(1, Action::Invoke { callback, iteration: 1, failures: reports, durable: None, .. })]
+            if callback == "edit" && reports == &failures
+    ));
+    let retry = s.advance(2, done(1, 2)).unwrap();
+    assert!(matches!(
+        &retry.actions[..],
+        [(1, Action::Invoke { callback, iteration: 2, failures, .. })]
+            if callback == "verify" && failures.is_empty()
+    ));
+    let publish = s.advance(3, checked(3, vec![])).unwrap();
+    assert!(matches!(
+        &publish.actions[..],
+        [(1, Action::Invoke { callback, bindings, .. })]
+            if callback == "publish" && bindings["verify"] == 3
+    ));
+    // Outside a verification body a check is data for its caller, not control flow.
+    let finish = s.advance(4, checked(4, failures)).unwrap();
+    assert!(matches!(
+        &finish.actions[..],
+        [(1, Action::Finish { outcome: Outcome::Completed { outputs } })]
+            if outputs == &BTreeMap::from([("verify".into(), 3), ("publish".into(), 4)])
+    ));
+}
+
+#[test]
+fn invalid_loops_are_rejected_and_missing_or_invalid_checks_fail_only_the_run() {
+    let mut s = Scheduler::default();
+    for input in [
+        looping("unknown", "edit", 2),
+        looping("verify", "publish", 2),
+        looping("verify", "verify", 2),
+        looping("verify", "edit", 0),
+        looping("verify", "edit", 9),
+    ] {
+        assert!(s.advance(0, input).is_err());
+    }
+    let failure = |index| CheckFailure {
+        index,
+        reason: "lint".into(),
+    };
+    for (bound, response) in [
+        (2, done(1, 1)),
+        (2, checked(1, vec![failure(PROCESS_LIMIT as u8)])),
+        (2, checked(1, vec![failure(1), failure(0)])),
+        (2, checked(1, vec![failure(1), failure(1)])),
+        (1, checked(1, vec![failure(0)])),
+    ] {
+        let mut s = Scheduler::default();
+        s.advance(0, looping("verify", "edit", bound)).unwrap();
+        s.advance(0, start(0, vec![task("other", &[])])).unwrap();
+        assert!(matches!(
+            &s.advance(0, response).unwrap().actions[..],
+            [
+                (
+                    1,
+                    Action::Finish {
+                        outcome: Outcome::Failed {
+                            invocation: Some(1),
+                            ..
+                        }
+                    }
+                ),
+                (2, Action::Invoke { invocation: 2, .. })
+            ]
+        ));
+    }
 }

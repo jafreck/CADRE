@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import wire
-from cadre import Context, Durability, PersistenceError, RuntimeFailure, Session, Task
+from cadre import Context, Durability, PersistenceError, Recovery, RuntimeFailure, Session, Task
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = str(ROOT / "target/debug/cadre-runtime")
@@ -144,6 +144,13 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError, "peer stopped"):
                 await admitted.result()
 
+    async def test_negotiated_stream_limits(self) -> None:
+        async with Session(PEER) as session:
+            self.assertEqual((await session.exec({"program": "fragmented"})).stdout, b"abc")
+        async with Session(PEER) as session:
+            with self.assertRaisesRegex(RuntimeError, "Invalid output chunk"):
+                await session.exec({"program": "oversized"})
+
     async def test_close_ack_is_not_a_successful_exit(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "Runtime exited"):
             async with Session(PEER):
@@ -204,9 +211,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeFailure, "structure"):
                 await session.start([built, use], durable=durable)
             assert store.current
-            redo = Durability("demo", "1", "key", store, recovery={
-                "action": "invalidate", "revision": store.current["revision"], "task": "use",
-            })
+            redo = Durability("demo", "1", "key", store, recovery=Recovery.invalidate(use, store.current["revision"]))
             resumed = await session.start([use, built], durable=redo)
             self.assertEqual((await resumed.result()).output(use), 42)
         self.assertEqual(calls, ["build", "use", "use"])

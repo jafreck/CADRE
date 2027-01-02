@@ -1,0 +1,360 @@
+//! The graph and its transitions, independent of how progress is committed.
+use crate::{Attempt, PROCESS_LIMIT, Recovery};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(super) const MAX_TASKS: usize = 64;
+pub(super) const MAX_ITERATIONS: u8 = 8;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Task {
+    pub id: String,
+    pub dependencies: Vec<String>,
+}
+
+impl Task {
+    pub(super) fn ready<T>(&self, outputs: &BTreeMap<String, T>) -> bool {
+        self.dependencies.iter().all(|id| outputs.contains_key(id))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VerificationLoop {
+    pub body: String,
+    pub repair: String,
+    pub max_iterations: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CheckFailure {
+    pub index: u8,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Verification {
+    pub failures: Vec<CheckFailure>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Round {
+    pub(super) failures: Vec<CheckFailure>,
+    pub(super) repaired: bool,
+}
+
+pub(super) type Rounds = BTreeMap<String, Vec<Round>>;
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Fingerprint {
+    pub(super) tasks: Vec<Task>,
+    pub(super) priority: i32,
+    pub(super) replay_safe: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) loops: Vec<VerificationLoop>,
+}
+
+pub(super) fn valid_id(s: &str) -> bool {
+    (1..=128).contains(&s.len()) && !s.trim().is_empty()
+}
+
+pub(super) fn valid_failures(failures: &[CheckFailure]) -> bool {
+    failures.len() <= PROCESS_LIMIT
+        && failures
+            .iter()
+            .all(|f| usize::from(f.index) < PROCESS_LIMIT && valid_id(&f.reason))
+        && failures
+            .windows(2)
+            .all(|pair| pair[0].index < pair[1].index)
+}
+
+pub(super) struct Step<'a> {
+    pub callback: &'a str,
+    pub iteration: Option<u8>,
+    role: Role<'a>,
+}
+
+enum Role<'a> {
+    Task,
+    Verify(u8),
+    Repair(&'a [CheckFailure]),
+}
+
+impl Step<'_> {
+    pub fn failures(&self) -> Vec<CheckFailure> {
+        match self.role {
+            Role::Repair(failures) => failures.to_vec(),
+            _ => vec![],
+        }
+    }
+}
+
+impl Fingerprint {
+    pub(super) fn step<'a>(&'a self, task: &'a str, rounds: &'a Rounds) -> Step<'a> {
+        let Some(policy) = self.loops.iter().find(|p| p.body == task) else {
+            return Step {
+                callback: task,
+                iteration: None,
+                role: Role::Task,
+            };
+        };
+        let history = rounds.get(task).map(Vec::as_slice).unwrap_or_default();
+        if let Some(last) = history.last().filter(|round| !round.repaired) {
+            Step {
+                callback: &policy.repair,
+                iteration: Some(history.len() as u8),
+                role: Role::Repair(&last.failures),
+            }
+        } else {
+            Step {
+                callback: task,
+                iteration: Some(history.len() as u8 + 1),
+                role: Role::Verify(policy.max_iterations),
+            }
+        }
+    }
+}
+
+pub(super) struct Output {
+    // Restored values receive a fresh host reference only after the commit barrier.
+    pub reference: Option<u32>,
+    pub value: Option<Value>,
+}
+
+impl Output {
+    pub fn restored(value: Value) -> Self {
+        Self {
+            reference: None,
+            value: Some(value),
+        }
+    }
+}
+
+pub(super) struct Failure {
+    pub task: String,
+    pub message: String,
+    pub invocation: Option<u32>,
+}
+
+pub(super) enum Resume {
+    Continue,
+    Commit,
+    Uncertain(Attempt),
+}
+
+pub(super) struct Workflow {
+    pub definition: Fingerprint,
+    pub tails: BTreeMap<String, usize>,
+    pub outputs: BTreeMap<String, Output>,
+    pub rounds: Rounds,
+    pub failure: Option<Failure>,
+}
+
+impl Workflow {
+    pub fn new(
+        priority: i32,
+        tasks: Vec<Task>,
+        loops: Vec<VerificationLoop>,
+    ) -> Result<Self, &'static str> {
+        if !(1..=MAX_TASKS).contains(&tasks.len()) {
+            return Err("expected 1 to 64 tasks");
+        }
+        let mut ids = BTreeSet::new();
+        for task in &tasks {
+            if !(1..=64).contains(&task.id.len()) || !ids.insert(&task.id) {
+                return Err("task IDs must be unique and 1 to 64 bytes");
+            }
+        }
+        for task in &tasks {
+            let mut seen = BTreeSet::new();
+            for dep in &task.dependencies {
+                if !ids.contains(dep) || !seen.insert(dep) {
+                    return Err("unknown or duplicate dependency");
+                }
+            }
+        }
+        let mut bodies = BTreeSet::new();
+        let mut repairs = BTreeSet::new();
+        for policy in &loops {
+            if !(1..=MAX_ITERATIONS).contains(&policy.max_iterations)
+                || !ids.contains(&policy.body)
+                || !bodies.insert(&policy.body)
+                || ids.contains(&policy.repair)
+                || !repairs.insert(&policy.repair)
+                || !valid_id(&policy.repair)
+            {
+                return Err("invalid verification loop, bound or callback identity");
+            }
+        }
+
+        // Reverse topological order gives the longest remaining unit-cost path.
+        let mut tails = BTreeMap::new();
+        while tails.len() < tasks.len() {
+            let before = tails.len();
+            for task in &tasks {
+                if tails.contains_key(&task.id) {
+                    continue;
+                }
+                let children = tasks.iter().filter(|t| t.dependencies.contains(&task.id));
+                let tail = children
+                    .map(|t| tails.get(&t.id).copied())
+                    .try_fold(0, |n, length| Some(n.max(length?)));
+                if let Some(length) = tail {
+                    tails.insert(task.id.clone(), length + 1);
+                }
+            }
+            if tails.len() == before {
+                return Err("dependency cycle");
+            }
+        }
+        Ok(Self {
+            definition: Fingerprint {
+                tasks,
+                priority,
+                loops,
+                replay_safe: BTreeSet::new(),
+            },
+            tails,
+            outputs: BTreeMap::new(),
+            rounds: Rounds::new(),
+            failure: None,
+        })
+    }
+
+    pub fn complete(
+        &mut self,
+        task: &str,
+        output: Output,
+        verification: Option<Verification>,
+    ) -> Result<(), &'static str> {
+        match self.definition.step(task, &self.rounds).role {
+            Role::Task => {}
+            Role::Repair(_) => {
+                self.rounds
+                    .get_mut(task)
+                    .and_then(|history| history.last_mut())
+                    .expect("a repair follows a failed round")
+                    .repaired = true;
+                return Ok(());
+            }
+            Role::Verify(bound) => {
+                let Verification { failures } =
+                    verification.ok_or("verification requires a check report")?;
+                if !valid_failures(&failures) {
+                    return Err("invalid check failures");
+                }
+                if !failures.is_empty() {
+                    let history = self.rounds.entry(task.to_owned()).or_default();
+                    history.push(Round {
+                        failures,
+                        repaired: false,
+                    });
+                    if history.len() >= usize::from(bound) {
+                        return Err("verification exhausted");
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        self.outputs.insert(task.to_owned(), output);
+        Ok(())
+    }
+
+    pub fn completed(&self) -> bool {
+        self.outputs.len() == self.definition.tasks.len()
+    }
+
+    pub fn resume(
+        &mut self,
+        interrupted: Option<Attempt>,
+        decision: Option<Recovery>,
+        committed: u32,
+    ) -> Result<Resume, &'static str> {
+        let replay_safe = |attempt: &Attempt| {
+            let callback = attempt.callback.as_ref().unwrap_or(&attempt.task);
+            self.definition.replay_safe.contains(callback)
+        };
+        let Some(decision) = decision else {
+            return Ok(match interrupted {
+                Some(attempt) if !replay_safe(&attempt) => Resume::Uncertain(attempt),
+                _ => Resume::Continue,
+            });
+        };
+        let revision = match &decision {
+            Recovery::Retry { revision, .. }
+            | Recovery::Complete { revision, .. }
+            | Recovery::Invalidate { revision, .. }
+            | Recovery::Reset { revision } => *revision,
+        };
+        if revision != committed {
+            return Err("stale recovery revision");
+        }
+        match decision {
+            Recovery::Complete { ref attempt_id, .. } | Recovery::Retry { ref attempt_id, .. } => {
+                let attempt = interrupted.ok_or("no outstanding attempt")?;
+                if &attempt.attempt_id != attempt_id {
+                    return Err("stale reconciliation attempt");
+                }
+                if let Recovery::Complete { value, .. } = decision {
+                    self.complete(&attempt.task, Output::restored(value), None)?;
+                } else {
+                    return Ok(Resume::Continue);
+                }
+            }
+            Recovery::Invalidate { task, .. } => {
+                if let Some(attempt) = &interrupted
+                    && (attempt.task != task || !replay_safe(attempt))
+                {
+                    return Err("reconcile outstanding attempt before invalidation");
+                }
+                self.invalidate(task, interrupted.is_some())?;
+            }
+            Recovery::Reset { .. } => {
+                if interrupted.is_some() {
+                    return Err("reconcile outstanding attempt before reset");
+                }
+                self.outputs.clear();
+                self.rounds.clear();
+                self.failure = None;
+            }
+        }
+        Ok(Resume::Commit)
+    }
+
+    fn invalidate(&mut self, task: String, interrupted: bool) -> Result<(), &'static str> {
+        if !self.tails.contains_key(&task) {
+            return Err("unknown invalidation target");
+        }
+        let mut removed = BTreeSet::from([task.clone()]);
+        loop {
+            let before = removed.len();
+            for t in &self.definition.tasks {
+                if t.dependencies.iter().any(|id| removed.contains(id)) {
+                    removed.insert(t.id.clone());
+                }
+            }
+            if before == removed.len() {
+                break;
+            }
+        }
+        self.outputs.retain(|id, _| !removed.contains(id));
+        // Restarting a replay-safe check must not buy back a spent repair.
+        self.rounds
+            .retain(|id, _| !removed.contains(id) || (interrupted && *id == task));
+        if self
+            .failure
+            .as_ref()
+            .is_some_and(|f| removed.contains(&f.task))
+        {
+            self.failure = None;
+        }
+        Ok(())
+    }
+}

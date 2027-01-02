@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class VerificationLoop:
-    body: Task[wire.Verification]
+    body: Task[object]
     repair: Task[object]
     max_iterations: int
 
@@ -27,28 +27,46 @@ class CheckpointStore(Protocol):
 
 
 @dataclass(frozen=True)
+class Recovery:
+    _decision: wire.Recovery
+
+    @staticmethod
+    def invalidate(task: Task[object], revision: int) -> Recovery:
+        return Recovery({"action": "invalidate", "task": task.id, "revision": revision})
+
+    @staticmethod
+    def reset(revision: int) -> Recovery:
+        return Recovery({"action": "reset", "revision": revision})
+
+    @staticmethod
+    def retry(error: UncertainAttempt) -> Recovery:
+        return Recovery({"action": "retry", "attemptId": error.attempt["attemptId"], "revision": error.revision})
+
+    @staticmethod
+    def complete(error: UncertainAttempt, value: object) -> Recovery:
+        return Recovery({"action": "complete", "attemptId": error.attempt["attemptId"],
+                         "revision": error.revision, "value": value})
+
+
+@dataclass(frozen=True)
 class Durability:
     workflow_id: str
     version: str
     run_key: str
     store: CheckpointStore
-    replay_safe: tuple[str, ...] = ()
-    recovery: wire.Recovery | None = None
-    loops: tuple[VerificationLoop, ...] = ()
+    replay_safe: tuple[Task[object], ...] = ()
+    recovery: Recovery | None = None
 
     async def load(self) -> wire.Durable:
         snapshot = await self.store.load(self.run_key)
         # Allow the enclosing snapshot and outputs/metadata maps.
         portable(snapshot, max_depth=50)
-        portable(self.recovery, max_depth=49)
-        if any(loop.repair.dependencies for loop in self.loops):
-            raise ValueError("Repair callbacks inherit the body's dependencies")
+        recovery = self.recovery._decision if self.recovery else None
+        portable(recovery, max_depth=49)
         return {
             "workflowId": self.workflow_id, "version": self.version, "runKey": self.run_key,
-            "writer": str(uuid4()), "replaySafe": list(self.replay_safe),
-            "snapshot": snapshot, "recovery": self.recovery,
-            "loops": [{"body": loop.body.id, "repair": loop.repair.id, "maxIterations": loop.max_iterations}
-                      for loop in self.loops],
+            "writer": str(uuid4()), "replaySafe": [task.id for task in self.replay_safe],
+            "snapshot": snapshot, "recovery": recovery,
         }
 
 
@@ -99,8 +117,6 @@ def portable(value: object, *, max_depth: int = 48) -> None:
 class Checkpoint:
     def __init__(self, data: wire.Context, flush: Callable[[dict[str, object]], Awaitable[int]]):
         self.attempt = data["attempt"]
-        self.iteration = data["iteration"]
-        self.failures = data["failures"]
         self.revision = data["revision"]
         self._metadata = data["metadata"]
         self._changes: dict[str, object] = {}

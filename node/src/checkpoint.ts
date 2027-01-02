@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { Attempt, CheckFailure, Context, Durable, Recovery, Snapshot, Verification } from "./wire.ts";
+import type { Attempt, Context, Durable, Recovery as Decision, Snapshot } from "./wire.ts";
 import type { Task } from "./cadre.ts";
 
 export interface CheckpointStore {
@@ -12,9 +12,36 @@ export interface Durability {
   version: string;
   runKey: string;
   store: CheckpointStore;
-  replaySafe?: readonly string[];
+  replaySafe?: readonly Task<unknown>[];
   recovery?: Recovery;
-  loops?: readonly { body: Task<Verification>; repair: Task<unknown>; maxIterations: number }[];
+}
+
+export class Recovery {
+  readonly #decision: Decision;
+
+  private constructor(decision: Decision) {
+    this.#decision = decision;
+  }
+
+  static invalidate(task: Task<unknown>, revision: number) {
+    return new Recovery({ action: "invalidate", task: task.id, revision });
+  }
+
+  static reset(revision: number) {
+    return new Recovery({ action: "reset", revision });
+  }
+
+  static retry(error: UncertainAttempt) {
+    return new Recovery({ action: "retry", attemptId: error.attempt.attemptId, revision: error.revision });
+  }
+
+  static complete(error: UncertainAttempt, value: unknown) {
+    return new Recovery({ action: "complete", attemptId: error.attempt.attemptId, revision: error.revision, value });
+  }
+
+  toJSON(): Decision {
+    return this.#decision;
+  }
 }
 
 export class UncertainAttempt extends Error {
@@ -66,22 +93,17 @@ export function portable(value: unknown, maxDepth = 48): void {
 }
 
 export async function load(options: Durability): Promise<Durable> {
-  const { workflowId, version, runKey, store, replaySafe = [], recovery = null } = options;
+  const { workflowId, version, runKey, store, replaySafe = [] } = options;
+  const recovery = options.recovery?.toJSON() ?? null;
   const snapshot = await store.load(runKey);
   // A stored value is nested under snapshot.outputs or snapshot.metadata.
   portable(snapshot, 50);
   portable(recovery, 49);
-  const loops = options.loops?.map(({ body, repair, maxIterations }) => {
-    if (repair.dependencies.length) throw new Error("Repair callbacks inherit the body's dependencies");
-    return { body: body.id, repair: repair.id, maxIterations };
-  }) ?? [];
-  return { workflowId, version, runKey, writer: randomUUID(), replaySafe: [...replaySafe], snapshot, recovery, loops };
+  return { workflowId, version, runKey, writer: randomUUID(), replaySafe: replaySafe.map(t => t.id), snapshot, recovery };
 }
 
 export interface Checkpoint {
   readonly attempt: Attempt;
-  readonly iteration: number;
-  readonly failures: readonly CheckFailure[];
   readonly revision: number;
   getMetadata(key: string): unknown;
   setMetadata(key: string, value: unknown): void;
@@ -92,8 +114,6 @@ export function checkpointView(data: Context, flush: (changes: Record<string, un
   const changes: Record<string, unknown> = Object.create(null);
   const view: Checkpoint = {
     attempt: data.attempt,
-    iteration: data.iteration,
-    failures: data.failures,
     get revision() { return data.revision; },
     getMetadata(key) {
       return structuredClone(Object.hasOwn(changes, key) ? changes[key] :

@@ -25,7 +25,7 @@ export type Request = (
   | {
       method: "sandbox.check";
       params: {
-        commands: [Launch, Launch];
+        commands: Launch[];
         invocation: number;
       };
     }
@@ -76,6 +76,10 @@ export type Request = (
       method: "graph.start";
       params: {
         durable?: Durable | null;
+        /**
+         * @default []
+         */
+        loops?: VerificationLoop[];
         priority: number;
         tasks: Task[];
       };
@@ -200,6 +204,7 @@ export type ResultBody =
       capabilities: string[];
       maxFrameBytes: number;
       protocolVersion: number;
+      streamLimits: StreamLimits;
       execution?: never;
       handleId?: never;
       invocation?: never;
@@ -213,17 +218,19 @@ export type ResultBody =
       handleId?: never;
       maxFrameBytes?: never;
       protocolVersion?: never;
+      streamLimits?: never;
       verification?: never;
       workspace?: never;
     }
   | {
+      invocation: number;
       verification: Verification;
       capabilities?: never;
       execution?: never;
       handleId?: never;
-      invocation?: never;
       maxFrameBytes?: never;
       protocolVersion?: never;
+      streamLimits?: never;
       workspace?: never;
     }
   | {
@@ -234,6 +241,7 @@ export type ResultBody =
       invocation?: never;
       maxFrameBytes?: never;
       protocolVersion?: never;
+      streamLimits?: never;
       verification?: never;
     }
   | {
@@ -243,6 +251,7 @@ export type ResultBody =
       invocation?: never;
       maxFrameBytes?: never;
       protocolVersion?: never;
+      streamLimits?: never;
       verification?: never;
       workspace?: never;
     }
@@ -257,7 +266,9 @@ export type Action =
       };
       callback: string;
       durable?: Context | null;
+      failures?: CheckFailure[];
       invocation: number;
+      iteration?: number;
       type: "invoke";
     }
   | {
@@ -390,10 +401,6 @@ export interface Agent {
   require?: string[];
 }
 export interface Durable {
-  /**
-   * @default []
-   */
-  loops?: VerificationLoop[];
   recovery?: Recovery | null;
   replaySafe: string[];
   runKey: string;
@@ -401,11 +408,6 @@ export interface Durable {
   version: string;
   workflowId: string;
   writer: string;
-}
-export interface VerificationLoop {
-  body: string;
-  maxIterations: number;
-  repair: string;
 }
 export interface Snapshot {
   fingerprint: Fingerprint;
@@ -432,6 +434,11 @@ export interface Fingerprint {
   replaySafe: string[];
   tasks: Task[];
 }
+export interface VerificationLoop {
+  body: string;
+  maxIterations: number;
+  repair: string;
+}
 export interface Task {
   dependencies: string[];
   id: string;
@@ -456,6 +463,11 @@ export interface Completion {
     [k: string]: unknown;
   };
   value: unknown;
+}
+export interface StreamLimits {
+  captureBytes: number;
+  chunkBytes: number;
+  maxUpdates: number;
 }
 export interface Report {
   agent?: AgentOutcome | null;
@@ -513,8 +525,6 @@ export interface Problem {
 }
 export interface Context {
   attempt: Attempt;
-  failures: CheckFailure[];
-  iteration: number;
   metadata: {
     [k: string]: unknown;
   };

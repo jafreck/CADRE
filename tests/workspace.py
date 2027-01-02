@@ -2,10 +2,10 @@
 import asyncio
 import subprocess
 import tempfile
+from collections.abc import Awaitable
 from pathlib import Path
 
-import wire
-from cadre import RuntimeFailure, Session
+from cadre import Policy, RuntimeFailure, Session
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = str(ROOT / "target/debug/cadre-runtime")
@@ -32,50 +32,51 @@ def setup(root: Path) -> str:
     return git(repo, "rev-parse", "HEAD")
 
 
-async def refused(session: Session, op: wire.Operation) -> None:
+async def refused(operation: Awaitable[object]) -> None:
     try:
-        await session.workspace(op)
+        await operation
     except RuntimeFailure as exc:
         assert exc.problem["code"] == "WORKSPACE_FAILED"
     else:
-        raise AssertionError(f"unexpected workspace success: {op}")
+        raise AssertionError("unexpected workspace success")
 
 
 async def check(root: Path) -> None:
     base = setup(root)
     repo = root / "repo"
     path = root / "branches" / "fix"
-    policy: wire.Policy = {"root": str(path.parent), "writable": True}
-    checkout: wire.Operation = {"action": "checkout", "branch": "fix", "base": "main", "baseSha": base}
-    resume: wire.Operation = {**checkout, "expectedHead": base}
-    prune: wire.Operation = {"action": "prune", "branch": "fix", "expectedHead": base}
+    policy: Policy = {"root": str(path.parent), "writable": True}
     async with Session(BINARY, policy, str(repo)) as second:
-        await refused(second, resume)
+        workspace = second.workspace
+
+        async def resume():
+            return await workspace.checkout("fix", base="main", base_sha=base, expected_head=base)
+
+        await refused(resume())
         async with Session(BINARY, policy, str(repo)) as first:
-            assert (await first.workspace(checkout))["head"] == base
-            await refused(second, resume)
-            await refused(second, prune)
-            await refused(first, {"action": "commit", "expectedHead": "stale", "message": "no"})
+            assert (await first.workspace.checkout("fix", base="main", base_sha=base)).head == base
+            await refused(resume())
+            await refused(workspace.prune("fix", expected_head=base))
+            await refused(first.workspace.commit("no", expected_head="stale"))
         assert path.is_dir()
-        await refused(second, checkout)
-        assert (await second.workspace(resume))["clean"]
-        await second.workspace({"action": "release"})
-        await refused(second, {"action": "prune", "branch": "fix", "expectedHead": "stale"})
-        await second.workspace(prune)
+        await refused(workspace.checkout("fix", base="main", base_sha=base))
+        assert (await resume()).clean
+        await workspace.release()
+        await refused(workspace.prune("fix", expected_head="stale"))
+        await workspace.prune("fix", expected_head=base)
         assert not path.exists()
-        await refused(second, resume)
+        await refused(resume())
         interrupted = path.parent / "incomplete"
         interrupted.mkdir()
         (interrupted / ".git").write_text("incomplete")
-        await refused(second, {"action": "checkout", "branch": "incomplete", "base": "main",
-                               "baseSha": base, "expectedHead": base})
+        await refused(workspace.checkout("incomplete", base="main", base_sha=base, expected_head=base))
         assert interrupted.is_dir()
-        other = await second.workspace({"action": "checkout", "branch": "other", "base": "main", "baseSha": base})
-        assert other["head"] == base
+        other = await workspace.checkout("other", base="main", base_sha=base)
+        assert other.head == base
         git(repo, "commit", "--allow-empty", "-qm", "Advance the base")
-        await refused(second, {"action": "inspect"})
-        await refused(second, {"action": "commit", "expectedHead": base, "message": "stale"})
-        await refused(second, {"action": "release"})
+        await refused(workspace.inspect())
+        await refused(workspace.commit("stale", expected_head=base))
+        await refused(workspace.release())
 
 
 if __name__ == "__main__":

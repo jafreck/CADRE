@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { PersistenceError, RuntimeError, Session, task, type CheckpointStore } from "./src/cadre.ts";
-import type { Snapshot } from "./src/wire.ts";
+import { PersistenceError, RuntimeError, Session, task, type CheckpointStore, type Snapshot } from "./src/cadre.ts";
 
 const binary = fileURLToPath(new URL("../target/debug/cadre-runtime", import.meta.url));
 const peer = fileURLToPath(new URL("../tests/peer.py", import.meta.url));
@@ -100,6 +99,13 @@ test("unexpected death rejects admitted and pending work with bounded diagnostic
     assert.rejects(admitted.result, diagnostic),
     assert.rejects(session.start([work]), diagnostic),
   ]);
+});
+
+test("the negotiated byte limits allow fragmented output but reject oversized chunks", async () => {
+  await using session = await Session.open(peer);
+  assert.equal((await session.exec({ program: "fragmented" })).stdout.toString(), "abc");
+  await using invalid = await Session.open(peer);
+  await assert.rejects(invalid.exec({ program: "oversized" }), /Invalid runtime stream/);
 });
 
 test("a close acknowledgement is not a successful exit", async () => {

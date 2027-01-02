@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fixtureStore } from "./fixture.ts";
-import { Session, task, UncertainAttempt, RuntimeError, type Context, type Durability } from "./src/cadre.ts";
+import { Recovery, Session, task, UncertainAttempt, RuntimeError, type Context, type Durability } from "./src/cadre.ts";
 
 const [, , root, base, scenario, phase] = process.argv;
 if (!root || !base || !scenario || !phase) throw new Error("Run make review-c");
@@ -13,7 +13,7 @@ const policy = { root: resolve(root, "branches"), writable: true, tool: resolve(
 await using session = await Session.open(resolve("target/debug/cadre-runtime"), policy, resolve(root, "repo"));
 const expected = saved?.metadata.lastGoodCommitSha;
 if (saved && typeof expected !== "string") throw new Error("Missing last good commit");
-const lease = await session.workspace({ action: "checkout", branch: "fix", base: "main",
+const lease = await session.workspace.checkout("fix", { base: "main",
   baseSha: base, expectedHead: typeof expected === "string" ? expected : null });
 assert(lease.clean);
 const { proof } = await session.verify();
@@ -46,7 +46,7 @@ async function edit(ctx: Context, name: string, mode: string) {
   const head = cp.getMetadata("lastGoodCommitSha") ?? lease.head;
   assert.equal(typeof head, "string");
   await agent(ctx, name, mode);
-  const commit = await ctx.workspace({ action: "commit", expectedHead: String(head), message: name });
+  const commit = await ctx.workspace.commit(name, String(head));
   assert(commit.clean);
   db.prepare("INSERT INTO commits VALUES (?, ?, ?)").run(name, commit.head, cp.attempt.attemptId);
   cp.setMetadata("lastGoodCommitSha", commit.head);
@@ -58,7 +58,7 @@ const implement = task("implement", ctx => edit(ctx, "implement", "implement"));
 const verify = task("verify", async ctx => {
   const cp = ctx.checkpoint;
   assert(cp);
-  const info = await ctx.workspace({ action: "inspect" });
+  const info = await ctx.workspace.inspect();
   assert(info.clean && info.head === cp.getMetadata("lastGoodCommitSha"));
   cp.setMetadata("checkedHead", info.head);
   if (phase === "interrupt") {
@@ -67,18 +67,18 @@ const verify = task("verify", async ctx => {
   }
   const command = (side: string) => ({ program: "/usr/bin/python3", args: ["-I", "check.py", side] });
   const checks = await ctx.check([command("left"), command("right")]);
-  db.prepare("INSERT INTO checks VALUES (?, ?, ?)").run(cp.iteration, info.head, JSON.stringify(checks));
-  return checks;
+  db.prepare("INSERT INTO checks VALUES (?, ?, ?)").run(ctx.iteration, info.head, JSON.stringify(checks));
+  return info.head;
 }, [implement]);
 const repair = task("repair", ctx => {
-  assert.equal(ctx.checkpoint?.failures.length, 2);
+  assert.equal(ctx.failures.length, 2);
   return edit(ctx, "repair", scenario === "exhausted" ? "bad-repair" : "repair");
 });
 const publish = task("publish", async ctx => {
   const cp = ctx.checkpoint;
   assert(cp);
-  const info = await ctx.workspace({ action: "inspect" });
-  assert(info.clean && info.baseSha === base && info.head === cp.getMetadata("checkedHead"));
+  const info = await ctx.workspace.inspect();
+  assert(info.clean && info.baseSha === base && info.head === ctx.output(verify));
   db.prepare("INSERT INTO publications VALUES (?, ?) ON CONFLICT DO NOTHING").run(cp.attempt.operationKey, info.head);
   assert.equal(db.prepare("SELECT head FROM publications WHERE operation=?").get(cp.attempt.operationKey)?.head, info.head);
   if (phase === "publish") process.exit(75);
@@ -86,13 +86,13 @@ const publish = task("publish", async ctx => {
 }, [verify]);
 
 const durable: Durability = {
-  workflowId: "factory", runKey: "fix", version: "1", store, replaySafe: ["verify"],
-  loops: [{ body: verify, repair, maxIterations: scenario === "no-repair" ? 1 : 2 }],
+  workflowId: "factory", runKey: "fix", version: "1", store, replaySafe: [verify],
 };
 if (phase === "publish" && saved) {
-  durable.recovery = { action: "invalidate", task: "verify", revision: saved.revision };
+  durable.recovery = Recovery.invalidate(verify, saved.revision);
 }
-const start = () => session.start([implement, verify, publish], { priority: 10, durable });
+const loops = [{ body: verify, repair, maxIterations: scenario === "no-repair" ? 1 : 2 }];
+const start = () => session.start([implement, verify, publish], { priority: 10, durable, loops });
 const entered = Promise.withResolvers<void>();
 const release = Promise.withResolvers<void>();
 let scan;
@@ -115,8 +115,7 @@ try {
   if (error instanceof UncertainAttempt && error.attempt.task === "publish") {
     const row = db.prepare("SELECT head FROM publications WHERE operation=?").get(error.attempt.operationKey);
     assert(row && row.head === lease.head);
-    durable.recovery = { action: "complete", attemptId: error.attempt.attemptId,
-      revision: error.revision, value: row.head };
+    durable.recovery = Recovery.complete(error, row.head);
     console.log((await (await start()).result).output(publish));
   } else if (error instanceof Error && (error.message === "verification exhausted" ||
       (error.cause instanceof RuntimeError && error.cause.problem.code === "LAUNCH_REJECTED") ||
@@ -127,6 +126,6 @@ try {
 } finally {
   const free = task("free", () => true);
   assert.equal((await (await session.start([free])).result).output(free), true);
-  await session.workspace({ action: "release" });
+  await session.workspace.release();
   db.close();
 }

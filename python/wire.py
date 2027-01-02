@@ -51,8 +51,6 @@ class Completion(TypedDict):
 
 class Context(TypedDict):
     attempt: Attempt
-    failures: list[CheckFailure]
-    iteration: int
     metadata: dict[str, Any]
     revision: int
 
@@ -348,12 +346,6 @@ class Request13(TypedDict):
     params: Params10
 
 
-class ResultBody1(TypedDict):
-    capabilities: list[str]
-    maxFrameBytes: int
-    protocolVersion: int
-
-
 class ResultBody4(TypedDict):
     workspace: Info
 
@@ -390,6 +382,12 @@ type State = State1 | State2 | State3 | State4
 
 
 type Status = Literal['completed', 'failed', 'cancelled', 'timedOut']
+
+
+class StreamLimits(TypedDict):
+    captureBytes: int
+    chunkBytes: int
+    maxUpdates: int
 
 
 class Task(TypedDict):
@@ -429,7 +427,9 @@ class Action1(TypedDict):
     bindings: dict[str, int]
     callback: str
     durable: NotRequired[Context | None]
+    failures: NotRequired[list[CheckFailure]]
     invocation: int
+    iteration: NotRequired[int]
     type: Literal['invoke']
 
 
@@ -466,12 +466,20 @@ class Report(TypedDict):
     stdoutTruncated: bool
 
 
+class ResultBody1(TypedDict):
+    capabilities: list[str]
+    maxFrameBytes: int
+    protocolVersion: int
+    streamLimits: StreamLimits
+
+
 class ResultBody2(TypedDict):
     execution: Report
     invocation: NotRequired[int | None]
 
 
 class ResultBody3(TypedDict):
+    invocation: int
     verification: Verification
 
 
@@ -520,7 +528,6 @@ type Data = Data1 | Data2 | Data3
 
 
 class Durable(TypedDict):
-    loops: NotRequired[list[VerificationLoop]]
     recovery: NotRequired[Recovery | None]
     replaySafe: list[str]
     runKey: str
@@ -555,6 +562,7 @@ type Reply = Reply1 | Reply2 | Reply3 | Reply4
 
 class Params7(TypedDict):
     durable: NotRequired[Durable | None]
+    loops: NotRequired[list[VerificationLoop]]
     priority: int
     tasks: list[Task]
 

@@ -1,5 +1,6 @@
 use cadre_runtime::{
-    Action, Completion, Durable, Input, Outcome, Recovery, Scheduler, Snapshot, State, Task,
+    Action, CheckFailure, Completion, Durable, Input, Outcome, Recovery, Scheduler, Snapshot,
+    State, Task, Verification, VerificationLoop,
 };
 use serde_json::{Value, json};
 
@@ -24,9 +25,21 @@ fn config(snapshot: Option<Snapshot>) -> Durable {
         run_key: "key".into(),
         writer: "worker".into(),
         replay_safe: vec![],
-        loops: vec![],
         snapshot,
         recovery: None,
+    }
+}
+
+fn looping(d: Durable) -> Input {
+    Input::Start {
+        priority: 0,
+        tasks: graph(),
+        loops: vec![VerificationLoop {
+            body: "publish".into(),
+            repair: "repair".into(),
+            max_iterations: 2,
+        }],
+        durable: Some(Box::new(d)),
     }
 }
 
@@ -34,33 +47,44 @@ fn config(snapshot: Option<Snapshot>) -> Durable {
 fn only_the_body_is_replay_safe_and_the_final_failure_cannot_schedule_another_repair() {
     let mut d = config(None);
     d.replay_safe.push("publish".into());
-    d.loops.push(cadre_runtime::VerificationLoop {
-        body: "publish".into(),
-        repair: "repair".into(),
-        max_iterations: 2,
-    });
     let mut s = Scheduler::default();
-    save(&mut s, start(d.clone()));
+    save(&mut s, looping(d.clone()));
     step(&mut s, saved(1));
-    let failures = json!({"failures":[{"index":0,"reason":"lint"},{"index":1,"reason":"test"}]});
-    save(&mut s, respond(1, failures.clone()));
+    let failures = vec![CheckFailure {
+        index: 3,
+        reason: "lint".into(),
+    }];
+    let failed_check = || checked(1, json!({"failures":[]}), failures.clone());
+    save(&mut s, failed_check());
     d.snapshot = Some(save(&mut s, saved(2)));
     assert!(matches!(
-        &step(&mut Scheduler::default(), start(d.clone()))[..],
+        &step(&mut Scheduler::default(), looping(d.clone()))[..],
         [(
             1,
             Action::Finish {
                 outcome: Outcome::Uncertain { attempt, .. }
             }
         )] if attempt.callback.as_deref() == Some("repair") && attempt.iteration == Some(1)
+            && attempt.operation_key == r#"["release","key","publish","repair",1]"#
     ));
+    // Changing both the name and key cannot turn the interrupted repair into a safe retry.
+    let mut forged = d.clone();
+    let State::Running { attempt } = &mut forged.snapshot.as_mut().unwrap().state else {
+        panic!()
+    };
+    attempt.callback = Some("publish".into());
+    attempt.operation_key = r#"["release","key","publish","publish",1]"#.into();
+    assert!(Scheduler::default().advance(0, looping(forged)).is_err());
     d.recovery = Some(Recovery::Invalidate {
         task: "publish".into(),
         revision: 3,
     });
-    assert!(Scheduler::default().advance(0, start(d.clone())).is_err());
-    assert!(matches!(&step(&mut s,saved(3))[..],
-            [(1,Action::Invoke{callback,durable:Some(ctx),..})] if callback=="repair" && ctx.failures.len()==2));
+    assert!(Scheduler::default().advance(0, looping(d.clone())).is_err());
+    assert!(matches!(
+        &step(&mut s, saved(3))[..],
+        [(1, Action::Invoke { callback, failures: reports, iteration: 1, .. })]
+            if callback == "repair" && reports == &failures
+    ));
     save(&mut s, respond(2, json!(null)));
     d.snapshot = Some(save(&mut s, saved(4)));
     d.recovery = Some(Recovery::Invalidate {
@@ -68,12 +92,15 @@ fn only_the_body_is_replay_safe_and_the_final_failure_cannot_schedule_another_re
         revision: 5,
     });
     let mut s = Scheduler::default();
-    let invalidated = save(&mut s, start(d));
+    let invalidated = save(&mut s, looping(d));
     assert_eq!(invalidated.rounds["publish"].len(), 1);
     save(&mut s, saved(6));
-    assert!(matches!(&step(&mut s,saved(7))[..],
-            [(1,Action::Invoke{callback,durable:Some(ctx),..})] if callback=="publish" && ctx.iteration==2));
-    let failed = save(&mut s, respond(1, failures));
+    assert!(matches!(
+        &step(&mut s, saved(7))[..],
+        [(1, Action::Invoke { callback, iteration: 2, durable: Some(ctx), .. })]
+            if callback == "publish" && ctx.attempt.operation_key == r#"["release","key","publish","publish",2]"#
+    ));
+    let failed = save(&mut s, failed_check());
     assert_eq!(failed.rounds["publish"].len(), 2);
     assert!(matches!(
         &step(&mut s, saved(8))[..],
@@ -87,10 +114,56 @@ fn only_the_body_is_replay_safe_and_the_final_failure_cannot_schedule_another_re
     assert!(s.shutdown().is_empty());
 }
 
+#[test]
+fn only_a_check_can_verify_but_any_portable_value_can_be_restored() {
+    let mut s = Scheduler::default();
+    let launch = save(&mut s, looping(config(None)));
+    let mut d = config(Some(launch));
+    d.recovery = Some(Recovery::Complete {
+        revision: 1,
+        attempt_id: "worker:1".into(),
+        value: json!({"failures":[]}),
+    });
+    assert!(Scheduler::default().advance(0, looping(d)).is_err());
+    step(&mut s, saved(1));
+    let rejected = save(&mut s, respond(1, json!({"failures":[]})));
+    assert!(matches!(rejected.state, State::Failed { .. }));
+    assert!(rejected.outputs.is_empty());
+    assert!(matches!(
+        &step(&mut s, saved(2))[..],
+        [(
+            1,
+            Action::Finish {
+                outcome: Outcome::Failed { .. }
+            }
+        )]
+    ));
+
+    let mut s = Scheduler::default();
+    save(&mut s, looping(config(None)));
+    step(&mut s, saved(1));
+    let value = json!({"failures":"just an ordinary result"});
+    let verified = save(&mut s, checked(1, value.clone(), vec![]));
+    assert_eq!(verified.outputs["publish"], value);
+    let mut resumed = Scheduler::default();
+    let actions = step(&mut resumed, looping(config(Some(verified))));
+    assert!(matches!(
+        &actions[..],
+        [(1, Action::Restore { values }), (1, Action::SaveCheckpoint { .. })]
+            if values[&1] == value
+    ));
+    assert!(matches!(
+        &step(&mut resumed, saved(3))[..],
+        [(1, Action::Invoke { callback, bindings, .. })]
+            if callback == "use" && bindings["publish"] == 1
+    ));
+}
+
 fn start(d: Durable) -> Input {
     Input::Start {
         priority: 0,
         tasks: graph(),
+        loops: vec![],
         durable: Some(Box::new(d)),
     }
 }
@@ -104,10 +177,19 @@ fn saved(revision: u32) -> Input {
 }
 
 fn respond(invocation: u32, value: Value) -> Input {
+    response(invocation, value, None)
+}
+
+fn checked(invocation: u32, value: Value, failures: Vec<CheckFailure>) -> Input {
+    response(invocation, value, Some(Verification { failures }))
+}
+
+fn response(invocation: u32, value: Value, verification: Option<Verification>) -> Input {
     Input::Respond {
         run: 1,
         invocation,
         error: None,
+        verification,
         output: Some(Completion {
             value,
             changes: Default::default(),
@@ -156,6 +238,7 @@ fn launch_result_and_terminal_are_commit_barriers() {
     let other = Input::Start {
         priority: -1,
         tasks: vec![graph().remove(0)],
+        loops: vec![],
         durable: None,
     };
     assert!(matches!(
@@ -170,6 +253,7 @@ fn launch_result_and_terminal_are_commit_barriers() {
             invocation: 2,
             error: None,
             output: None,
+            verification: None,
         },
     );
     assert!(matches!(

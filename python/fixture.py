@@ -3,7 +3,7 @@ import json
 import os
 import sqlite3
 
-import wire
+from cadre import Snapshot
 
 
 class Store:
@@ -11,12 +11,12 @@ class Store:
         self.db = db
         self.fault = fault
 
-    async def load(self, run_key: str) -> wire.Snapshot | None:
+    async def load(self, run_key: str) -> Snapshot | None:
         row = self.db.execute("SELECT snapshot FROM saves WHERE run_key=? ORDER BY revision DESC LIMIT 1",
                               (run_key,)).fetchone()
         return json.loads(row[0]) if row else None
 
-    async def save(self, run_key: str, expected_revision: int, snapshot: wire.Snapshot) -> int:
+    async def save(self, run_key: str, expected_revision: int, snapshot: Snapshot) -> int:
         rev = snapshot["revision"]
         fault, db = self.fault, self.db
         with db:

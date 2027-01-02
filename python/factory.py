@@ -6,8 +6,8 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 
-import wire
-from cadre import Context, Durability, RuntimeFailure, Session, Task, UncertainAttempt, VerificationLoop
+from cadre import (Context, Durability, Launch, Policy, Recovery, RuntimeFailure,
+                   Session, Task, UncertainAttempt, VerificationLoop)
 from fixture import Store
 
 directory, base, scenario, phase = sys.argv[1:]
@@ -48,69 +48,67 @@ async def edit(ctx: Context, name: str, mode: str) -> str:
     head = cp.get_metadata("lastGoodCommitSha", base)
     assert isinstance(head, str)
     await agent(ctx, name, mode)
-    commit = await ctx.workspace({"action": "commit", "expectedHead": head, "message": name})
-    assert commit["clean"]
-    db.execute("INSERT INTO commits VALUES (?, ?, ?)", (name, commit["head"], cp.attempt["attemptId"]))
-    cp.set_metadata("lastGoodCommitSha", commit["head"])
+    commit = await ctx.workspace.commit(name, expected_head=head)
+    assert commit.clean
+    db.execute("INSERT INTO commits VALUES (?, ?, ?)", (name, commit.head, cp.attempt["attemptId"]))
+    cp.set_metadata("lastGoodCommitSha", commit.head)
     await cp.flush()
-    return commit["head"]
+    return commit.head
 
 
-async def check(ctx: Context) -> wire.Verification:
+async def check(ctx: Context) -> str:
     cp = ctx.checkpoint
     assert cp
-    info = await ctx.workspace({"action": "inspect"})
-    assert info["clean"] and info["head"] == cp.get_metadata("lastGoodCommitSha")
-    cp.set_metadata("checkedHead", info["head"])
+    info = await ctx.workspace.inspect()
+    assert info.clean and info.head == cp.get_metadata("lastGoodCommitSha")
+    cp.set_metadata("checkedHead", info.head)
     if phase == "interrupt":
         await cp.flush()
         os._exit(75)
 
-    def command(side: str) -> wire.Launch:
+    def command(side: str) -> Launch:
         return {"program": "/usr/bin/python3", "args": ["-I", "check.py", side]}
 
     report = await ctx.check((command("left"), command("right")))
-    db.execute("INSERT INTO checks VALUES (?, ?, ?)", (cp.iteration, info["head"], json.dumps(report)))
-    return report
+    db.execute("INSERT INTO checks VALUES (?, ?, ?)", (ctx.iteration, info.head, json.dumps(report)))
+    return info.head
 
 
 async def repair(ctx: Context) -> str:
-    assert ctx.checkpoint and len(ctx.checkpoint.failures) == 2
+    assert len(ctx.failures) == 2
     return await edit(ctx, "repair", "bad-repair" if scenario == "exhausted" else "repair")
 
 
-async def publish(ctx: Context) -> str:
+async def publish(ctx: Context, verified_head: str) -> str:
     cp = ctx.checkpoint
     assert cp
-    info = await ctx.workspace({"action": "inspect"})
-    assert info["clean"] and info["baseSha"] == base and info["head"] == cp.get_metadata("checkedHead")
+    info = await ctx.workspace.inspect()
+    assert info.clean and info.base_sha == base and info.head == verified_head
     db.execute("INSERT INTO publications VALUES (?, ?) ON CONFLICT DO NOTHING",
-               (cp.attempt["operationKey"], info["head"]))
+               (cp.attempt["operationKey"], info.head))
     assert db.execute("SELECT head FROM publications WHERE operation=?",
-                      (cp.attempt["operationKey"],)).fetchone()[0] == info["head"]
+                      (cp.attempt["operationKey"],)).fetchone()[0] == info.head
     if phase == "publish":
         os._exit(75)
-    return info["head"]
+    return info.head
 
 
 async def execute(session: Session) -> None:
     saved = await store.load("fix")
     expected = saved["metadata"]["lastGoodCommitSha"] if saved else None
-    lease = await session.workspace({"action": "checkout", "branch": "fix", "base": "main",
-                                     "baseSha": base, "expectedHead": expected})
-    assert lease["clean"]
+    lease = await session.workspace.checkout("fix", base="main", base_sha=base, expected_head=expected)
+    assert lease.clean
     proof = (await session.verify()).get("proof")
     assert proof and proof["networkDenied"] and proof["protectedWriteDenied"] and proof["workspaceWritable"]
-    db.execute("INSERT INTO openings VALUES (?, ?, ?)", (phase, lease["head"], json.dumps(proof)))
+    db.execute("INSERT INTO openings VALUES (?, ?, ?)", (phase, lease.head, json.dumps(proof)))
     implemented = Task("implement", lambda ctx: edit(ctx, "implement", "implement"))
     verified = Task("verify", check, (implemented,))
-    published = Task("publish", publish, (verified,))
+    published = Task("publish", lambda ctx: publish(ctx, ctx.output(verified)), (verified,))
     tasks = [implemented, verified, published]
     loop = VerificationLoop(verified, Task("repair", repair), 1 if scenario == "no-repair" else 2)
-    durable = Durability("factory", "1", "fix", store, replay_safe=("verify",), loops=(loop,))
+    durable = Durability("factory", "1", "fix", store, replay_safe=(verified,))
     if phase == "publish" and saved:
-        durable = replace(durable, recovery={"action": "invalidate", "task": "verify",
-                                             "revision": saved["revision"]})
+        durable = replace(durable, recovery=Recovery.invalidate(verified, saved["revision"]))
 
     entered, release = asyncio.Event(), asyncio.Event()
 
@@ -128,7 +126,7 @@ async def execute(session: Session) -> None:
         scan = await session.start([first, following], priority=-1)
         await entered.wait()
     try:
-        fix = await session.start(tasks, durable=durable, priority=10)
+        fix = await session.start(tasks, durable=durable, loops=[loop], priority=10)
         release.set()
         if scan:
             await scan.result()
@@ -137,10 +135,9 @@ async def execute(session: Session) -> None:
         assert error.attempt["task"] == "publish"
         row = db.execute("SELECT head FROM publications WHERE operation=?",
                          (error.attempt["operationKey"],)).fetchone()
-        assert row and row[0] == lease["head"]
-        reconciled = replace(durable, recovery={"action": "complete", "attemptId": error.attempt["attemptId"],
-                                                "revision": error.revision, "value": row[0]})
-        fix = await session.start(tasks, durable=reconciled, priority=10)
+        assert row and row[0] == lease.head
+        reconciled = replace(durable, recovery=Recovery.complete(error, row[0]))
+        fix = await session.start(tasks, durable=reconciled, loops=[loop], priority=10)
         print((await fix.result()).output(published))
     except RuntimeError as error:
         rejected = isinstance(error.__cause__, RuntimeFailure) and error.__cause__.problem["code"] == "LAUNCH_REJECTED"
@@ -154,11 +151,11 @@ async def execute(session: Session) -> None:
 
         probe = Task("free", free)
         assert (await (await session.start([probe])).result()).output(probe)
-        await session.workspace({"action": "release"})
+        await session.workspace.release()
 
 
 async def main() -> None:
-    policy: wire.Policy = {"root": str(root / "branches"), "writable": True,
+    policy: Policy = {"root": str(root / "branches"), "writable": True,
                            "tool": str(Path("tests/acp_peer.py").resolve())}
     async with Session(str(Path("target/debug/cadre-runtime").resolve()), policy, str(root / "repo")) as session:
         await execute(session)

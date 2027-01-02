@@ -1,14 +1,14 @@
 mod jobs;
-use cadre_runtime::Verification;
-use cadre_runtime::execution::{Agent, Launch, Policy, Report, Sandbox};
+use cadre_runtime::execution::{Agent, CAPTURE, Launch, MAX_UPDATES, Policy, Report, Sandbox};
 use cadre_runtime::workspace::{Info, Operation, Workspace};
 use cadre_runtime::{Action, Completion, Durable, Input, Scheduler, Task, Values};
+use cadre_runtime::{Verification, VerificationLoop};
 use jobs::{Data, Jobs, Work};
 use schemars::{JsonSchema, generate::SchemaSettings};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Read, Write};
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const LIMIT: usize = 64 * 1024;
@@ -46,7 +46,7 @@ enum Call {
     },
     #[serde(rename = "sandbox.check")]
     Check {
-        commands: Box<[Launch; 2]>,
+        commands: Vec<Launch>,
         invocation: u32,
     },
     #[serde(rename = "runtime.stop")]
@@ -74,6 +74,8 @@ enum Call {
     Start {
         priority: i32,
         tasks: Vec<Task>,
+        #[serde(default)]
+        loops: Vec<VerificationLoop>,
         durable: Option<Box<Durable>>,
     },
     #[serde(rename = "graph.respond")]
@@ -98,11 +100,20 @@ enum Call {
 }
 
 #[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct StreamLimits {
+    capture_bytes: usize,
+    chunk_bytes: usize,
+    max_updates: usize,
+}
+
+#[derive(Serialize, JsonSchema)]
 #[serde(untagged, rename_all_fields = "camelCase", deny_unknown_fields)]
 enum ResultBody {
     Hello {
         protocol_version: u32,
         max_frame_bytes: usize,
+        stream_limits: StreamLimits,
         capabilities: Vec<&'static str>,
     },
     Executed {
@@ -111,6 +122,7 @@ enum ResultBody {
     },
     Checked {
         verification: Verification,
+        invocation: u32,
     },
     Workspace {
         workspace: Info,
@@ -181,8 +193,9 @@ struct Session {
     last_id: u32,
     scheduler: Scheduler,
     sequences: BTreeMap<u32, u32>,
-    sandbox: Option<Arc<Sandbox>>,
     jobs: Jobs,
+    // A callback can return before its last runtime operation has settled.
+    draining: Option<(u32, u32)>,
 }
 
 impl Session {
@@ -230,7 +243,7 @@ impl Session {
                         "invalid sandbox authorization",
                     )];
                 };
-                self.sandbox = Some(sandbox);
+                self.jobs.sandbox = Some(sandbox);
                 capabilities.extend(["sandbox", "acp"]);
             }
             self.hello = true;
@@ -239,6 +252,11 @@ impl Session {
                 result: ResultBody::Hello {
                     protocol_version: VERSION,
                     max_frame_bytes: LIMIT,
+                    stream_limits: StreamLimits {
+                        capture_bytes: CAPTURE,
+                        chunk_bytes: jobs::OUTPUT_CHUNK,
+                        max_updates: MAX_UPDATES,
+                    },
                     capabilities,
                 },
             }];
@@ -246,70 +264,68 @@ impl Session {
         if !self.hello {
             return vec![invalid(id, "HELLO_REQUIRED", "send runtime.hello first")];
         }
+        let owner = match &call {
+            Call::Exec { invocation, .. }
+            | Call::Agent { invocation, .. }
+            | Call::Workspace { invocation, .. } => *invocation,
+            Call::Check { invocation, .. } => Some(*invocation),
+            _ => None,
+        };
+        if owner.is_some_and(|i| !self.scheduler.is_active(i) || self.draining.is_some()) {
+            return vec![invalid(id, "STALE_INVOCATION", "invocation is not active")];
+        }
         let starting = matches!(call, Call::Start { .. });
         let input = match call {
             Call::Stop { request_id } => {
                 if request_id == 0 || request_id >= id {
                     return vec![invalid(id, "REQUEST_ID", "unknown stop target")];
                 }
-                self.jobs.cancel(Some(request_id), None);
+                self.jobs
+                    .cancel(&mut self.scheduler.admission, Some(request_id), None);
                 return vec![Reply::Ok {
                     id,
                     result: ResultBody::Accepted {},
                 }];
             }
-            Call::Workspace {
-                operation,
-                invocation,
-            } => {
-                if invocation.is_some_and(|i| !self.scheduler.is_active(i)) {
-                    return vec![invalid(id, "STALE_INVOCATION", "invocation is not active")];
-                }
-                return self.jobs.manage(id, operation, invocation);
+            Call::Workspace { operation, .. } => {
+                return self.jobs.manage(id, operation, owner);
             }
             Call::Verify {} | Call::Exec { .. } | Call::Agent { .. } | Call::Check { .. } => {
-                let Some(sandbox) = self
-                    .sandbox
-                    .clone()
-                    .or_else(|| self.jobs.workspace.as_ref().and_then(Workspace::sandbox))
-                else {
-                    return vec![invalid(
-                        id,
-                        "NOT_AUTHORIZED",
-                        "session has no sandbox grant",
-                    )];
-                };
-                let (work, invocation) = match call {
-                    Call::Verify {} => (Work::Verify, None),
-                    Call::Check {
-                        commands,
-                        invocation,
-                    } => (Work::Check(commands), Some(invocation)),
-                    Call::Exec { launch, invocation } => (Work::Exec(launch), invocation),
+                let work = match call {
+                    Call::Verify {} => Work::Verify,
+                    Call::Check { commands, .. } => Work::Check(commands),
+                    Call::Exec { launch, .. } => Work::Exec(launch),
                     Call::Agent {
                         launch,
                         agent,
                         stream,
-                        invocation,
-                    } => (Work::Agent(launch, agent, stream), invocation),
+                        ..
+                    } => Work::Agent(launch, agent, stream),
                     _ => unreachable!(),
                 };
-                if invocation.is_some_and(|i| !self.scheduler.is_active(i)) {
-                    return vec![invalid(id, "STALE_INVOCATION", "invocation is not active")];
-                }
-                return self
-                    .jobs
-                    .start(now, id, invocation, work, sandbox, tx.clone());
+                return self.jobs.start(
+                    &mut self.scheduler.admission,
+                    now,
+                    id,
+                    owner,
+                    work,
+                    tx.clone(),
+                );
             }
             Call::Start {
                 priority,
                 tasks,
+                loops,
                 durable,
             } => Input::Start {
                 priority,
                 tasks,
+                loops,
                 durable,
             },
+            Call::Respond { .. } | Call::Flush { .. } if self.draining.is_some() => {
+                return vec![invalid(id, "STALE_INVOCATION", "callback already returned")];
+            }
             Call::Flush {
                 handle_id,
                 invocation,
@@ -335,9 +351,6 @@ impl Session {
                 error,
                 output,
             } => {
-                if self.jobs.owns(invocation) {
-                    return vec![invalid(id, "BUSY", "invocation has unsettled processes")];
-                }
                 if error.as_ref().is_some_and(|s| s.len() > 4096) {
                     return vec![invalid(
                         id,
@@ -345,17 +358,32 @@ impl Session {
                         "callback errors must fit 4096 bytes",
                     )];
                 }
+                if self.jobs.owns(invocation) {
+                    if let Err(message) = self.scheduler.check_active(handle_id, invocation) {
+                        return vec![invalid(id, "STALE_INVOCATION", message)];
+                    }
+                    self.draining = Some((handle_id, invocation));
+                    self.jobs
+                        .cancel(&mut self.scheduler.admission, None, Some(invocation));
+                    return vec![Reply::Ok {
+                        id,
+                        result: ResultBody::Accepted {},
+                    }];
+                }
                 Input::Respond {
                     run: handle_id,
                     invocation,
                     error,
                     output,
+                    verification: self.jobs.verification(invocation),
                 }
             }
             Call::Close {} => {
                 self.closed = true;
-                let actions = std::mem::take(&mut self.scheduler).shutdown();
-                return self.replies(id, ResultBody::Accepted {}, actions);
+                return vec![Reply::Ok {
+                    id,
+                    result: ResultBody::Accepted {},
+                }];
             }
             Call::Hello { .. } => unreachable!(),
         };
@@ -366,7 +394,9 @@ impl Session {
                 } else {
                     ResultBody::Accepted {}
                 };
-                self.replies(id, result, t.actions)
+                let mut frames = vec![Reply::Ok { id, result }];
+                self.events(&mut frames, t.actions);
+                frames
             }
             Err(message) => vec![Reply::Err {
                 id,
@@ -379,11 +409,36 @@ impl Session {
         }
     }
 
-    fn replies(&mut self, id: u32, result: ResultBody, actions: Vec<(u32, Action)>) -> Vec<Reply> {
-        let mut frames = vec![Reply::Ok { id, result }];
+    fn settled(&mut self, now: u64, frames: &mut Vec<Reply>) -> io::Result<()> {
+        if let Some((run, invocation)) = self.draining
+            && !self.jobs.owns(invocation)
+        {
+            self.draining = None;
+            let input = Input::Respond {
+                run,
+                invocation,
+                output: None,
+                verification: None,
+                error: Some("Callback returned with unfinished runtime operations".into()),
+            };
+            let transition = self
+                .scheduler
+                .advance(now, input)
+                .map_err(io::Error::other)?;
+            self.events(frames, transition.actions);
+        }
+        Ok(())
+    }
+
+    fn events(&mut self, frames: &mut Vec<Reply>, actions: Vec<(u32, Action)>) {
         for (handle_id, event) in actions {
             if let Action::Cancel { invocation } = &event {
-                self.jobs.cancel(None, Some(*invocation));
+                // A return was already acknowledged. Only its Rust jobs remain.
+                if self.draining == Some((handle_id, *invocation)) {
+                    continue;
+                }
+                self.jobs
+                    .cancel(&mut self.scheduler.admission, None, Some(*invocation));
             }
             let seq = self.sequences.entry(handle_id).or_default();
             *seq += 1;
@@ -397,7 +452,6 @@ impl Session {
                 event,
             });
         }
-        frames
     }
 }
 
@@ -432,20 +486,18 @@ async fn serve(tx: Writer) -> io::Result<()> {
         }
     });
     let clock = Instant::now();
-    loop {
+    let mut closing = loop {
         let line = tokio::select! {
-            replies=session.jobs.next(clock), if session.jobs.active()=>{
-                for reply in replies? { write(&tx,reply)?; }
+            replies = session.jobs.next(&mut session.scheduler.admission, clock), if session.jobs.active() => {
+                let mut frames = replies?;
+                session.settled(clock.elapsed().as_millis() as u64, &mut frames)?;
+                for reply in frames { write(&tx, reply)?; }
                 continue;
             }
-            line=lines.recv()=>line.transpose()?,
+            line = lines.recv() => line.transpose()?,
         };
         let Some(line) = line else {
-            session.jobs.cancel(None, None);
-            while session.jobs.active() {
-                session.jobs.next(clock).await?;
-            }
-            return Ok(());
+            break Vec::new();
         };
         let replies = if !line.ends_with(b"\n") {
             session.closed = true;
@@ -469,20 +521,34 @@ async fn serve(tx: Writer) -> io::Result<()> {
             }
         };
         if session.closed {
-            session.jobs.cancel(None, None);
-            while session.jobs.active() {
-                for reply in session.jobs.next(clock).await? {
-                    write(&tx, reply)?;
-                }
-            }
+            break replies;
         }
         for reply in replies {
             write(&tx, reply)?;
         }
+    };
+    session
+        .jobs
+        .cancel(&mut session.scheduler.admission, None, None);
+    while session.jobs.active() {
+        let replies = session
+            .jobs
+            .next(&mut session.scheduler.admission, clock)
+            .await?;
         if session.closed {
-            return Ok(());
+            for reply in replies {
+                write(&tx, reply)?;
+            }
         }
     }
+    if session.closed {
+        let actions = std::mem::take(&mut session.scheduler).shutdown();
+        session.events(&mut closing, actions);
+        for reply in closing {
+            write(&tx, reply)?;
+        }
+    }
+    Ok(())
 }
 
 #[tokio::main(flavor = "current_thread")]

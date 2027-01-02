@@ -4,8 +4,7 @@ import os
 import sqlite3
 import sys
 
-import wire
-from cadre import Context, Durability, PersistenceError, Session, Task, UncertainAttempt
+from cadre import Context, Durability, PersistenceError, Recovery, Session, Task, UncertainAttempt
 from fixture import Store
 
 binary, path, fault = sys.argv[1:]
@@ -28,7 +27,7 @@ async def publish(ctx: Context) -> int:
     return 42
 
 
-async def execute(recovery: wire.Recovery | None = None) -> int:
+async def execute(recovery: Recovery | None = None) -> int:
     task = Task("publish", publish)
     async with Session(binary) as session:
         durable = Durability("demo", "v1", "job", Store(db, fault), recovery=recovery)
@@ -43,14 +42,9 @@ async def main() -> None:
         attempt, revision = error.attempt, error.revision
         record = db.execute("SELECT receipt FROM effects WHERE operation=?",
                             (attempt["operationKey"],)).fetchone()
-        decision: wire.Recovery
-        if record:
-            decision = {"action": "complete", "attemptId": attempt["attemptId"],
-                        "revision": revision, "value": record[0]}
-        else:
-            decision = {"action": "retry", "attemptId": attempt["attemptId"], "revision": revision}
+        decision = Recovery.complete(error, record[0]) if record else Recovery.retry(error)
         print(json.dumps({"uncertain": attempt, "revision": revision, "metadata": error.metadata,
-                          "decision": decision["action"]}))
+                          "decision": "complete" if record else "retry"}))
         result = await execute(decision)
     except PersistenceError as error:
         print(json.dumps({"failure": str(error)}))

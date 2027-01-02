@@ -1,26 +1,21 @@
 //! Deterministic, single-slot scheduler. Native values stay on the host;
 //! durable runs additionally commit portable copies before exposing results.
+pub mod admission;
 mod checkpoint;
 pub mod execution;
+mod workflow;
 pub mod workspace;
-use checkpoint::Resume;
-pub use checkpoint::{
-    Attempt, CheckFailure, Durable, Recovery, Snapshot, State, Values, Verification,
-    VerificationLoop,
-};
+use checkpoint::Journal;
+pub use checkpoint::{Attempt, Durable, Recovery, Snapshot, State, Values};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+pub use workflow::{CheckFailure, Task, Verification, VerificationLoop};
+use workflow::{Failure, MAX_ITERATIONS, MAX_TASKS, Output, Resume, Workflow};
 
+pub const PROCESS_LIMIT: usize = 4;
 pub type Bindings = BTreeMap<String, u32>;
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Task {
-    pub id: String,
-    pub dependencies: Vec<String>,
-}
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +29,7 @@ pub enum Input {
     Start {
         priority: i32,
         tasks: Vec<Task>,
+        loops: Vec<VerificationLoop>,
         durable: Option<Box<Durable>>,
     },
     Respond {
@@ -41,6 +37,7 @@ pub enum Input {
         invocation: u32,
         error: Option<String>,
         output: Option<Completion>,
+        verification: Option<Verification>,
     },
     Flush {
         run: u32,
@@ -81,8 +78,14 @@ pub struct Context {
     pub attempt: Attempt,
     pub revision: u32,
     pub metadata: Values,
-    pub iteration: u8,
-    pub failures: Vec<CheckFailure>,
+}
+
+fn initial_iteration() -> u8 {
+    1
+}
+
+fn first_iteration(iteration: &u8) -> bool {
+    *iteration == initial_iteration()
 }
 
 #[derive(Debug, PartialEq, Serialize, JsonSchema)]
@@ -96,6 +99,10 @@ pub enum Action {
         callback: String,
         invocation: u32,
         bindings: Bindings,
+        #[serde(default = "initial_iteration", skip_serializing_if = "first_iteration")]
+        iteration: u8,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        failures: Vec<CheckFailure>,
         #[serde(skip_serializing_if = "Option::is_none")]
         durable: Option<Context>,
     },
@@ -133,82 +140,28 @@ enum Barrier {
 }
 
 struct Run {
-    priority: i32,
-    pending: Vec<Task>,
-    tails: BTreeMap<String, usize>,
-    outputs: Bindings,
-    snapshot: Option<Box<Snapshot>>,
+    workflow: Workflow,
+    journal: Option<Journal>,
     saving: Option<Barrier>,
     cancelled: bool,
     persistence_error: Option<String>,
 }
 
-impl Run {
-    fn new(priority: i32, tasks: Vec<Task>) -> Result<Self, &'static str> {
-        if !(1..=64).contains(&tasks.len()) {
-            return Err("expected 1 to 64 tasks");
-        }
-        let mut ids = BTreeSet::new();
-        for task in &tasks {
-            if !(1..=64).contains(&task.id.len()) || !ids.insert(&task.id) {
-                return Err("task IDs must be unique and 1 to 64 bytes");
-            }
-        }
-        for task in &tasks {
-            let mut seen = BTreeSet::new();
-            for dep in &task.dependencies {
-                if !ids.contains(dep) || !seen.insert(dep) {
-                    return Err("unknown or duplicate dependency");
-                }
-            }
-        }
-
-        // Reverse topological order gives the longest remaining unit-cost path.
-        let mut tails = BTreeMap::new();
-        while tails.len() < tasks.len() {
-            let before = tails.len();
-            for task in &tasks {
-                if tails.contains_key(&task.id) {
-                    continue;
-                }
-                let children = tasks.iter().filter(|t| t.dependencies.contains(&task.id));
-                let tail = children
-                    .map(|t| tails.get(&t.id).copied())
-                    .try_fold(0, |n, length| Some(n.max(length?)));
-                if let Some(length) = tail {
-                    tails.insert(task.id.clone(), length + 1);
-                }
-            }
-            if tails.len() == before {
-                return Err("dependency cycle");
-            }
-        }
-        Ok(Self {
-            priority,
-            pending: tasks,
-            tails,
-            outputs: Bindings::new(),
-            snapshot: None,
-            saving: None,
-            cancelled: false,
-            persistence_error: None,
-        })
-    }
-}
-
 struct Grant {
     run: u32,
     invocation: u32,
-    task: Task,
+    task: usize,
+    attempt: Option<Attempt>,
 }
 
 #[derive(Default)]
 pub struct Scheduler {
+    pub admission: admission::Admission,
     now: u64,
     last_run: u32,
     last_invocation: u32,
     runs: BTreeMap<u32, Run>,
-    ready: Vec<(u32, Task)>,
+    ready: Vec<(u32, usize)>,
     active: Option<Grant>,
 }
 
@@ -257,28 +210,40 @@ impl Scheduler {
             Input::Start {
                 priority,
                 tasks,
+                loops,
                 durable,
             } => {
-                if self.runs.len() >= 64 || self.last_run >= u32::MAX / (64 * 16) {
+                let max_invocations = MAX_TASKS as u32 * 2 * u32::from(MAX_ITERATIONS);
+                if self.runs.len() >= 64 || self.last_run >= u32::MAX / max_invocations {
                     return Err("scheduler run limit reached");
                 }
-                let mut state = Run::new(priority, tasks)?;
-                let mut resume = Resume::Continue;
-                if let Some(options) = durable {
-                    let (snapshot, action) = Snapshot::open(*options, &state.pending, priority)?;
-                    state.snapshot = Some(Box::new(snapshot));
-                    resume = action;
-                }
+                let mut workflow = Workflow::new(priority, tasks, loops)?;
+                let (journal, resume) = match durable {
+                    Some(options) => {
+                        let (journal, resume) = Journal::open(*options, &mut workflow)?;
+                        (Some(journal), resume)
+                    }
+                    None => (None, Resume::Continue),
+                };
                 self.last_run += 1;
                 let run = self.last_run;
-                self.runs.insert(run, state);
+                self.runs.insert(
+                    run,
+                    Run {
+                        workflow,
+                        journal,
+                        saving: None,
+                        cancelled: false,
+                        persistence_error: None,
+                    },
+                );
                 match resume {
                     Resume::Uncertain(attempt) => {
-                        let snapshot = self.runs[&run].snapshot.as_ref().unwrap();
+                        let journal = self.runs[&run].journal.as_ref().unwrap();
                         let outcome = Outcome::Uncertain {
                             attempt,
-                            revision: snapshot.revision,
-                            metadata: snapshot.metadata.clone(),
+                            revision: journal.revision,
+                            metadata: journal.metadata.clone(),
                         };
                         actions.push(self.finish(run, outcome));
                     }
@@ -316,7 +281,7 @@ impl Scheduler {
                 committed,
             } => {
                 let state = self.runs.get_mut(&run).ok_or("unknown run")?;
-                if state.snapshot.as_ref().map(|s| s.revision) != Some(revision) {
+                if state.journal.as_ref().map(|s| s.revision) != Some(revision) {
                     return Err("stale checkpoint acknowledgement");
                 }
                 let barrier = state.saving.take().ok_or("no outstanding save")?;
@@ -352,11 +317,11 @@ impl Scheduler {
                 if state.persistence_error.is_some() || state.cancelled {
                     return Err("invocation stopping");
                 }
-                let snapshot = state
-                    .snapshot
+                let journal = state
+                    .journal
                     .as_mut()
                     .ok_or("flush requires a durable run")?;
-                snapshot.metadata.extend(changes);
+                journal.metadata.extend(changes);
                 self.save(run, Barrier::Flush, &mut actions);
                 run
             }
@@ -365,46 +330,59 @@ impl Scheduler {
                 invocation,
                 error,
                 output,
+                verification,
             } => {
                 self.check_active(run, invocation)?;
                 let state = self.runs.get_mut(&run).unwrap();
                 if error.is_none()
                     && !state.cancelled
-                    && state.snapshot.is_some() != output.is_some()
+                    && state.journal.is_some() != output.is_some()
                 {
                     return Err("wrong callback output mode");
                 }
                 let granted = self.active.take().unwrap().task;
-                let task = granted.id.clone();
                 if let Some(message) = state.persistence_error.take() {
                     actions.push(self.finish(run, Outcome::PersistenceError { message }));
                 } else if state.cancelled {
                     actions.push(self.finish(run, Outcome::Cancelled));
-                } else if let Some(snapshot) = state.snapshot.as_mut() {
-                    if let Some(message) = error {
-                        snapshot.state = State::Failed { task, message };
-                    } else {
-                        let Completion { value, changes } = output.unwrap();
-                        snapshot.metadata.extend(changes);
-                        snapshot.complete(task.clone(), value);
-                        if snapshot.outputs.contains_key(&task) {
-                            state.outputs.insert(task, invocation);
-                        } else if snapshot.state == State::Ready {
-                            state.pending.push(granted);
-                        }
-                    }
-                    self.save(run, Barrier::Progress, &mut actions);
-                } else if let Some(message) = error {
-                    actions.push(self.finish(
-                        run,
-                        Outcome::Failed {
-                            invocation: Some(invocation),
-                            message,
-                        },
-                    ));
                 } else {
-                    state.outputs.insert(task, invocation);
-                    self.progress(run, &mut actions);
+                    let workflow = &mut state.workflow;
+                    let task = workflow.definition.tasks[granted].id.clone();
+                    let result = if let Some(message) = error {
+                        Err(message)
+                    } else {
+                        let value = output.map(|completion| {
+                            state
+                                .journal
+                                .as_mut()
+                                .unwrap()
+                                .metadata
+                                .extend(completion.changes);
+                            completion.value
+                        });
+                        workflow
+                            .complete(
+                                &task,
+                                Output {
+                                    reference: Some(invocation),
+                                    value,
+                                },
+                                verification,
+                            )
+                            .map_err(str::to_owned)
+                    };
+                    if let Err(message) = result {
+                        workflow.failure = Some(Failure {
+                            task,
+                            message,
+                            invocation: state.journal.is_none().then_some(invocation),
+                        });
+                    }
+                    if state.journal.is_some() {
+                        self.save(run, Barrier::Progress, &mut actions);
+                    } else {
+                        self.progress(run, &mut actions);
+                    }
                 }
                 run
             }
@@ -417,7 +395,8 @@ impl Scheduler {
         Ok(Transition { run, actions })
     }
 
-    fn check_active(&self, run: u32, invocation: u32) -> Result<(), &'static str> {
+    /// A cancelled callback still owns its grant until it responds.
+    pub fn check_active(&self, run: u32, invocation: u32) -> Result<(), &'static str> {
         if !self
             .active
             .as_ref()
@@ -431,16 +410,32 @@ impl Scheduler {
 
     fn save(&mut self, run: u32, barrier: Barrier, actions: &mut Vec<(u32, Action)>) {
         let state = self.runs.get_mut(&run).unwrap();
-        let snapshot = state.snapshot.as_mut().unwrap();
-        let expected_revision = snapshot.revision;
+        let journal = state.journal.as_mut().unwrap();
+        let expected_revision = journal.revision;
         let Some(next) = expected_revision.checked_add(1) else {
             self.save_failed(run, barrier, "revision exhausted", actions);
             return;
         };
-        snapshot.revision = next;
+        journal.revision = next;
         if barrier == Barrier::Launch {
-            snapshot.launch(&self.active.as_ref().unwrap().task.id, next);
+            let grant = self.active.as_mut().unwrap();
+            let definition = &state.workflow.definition;
+            let task = &definition.tasks[grant.task].id;
+            grant.attempt = Some(Attempt::new(
+                &journal.workflow_id,
+                &journal.run_key,
+                task,
+                definition.step(task, &state.workflow.rounds),
+                &journal.writer,
+                next,
+            ));
         }
+        let attempt = self
+            .active
+            .as_ref()
+            .filter(|g| g.run == run)
+            .and_then(|g| g.attempt.as_ref());
+        let snapshot = journal.snapshot(&state.workflow, attempt);
         if let Err(message) = snapshot.check_size() {
             self.save_failed(run, barrier, message, actions);
             return;
@@ -450,7 +445,7 @@ impl Scheduler {
             run,
             Action::SaveCheckpoint {
                 expected_revision,
-                snapshot: snapshot.clone(),
+                snapshot: Box::new(snapshot),
             },
         ));
     }
@@ -470,7 +465,7 @@ impl Scheduler {
                 run,
                 Action::Flushed {
                     invocation,
-                    revision: state.snapshot.as_ref().unwrap().revision,
+                    revision: state.journal.as_ref().unwrap().revision,
                     committed: false,
                 },
             ));
@@ -493,29 +488,31 @@ impl Scheduler {
 
     fn progress(&mut self, run: u32, actions: &mut Vec<(u32, Action)>) {
         let state = self.runs.get_mut(&run).unwrap();
-        if let Some(snapshot) = &state.snapshot {
-            if let State::Failed { message, .. } = &snapshot.state {
-                let outcome = Outcome::Failed {
-                    invocation: None,
-                    message: message.clone(),
-                };
-                actions.push(self.finish(run, outcome));
-                return;
-            }
-            // Rehydrate committed values under fresh session-local references.
-            if state.outputs.is_empty() && !snapshot.outputs.is_empty() {
-                let mut values = BTreeMap::new();
-                for (id, value) in &snapshot.outputs {
-                    self.last_invocation += 1;
-                    state.outputs.insert(id.clone(), self.last_invocation);
-                    values.insert(self.last_invocation, value.clone());
-                }
-                state.pending.retain(|t| !state.outputs.contains_key(&t.id));
-                actions.push((run, Action::Restore { values }));
+        let workflow = &mut state.workflow;
+        if let Some(failure) = workflow.failure.take() {
+            let outcome = Outcome::Failed {
+                invocation: failure.invocation,
+                message: failure.message,
+            };
+            actions.push(self.finish(run, outcome));
+            return;
+        }
+        let mut values = BTreeMap::new();
+        for output in workflow.outputs.values_mut() {
+            if output.reference.is_none() {
+                self.last_invocation += 1;
+                output.reference = Some(self.last_invocation);
+                values.insert(self.last_invocation, output.value.clone().unwrap());
             }
         }
-        if state.outputs.len() == state.tails.len() {
-            let outputs = std::mem::take(&mut state.outputs);
+        if !values.is_empty() {
+            actions.push((run, Action::Restore { values }));
+        }
+        if workflow.completed() {
+            let outputs = std::mem::take(&mut workflow.outputs)
+                .into_iter()
+                .map(|(id, output)| (id, output.reference.unwrap()))
+                .collect();
             actions.push(self.finish(run, Outcome::Completed { outputs }));
         } else if state.cancelled {
             actions.push(self.finish(run, Outcome::Cancelled));
@@ -531,11 +528,21 @@ impl Scheduler {
     }
 
     fn enqueue(&mut self, run: u32) {
-        let state = self.runs.get_mut(&run).unwrap();
-        let ready = state.pending.extract_if(.., |t| {
-            t.dependencies.iter().all(|d| state.outputs.contains_key(d))
-        });
-        self.ready.extend(ready.map(|t| (run, t)));
+        let workflow = &self.runs[&run].workflow;
+        let mut queued = [false; MAX_TASKS];
+        for &(owner, task) in &self.ready {
+            if owner == run {
+                queued[task] = true;
+            }
+        }
+        for (index, task) in workflow.definition.tasks.iter().enumerate() {
+            if !queued[index]
+                && !workflow.outputs.contains_key(&task.id)
+                && task.ready(&workflow.outputs)
+            {
+                self.ready.push((run, index));
+            }
+        }
     }
 
     fn grant(&mut self, actions: &mut Vec<(u32, Action)>) -> bool {
@@ -547,8 +554,12 @@ impl Scheduler {
             .rev()
             .filter(|(_, (id, _))| self.runs[id].saving.is_none())
             .max_by_key(|(_, (id, task))| {
-                let state = &self.runs[id];
-                (state.priority, state.tails[&task.id])
+                let workflow = &self.runs[id].workflow;
+                let definition = &workflow.definition;
+                (
+                    definition.priority,
+                    workflow.tails[&definition.tasks[*task].id],
+                )
             })
         else {
             return false;
@@ -559,8 +570,9 @@ impl Scheduler {
             run,
             invocation: self.last_invocation,
             task,
+            attempt: None,
         });
-        if self.runs[&run].snapshot.is_some() {
+        if self.runs[&run].journal.is_some() {
             self.save(run, Barrier::Launch, actions);
         } else {
             actions.push(self.invoke());
@@ -571,34 +583,28 @@ impl Scheduler {
     fn invoke(&self) -> (u32, Action) {
         let grant = self.active.as_ref().unwrap();
         let run = grant.run;
-        let task = &grant.task;
-        let outputs = &self.runs[&run].outputs;
+        let state = &self.runs[&run];
+        let workflow = &state.workflow;
+        let task = &workflow.definition.tasks[grant.task];
+        let step = workflow.definition.step(&task.id, &workflow.rounds);
         let bindings = task
             .dependencies
             .iter()
-            .map(|id| (id.clone(), outputs[id]))
+            .map(|id| (id.clone(), workflow.outputs[id].reference.unwrap()))
             .collect();
-        let mut callback = task.id.clone();
-        let durable = self.runs[&run].snapshot.as_ref().map(|s| {
-            let State::Running { attempt } = &s.state else {
-                unreachable!()
-            };
-            let (name, iteration, failures) = s.step(&task.id);
-            callback = name.to_owned();
-            Context {
-                attempt: attempt.clone(),
-                revision: s.revision,
-                metadata: s.metadata.clone(),
-                iteration,
-                failures,
-            }
+        let durable = state.journal.as_ref().map(|journal| Context {
+            attempt: grant.attempt.clone().unwrap(),
+            revision: journal.revision,
+            metadata: journal.metadata.clone(),
         });
         (
             run,
             Action::Invoke {
-                callback,
+                callback: step.callback.to_owned(),
                 invocation: grant.invocation,
                 bindings,
+                iteration: step.iteration.unwrap_or_else(initial_iteration),
+                failures: step.failures(),
                 durable,
             },
         )
