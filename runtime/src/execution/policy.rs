@@ -1,6 +1,6 @@
 //! Authorization and per-launch grant selection.
 use super::grants::{below, check_mount_aliases, pin, private_directory, validate_mounts};
-use super::{Effective, Launch, Policy, Sandbox, denied};
+use super::{Effective, Launch, Policy, Sandbox, Tool, denied};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::Metadata;
 use std::io;
@@ -59,23 +59,45 @@ fn reserved(name: &str) -> bool {
 }
 
 impl Sandbox {
-    pub fn new(policy: Policy) -> io::Result<Arc<Self>> {
+    pub fn new(mut policy: Policy) -> io::Result<Arc<Self>> {
         if policy
             .max_result_bytes
             .is_some_and(|n| n == 0 || n > (u32::MAX as usize - 65536) / 6)
         {
             return Err(denied("invalid result budget"));
         }
+        if !policy.tools.is_empty() && (policy.tool.is_some() || !policy.environment.is_empty()) {
+            return Err(denied(
+                "named tools cannot inherit a default tool or environment",
+            ));
+        }
+        if policy.tools.keys().any(|name| !valid_name(name, b".")) {
+            return Err(denied("invalid tool name"));
+        }
         validate_mounts(&policy)?;
         for (name, service) in &policy.services {
             service.validate(name)?;
         }
         let root = pin(&policy.root, Metadata::is_dir)?;
-        let tool = policy
-            .tool
-            .as_deref()
-            .map(|p| pin(p, Metadata::is_file))
-            .transpose()?;
+        // The empty key is reserved for the original, unnamed /tool grant.
+        if let Some(executable) = policy.tool.take() {
+            policy.tools.insert(
+                String::new(),
+                Tool {
+                    executable,
+                    environment: std::mem::take(&mut policy.environment),
+                },
+            );
+        }
+        let mut tools = BTreeMap::new();
+        for tool in policy.tools.values() {
+            if !tools.contains_key(&tool.executable) {
+                tools.insert(
+                    tool.executable.clone(),
+                    pin(&tool.executable, Metadata::is_file)?,
+                );
+            }
+        }
         let logs = policy
             .transcript_directory
             .as_deref()
@@ -105,25 +127,37 @@ impl Sandbox {
             }
             toolchains.insert(name.clone(), dir);
         }
-        if logs.is_some() || command_logs.is_some() || !inputs.is_empty() || !toolchains.is_empty()
+        if logs.is_some()
+            || command_logs.is_some()
+            || !inputs.is_empty()
+            || !toolchains.is_empty()
+            || !tools.is_empty()
         {
             check_mount_aliases(
                 std::iter::once(&root)
-                    .chain(&tool)
+                    .chain(tools.values())
                     .chain(inputs.values())
                     .chain(toolchains.values())
                     .chain(&logs)
                     .chain(&command_logs),
             )?;
         }
-        if policy.environment.iter().any(|(name, value)| {
-            name.is_empty() || name.contains(['=', '\0']) || value.contains('\0') || reserved(name)
-        }) {
+        if policy
+            .environment
+            .iter()
+            .chain(policy.tools.values().flat_map(|tool| &tool.environment))
+            .any(|(name, value)| {
+                name.is_empty()
+                    || name.contains(['=', '\0'])
+                    || value.contains('\0')
+                    || reserved(name)
+            })
+        {
             return Err(denied("invalid or reserved environment key"));
         }
         Ok(Arc::new(Self {
             root,
-            tool,
+            tools,
             inputs,
             toolchains,
             logs,

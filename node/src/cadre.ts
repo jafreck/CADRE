@@ -9,7 +9,7 @@ export { AgentError, type Attempt, type CompletedAttempt, type SettledAttempt } 
 export { agentTask, branch, chain, commandTask, expand, loop, map, task, type BranchResult, type LoopOptions,
   type LoopResult, type LoopState, type Outputs, type Task, type TaskOptions, type VerificationLoop } from "./tasks.ts";
 export { RuntimeError } from "./transport.ts";
-export type { Agent, Info, Launch, Policy, RetryPolicy, Verification } from "./wire.ts";
+export type { Agent, Info, Launch, Policy, RetryPolicy, Tool, Verification } from "./wire.ts";
 
 const protocolVersion = 4;
 

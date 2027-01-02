@@ -457,6 +457,11 @@ class Task(TypedDict):
     weight: NotRequired[int]
 
 
+class Tool(TypedDict):
+    environment: NotRequired[dict[str, str]]
+    executable: str
+
+
 class Transcript(TypedDict):
     complete: bool
     id: str
@@ -544,6 +549,7 @@ class Policy(TypedDict):
     services: NotRequired[dict[str, Service]]
     tool: NotRequired[str | None]
     toolchains: NotRequired[dict[str, str]]
+    tools: NotRequired[dict[str, Tool]]
     transcriptDirectory: NotRequired[str | None]
     writable: NotRequired[bool]
 

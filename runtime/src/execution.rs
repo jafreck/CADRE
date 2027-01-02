@@ -11,7 +11,7 @@ pub use agent::{Agent, AgentOutcome, AgentOutput, OutputRequest, Transcript, Usa
 pub use driver::Sandbox;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) use driver::capture;
-pub use request::{Effective, Launch, Policy, Service};
+pub use request::{Effective, Launch, Policy, Service, Tool};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 

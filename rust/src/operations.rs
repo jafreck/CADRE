@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock, Weak};
 
 pub use cadre_runtime::execution::{
     Agent, AgentOutcome, AgentOutput, CONFINEMENT_SUPPORTED, CommandLog, Effective, Execution,
-    Launch, OutputRequest, Policy, Proof, Report, Service, Status, Transcript, Usage,
+    Launch, OutputRequest, Policy, Proof, Report, Service, Status, Tool, Transcript, Usage,
 };
 pub use cadre_runtime::schema::Schema;
 pub use cadre_runtime::session::PolicyCheck;

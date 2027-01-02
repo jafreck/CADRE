@@ -469,6 +469,9 @@ export interface Policy {
   toolchains?: {
     [k: string]: string;
   };
+  tools?: {
+    [k: string]: Tool;
+  };
   transcriptDirectory?: string | null;
   /**
    * @default false
@@ -481,6 +484,15 @@ export interface Service {
    */
   args?: string[];
   program: string;
+}
+export interface Tool {
+  /**
+   * @default {}
+   */
+  environment?: {
+    [k: string]: string;
+  };
+  executable: string;
 }
 export interface Launch {
   /**

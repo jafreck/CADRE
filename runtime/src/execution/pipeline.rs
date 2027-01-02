@@ -138,12 +138,9 @@ impl Sandbox {
             }
         }
         let mut environment = BTreeMap::new();
-        let program = if launch.program == "/tool" {
-            let (Some(tool), Some(name)) = (&self.tool, &self.policy.tool) else {
-                return Err(denied("missing tool grant"));
-            };
-            environment.clone_from(&self.policy.environment);
-            let tool = selected(tool, name)?;
+        let program = if let Some(grant) = self.tool(&launch.program)? {
+            environment.clone_from(&grant.environment);
+            let tool = selected(&self.tools[&grant.executable], &grant.executable)?;
             #[cfg(target_os = "macos")]
             {
                 super::grants::path(&tool)?

@@ -13,12 +13,12 @@ from .run import (AgentError, AgentResult, Attempt, BranchResult, Checkout, Comp
                   WorkspaceCancelled, _lower, agent_task, branch, chain, command_task, expand, loop, map, task)
 from .runtime import resolve_runtime
 from .transport import RuntimeFailure, Transport, _LIMIT, _shield
-from .wire import Agent, Launch, Policy, Verification
+from .wire import Agent, Launch, Policy, Tool, Verification
 
 __all__ = [
     "Agent", "AgentError", "AgentResult", "Attempt", "BranchResult", "Checkout", "CompletedAttempt", "Context",
     "Execution", "ExecutionCancelled", "Launch", "Leased", "LeasedContext", "LoopResult", "LoopState", "Outputs",
-    "Policy", "Run", "RuntimeFailure", "Session", "SettledAttempt", "Task",
+    "Policy", "Run", "RuntimeFailure", "Session", "SettledAttempt", "Task", "Tool",
     "Verification", "VerificationError", "VerificationLoop", "Workspace", "WorkspaceCancelled",
     "agent_task", "branch", "chain", "command_task", "expand", "loop", "map", "task",
 ]

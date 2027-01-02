@@ -329,6 +329,7 @@ impl Workspace {
             .chain(&policy.command_directory)
             .chain(policy.inputs.values())
             .chain(policy.toolchains.values())
+            .chain(policy.tools.values().map(|tool| &tool.executable))
         {
             if (!cfg!(windows) && path.canonicalize()? != *path)
                 || [&repo, &policy.root]

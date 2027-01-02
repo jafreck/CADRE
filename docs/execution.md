@@ -162,6 +162,15 @@ Use `scratch: true` to test build products without editing the candidate.
 ## Agent results
 
 Supply an authorized executable via `policy.tool` and launch it as `/tool`.
+Alternatively, set `policy.tools` to a map of names to `{ executable,
+environment }` grants. Select one with `Launch::tool("review", ["--acp"])`
+in Rust or `program: "/tool/review"` in Node and Python. Do not combine
+named grants with a default tool or default environment. Use canonical
+executables outside the worktree and other grants. Each invocation gets
+only the selected tool and its environment, never a union of credentials.
+The selector also works for commands; do not select a credentialed tool
+for untrusted checks. Quota keys are independent of tool names. Separate
+credentials do not isolate agents that share a writable worktree.
 See the [qualified clients and launch arguments](development.md#provider-qualification).
 Cadre supports a subset of Agent Client Protocol (ACP) v1: text prompts,
 capability checks and one-shot permission decisions (deny by default, denial

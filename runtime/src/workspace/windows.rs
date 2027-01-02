@@ -13,6 +13,7 @@ pub(super) fn normalize(mut policy: Policy) -> io::Result<Policy> {
         .chain(&mut policy.command_directory)
         .chain(policy.inputs.values_mut())
         .chain(policy.toolchains.values_mut())
+        .chain(policy.tools.values_mut().map(|tool| &mut tool.executable))
     {
         *grant = canonical(grant)?;
     }

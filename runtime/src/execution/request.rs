@@ -14,6 +14,14 @@ pub struct Service {
 
 #[derive(Clone, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct Tool {
+    pub executable: PathBuf,
+    #[serde(default)]
+    pub environment: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Policy {
     pub root: PathBuf,
     #[serde(rename = "transcriptDirectory")]
@@ -27,6 +35,8 @@ pub struct Policy {
     #[serde(default)]
     pub network: bool,
     pub tool: Option<PathBuf>,
+    #[serde(default)]
+    pub tools: BTreeMap<String, Tool>,
     #[serde(default)]
     pub inputs: BTreeMap<String, PathBuf>,
     #[serde(default)]
@@ -61,6 +71,11 @@ pub struct Launch {
 }
 
 impl Launch {
+    /// Select a named executable together with its private environment.
+    pub fn tool(name: &str, args: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self::new(&format!("/tool/{name}"), args)
+    }
+
     pub fn new(program: &str, args: impl IntoIterator<Item = impl Into<String>>) -> Self {
         Self {
             program: program.into(),

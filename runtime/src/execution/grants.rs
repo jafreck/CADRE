@@ -3,7 +3,7 @@
 #[path = "grants/linux.rs"]
 mod linux;
 use super::policy::valid_name;
-use super::{Policy, Sandbox, denied};
+use super::{Policy, Sandbox, Tool, denied};
 #[cfg(windows)]
 pub(super) use crate::windows::path;
 #[cfg(windows)]
@@ -129,12 +129,15 @@ pub(super) fn validate_mounts(policy: &Policy) -> io::Result<()> {
         reserved.extend(primary.cloned());
         reserved.extend(super::platform::RUNTIME.map(PathBuf::from));
     }
+    let executables: std::collections::BTreeSet<_> =
+        policy.tools.values().map(|tool| &tool.executable).collect();
     let grants = policy
         .transcript_directory
         .iter()
         .chain(&policy.command_directory)
         .chain(policy.inputs.values())
-        .chain(policy.toolchains.values());
+        .chain(policy.toolchains.values())
+        .chain(executables);
     #[cfg(not(target_os = "linux"))]
     let grants = primary.chain(grants);
     for entry in grants {
@@ -201,6 +204,24 @@ pub(super) fn check_mount_aliases<'a>(files: impl Iterator<Item = &'a File>) -> 
 }
 
 impl Sandbox {
+    pub(super) fn tool(&self, program: &str) -> io::Result<Option<&Tool>> {
+        let name = if program == "/tool" {
+            ""
+        } else if let Some(name) = program.strip_prefix("/tool/") {
+            if name.is_empty() {
+                return Err(denied("missing tool name"));
+            }
+            name
+        } else {
+            return Ok(None);
+        };
+        self.policy
+            .tools
+            .get(name)
+            .map(Some)
+            .ok_or_else(|| denied("missing tool grant"))
+    }
+
     pub(super) fn evidence(&self, id: &str) -> io::Result<[(File, &'static str); 2]> {
         let logs = self
             .command_logs
@@ -222,11 +243,9 @@ impl Sandbox {
 
     pub(super) fn check_program(&self, program: &str, toolchains: &[String]) -> io::Result<()> {
         let exe = Path::new(program);
-        let metadata = if program == "/tool" {
-            let (Some(file), Some(path)) = (&self.tool, &self.policy.tool) else {
-                return Err(denied("missing tool grant"));
-            };
-            selected(file, path)?.metadata()?
+        let tool = self.tool(program)?;
+        let metadata = if let Some(tool) = tool {
+            selected(&self.tools[&tool.executable], &tool.executable)?.metadata()?
         } else if let Some((name, file)) = program
             .strip_prefix("/tools/")
             .and_then(|s| s.split_once("/bin/"))
@@ -261,13 +280,10 @@ impl Sandbox {
         #[cfg(unix)]
         let executable = metadata.mode() & 0o111 != 0;
         #[cfg(windows)]
-        let executable = (if program == "/tool" {
-            self.policy.tool.as_deref()
-        } else {
-            Some(exe)
-        })
-        .and_then(Path::extension)
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+        let executable = tool
+            .map_or(exe, |tool| tool.executable.as_path())
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
         if !metadata.is_file() || !executable {
             return Err(denied("not an executable file"));
         }

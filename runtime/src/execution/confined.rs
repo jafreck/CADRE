@@ -17,7 +17,7 @@ mod storage;
 mod transcript;
 use super::{
     AgentOutcome, CAPTURE, CommandLog, DEFAULT_RESULT_BYTES, Effective, Execution, Launch, Policy,
-    Proof, Report, Service, Status, agent,
+    Proof, Report, Service, Status, Tool, agent,
 };
 use pipeline::{Role, Startup};
 use services::Group;
@@ -33,7 +33,7 @@ const DRAIN: Duration = Duration::from_secs(2);
 
 pub struct Sandbox {
     root: File,
-    tool: Option<File>,
+    tools: BTreeMap<std::path::PathBuf, File>,
     inputs: BTreeMap<String, File>,
     toolchains: BTreeMap<String, File>,
     logs: Option<File>,

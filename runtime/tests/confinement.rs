@@ -301,6 +301,61 @@ async fn construction_and_wire_policy_cannot_widen_the_grant() {
 }
 
 #[tokio::test]
+async fn named_executables_select_only_their_own_environment() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let root = dir.path().join("work");
+    fs::create_dir(&root).unwrap();
+    let mut policy = Policy {
+        root,
+        ..Default::default()
+    };
+    for name in ["first", "second"] {
+        let executable = dir.path().join(name);
+        fs::write(
+            &executable,
+            format!("#!/usr/bin/sh\nprintf '{name}:%s:%s' \"$FIRST\" \"$SECOND\"\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        policy.tools.insert(
+            name.into(),
+            cadre_runtime::execution::Tool {
+                executable,
+                environment: [(name.to_uppercase(), name.to_owned())].into(),
+            },
+        );
+    }
+    let sandbox = Sandbox::new(policy.clone()).unwrap();
+    let launch = |name| Launch::tool(name, [] as [&str; 0]);
+    let (first, second) = tokio::try_join!(
+        sandbox.exec(launch("first"), None),
+        sandbox.exec(launch("second"), None),
+    )
+    .unwrap();
+    assert_eq!(first.stdout, b"first:first:");
+    assert_eq!(second.stdout, b"second::second");
+    let env = sandbox
+        .exec(Launch::new("/usr/bin/env", [] as [&str; 0]), None)
+        .await
+        .unwrap();
+    let text = String::from_utf8(env.stdout).unwrap();
+    assert!(!text.contains("FIRST=") && !text.contains("SECOND="));
+    for program in ["/tool", "/tool/missing", "/tool/../first"] {
+        assert!(sandbox.resolve(&Launch::new(program, ["arg"])).is_err());
+    }
+    policy.environment.insert("COMMON".into(), "no".into());
+    assert!(Sandbox::new(policy.clone()).is_err());
+    policy.environment.clear();
+    policy
+        .tools
+        .get_mut("first")
+        .unwrap()
+        .environment
+        .insert("HOME".into(), "bad".into());
+    assert!(Sandbox::new(policy).is_err());
+}
+
+#[tokio::test]
 async fn selected_inputs_and_toolchains_are_pinned_read_only_and_not_inherited() {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let base = dir.path();
