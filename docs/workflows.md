@@ -268,6 +268,12 @@ after `graph.verify` in Rust, set `repair.lane` in Node or pass
 `repair_lane="agent"` to `VerificationLoop` in Python. A waiting repair
 does not hold the verification lane. Process capacity remains separate.
 
+Rust applications can validate configuration against `cadre::MAX_ITERATIONS`,
+`MAX_RETRIES`, `MAX_TASKS`, `MAX_CHECKS` and `PROCESS_LIMIT` before starting
+work. A repair budget must be **less than** `MAX_ITERATIONS` because the
+first check counts as a round. Count each command and its selected services
+against `PROCESS_LIMIT`, but only commands and policies against `MAX_CHECKS`.
+
 ## Attempt hooks
 
 Both hooks are optional. These examples assume an application-provided

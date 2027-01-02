@@ -6,9 +6,14 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) const MAX_TASKS: usize = 1024;
-pub(super) const MAX_ITERATIONS: u8 = 8;
-pub(super) const MAX_RETRIES: u8 = 8;
+/// Includes generated tasks and discarded rounds.
+pub const MAX_TASKS: usize = 1024;
+/// Maximum body executions, including the initial verification.
+pub const MAX_ITERATIONS: u8 = 8;
+/// Per retry category, not a combined budget.
+pub const MAX_RETRIES: u8 = 8;
+/// Commands and policy checks combined, independent of process capacity.
+pub const MAX_CHECKS: usize = 16;
 const MAX_DELAY_MS: u32 = 60_000;
 
 fn default_lane() -> String {
@@ -201,11 +206,13 @@ pub(super) fn valid_id(s: &str) -> bool {
 }
 
 pub(super) fn valid_failures(failures: &[CheckFailure]) -> bool {
-    failures.len() <= 16
+    failures.len() <= MAX_CHECKS
         && failures.iter().all(|f| {
             valid_id(&f.reason)
                 && match &f.policy {
-                    Some(name) => valid_id(name) && f.index < 16 && f.log.is_none(),
+                    Some(name) => {
+                        valid_id(name) && usize::from(f.index) < MAX_CHECKS && f.log.is_none()
+                    }
                     None => {
                         usize::from(f.index) < PROCESS_LIMIT
                             && f.log.as_ref().is_none_or(|l| l.complete && valid_id(&l.id))

@@ -316,7 +316,7 @@ impl Jobs {
             Work::Check(group) => {
                 let size = group.commands.len() + group.policies.len();
                 let valid = |s: &str| !s.trim().is_empty() && s.len() <= 128;
-                if !(1..=16).contains(&size)
+                if !(1..=crate::MAX_CHECKS).contains(&size)
                     || group.advisory.iter().any(|&i| usize::from(i) >= size)
                     || group
                         .policies

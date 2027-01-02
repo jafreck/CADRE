@@ -11,12 +11,13 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use workflow::Workflow;
 pub use workflow::{
-    CheckFailure, CommandSettlement, CompletionMode, Control, Decision, Reason, Retry, RetryPolicy,
-    Task, Verification, VerificationLoop,
+    CheckFailure, CommandSettlement, CompletionMode, Control, Decision, MAX_CHECKS, MAX_ITERATIONS,
+    MAX_RETRIES, MAX_TASKS, Reason, Retry, RetryPolicy, Task, Verification, VerificationLoop,
 };
-use workflow::{MAX_ITERATIONS, MAX_RETRIES, MAX_TASKS, Workflow};
 
+/// Per-session process slots, including services.
 pub const PROCESS_LIMIT: usize = 4;
 const MAX_GRANTS: u32 = 64;
 pub type Bindings = BTreeMap<String, u32>;
