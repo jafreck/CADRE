@@ -410,34 +410,22 @@ fn restart_rearms_the_full_delay_and_never_replays_an_uncertain_retry() {
 #[test]
 fn retry_history_is_validated_before_dispatch_and_cannot_exceed_store_limits() {
     let pending = backoff(config(None));
-    for mutate in [
-        |s: &mut Snapshot| s.revision = 1,
-        |s: &mut Snapshot| {
-            s.retries
-                .get_mut("publish")
-                .unwrap()
-                .feedback
-                .infrastructure = 2
-        },
-        |s: &mut Snapshot| {
-            s.retries
-                .get_mut("publish")
-                .unwrap()
-                .feedback
-                .infrastructure = 0
-        },
-        |s: &mut Snapshot| {
-            s.retries.get_mut("publish").unwrap().feedback.code = "INVALID_JSON".into()
-        },
-        |s: &mut Snapshot| s.retries.get_mut("publish").unwrap().feedback.code = "CANCELLED".into(),
-        |s: &mut Snapshot| s.retries.get_mut("publish").unwrap().delay_ms = 60_001,
-        |s: &mut Snapshot| {
-            let retry = s.retries.remove("publish").unwrap();
-            s.retries.insert("use".into(), retry);
-        },
+    for (task, revision, code, count, delay) in [
+        ("publish", 1, "RATE_LIMITED", 1, 30),
+        ("publish", 4, "RATE_LIMITED", 2, 30),
+        ("publish", 2, "RATE_LIMITED", 0, 30),
+        ("publish", 2, "INVALID_JSON", 1, 10),
+        ("publish", 2, "CANCELLED", 1, 30),
+        ("publish", 2, "RATE_LIMITED", 1, 60_001),
+        ("use", 2, "RATE_LIMITED", 1, 30),
     ] {
         let mut bad = pending.clone();
-        mutate(&mut bad);
+        bad.revision = revision;
+        let mut retry = bad.retries.remove("publish").unwrap();
+        retry.feedback.infrastructure = count;
+        retry.feedback.code = code.into();
+        retry.delay_ms = delay;
+        bad.retries.insert(task.into(), retry);
         assert!(
             Scheduler::default()
                 .advance(0, retrying(config(Some(bad))))

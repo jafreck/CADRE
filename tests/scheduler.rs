@@ -152,13 +152,8 @@ fn agent_retries_release_the_lane_and_compete_again_under_fresh_grants() {
     let first = s
         .advance(0, start(1, vec![planner(), task("use", &["plan"])]))
         .unwrap();
-    assert!(
-        !serde_json::to_value(&first.actions[0].1)
-            .unwrap()
-            .as_object()
-            .unwrap()
-            .contains_key("retry")
-    );
+    let wire = serde_json::to_value(&first.actions[0].1).unwrap();
+    assert!(wire.get("retry").is_none());
     s.advance(1, start(0, vec![task("other", &[]), task("later", &[])]))
         .unwrap();
     let released = s
@@ -201,6 +196,41 @@ fn agent_retries_release_the_lane_and_compete_again_under_fresh_grants() {
         matches!(&next.actions[..], [(1, Action::Invoke { callback, bindings, retry: None, .. })]
             if callback == "use" && bindings["plan"] == 5)
     );
+}
+
+#[test]
+fn concurrent_retries_wake_once_per_task_even_with_a_zero_delay() {
+    let mut s = Scheduler::default();
+    s.set_lanes([("default".into(), 2)].into()).unwrap();
+    let mut other = planner();
+    other.id = "other".into();
+    other.retry.as_mut().unwrap().delay_ms = 0;
+    s.advance(0, start(0, vec![planner(), other])).unwrap();
+    s.advance(0, agent_failed(1, "RATE_LIMITED", Some(20)))
+        .unwrap();
+    s.advance(0, agent_failed(2, "RATE_LIMITED", Some(10)))
+        .unwrap();
+    assert_eq!(s.wake_at(), Some(10));
+    let first = s.advance(10, Input::Tick).unwrap();
+    assert!(
+        matches!(&first.actions[..], [(1, Action::Invoke {callback, invocation: 3, ..})]
+        if callback == "other")
+    );
+    let immediate = s
+        .advance(10, agent_failed(3, "INVALID_RESULT", None))
+        .unwrap();
+    assert!(
+        matches!(&immediate.actions[..], [(1, Action::Invoke {callback, invocation: 4, ..})]
+        if callback == "other")
+    );
+    assert_eq!(s.wake_at(), Some(30));
+    let last = s.advance(30, Input::Tick).unwrap();
+    assert!(
+        matches!(&last.actions[..], [(1, Action::Invoke {callback, invocation: 5, ..})]
+        if callback == "plan")
+    );
+    assert!(s.advance(30, Input::Tick).unwrap().actions.is_empty());
+    assert_eq!(s.wake_at(), None);
 }
 
 #[test]

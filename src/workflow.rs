@@ -60,6 +60,21 @@ pub struct Retry {
     pub corrections: u8,
 }
 
+enum RetryKind {
+    RateLimit,
+    Correction,
+}
+
+impl Retry {
+    fn kind(&self) -> Option<RetryKind> {
+        match self.code.as_str() {
+            "RATE_LIMITED" => Some(RetryKind::RateLimit),
+            "INVALID_JSON" | "INVALID_RESULT" | "MISSING_RESULT" => Some(RetryKind::Correction),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RetryState {
@@ -72,15 +87,15 @@ impl RetryState {
         let retry = &self.feedback;
         retry.infrastructure <= policy.infrastructure
             && retry.corrections <= policy.corrections
-            && match retry.code.as_str() {
-                "RATE_LIMITED" => {
+            && match retry.kind() {
+                Some(RetryKind::RateLimit) => {
                     retry.infrastructure > 0
                         && (policy.delay_ms..=MAX_DELAY_MS).contains(&self.delay_ms)
                 }
-                "INVALID_JSON" | "INVALID_RESULT" | "MISSING_RESULT" => {
+                Some(RetryKind::Correction) => {
                     retry.corrections > 0 && self.delay_ms == policy.delay_ms
                 }
-                _ => false,
+                None => false,
             }
     }
 }
@@ -351,20 +366,22 @@ impl Workflow {
             .map(|state| state.feedback.clone())
             .unwrap_or_default();
         feedback.code = code.to_owned();
-        let mut delay_ms = policy.delay_ms;
-        if code == "RATE_LIMITED" {
-            feedback.infrastructure += 1;
-            delay_ms = delay_ms
-                .saturating_add(retry_after_ms.unwrap_or(0))
-                .min(MAX_DELAY_MS);
-        } else {
-            feedback.corrections += 1;
-        }
-        let state = RetryState { feedback, delay_ms };
-        if !state.valid(policy) {
-            return None;
-        }
-        self.retries.insert(task.id.clone(), state);
+        let delay_ms = match feedback.kind()? {
+            RetryKind::RateLimit if feedback.infrastructure < policy.infrastructure => {
+                feedback.infrastructure += 1;
+                policy
+                    .delay_ms
+                    .saturating_add(retry_after_ms.unwrap_or(0))
+                    .min(MAX_DELAY_MS)
+            }
+            RetryKind::Correction if feedback.corrections < policy.corrections => {
+                feedback.corrections += 1;
+                policy.delay_ms
+            }
+            _ => return None,
+        };
+        self.retries
+            .insert(task.id.clone(), RetryState { feedback, delay_ms });
         Some(delay_ms)
     }
 
