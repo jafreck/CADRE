@@ -1022,6 +1022,73 @@ fn flush(invocation: u32) -> Input {
     }
 }
 
+fn parallel(budget: usize) -> Scheduler {
+    let mut s = Scheduler::with_snapshot_budget(budget);
+    s.set_lanes([("default".into(), 3)].into()).unwrap();
+    let mut input = start(config(None));
+    if let Input::Start { tasks, .. } = &mut input {
+        tasks[1].dependencies.clear();
+    }
+    save(&mut s, input);
+    for revision in 1..=3 {
+        step(&mut s, saved(revision));
+    }
+    s
+}
+
+#[test]
+fn pending_overflow_preserves_outstanding_intent_and_acknowledges_each_flush_once() {
+    for overflow_flush in [false, true] {
+        let mut s = parallel(4096);
+        let committed = save(&mut s, flush(1));
+        let large = || json!("x".repeat(2200));
+        assert!(step(&mut s, respond(2, large())).is_empty());
+        let overflow = if overflow_flush {
+            Input::Flush {
+                run: 1,
+                invocation: 3,
+                changes: [("large".into(), large())].into(),
+            }
+        } else {
+            respond(3, large())
+        };
+        let mut expected = vec![(1, Action::Cancel { invocation: 1 })];
+        if overflow_flush {
+            expected.insert(
+                0,
+                (
+                    1,
+                    Action::Flushed {
+                        invocation: 3,
+                        revision: 4,
+                        committed: false,
+                    },
+                ),
+            );
+            expected.push((1, Action::Cancel { invocation: 3 }));
+        }
+        assert_eq!(step(&mut s, overflow), expected);
+        assert_eq!(
+            step(&mut s, saved(4)),
+            [(
+                1,
+                Action::Flushed {
+                    invocation: 1,
+                    revision: 4,
+                    committed: true
+                }
+            )]
+        );
+        if overflow_flush {
+            assert!(step(&mut s, respond(3, json!(null))).is_empty());
+        }
+        assert!(matches!(&step(&mut s, respond(1, json!(null)))[..],
+            [(1, Action::Finish { outcome: Outcome::PersistenceError { message } })]
+            if message == "PENDING_RESULTS_TOO_LARGE"));
+        assert!(committed.outputs.is_empty() && committed.attempts.len() == 3);
+    }
+}
+
 #[test]
 fn draining_accepts_ordinary_reports_but_never_starts_a_repair_round() {
     let mut s = Scheduler::default();

@@ -26,7 +26,7 @@ pub const DEFAULT_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_GRANTS: u32 = 64;
 pub type Bindings = BTreeMap<String, u32>;
 
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Completion {
     #[serde(deserialize_with = "schema::read_value")]
@@ -190,6 +190,7 @@ enum Phase {
 
 // At most one uncommitted change per grant. Keep changes, not queued
 // snapshots, so a sibling's save cannot expose a later mutation.
+#[derive(Serialize)]
 enum Change {
     Flush(u32, Values),
     Return {
@@ -199,6 +200,7 @@ enum Change {
     },
 }
 
+#[derive(Serialize)]
 enum Returned {
     Success {
         output: Option<Completion>,
@@ -219,7 +221,8 @@ struct Run {
     grants: BTreeMap<u32, usize>,
     launching: Option<u32>,
     saving: Option<Barrier>,
-    pending: VecDeque<Change>,
+    pending: VecDeque<(Change, usize)>,
+    pending_bytes: usize,
     building: Option<String>,
     registered: usize,
     dirty: bool,
@@ -241,6 +244,7 @@ impl Run {
             launching: None,
             saving: None,
             pending: VecDeque::new(),
+            pending_bytes: 0,
             building: None,
             registered: 0,
             dirty: false,
@@ -301,7 +305,8 @@ impl Run {
     }
 
     fn apply_pending(&mut self) -> Barrier {
-        let change = self.pending.pop_front().unwrap();
+        let (change, bytes) = self.pending.pop_front().unwrap();
+        self.pending_bytes -= bytes;
         match change {
             Change::Flush(invocation, changes) => {
                 self.journal.as_mut().unwrap().metadata.extend(changes);
@@ -412,7 +417,8 @@ impl Run {
     }
 
     fn drain(&mut self, run: u32, actions: &mut Vec<(u32, Action)>) -> Option<usize> {
-        for change in std::mem::take(&mut self.pending) {
+        self.pending_bytes = 0;
+        for (change, _) in std::mem::take(&mut self.pending) {
             match change {
                 Change::Flush(invocation, _) => {
                     let revision = self.journal.as_ref().unwrap().revision;
@@ -848,7 +854,29 @@ impl Scheduler {
     }
 
     fn queue(&mut self, run: u32, change: Change, actions: &mut Vec<(u32, Action)>) {
-        self.runs.get_mut(&run).unwrap().pending.push_back(change);
+        // Only changes blocked by a writer are retained. Bound their combined
+        // encoded size across runs; on overflow leave committed intents intact.
+        let bytes = if self.runs[&run].saving.is_some() {
+            let budget = self.snapshot_bytes.unwrap_or(DEFAULT_SNAPSHOT_BYTES);
+            let used: usize = self.runs.values().map(|s| s.pending_bytes).sum();
+            let Ok(bytes) = checkpoint::encoded_size(&change, budget - used) else {
+                // Drain synchronously, rejecting all waiting flushes in order.
+                // The outstanding save still gets its own acknowledgement.
+                self.runs
+                    .get_mut(&run)
+                    .unwrap()
+                    .pending
+                    .push_back((change, 0));
+                self.stop(run, Phase::Unwritable("PENDING_RESULTS_TOO_LARGE"), actions);
+                return;
+            };
+            bytes
+        } else {
+            0
+        };
+        let state = self.runs.get_mut(&run).unwrap();
+        state.pending_bytes += bytes;
+        state.pending.push_back((change, bytes));
         self.progress(run, actions);
     }
 
@@ -860,7 +888,7 @@ impl Scheduler {
                 && !s
                     .pending
                     .iter()
-                    .any(|c| matches!(c, Change::Flush(i, _) if *i == invocation))
+                    .any(|(c, _)| matches!(c, Change::Flush(i, _) if *i == invocation))
         }) {
             return Err("unknown, uncommitted or settled invocation");
         }
@@ -921,7 +949,7 @@ impl Scheduler {
             && !state
                 .pending
                 .iter()
-                .any(|c| matches!(c, Change::Return { .. }))
+                .any(|(c, _)| matches!(c, Change::Return { .. }))
         {
             let invocation = state.launching.take().unwrap();
             actions.push((run, state.invoke(invocation)));
