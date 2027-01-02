@@ -105,6 +105,7 @@ const repair = { id: "repair", run(ctx: Context) {
 const publish = task("publish", async ctx => {
   const cp = ctx.checkpoint;
   assert(cp);
+  db.prepare("INSERT INTO publication_calls VALUES (?, ?)").run(cp.attempt.operationKey, cp.attempt.attemptId);
   const info = await ctx.use(lease).inspect();
   assert(info.clean && info.baseSha === base && info.head === ctx.output(verify));
   db.prepare("INSERT INTO publications VALUES (?, ?) ON CONFLICT DO NOTHING").run(cp.attempt.operationKey, info.head);

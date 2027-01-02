@@ -108,6 +108,8 @@ async def repair(ctx: Context, lease: Checkout) -> str:
 async def publish(ctx: Context, lease: Checkout, verified_head: str) -> str:
     cp = ctx.checkpoint
     assert cp
+    db.execute("INSERT INTO publication_calls VALUES (?, ?)",
+               (cp.attempt["operationKey"], cp.attempt["attemptId"]))
     info = await ctx.use(lease).inspect()
     assert info.clean and info.base_sha == base and info.head == verified_head
     db.execute("INSERT INTO publications VALUES (?, ?) ON CONFLICT DO NOTHING",

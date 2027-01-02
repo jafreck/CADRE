@@ -14,6 +14,8 @@ CREATE TABLE budget(attempt TEXT PRIMARY KEY, name TEXT, state TEXT DEFAULT 'res
                     invocation INTEGER, tokens INTEGER);
 CREATE TABLE commits(name TEXT, head TEXT, attempt TEXT UNIQUE);
 CREATE TABLE checks(iteration INTEGER, head TEXT, report TEXT);
+-- No uniqueness constraint here: the idempotent sink alone would hide callback re-entry.
+CREATE TABLE publication_calls(operation TEXT, attempt TEXT);
 CREATE TABLE publications(operation TEXT PRIMARY KEY, head TEXT);
 """
 
@@ -73,8 +75,8 @@ def run(root: Path, host: str, case: str) -> dict:
     def rows(table: str) -> list[dict]:
         return [dict(row) for row in db.execute(f"SELECT * FROM {table} ORDER BY rowid")]
 
-    openings, rows_budget, commits, checks, publications = map(rows, (
-        "openings", "budget", "commits", "checks", "publications"))
+    openings, rows_budget, commits, checks, calls, publications = map(rows, (
+        "openings", "budget", "commits", "checks", "publication_calls", "publications"))
     invocations = rows_budget.copy()
     for entry in openings:
         entry["proof"] = json.loads(entry["proof"])
@@ -111,17 +113,19 @@ def run(root: Path, host: str, case: str) -> dict:
     if success:
         assert not terminal.get("failure") and not terminal["attempts"]
         assert terminal["outputs"]["publish"] == commits[-1]["head"]
+        publish = boundaries[-2]["attempts"][0]
+        assert calls == [{"operation": publish["operationKey"], "attempt": publish["attemptId"]}]
         assert publications == [{"operation": boundaries[1]["attempts"][0]["operationKey"],
                                   "head": commits[-1]["head"]}]
         revision = boundaries[0]["revision"]
         invalidated = json.loads(db.execute("SELECT snapshot FROM saves WHERE revision=?", (revision+1,)).fetchone()[0])
         assert not invalidated["attempts"] and set(invalidated["outputs"]) == {"plan", "implement"}
     else:
-        assert not publications and terminal["failure"]
+        assert not calls and not publications and terminal["failure"]
     db.close()
     print(f"{host} {case}: settled={len(invocations)} commits={len(commits)} publications={len(publications)}")
     return {"base": base, "boundaries": boundaries, "openings": openings, "invocations": rows_budget,
-            "commits": commits, "checks": checks, "publications": publications, "squash": published,
+            "commits": commits, "checks": checks, "publicationCalls": calls, "publications": publications, "squash": published,
             "terminal": terminal}
 
 
