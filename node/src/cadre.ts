@@ -124,17 +124,18 @@ export class Session implements AsyncDisposable {
         params: { protocolVersion, policy: policy ?? null, repository: repository ?? null,
           lanes: lanes ?? null, ...(limits !== undefined && { limits }) },
       });
+      // Agent retries retire native errors even without a user observer.
+      session.#settlements = !!(policy || session.#options.onAttemptSettled);
       if (hello.protocolVersion !== protocolVersion || hello.maxFrameBytes !== limit ||
           !hello.capabilities?.includes("tasks") || !hello.capabilities.includes("controlFlow") ||
           (lanes && !hello.capabilities.includes("lanes")) ||
           (session.#options.onAttemptCompleted && !hello.capabilities.includes("attemptHooks")) ||
-          (session.#options.onAttemptSettled && !hello.capabilities.includes("attemptSettled")) ||
+          (session.#settlements && !hello.capabilities.includes("attemptSettled")) ||
           (policy && !hello.capabilities.includes("sandbox")) ||
           (repository && !hello.capabilities.includes("workspace"))) {
         throw new Error("Incompatible runtime");
       }
       session.#transport.limits = validateLimits(hello.streamLimits);
-      session.#settlements = hello.capabilities.includes("attemptSettled");
       return session;
     } catch (error) {
       session.#transport.child.kill("SIGKILL");
@@ -283,7 +284,7 @@ export class Session implements AsyncDisposable {
     const { handleId } = await this.#transport.send({
       ...this.#transport.header(), method: "graph.start",
       params: { priority, awaitCompletion: Boolean(this.#options.onAttemptCompleted), ...graph,
-        ...(this.#settlements && { observeAttempts: true }) },
+        ...((this.#settlements || graph.loops.length) && { observeAttempts: true }) },
     }, run, signal);
     if (handleId === undefined) throw new Error("Missing run handle");
     if (signal && this.#transport.runs.has(handleId)) {

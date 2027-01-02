@@ -50,7 +50,7 @@ class Session(Transport):
         self._before = on_before_attempt
         self._completed = on_attempt_completed
         self._settled = on_attempt_settled
-        self._settlements = False
+        self._settlements = policy is not None or on_attempt_settled is not None
         self.workspace = Workspace(self, None)
 
     async def __aenter__(self) -> Session:
@@ -71,13 +71,12 @@ class Session(Transport):
                     or "tasks" not in hello.get("capabilities", [])
                     or "controlFlow" not in hello.get("capabilities", [])
                     or (self._completed is not None and "attemptHooks" not in hello.get("capabilities", []))
-                    or (self._settled is not None and "attemptSettled" not in hello.get("capabilities", []))
+                    or (self._settlements and "attemptSettled" not in hello.get("capabilities", []))
                     or (self._lanes is not None and "lanes" not in hello.get("capabilities", []))
                     or (self._policy and "sandbox" not in hello.get("capabilities", []))
                     or (self._repository and "workspace" not in hello.get("capabilities", []))):
                 raise RuntimeError("Incompatible runtime")
             bounds = hello.get("streamLimits")
-            self._settlements = "attemptSettled" in hello.get("capabilities", [])
             if not bounds or not (0 < bounds["chunkBytes"] <= _LIMIT // 2 and 0 < bounds["captureBytes"] <= _LIMIT
                                   and _LIMIT <= bounds["logicalBytes"] <= 0xffffffff and 0 < bounds["inFlightBytes"] <= 0xffffffff
                                   and bounds["resultBytes"] > 0
@@ -197,7 +196,7 @@ class Session(Transport):
             "params": {"tasks": definitions, "priority": priority, "awaitCompletion": self._completed is not None,
                        "loops": policies},
         }
-        if self._settlements:
+        if self._settlements or loops:
             request["params"]["observeAttempts"] = True
         started = await self._admit(request, run)
         _, cancelled = await _shield(started)
