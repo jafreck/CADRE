@@ -165,6 +165,18 @@ also waits for started completion hooks, within the five-second shutdown
 deadline. A timeout fails close; session loss can interrupt a hook. Node
 cannot forcibly stop an arbitrary promise, so bound external writes too.
 
+### Observing outcomes
+
+Use `onAttemptSettled` / `on_attempt_settled` for a synchronous notification
+per retired grant. The event adds `status` (`success`, `failed`, `cancelled`,
+`retrying` or `repairing`) and an optional `message` to the attempt identity.
+`repairing` means the check failed and Rust scheduled a repair. That repair
+has its own invocation. `retrying` includes the agent error code.
+The observer cannot veto publication; exceptions are reported as Node warnings
+or via the asyncio exception handler. Use the awaited hooks for required writes.
+Shutdown reports outstanding grants as cancelled; transport loss can prevent
+delivery. This is not a durable record of external effects.
+
 ## Restarting work
 
 Every `start` creates a fresh in-memory run. Applications choose what facts

@@ -684,6 +684,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
     async def test_cancellation_during_completion_drains_hook_without_running_consumer(self) -> None:
         entered, release = asyncio.Event(), asyncio.Event()
         calls = []
+        settled = []
 
         async def work(ctx: Context) -> None:
             calls.append(ctx.attempt.task)
@@ -693,7 +694,8 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             await release.wait()
             calls.append(f"completed:{event.task}")
 
-        async with asyncio.timeout(5), Session(runtime=BINARY, on_attempt_completed=completed) as session:
+        async with asyncio.timeout(5), Session(runtime=BINARY, on_attempt_completed=completed,
+                                               on_attempt_settled=settled.append) as session:
             a = Task("a", work)
             run = await session.start([a, Task("consumer", work, (a,))])
             await entered.wait()
@@ -704,3 +706,4 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             release.set()
             await cancelled
             self.assertEqual(calls, ["a", "completed:a"])
+            self.assertEqual([(e.task, e.status) for e in settled], [("a", "cancelled")])

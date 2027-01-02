@@ -101,6 +101,11 @@ export interface CompletedAttempt extends Attempt {
   readonly output: unknown;
 }
 
+export interface SettledAttempt extends Attempt {
+  readonly status: Extract<Action, { type: "attemptSettled" }>["status"];
+  readonly message: string | undefined;
+}
+
 export interface Context extends Outputs {
   readonly signal: AbortSignal;
   readonly attempt: Attempt;
@@ -159,6 +164,7 @@ class Callbacks {
   readonly done = Promise.withResolvers<Outputs>();
   seq = 0;
   readonly active = new Map<number, AbortController>();
+  readonly attempts = new Map<number, Attempt>();
   readonly completions = new Map<number, CompletedAttempt>();
   readonly hookErrors: unknown[] = [];
   readonly hooks = new Set<Promise<void>>();
@@ -209,6 +215,7 @@ export interface SessionOptions {
   lanes?: Record<string, number>;
   onBeforeAttempt?: (event: Attempt) => void | Promise<void>;
   onAttemptCompleted?: (event: CompletedAttempt) => void | Promise<void>;
+  onAttemptSettled?: (event: SettledAttempt) => void;
 }
 
 function validateLimits(bounds: StreamLimits) {
@@ -241,12 +248,14 @@ export class Session implements AsyncDisposable {
   #failure?: Error;
   readonly #before: SessionOptions["onBeforeAttempt"];
   readonly #completed: SessionOptions["onAttemptCompleted"];
+  readonly #settled: SessionOptions["onAttemptSettled"];
   #limits!: StreamLimits;
   #tail = Buffer.alloc(0);
 
   private constructor(binary: string, options: SessionOptions) {
     this.#before = options.onBeforeAttempt;
     this.#completed = options.onAttemptCompleted;
+    this.#settled = options.onAttemptSettled;
     if (!isAbsolute(binary)) throw new Error("Expected an absolute runtime path");
     const child = this.#child = spawn(binary, ["serve"]);
     const fail = (error: Error) => this.#fail(error);
@@ -291,7 +300,7 @@ export class Session implements AsyncDisposable {
   static async open(options: SessionOptions = {}): Promise<Session> {
     if (!options || typeof options !== "object" || Array.isArray(options)) throw new TypeError("Expected session options");
     if ("snapshotBytes" in options) throw new TypeError("Session snapshots are no longer supported");
-    for (const hook of [options.onBeforeAttempt, options.onAttemptCompleted]) {
+    for (const hook of [options.onBeforeAttempt, options.onAttemptCompleted, options.onAttemptSettled]) {
       if (hook !== undefined && typeof hook !== "function") throw new TypeError("Expected an attempt hook function");
     }
     const { runtime, policy, repository, lanes } = options;
@@ -307,6 +316,7 @@ export class Session implements AsyncDisposable {
       if (hello.protocolVersion !== protocolVersion || hello.maxFrameBytes !== limit ||
           !hello.capabilities?.includes("tasks") || (lanes && !hello.capabilities.includes("lanes")) ||
           (session.#completed && !hello.capabilities.includes("attemptHooks")) ||
+          (session.#settled && !hello.capabilities.includes("attemptSettled")) ||
           (policy && !hello.capabilities.includes("sandbox")) ||
           (repository && !hello.capabilities.includes("workspace"))) {
         throw new Error("Incompatible runtime");
@@ -458,7 +468,8 @@ export class Session implements AsyncDisposable {
     });
     const { handleId } = await this.#send({
       ...this.#header(), method: "graph.start",
-      params: { priority, awaitCompletion: Boolean(this.#completed), loops, tasks: lower(tasks) },
+      params: { priority, awaitCompletion: Boolean(this.#completed), loops, tasks: lower(tasks),
+        ...(this.#settled && { observeAttempts: true }) },
     }, run);
     if (handleId === undefined) throw new Error("Missing run handle");
     if (signal && this.#runs.has(handleId)) {
@@ -614,6 +625,19 @@ export class Session implements AsyncDisposable {
         });
         break;
       }
+      case "attemptSettled": {
+        const attempt = run.attempts.get(event.invocation);
+        if (!attempt || !this.#settled) throw new Error("Unexpected attempt settlement");
+        run.attempts.delete(event.invocation);
+        const warn = (cause: unknown) => process.emitWarning(new Error("Attempt observer failed", { cause }));
+        try {
+          const notification = this.#settled({ ...attempt, status: event.status, message: event.message ?? undefined });
+          Promise.resolve(notification).catch(warn);
+        } catch (cause) {
+          warn(cause);
+        }
+        break;
+      }
       case "cancel": {
         const active = run.active.get(event.invocation);
         if (!active) throw new Error("Unknown invocation");
@@ -690,6 +714,7 @@ export class Session implements AsyncDisposable {
     const attempt = Object.freeze({ context: run.context, handleId, invocation, task: event.task, callback: event.callback,
       ...(event.parentExpansion != null && { parentExpansion: event.parentExpansion }),
       iteration: event.iteration ?? 1, retry: event.retry });
+    if (this.#settled) run.attempts.set(invocation, attempt);
     const ctx: Context = { ...run.view(event.bindings), signal: controller.signal, attempt,
       iteration: event.iteration ?? 1, failures: event.failures ?? [], retry: event.retry,
       exec: launch => this.#process(launch, null, invocation),

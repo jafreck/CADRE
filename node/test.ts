@@ -336,7 +336,10 @@ test("a close acknowledgement is not a successful exit", async () => {
 
 test("verification exposes only the converged typed value and ignores repair returns", async () => {
   const completed: string[] = [];
-  await using session = await Session.open({ runtime, policy: { root }, onAttemptCompleted(event) {
+  const settled: string[] = [];
+  await using session = await Session.open({ runtime, policy: { root },
+    onAttemptSettled(e) { settled.push(`${e.callback}:${e.status}`); },
+    onAttemptCompleted(event) {
     completed.push(`${event.task}:${event.callback}:${event.iteration}:${String(event.output)}`);
   } });
   const calls: string[] = [];
@@ -360,11 +363,13 @@ test("verification exposes only the converged typed value and ignores repair ret
   assert.equal((await run.result).output(publish), "head-2");
   assert.deepEqual(calls, ["verify:1", "repair:1", "verify:2"]);
   assert.deepEqual(completed, ["verify:repair:1:undefined", "verify:verify:2:head-2", "publish:publish:1:head-2"]);
+  assert.deepEqual(settled, ["verify:repairing", "repair:success", "verify:success", "publish:success"]);
   const cause = new Error("cannot repair");
   const failed = await session.start([body], { loops: [{
     body, repair: { id: "broken", run() { throw cause; } }, maxIterations: 2,
   }] });
   await assert.rejects(failed.result, e => e instanceof Error && e.cause === cause);
+  assert.equal(settled.at(-1), "broken:failed");
   assert.equal(await session.runSlot(() => "ok"), "ok");
 });
 

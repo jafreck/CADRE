@@ -119,6 +119,10 @@ export type Request = (
          * @default []
          */
         loops?: VerificationLoop[];
+        /**
+         * @default false
+         */
+        observeAttempts?: boolean;
         priority: number;
         tasks: Task[];
       };
@@ -331,6 +335,12 @@ export type Action =
     }
   | {
       invocation: number;
+      message?: string | null;
+      status: AttemptStatus;
+      type: "attemptSettled";
+    }
+  | {
+      invocation: number;
       type: "cancel";
     }
   | {
@@ -338,6 +348,7 @@ export type Action =
       type: "finish";
     };
 export type CompletionMode = "native" | "portable" | "ignore";
+export type AttemptStatus = "success" | "failed" | "cancelled" | "retrying" | "repairing";
 export type Outcome =
   | {
       outputs: {

@@ -88,6 +88,7 @@ to `Session()` in Python. All options are optional.
 | `repository` | `repository` | Trusted local Git repository for managed checkouts. Requires a writable policy with a separate checkout parent. |
 | `onBeforeAttempt` | `on_before_attempt` | Await application approval before entering a scheduled callback. |
 | `onAttemptCompleted` | `on_attempt_completed` | Await the application after successful validation and before releasing dependent work. |
+| `onAttemptSettled` | `on_attempt_settled` | Observe each attempt's final scheduling decision without gating work. |
 
 Use matching SDKs and runtime (**protocol 4**). Runs are in memory only.
 This version removes workflow checkpoints and automatic restoration. Before

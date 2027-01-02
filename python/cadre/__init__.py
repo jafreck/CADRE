@@ -18,7 +18,7 @@ from .wire import Agent, Launch, Policy, Verification
 __all__ = [
     "Agent", "AgentError", "AgentResult", "Attempt", "Checkout", "CompletedAttempt", "Context",
     "Execution", "ExecutionCancelled", "Launch", "Leased", "LeasedContext", "Outputs",
-    "Policy", "Run", "RuntimeFailure", "Session", "Task",
+    "Policy", "Run", "RuntimeFailure", "Session", "SettledAttempt", "Task",
     "Verification", "VerificationError", "VerificationLoop", "Workspace", "WorkspaceCancelled", "expand",
 ]
 
@@ -250,6 +250,12 @@ class CompletedAttempt(Attempt):
     output: object
 
 
+@dataclass(frozen=True)
+class SettledAttempt(Attempt):
+    status: wire.AttemptStatus
+    message: str | None
+
+
 class Context(Outputs):
     def __init__(self, run: Run, attempt: Attempt, refs: dict[str, int], failures: list[wire.CheckFailure]):
         super().__init__(run._tasks, refs, run._values)
@@ -287,6 +293,7 @@ class Run:
         self._context = context
         self._session = session
         self._completions: dict[int, CompletedAttempt] = {}
+        self._attempts: dict[int, Attempt] = {}
         self._hooks: set[asyncio.Task[None]] = set()
         self._hook_errors: list[BaseException] = []
         self._tasks = {task.id: task for task in tasks}
@@ -368,6 +375,8 @@ class Run:
             attempt = Attempt(self._handle, invocation, event["task"], name,
                               event.get("iteration", 1), event.get("retry"),
                               parent_expansion=event.get("parentExpansion"), context=self._context)
+            if self._session._settled is not None:
+                self._attempts[invocation] = attempt
             ctx = Context(self, attempt, event["bindings"], event.get("failures", []))
 
             async def invoke() -> object:
@@ -388,6 +397,16 @@ class Run:
             hook = asyncio.create_task(self._complete(completed))
             self._hooks.add(hook)
             hook.add_done_callback(self._hook_done)
+        elif event["type"] == "attemptSettled":
+            observer = self._session._settled
+            if observer is None:
+                raise RuntimeError("Unexpected attempt settlement")
+            attempt = self._attempts.pop(event["invocation"])
+            notification = SettledAttempt(**vars(attempt), status=event["status"], message=event.get("message"))
+            try:
+                observer(notification)
+            except (Exception, asyncio.CancelledError) as exc:
+                asyncio.get_running_loop().call_exception_handler({"message": "Attempt observer failed", "exception": exc})
         elif event["type"] == "cancel":
             active = self._active.get(event["invocation"])
             if not active:
@@ -478,9 +497,7 @@ class Run:
                 self._values[invocation] = output["value"] if output else value
             if self._session._completed is not None:
                 result = deepcopy(output["value"]) if output else self._values.get(invocation)
-                self._completions[invocation] = CompletedAttempt(
-                    self._handle, invocation, attempt.task, attempt.callback, attempt.iteration, attempt.retry, result,
-                    parent_expansion=attempt.parent_expansion, context=attempt.context)
+                self._completions[invocation] = CompletedAttempt(**vars(attempt), output=result)
         except (Exception, asyncio.CancelledError) as exc:
             self._causes[invocation] = exc
             output = None
@@ -509,7 +526,8 @@ class Session:
     def __init__(self, *, runtime: str | None = None, policy: wire.Policy | None = None, repository: str | None = None,
                  lanes: dict[str, int] | None = None,
                  on_before_attempt: Callable[[Attempt], Awaitable[None]] | None = None,
-                 on_attempt_completed: Callable[[CompletedAttempt], Awaitable[None]] | None = None) -> None:
+                 on_attempt_completed: Callable[[CompletedAttempt], Awaitable[None]] | None = None,
+                 on_attempt_settled: Callable[[SettledAttempt], None] | None = None) -> None:
         if runtime is None:
             runtime = str(Path(__file__).with_name("cadre-runtime"))
         if not Path(runtime).is_absolute():
@@ -520,6 +538,7 @@ class Session:
         self._lanes = lanes
         self._before = on_before_attempt
         self._completed = on_attempt_completed
+        self._settled = on_attempt_settled
         self.workspace = Workspace(self, None)
         self._limits: wire.StreamLimits
         self._ids = itertools.count(1)
@@ -557,6 +576,7 @@ class Session:
             if (hello.get("protocolVersion") != _PROTOCOL or hello.get("maxFrameBytes") != _LIMIT
                     or "tasks" not in hello.get("capabilities", [])
                     or (self._completed is not None and "attemptHooks" not in hello.get("capabilities", []))
+                    or (self._settled is not None and "attemptSettled" not in hello.get("capabilities", []))
                     or (self._lanes is not None and "lanes" not in hello.get("capabilities", []))
                     or (self._policy and "sandbox" not in hello.get("capabilities", []))
                     or (self._repository and "workspace" not in hello.get("capabilities", []))):
@@ -685,12 +705,15 @@ class Session:
         if self._closing:
             raise RuntimeError("Session is closing")
         run = Run(self, tasks, loops, context)
-        started = self._send({
+        request: wire.Request = {
             "kind": "request", "id": next(self._ids), "method": "graph.start",
             "params": {"tasks": _lower(tasks), "priority": priority, "awaitCompletion": self._completed is not None,
                        "loops": [{"body": loop.body.id, "repair": loop.repair_id,
                                   "maxIterations": loop.max_iterations} for loop in loops]},
-        }, run)
+        }
+        if self._settled is not None:
+            request["params"]["observeAttempts"] = True
+        started = self._send(request, run)
         _, cancelled = await _shield(started)
         if cancelled:
             await run.cancel()

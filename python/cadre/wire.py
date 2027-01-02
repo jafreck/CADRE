@@ -23,7 +23,7 @@ class Action4(TypedDict):
     type: Literal['attemptCompleted']
 
 
-class Action5(TypedDict):
+class Action6(TypedDict):
     invocation: int
     type: Literal['cancel']
 
@@ -39,6 +39,9 @@ class AgentOutput2(TypedDict):
 
 
 type AgentOutput = AgentOutput1 | AgentOutput2
+
+
+type AttemptStatus = Literal['success', 'failed', 'cancelled', 'retrying', 'repairing']
 
 
 class Chunk1(TypedDict):
@@ -410,7 +413,14 @@ class VerificationLoop(TypedDict):
     repair: str
 
 
-class Action6(TypedDict):
+class Action5(TypedDict):
+    invocation: int
+    message: NotRequired[str | None]
+    status: AttemptStatus
+    type: Literal['attemptSettled']
+
+
+class Action7(TypedDict):
     outcome: Outcome
     type: Literal['finish']
 
@@ -534,6 +544,7 @@ class Request11(TypedDict):
 class Params12(TypedDict):
     awaitCompletion: NotRequired[bool]
     loops: NotRequired[list[VerificationLoop]]
+    observeAttempts: NotRequired[bool]
     priority: int
     tasks: list[Task]
 
@@ -583,7 +594,7 @@ class Action3(TypedDict):
     type: Literal['invoke']
 
 
-type Action = Action1 | Action2 | Action3 | Action4 | Action5 | Action6
+type Action = Action1 | Action2 | Action3 | Action4 | Action5 | Action6 | Action7
 
 
 class Reply3(TypedDict):

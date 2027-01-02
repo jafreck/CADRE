@@ -120,6 +120,8 @@ enum Call {
         loops: Vec<VerificationLoop>,
         #[serde(default)]
         await_completion: bool,
+        #[serde(default)]
+        observe_attempts: bool,
     },
     #[serde(rename = "graph.respond")]
     Respond {
@@ -273,7 +275,13 @@ impl Session {
                     "expected a single protocol v4 hello",
                 )];
             }
-            let mut capabilities = vec!["tasks", "attemptHooks", "lanes", "expansion"];
+            let mut capabilities = vec![
+                "tasks",
+                "attemptHooks",
+                "attemptSettled",
+                "lanes",
+                "expansion",
+            ];
             let result_bytes = policy
                 .as_ref()
                 .and_then(|p| p.max_result_bytes)
@@ -449,11 +457,13 @@ impl Session {
                 tasks,
                 loops,
                 await_completion,
+                observe_attempts,
             } => Input::Start {
                 priority,
                 tasks,
                 loops,
                 await_completion,
+                observe_attempts,
             },
             Call::Respond { invocation, .. } if self.jobs.draining(invocation) => {
                 return vec![invalid(id, "STALE_INVOCATION", "callback already returned")];

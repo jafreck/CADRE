@@ -152,6 +152,7 @@ fn start(priority: i32, tasks: Vec<Task>) -> Input {
         tasks,
         loops: vec![],
         await_completion: false,
+        observe_attempts: false,
     }
 }
 
@@ -182,6 +183,39 @@ fn agent_failed(invocation: u32, code: &str, retry_after_ms: Option<u32>) -> Inp
         invocation,
         code: code.into(),
         retry_after_ms,
+    }
+}
+
+#[test]
+fn settlement_observers_distinguish_backoff_from_terminal_failure() {
+    use cadre_runtime::AttemptStatus;
+    let mut s = Scheduler::default();
+    let mut graph = start(0, vec![planner()]);
+    if let Input::Start {
+        observe_attempts, ..
+    } = &mut graph
+    {
+        *observe_attempts = true;
+    }
+    s.advance(0, graph).unwrap();
+    for (id, status) in [(1, AttemptStatus::Retrying), (2, AttemptStatus::Failed)] {
+        let step = s
+            .advance(id as u64 * 11, agent_failed(id, "INVALID_RESULT", None))
+            .unwrap();
+        assert_eq!(
+            step.actions[0],
+            (
+                1,
+                Action::AttemptSettled {
+                    invocation: id,
+                    status,
+                    message: Some("INVALID_RESULT".into()),
+                }
+            )
+        );
+        if id == 1 {
+            s.advance(21, Input::Tick).unwrap();
+        }
     }
 }
 
@@ -699,6 +733,7 @@ fn completion_acknowledgements_are_scoped_and_gate_publication() {
         tasks: vec![task("first", &[]), task("consumer", &["first"])],
         loops: vec![],
         await_completion: true,
+        observe_attempts: false,
     };
     scheduler.advance(0, graph.clone()).unwrap();
     let acknowledge = |run, invocation, success| Input::Acknowledged {
@@ -985,6 +1020,7 @@ fn looping(body: &str, repair: &str, max_iterations: u8) -> Input {
             max_iterations,
         }],
         await_completion: false,
+        observe_attempts: false,
     }
 }
 

@@ -35,6 +35,7 @@ pub enum Input {
         tasks: Vec<Task>,
         loops: Vec<VerificationLoop>,
         await_completion: bool,
+        observe_attempts: bool,
     },
     Respond {
         run: u32,
@@ -89,6 +90,16 @@ fn first_iteration(iteration: &u8) -> bool {
     *iteration == initial_iteration()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum AttemptStatus {
+    Success,
+    Failed,
+    Cancelled,
+    Retrying,
+    Repairing,
+}
+
 #[derive(Debug, PartialEq, Serialize, JsonSchema)]
 #[serde(
     tag = "type",
@@ -123,6 +134,12 @@ pub enum Action {
     AttemptCompleted {
         invocation: u32,
     },
+    AttemptSettled {
+        invocation: u32,
+        status: AttemptStatus,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
     Cancel {
         invocation: u32,
     },
@@ -155,6 +172,7 @@ struct Run {
     grants: BTreeMap<u32, Grant>,
     building: Option<String>,
     await_completion: bool,
+    observe_attempts: bool,
 }
 
 impl Run {
@@ -275,6 +293,18 @@ impl Scheduler {
                     actions.push((run, Action::Cancel { invocation }));
                 }
             }
+            if state.observe_attempts {
+                for &invocation in state.grants.keys() {
+                    actions.push((
+                        run,
+                        Action::AttemptSettled {
+                            invocation,
+                            status: AttemptStatus::Cancelled,
+                            message: None,
+                        },
+                    ));
+                }
+            }
         }
         for run in self.runs.into_keys() {
             actions.push((
@@ -300,6 +330,7 @@ impl Scheduler {
                 tasks,
                 loops,
                 await_completion,
+                observe_attempts,
             } => {
                 let max_invocations = MAX_TASKS as u32
                     * (2 * u32::from(MAX_ITERATIONS)).max(1 + 2 * u32::from(MAX_RETRIES));
@@ -318,6 +349,7 @@ impl Scheduler {
                         grants: BTreeMap::new(),
                         building: None,
                         await_completion,
+                        observe_attempts,
                     },
                 );
                 self.progress(run, &mut actions);
@@ -394,6 +426,7 @@ impl Scheduler {
                 let state = self.runs.get_mut(&run).unwrap();
                 let index = state.grants[&invocation].task;
                 let mut failure = error;
+                let mut status = AttemptStatus::Success;
                 if failure.is_none() && !state.stopping() {
                     let mode = state.workflow.mode(index);
                     if (mode == CompletionMode::Portable) != output.is_some() {
@@ -404,7 +437,7 @@ impl Scheduler {
                         .validate(index, output.as_ref(), verification)
                     {
                         Err(message) => failure = Some(message.into()),
-                        Ok(false) => {} // A failed verification scheduled a repair.
+                        Ok(false) => status = AttemptStatus::Repairing,
                         Ok(true) if state.await_completion => {
                             state.grants.get_mut(&invocation).unwrap().awaiting_ack = true;
                             actions.push((run, Action::AttemptCompleted { invocation }));
@@ -413,7 +446,7 @@ impl Scheduler {
                     }
                 }
                 if state.invoked(invocation) {
-                    self.settle(run, invocation, failure, &mut actions);
+                    self.settle(run, invocation, status, failure, &mut actions);
                 }
                 run
             }
@@ -434,6 +467,7 @@ impl Scheduler {
                 self.settle(
                     run,
                     invocation,
+                    AttemptStatus::Success,
                     (!success).then(|| "Completion hook failed".into()),
                     &mut actions,
                 );
@@ -448,17 +482,17 @@ impl Scheduler {
                 self.check_active(run, invocation)?;
                 let state = self.runs.get_mut(&run).unwrap();
                 let index = state.grants[&invocation].task;
-                let failure = if !state.stopping()
+                let status = if !state.stopping()
                     && let Some(delay) = state.workflow.retry(index, &code, retry_after_ms)
                 {
                     state
                         .deadlines
                         .insert(index, now.saturating_add(delay.into()));
-                    None
+                    AttemptStatus::Retrying
                 } else {
-                    Some(code)
+                    AttemptStatus::Failed
                 };
-                self.settle(run, invocation, failure, &mut actions);
+                self.settle(run, invocation, status, Some(code), &mut actions);
                 run
             }
         };
@@ -481,6 +515,7 @@ impl Scheduler {
         &mut self,
         run: u32,
         invocation: u32,
+        status: AttemptStatus,
         error: Option<String>,
         actions: &mut Vec<(u32, Action)>,
     ) {
@@ -490,7 +525,26 @@ impl Scheduler {
             .lanes
             .get_mut(&state.workflow.definition.tasks[index].lane)
             .unwrap() += 1;
-        if let Some(message) = error {
+        let status = if state.stopping() {
+            AttemptStatus::Cancelled
+        } else if error.is_some() && status != AttemptStatus::Retrying {
+            AttemptStatus::Failed
+        } else {
+            status
+        };
+        if state.observe_attempts {
+            actions.push((
+                run,
+                Action::AttemptSettled {
+                    invocation,
+                    message: error.clone(),
+                    status,
+                },
+            ));
+        }
+        if status == AttemptStatus::Failed
+            && let Some(message) = error
+        {
             state.stop(
                 run,
                 Outcome::Failed {
