@@ -154,7 +154,14 @@ impl Sandbox {
         } else if let Some(relative) = launch.program.strip_prefix("/tools/") {
             Path::new("tools").join(relative)
         } else {
-            launch.program.into()
+            #[cfg(windows)]
+            let program = super::grants::windows_program(
+                &crate::windows::system()?,
+                Path::new(&launch.program),
+            )?;
+            #[cfg(unix)]
+            let program = launch.program.into();
+            program
         };
         Ok(Plan {
             work,

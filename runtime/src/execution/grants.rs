@@ -203,6 +203,30 @@ pub(super) fn check_mount_aliases<'a>(files: impl Iterator<Item = &'a File>) -> 
     Ok(())
 }
 
+// GetSystemDirectoryW and callers can spell System32 with different casing.
+// Rebuild the path from the trusted directory for both validation and launch.
+#[cfg(any(windows, test))]
+pub(super) fn windows_program(system: &Path, exe: &Path) -> io::Result<PathBuf> {
+    let matches = |candidate: &Path| {
+        exe.iter()
+            .map(|part| part.to_ascii_lowercase())
+            .eq(candidate.iter().map(|part| part.to_ascii_lowercase()))
+    };
+    let powershell = system.join("WindowsPowerShell/v1.0/powershell.exe");
+    if matches(&powershell) {
+        return Ok(powershell);
+    }
+    if let Some(file) = exe.file_name().and_then(|s| s.to_str())
+        && valid_name(file, b".+")
+    {
+        let candidate = system.join(file);
+        if matches(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    Err(denied("expected Windows system executable"))
+}
+
 impl Sandbox {
     pub(super) fn tool(&self, program: &str) -> io::Result<Option<&Tool>> {
         let name = if program == "/tool" {
@@ -263,9 +287,7 @@ impl Sandbox {
                 exe.parent().and_then(Path::to_str),
                 Some("/bin" | "/usr/bin")
             );
-            #[cfg(windows)]
-            let allowed = exe.parent() == Some(crate::windows::system()?.as_path())
-                || exe == crate::windows::system()?.join("WindowsPowerShell/v1.0/powershell.exe");
+            #[cfg(unix)]
             if !allowed
                 || (!cfg!(target_os = "linux")
                     && !exe
@@ -275,6 +297,8 @@ impl Sandbox {
             {
                 return Err(denied("expected OS executable or authorized tool"));
             }
+            #[cfg(windows)]
+            let exe = windows_program(&crate::windows::system()?, exe)?;
             exe.metadata()?
         };
         #[cfg(unix)]
@@ -288,5 +312,30 @@ impl Sandbox {
             return Err(denied("not an executable file"));
         }
         Ok(())
+    }
+}
+
+#[test]
+fn windows_system_programs_accept_case_variants_but_not_other_directories() {
+    let system = Path::new("C:/Windows/system32");
+    for name in [
+        "cmd.exe",
+        "findstr.exe",
+        "WindowsPowerShell/v1.0/powershell.exe",
+    ] {
+        let requested = Path::new("C:/WINDOWS/System32").join(name);
+        assert_eq!(
+            windows_program(system, &requested).unwrap(),
+            system.join(name)
+        );
+    }
+    for name in [
+        "cmd.exe",
+        "D:/Windows/System32/cmd.exe",
+        "C:/Windows/System32/../cmd.exe",
+        "C:/Windows/System32/other/cmd.exe",
+        "C:/Windows/System32/WindowsPowerShell/v1.0/other.exe",
+    ] {
+        assert!(windows_program(system, Path::new(name)).is_err());
     }
 }
