@@ -10,7 +10,7 @@ from cadre import (Attempt, Checkout, CompletedAttempt, Context, RuntimeFailure,
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = str(ROOT / "target/debug/cadre-runtime")
-PEER = str(ROOT / "tests/peer.py")
+PEER = str(ROOT / "tests/fixtures/peer.py")
 
 
 class SessionTests(unittest.IsolatedAsyncioTestCase):

@@ -10,7 +10,7 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
-from transcript import channels
+from tests.transcript import channels
 
 
 def request(child: subprocess.Popen[str], index: int, method: str, **params: object) -> None:
@@ -20,7 +20,7 @@ def request(child: subprocess.Popen[str], index: int, method: str, **params: obj
 
 
 def policy(root: Path, logs: Path) -> dict:
-    return {"root": str(root), "writable": True, "tool": str(Path("tests/acp_peer.py").resolve()),
+    return {"root": str(root), "writable": True, "tool": str(Path("tests/fixtures/acp_peer.py").resolve()),
             "transcriptDirectory": str(logs)}
 
 
@@ -182,7 +182,7 @@ def scoped_bulk_before_finish(root: Path) -> None:
 
 
 def service_group(root: Path) -> None:
-    code = Path("tests/oracle.py").read_text()
+    code = Path("tests/fixtures/oracle.py").read_text()
 
     def launch(mode: str) -> dict:
         return {"program": "/usr/bin/python3", "args": ["-I", "-c", code, mode]}

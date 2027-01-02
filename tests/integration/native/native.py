@@ -13,12 +13,12 @@ def launch(mode: str) -> Launch:
 
 
 async def main(root: str, logs: str, commands: str) -> None:
-    oracle = Path("tests/oracle.py").read_text()
+    oracle = Path("tests/fixtures/oracle.py").read_text()
 
     def args(mode: str) -> list[str]:
         return ["-I", "-c", oracle, mode]
 
-    policy: Policy = {"root": root, "writable": True, "tool": str(Path("tests/acp_peer.py").resolve()),
+    policy: Policy = {"root": root, "writable": True, "tool": str(Path("tests/fixtures/acp_peer.py").resolve()),
                       "commandDirectory": commands, "services": {"oracle": {"program": "/usr/bin/python3", "args": args("serve")}},
                       "transcriptDirectory": logs, "maxResultBytes": 9 * 1024**2}
     async with Session(runtime=os.environ.get("CADRE_RUNTIME"), policy=policy) as session:
@@ -112,7 +112,7 @@ async def main(root: str, logs: str, commands: str) -> None:
         assert not consumed
         print("beginend 150; recorded 150; invalid blocked")
 
-        roles = json.loads(Path("tests/role-schemas.json").read_text())
+        roles = json.loads(Path("tests/fixtures/role-schemas.json").read_text())
         for name, case in roles.items():
             schema = roles[case.get("schemaFrom", name)]["schema"]
             request: Agent = {"prompt": json.dumps(case["valid"]),

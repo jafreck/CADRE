@@ -18,7 +18,7 @@ const verified = db.prepare("SELECT * FROM verified").get();
 const attemptId = (event: Attempt) => `${phase}:${event.invocation}`;
 const tracked = new Set(["plan", "implement", "verify", "repair", "publish"]);
 const recording = scenario === "recorded" && !saved;
-const policy = { root: resolve(root, "branches"), writable: true, tool: resolve("tests/acp_peer.py"),
+const policy = { root: resolve(root, "branches"), writable: true, tool: resolve("tests/fixtures/acp_peer.py"),
   commandDirectory: resolve(root, "commands", phase),
   transcriptDirectory: recording ? resolve(root, "logs") : null };
 await using session = await Session.open({
@@ -134,7 +134,7 @@ async function edit(ctx: Context, name: string, mode: string) {
   return commit.head;
 }
 
-const workPlan: Record<string, unknown> = JSON.parse(readFileSync("tests/work-plan.json", "utf8"));
+const workPlan: Record<string, unknown> = JSON.parse(readFileSync("tests/fixtures/work-plan.json", "utf8"));
 function decodePlan(value: unknown) {
   assert(value && typeof value === "object" && "edit" in value && typeof value.edit === "string" &&
     "details" in value && typeof value.details === "string");

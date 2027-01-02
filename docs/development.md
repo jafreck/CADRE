@@ -19,17 +19,21 @@ make release-check  # build target/packages and exercise both offline installati
 
 For just the packages, run the `npm ci` step and `make release-check`.
 `make packages` builds without exercising the installed SDKs.
-The Makefile exports `CADRE_RUNTIME` to examples that explicitly opt into
-the development executable; neither SDK reads that variable itself.
+The [standalone examples](../examples/) use installed packages. The paired
+integration scenarios live in `tests/integration/`, with shared test data and
+peers in `tests/fixtures/`. For source runs, Make links the Node SDK under
+`tests/node_modules/`, sets `PYTHONPATH` for Python and exports `CADRE_RUNTIME`
+to scenarios that opt into the development executable. Neither SDK reads that
+variable itself. Clean-install checks run without the link or these variables.
 
 `make check` includes scheduling demonstrations, Rust formatting, Clippy, Rust and
 pipe tests, TypeScript compilation, Pyright, and both SDK suites. The SDK tests
-also use a [deliberately broken peer](../tests/peer.py) for lifecycle faults.
+also use a [deliberately broken peer](../tests/fixtures/peer.py) for lifecycle faults.
 
 `make factory` includes the mandatory `make native-check`, which fails
-if confinement is unavailable. It exercises [one test peer](../tests/acp_peer.py)
-through the Rust library, raw pipe, [Node](../node/native.ts) and
-[Python](../python/native.py). Both SDKs cover early callback return,
+if confinement is unavailable. It exercises [one test peer](../tests/fixtures/acp_peer.py)
+through the Rust library, raw pipe, [Node](../tests/integration/native/native.ts) and
+[Python](../tests/integration/native/native.py). Both SDKs cover early callback return,
 a competing quota key while four agents wait, non-pair check groups,
 service exit, complete command output beyond 70,000 bytes and a final
 sentinel beyond 8 MiB of agent text.
@@ -98,9 +102,9 @@ round trip. The SDK awaits the before hook locally when handling `invoke`.
 ## SDK parity: run the same workflow twice
 
 `make sdk-parity` builds once, runs
-[Node](../node/sdk-parity.ts) and [Python](../python/sdk_parity.py), and compares
+[Node](../tests/integration/sdk-parity/sdk-parity.ts) and [Python](../tests/integration/sdk-parity/sdk_parity.py), and compares
 `target/node.trace` and `target/python.trace` with the same
-[expected trace](../tests/sdk-parity.txt) as the Rust virtual-clock test.
+[expected trace](../tests/integration/sdk-parity/sdk-parity.txt) as the Rust virtual-clock test.
 
 `build` holds the slot behind an explicit barrier. A background run (-1),
 an urgent run (+1) and a waiter (+2) enter that same session. The waiter is
@@ -115,14 +119,14 @@ not submission order or a sorted event list.
 make factory
 ```
 
-The [harness](../tests/factory.py) runs [Node](../node/factory.ts) and
-[Python](../python/factory.py) against disposable repositories and a SQLite
+The [harness](../tests/integration/factory/test_factory.py) runs [Node](../tests/integration/factory/factory.ts) and
+[Python](../tests/integration/factory/factory.py) against disposable repositories and a SQLite
 ledger. No real model, account, network connection or publication target
 is needed. The agents are deterministic; the checkouts, commits, offline
 commands, process deaths and restarts are real.
 
 1. A scan holds the first slot. The higher-priority planner wins the next
-   grant. Rust validates one fragmented [WorkPlan](../tests/work-plan.json)
+   grant. Rust validates one fragmented [WorkPlan](../tests/fixtures/work-plan.json)
    with a 100,000-byte details field. Factory uses attempt hooks to record
    selected starts and results in SQLite. It reserves and settles each launch
    and records the intended parent and file identity before committing.
@@ -180,14 +184,14 @@ removed after validation; their commit IDs in these reports are not Cadre commit
 make integration
 ```
 
-This runs the SDK parity and Factory checks, compares [Node](../node/scheduling.ts) and
-[Python](../python/scheduling.py) grant and join traces, and exercises two ways
-of recovering work. [Factory](../tests/factory.py) records selected results
-through hooks. The [migration example](../tests/migration.py) records Git
+This runs the SDK parity and Factory checks, compares [Node](../tests/integration/scheduling/scheduling.ts) and
+[Python](../tests/integration/scheduling/scheduling.py) grant and join traces, and exercises two ways
+of recovering work. [Factory](../tests/integration/factory/test_factory.py) records selected results
+through hooks. The [migration test](../tests/integration/migration/test_migration.py) records Git
 receipts directly. Both construct fresh graphs through the public SDKs;
 neither needs a private repository, live model or publication target.
 
-The [Node migration](../node/migration.ts) and [Python migration](../python/migration.py)
+The [Node migration](../tests/integration/migration/migration.ts) and [Python migration](../tests/integration/migration/migration.py)
 alternate hosts after a replan and again for selective undo. They verify
 the merged candidate privately before advancing the integration branch.
 A verified receipt lets the next host reconcile an interruption on either
@@ -214,7 +218,7 @@ python3 tests/distribution.py --providers-only \
 
 Use the actual executables, not installers or shell wrappers. The
 provider job checks the archive hashes before
-running both. [Qualification](../tests/qualify.py) uses real ACP clients and
+running both. [Qualification](../tests/integration/native/qualify.py) uses real ACP clients and
 controlled loopback model responses with no account credentials. The
 network grant shares the host network, not a loopback-only allowlist.
 

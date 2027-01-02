@@ -9,11 +9,11 @@ import { AgentError, Session, task, VerificationError, type Agent, type Context,
 const root = await mkdtemp(`${tmpdir()}/cadre-`);
 const logs = await mkdtemp(`${tmpdir()}/cadre-logs-`);
 const commands = await mkdtemp(`${tmpdir()}/cadre-commands-`);
-const oracle = await readFile("tests/oracle.py", "utf8");
+const oracle = await readFile("tests/fixtures/oracle.py", "utf8");
 const compare = (mode: string) => ({ program: "/usr/bin/python3", args: ["-I", "-c", oracle, mode] });
 try {
   await using session = await Session.open({ runtime: process.env.CADRE_RUNTIME, policy: {
-    root, writable: true, tool: resolve("tests/acp_peer.py"), transcriptDirectory: logs, maxResultBytes: 9 * 1024 ** 2,
+    root, writable: true, tool: resolve("tests/fixtures/acp_peer.py"), transcriptDirectory: logs, maxResultBytes: 9 * 1024 ** 2,
     commandDirectory: commands, services: { oracle: compare("serve") },
   } });
   const { proof } = await session.verify();
@@ -85,7 +85,7 @@ try {
   console.log("beginend 150; recorded 150; invalid blocked");
 
   const roles: Record<string, { schema?: Record<string, unknown>; schemaFrom?: string; valid: unknown; invalid: unknown }> =
-    JSON.parse(await readFile("tests/role-schemas.json", "utf8"));
+    JSON.parse(await readFile("tests/fixtures/role-schemas.json", "utf8"));
   for (const [name, { schemaFrom, valid, invalid }] of Object.entries(roles)) {
     const source = roles[schemaFrom ?? name]?.schema;
     assert(source);

@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 
 from cadre import Agent, ExecutionCancelled, Launch, Policy, Session
-from transcript import channels
+from tests.transcript import channels
 
 ANSWER = {"edit": "CADRE_OK", "details": "x" * 70000}
 FRAGMENTS = ['{"edit":', '"CADRE_OK","details":"', ANSWER["details"], '"}']
@@ -46,7 +46,7 @@ def gemini(body: dict, first: bool, title: bool) -> list[dict]:
 
 
 async def node(policy: Policy, launch: Launch, agent: Agent) -> dict:
-    child = await asyncio.create_subprocess_exec("node", "node/qualify.ts", stdin=asyncio.subprocess.PIPE,
+    child = await asyncio.create_subprocess_exec("node", Path(__file__).with_name("qualify.ts"), stdin=asyncio.subprocess.PIPE,
                                                  stdout=asyncio.subprocess.PIPE)
     data = json.dumps({"policy": policy, "launch": launch, "agent": agent}).encode()
     stdout, _ = await child.communicate(data)

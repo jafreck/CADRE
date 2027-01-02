@@ -46,7 +46,7 @@ async def measure(root: Path, logs: Path) -> None:
         start = perf_counter_ns()
         async with Session():
             startup.append(perf_counter_ns() - start)
-    async with Session(policy={"root": str(root), "writable": True, "tool": str(Path("tests/acp_peer.py").resolve()),
+    async with Session(policy={"root": str(root), "writable": True, "tool": str(Path("tests/fixtures/acp_peer.py").resolve()),
                                "transcriptDirectory": str(logs)}) as session:
         for _ in range(100):
             start = perf_counter_ns()

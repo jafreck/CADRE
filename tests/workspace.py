@@ -26,7 +26,7 @@ def setup(root: Path) -> str:
     (repo / "value").write_text("initial")
     for name in ["left", "right"]:
         (repo / name).touch()
-    (repo / "check.py").write_bytes((ROOT / "tests/offline_check.py").read_bytes())
+    (repo / "check.py").write_bytes((ROOT / "tests/fixtures/offline_check.py").read_bytes())
     git(repo, "add", ".")
     git(repo, "commit", "-qm", "Initial fixture")
     return git(repo, "rev-parse", "HEAD")

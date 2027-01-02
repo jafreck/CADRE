@@ -32,8 +32,8 @@ child ID. `source` is a scheduled manifest task. Its synchronous, pure
 builder returns a list of tasks with unique IDs across the run and
 dependencies on the source or one another. Nest expansions up to 16 levels.
 Rust validates the whole graph before granting any child. See
-[Node](../node/scheduling.ts) and
-[Python](../python/scheduling.py) examples of weighted graphs and keyed results.
+[Node](../tests/integration/scheduling/scheduling.ts) and
+[Python](../tests/integration/scheduling/scheduling.py) examples of weighted graphs and keyed results.
 
 ## Git workspaces
 
@@ -186,6 +186,6 @@ Check the actual Git head or publication sink, exclude competing writers,
 then build a graph of the remaining valid work. Cadre never reads the
 application's records or replays work after a restart.
 
-See the Factory applications in [Node](../node/factory.ts) and
-[Python](../python/factory.py) for a shared application ledger, and the
-[migration example](../tests/migration.py) for recovery without hooks.
+The [Factory integration test](../tests/integration/factory/) shares an application
+ledger across SDKs. The [migration test](../tests/integration/migration/) exercises
+recovery without hooks. Run them with `make factory` and `make migration`.

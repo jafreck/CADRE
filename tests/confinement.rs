@@ -13,7 +13,7 @@ fn fixture(dir: &tempfile::TempDir) -> std::sync::Arc<Sandbox> {
     Sandbox::new(Policy {
         root: dir.path().into(),
         writable: true,
-        tool: Some(std::fs::canonicalize("tests/acp_peer.py").unwrap()),
+        tool: Some(std::fs::canonicalize("tests/fixtures/acp_peer.py").unwrap()),
         ..Policy::default()
     })
     .unwrap()
@@ -500,7 +500,7 @@ fn recording_fixture(dir: &tempfile::TempDir) -> std::sync::Arc<Sandbox> {
         writable: true,
         command_directory: Some(logs),
         transcript_directory: Some(transcripts),
-        tool: Some(fs::canonicalize("tests/acp_peer.py").unwrap()),
+        tool: Some(fs::canonicalize("tests/fixtures/acp_peer.py").unwrap()),
         ..Default::default()
     })
     .unwrap()

@@ -47,44 +47,42 @@ def exercise(app: Path, providers: dict[str, Path | None], *, providers_only: bo
         assert run(installed, "schema") == (DIST / "protocol.json").read_text()
     print("Both installed executables match:", run(node_runtime, "--version").strip())
 
-    # Copy only the application files, never an SDK source directory or dev binary.
-    def copy(folder: str, names: str) -> None:
-        (app / folder).mkdir(exist_ok=True)
-        for name in names.split():
-            shutil.copy(ROOT / folder / name, app / folder)
-
-    copy("node", "qualify.ts")
-    copy("tests", "qualify.py transcript.py")
+    # Never copy SDK sources, the local package link or a development binary.
+    scenarios = Path("tests/integration")
+    for folder in (scenarios, Path("tests/fixtures"), Path("examples")):
+        shutil.copytree(ROOT / folder, app / folder, ignore=shutil.ignore_patterns("__pycache__"))
+    for helper in ("transcript.py", "workspace.py", "baseline.py"):
+        shutil.copy(ROOT / "tests" / helper, app / "tests")
+    qualify = (python, "-m", "tests.integration.native.qualify")
     for name, tool in providers.items():
         if tool is not None:
-            print(run(python, "tests/qualify.py", name, tool.resolve(strict=True)), end="")
+            print(run(*qualify, name, tool.resolve(strict=True)), end="")
     if providers_only:
         return
 
-    copy("node", "sdk-parity.ts scheduling.ts native.ts factory.ts migration.ts")
-    copy("python", "sdk_parity.py scheduling.py native.py factory.py migration.py")
-    copy("tests", "factory.py migration.py workspace.py offline_check.py oracle.py acp_peer.py "
-                  "work-plan.json role-schemas.json peer.py baseline.py")
     (app / "target").mkdir()
     run(TOOLS / ".bin/tsc", "--noEmit", "--strict", "--target", "esnext", "--module", "nodenext",
         "--allowImportingTsExtensions", "--typeRoots", TOOLS / "@types", "--types", "node",
-        *sorted((app / "node").glob("*.ts")))
-    run(TOOLS / ".bin/pyright", "--pythonpath", python, "python")
+        *sorted((app / scenarios).glob("*/*.ts")))
+    run(TOOLS / ".bin/pyright", "--pythonpath", python, scenarios, "examples/python")
 
+    assert run("node", "examples/node/word-count.mjs") == run(python, "examples/python/word_count.py") == "5\n"
     for name in ("sdk-parity", "scheduling", "native"):
-        node = run("node", f"node/{name}.ts")
-        assert node == run(python, "python/" + name.replace("-", "_") + ".py")
+        folder = scenarios / name
+        node = run("node", folder / f"{name}.ts")
+        assert node == run(python, folder / (name.replace("-", "_") + ".py"))
         if name == "sdk-parity":
-            assert node == (ROOT / "tests/sdk-parity.txt").read_text()
+            assert node == (app / folder / "sdk-parity.txt").read_text()
         print(node, end="")
-    for command in (("node", "node/sdk-parity.ts"), (python, "python/sdk_parity.py")):
-        bad = subprocess.run([*command, app / "tests/peer.py"], cwd=app, env={**env, "CADRE_TEST_BAD_VERSION": "1"},
+    parity = scenarios / "sdk-parity"
+    for command in (("node", parity / "sdk-parity.ts"), (python, parity / "sdk_parity.py")):
+        bad = subprocess.run([*command, app / "tests/fixtures/peer.py"], cwd=app, env={**env, "CADRE_TEST_BAD_VERSION": "1"},
                              timeout=10, text=True, capture_output=True)
         assert bad.returncode != 0 and not bad.stdout and "Incompatible runtime" in bad.stderr, bad
     for test in ("factory", "migration"):
-        print(run(python, f"tests/{test}.py"), end="")
+        print(run(python, "-m", f"tests.integration.{test}.test_{test}"), end="")
     print(run(python, "tests/baseline.py"), end="")
-    print(run(python, "tests/qualify.py", "fixture", app / "tests/acp_peer.py"), end="")
+    print(run(*qualify, "fixture", app / "tests/fixtures/acp_peer.py"), end="")
 
 
 if __name__ == "__main__":

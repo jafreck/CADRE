@@ -1,17 +1,25 @@
 runtime := $(CURDIR)/target/debug/cadre-runtime
 export CADRE_RUNTIME := $(runtime)
 tools := node/node_modules/.bin
+scenarios := tests/integration
+local-sdk := tests/node_modules/@cadre-dev/sdk
+.DEFAULT_GOAL := sdk-parity
+
+# Keep the same package imports in source and clean-install scenarios.
+$(local-sdk):
+	mkdir -p $(@D)
+	ln -s ../../../node $@
 
 .PHONY: sdk-parity factory integration migration scheduling build check native-check wire packages release-check
-sdk-parity: build
-	node node/sdk-parity.ts "$(runtime)" > target/node.trace
-	python3 python/sdk_parity.py "$(runtime)" > target/python.trace
-	diff -u tests/sdk-parity.txt target/node.trace
-	diff -u tests/sdk-parity.txt target/python.trace
+sdk-parity: build $(local-sdk)
+	node $(scenarios)/sdk-parity/sdk-parity.ts "$(runtime)" > target/node.trace
+	PYTHONPATH=python python3 $(scenarios)/sdk-parity/sdk_parity.py "$(runtime)" > target/python.trace
+	diff -u $(scenarios)/sdk-parity/sdk-parity.txt target/node.trace
+	diff -u $(scenarios)/sdk-parity/sdk-parity.txt target/python.trace
 	cat target/node.trace
 
 factory: native-check
-	PYTHONPATH=python python3 tests/factory.py
+	PYTHONPATH=python python3 -m tests.integration.factory.test_factory
 
 integration: check factory migration
 
@@ -23,12 +31,12 @@ packages:
 release-check: packages
 	python3 tests/distribution.py
 
-migration: build
-	timeout 90s env PYTHONPATH=python python3 tests/migration.py
+migration: build $(local-sdk)
+	timeout 90s env PYTHONPATH=python python3 -m tests.integration.migration.test_migration
 
-scheduling: build
-	timeout 30s node node/scheduling.ts > target/scheduling-node.trace
-	timeout 30s python3 python/scheduling.py > target/scheduling-python.trace
+scheduling: build $(local-sdk)
+	timeout 30s node $(scenarios)/scheduling/scheduling.ts > target/scheduling-node.trace
+	timeout 30s env PYTHONPATH=python python3 $(scenarios)/scheduling/scheduling.py > target/scheduling-python.trace
 	diff -u target/scheduling-node.trace target/scheduling-python.trace
 	cat target/scheduling-node.trace
 
@@ -40,17 +48,18 @@ check: sdk-parity scheduling
 	cargo clippy --locked --all-targets -- -D warnings
 	cargo test --locked --lib --bins --test scheduler --test pipe
 	npm --prefix node run build
+	$(tools)/tsc -p tests
 	npm --prefix node test
-	PYTHONPATH=python:tests $(tools)/pyright --pythonversion 3.12 python tests/*.py tools/*.py
+	PYTHONPATH=python $(tools)/pyright --pythonversion 3.12 python tests examples/python tools/*.py
 	python3 -X dev -W error -m unittest discover -s python
 
-native-check: build
+native-check: build $(local-sdk)
 	cargo test --locked --test confinement
 	timeout 40s env PYTHONPATH=python python3 tests/workspace.py
-	timeout 45s env PYTHONPATH=python python3 tests/leases.py
-	timeout 30s python3 tests/native_pipe.py
-	timeout 30s node node/native.ts > target/native-node.trace
-	timeout 30s python3 python/native.py > target/native-python.trace
+	timeout 45s env PYTHONPATH=python python3 -m tests.integration.native.leases
+	timeout 30s python3 -m tests.integration.native.native_pipe
+	timeout 30s node $(scenarios)/native/native.ts > target/native-node.trace
+	timeout 30s env PYTHONPATH=python python3 $(scenarios)/native/native.py > target/native-python.trace
 	diff -u target/native-node.trace target/native-python.trace
 	cat target/native-node.trace
 

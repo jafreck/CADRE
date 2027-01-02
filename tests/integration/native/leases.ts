@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { resolve } from "node:path";
-import { Session, task } from "./src/cadre.ts";
+import { Session, task } from "@cadre-dev/sdk";
 
 const [, , root, base] = process.argv;
 if (!root || !base) throw new Error("Run make native-check");

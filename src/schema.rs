@@ -251,7 +251,7 @@ mod tests {
     #[test]
     fn role_schemas_preserve_valid_results_and_reject_invalid_ones() {
         let roles: BTreeMap<String, Value> =
-            serde_json::from_str(include_str!("../tests/role-schemas.json")).unwrap();
+            serde_json::from_str(include_str!("../tests/fixtures/role-schemas.json")).unwrap();
         for (role, case) in &roles {
             let source = case["schemaFrom"].as_str().unwrap_or(role);
             let validator = Schema(roles[source]["schema"].clone()).compile().unwrap();

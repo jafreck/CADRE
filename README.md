@@ -18,6 +18,9 @@ Download `cadre-linux-x64-gnu` from a passing Cadre Actions run, or
 Set `DIST` to the absolute path of the unpacked artifact or the local
 `target/packages` directory. In a new application directory, choose one
 SDK below. Both examples count the words in two documents and print `5`.
+You can also copy [word-count.mjs](examples/node/word-count.mjs) or
+[word_count.py](examples/python/word_count.py) to your application directory
+and run `node word-count.mjs` or `.venv/bin/python word_count.py` after installation.
 
 ### Node.js
 
@@ -113,9 +116,7 @@ and `ctx.retry`.
   to record business facts in your own store. After interruption, reconcile
   external effects and submit a new graph with only the remaining tasks.
 
-For complete applications, see the Factory example
-([Node](node/factory.ts), [Python](python/factory.py)) and the migration
-example using an application-owned ledger
-([Node](node/migration.ts), [Python](python/migration.py)).
-See the [developer guide](docs/development.md) for building, running the
-examples and [provider qualification](docs/development.md#provider-qualification).
+The [developer guide](docs/development.md) covers building the SDKs,
+running the [Factory](tests/integration/factory/) and
+[migration](tests/integration/migration/) integration tests, and
+[provider qualification](docs/development.md#provider-qualification).

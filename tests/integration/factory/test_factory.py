@@ -6,7 +6,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from workspace import ROOT, git, setup
+from tests.workspace import ROOT, git, setup
 
 RECOVERY = {
     "success": ("interrupt",),
@@ -68,7 +68,8 @@ def run(root: Path, host: str, case: str) -> dict:
     db = sqlite3.connect(root / "ledger.db", isolation_level=None)
     db.row_factory = sqlite3.Row
     db.executescript(LEDGER)
-    commands = {"node": ["node", "node/factory.ts"], "python": [sys.executable, "python/factory.py"]}
+    commands = {"node": ["node", str(Path(__file__).with_name("factory.ts"))],
+                "python": [sys.executable, str(Path(__file__).with_name("factory.py"))]}
     (root / "commands/refuse").mkdir(mode=0o700, parents=True)
     success = case in RECOVERY
     if success:

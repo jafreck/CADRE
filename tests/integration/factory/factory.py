@@ -208,7 +208,7 @@ async def execute(session: Session) -> None:
     proof = (await session.use(lease).verify()).get("proof")
     assert proof and proof["networkDenied"] and proof["protectedWriteDenied"] and proof["workspaceWritable"]
     db.execute("INSERT INTO openings VALUES (?, ?, ?)", (phase, lease.head, json.dumps(proof)))
-    schema = json.loads(Path("tests/work-plan.json").read_text())
+    schema = json.loads(Path("tests/fixtures/work-plan.json").read_text())
 
     async def plan(ctx: Context) -> WorkPlan:
         assert not saved, "planner unavailable after restart"
@@ -306,7 +306,7 @@ async def execute(session: Session) -> None:
 async def main() -> None:
     policy: Policy = {"root": str(root / "branches"), "writable": True,
                        "commandDirectory": str(root / "commands" / phase),
-                       "tool": str(Path("tests/acp_peer.py").resolve())}
+                       "tool": str(Path("tests/fixtures/acp_peer.py").resolve())}
     if scenario == "recorded" and phase == "interrupt":
         policy["transcriptDirectory"] = str(root / "logs")
     async with Session(runtime=os.environ.get("CADRE_RUNTIME"), policy=policy, repository=str(root / "repo"),

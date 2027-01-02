@@ -12,7 +12,7 @@ from cadre import Context, Session, Task, expand
 root = Path(sys.argv[1])
 repo = root / "repo"
 ref = "refs/heads/migration"
-roles = json.loads(Path("tests/role-schemas.json").read_text())
+roles = json.loads(Path("tests/fixtures/role-schemas.json").read_text())
 db = sqlite3.connect(root / "migration.db", isolation_level=None)
 prior: dict[str, str] = dict(db.execute("SELECT name, value FROM receipts"))
 grants: list[str] = []
@@ -217,7 +217,7 @@ async def prepare() -> str | None:
         record("undo", pin)
     async with Session(runtime=os.environ.get("CADRE_RUNTIME"), repository=str(repo), lanes={"default": 2},
                        policy={"root": str(root / "branches"), "writable": True,
-                               "tool": str(Path("tests/acp_peer.py").resolve()),
+                               "tool": str(Path("tests/fixtures/acp_peer.py").resolve()),
                                "inputs": {key: str(root / key) for key in ("source", "attachment")}}) as session:
         head = await migrate(session, pin)
     if head:

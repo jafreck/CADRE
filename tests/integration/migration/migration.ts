@@ -7,14 +7,14 @@ import { DatabaseSync } from "node:sqlite";
 import { expand, Session, task, type Context, type Task } from "@cadre-dev/sdk";
 
 const [, , root, action, interrupt] = process.argv;
-if (!root) throw new Error("Run tests/migration.py");
+if (!root) throw new Error("Run make migration");
 const directory = resolve(root);
 const repo = resolve(root, "repo");
 const ref = "refs/heads/migration";
 type Role = "plan-unit" | "task" | "replan";
 const roles: Record<Role, { schema: Record<string, unknown> }> & {
   task: { edits: Record<string, [string, string]>; verify: string[] };
-} = JSON.parse(readFileSync("tests/role-schemas.json", "utf8"));
+} = JSON.parse(readFileSync("tests/fixtures/role-schemas.json", "utf8"));
 const db = new DatabaseSync(resolve(root, "migration.db"));
 const prior = Object.fromEntries(db.prepare("SELECT name, value FROM receipts").all()
   .map(row => [String(row.name), String(row.value)] as const));
@@ -57,7 +57,7 @@ async function migrate(pin: string) {
   await using session = await Session.open({
     runtime: process.env.CADRE_RUNTIME, repository: repo, lanes: { default: 2 },
     policy: {
-      root: resolve(directory, "branches"), writable: true, tool: resolve("tests/acp_peer.py"),
+      root: resolve(directory, "branches"), writable: true, tool: resolve("tests/fixtures/acp_peer.py"),
       inputs: { source: resolve(directory, "source"), attachment: resolve(directory, "attachment") },
     },
   });

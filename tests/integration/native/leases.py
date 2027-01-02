@@ -6,7 +6,7 @@ import tempfile
 from pathlib import Path
 
 from cadre import Context, Launch, Policy, Session, Task
-from workspace import BINARY, ROOT, git, refused, setup
+from tests.workspace import BINARY, ROOT, git, refused, setup
 
 
 async def exercise(root: Path, base: str) -> str:
@@ -156,7 +156,7 @@ for host in ("node", "python"):
         shutil.copy("/usr/bin/python3", root / "toolchain/bin/compile")
         (root / "input").write_text("from pathlib import Path\nPath('artifact').write_bytes(Path('value').read_bytes())\n")
         git(repo, "branch", "candidate", base)
-        head = (subprocess.check_output(["node", "node/leases.ts", root, base], cwd=ROOT, text=True, timeout=20).strip()
+        head = (subprocess.check_output(["node", Path(__file__).with_name("leases.ts"), root, base], cwd=ROOT, text=True, timeout=20).strip()
                 if host == "node" else asyncio.run(exercise(root, base)))
         assert git(repo, "rev-parse", "HEAD") == base
         assert git(repo, "rev-parse", "candidate") == head

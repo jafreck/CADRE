@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { expand, RuntimeError, Session, task, type Context, type Task } from "./src/cadre.ts";
 
 const runtime = fileURLToPath(new URL("../target/debug/cadre-runtime", import.meta.url));
-const peer = fileURLToPath(new URL("../tests/peer.py", import.meta.url));
+const peer = fileURLToPath(new URL("../tests/fixtures/peer.py", import.meta.url));
 const root = fileURLToPath(new URL("../tests", import.meta.url));
 
 test("native objects stay local; null is distinct from an absent dependency", async () => {

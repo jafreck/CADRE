@@ -6,10 +6,11 @@ import sys
 import tempfile
 from pathlib import Path
 
-from workspace import ROOT, git, setup
+from tests.workspace import ROOT, git, setup
 
-COMMANDS = {"node": ["node", "node/migration.ts"], "python": [sys.executable, "python/migration.py"]}
-ROLES = json.loads((ROOT / "tests/role-schemas.json").read_text())
+COMMANDS = {"node": ["node", Path(__file__).with_name("migration.ts")],
+            "python": [sys.executable, Path(__file__).with_name("migration.py")]}
+ROLES = json.loads((ROOT / "tests/fixtures/role-schemas.json").read_text())
 
 
 def exercise(root: Path, first: str, second: str, case: str) -> list[dict]:

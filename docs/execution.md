@@ -90,7 +90,7 @@ most 250 ms of ACP cancellation grace and bounded teardown.
 Declare a service by name under `policy.services` with its `program` and
 `args`. Select it on an offline command with `services: ["oracle"]`. Each
 service must listen on `/services/<name>/socket` and write `READY` followed
-by a newline to stdout. See [the example oracle](../tests/oracle.py). The
+by a newline to stdout. See [the example oracle](../tests/fixtures/oracle.py). The
 command and selected services consume process capacity together, including
 startup and teardown. A missing readiness signal, service exit or cancellation
 must not be mistaken for a successful comparison.
@@ -132,7 +132,7 @@ nullable unions), `const`, `enum`, `properties`, `required`, boolean
 local references to `$defs`, linear-time patterns, exclusive bounds and
 annotations including `default`. Remote references, cycles and unsupported
 constraints fail before launch. Rust does not coerce values or supply
-defaults. See [example role schemas](../tests/role-schemas.json).
+defaults. See [example role schemas](../tests/fixtures/role-schemas.json).
 
 ### Usage and retries
 
