@@ -121,6 +121,8 @@ and `ctx.retry`.
   to record business facts in your own store. After interruption, reconcile
   external effects and submit a new graph with only the remaining tasks.
 
+The [migration guide](docs/migration.md) covers porting an existing
+`@cadre-dev/framework` application and includes runnable examples.
 The [developer guide](docs/development.md) covers building the SDKs,
 running the [Factory](tests/integration/factory/) and
 [migration](tests/integration/migration/) integration tests, and
