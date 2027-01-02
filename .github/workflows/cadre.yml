@@ -8,8 +8,7 @@ permissions:
   contents: read
 
 jobs:
-  native-release:
-    if: github.ref_type == 'tag'
+  native:
     uses: ./.github/workflows/native-feasibility.yml
 
   sdk-boundary-and-scheduling:
@@ -109,9 +108,20 @@ jobs:
           path: target/packages/
           if-no-files-found: error
 
+  build-and-test:
+    needs: [release-candidate, native]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require Linux qualification and every native target
+        run: |
+          test "${{ needs.release-candidate.result }}" = success
+          test "${{ needs.native.result }}" = success
+
   publish:
     if: github.ref_type == 'tag'
-    needs: [release-candidate, native-release]
+    needs: build-and-test
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: cadre-release

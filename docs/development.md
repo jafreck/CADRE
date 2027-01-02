@@ -58,7 +58,9 @@ qualification. The Linux job stages `unqualified-packages` for one day.
 The provider job reinstalls those packages without rebuilding the runtime.
 Only after all three jobs pass does the release job publish those same
 files as `cadre-linux-x64-gnu`. Branch and PR runs never publish to a registry.
-See [native qualification](native-feasibility.md) for the other targets.
+The required `build-and-test` check passes only when the Linux release
+candidate and the full [native qualification](native-feasibility.md) matrix
+succeed. The same gate applies before tag publication.
 
 ## Release gates
 
