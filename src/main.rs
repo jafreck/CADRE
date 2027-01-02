@@ -104,6 +104,8 @@ enum Call {
     Respond {
         handle_id: u32,
         invocation: u32,
+        #[serde(default)]
+        agent_failure: bool,
         error: Option<String>,
         output: Option<Completion>,
     },
@@ -460,6 +462,7 @@ impl Session {
             Call::Respond {
                 handle_id,
                 invocation,
+                agent_failure,
                 error,
                 output,
             } => {
@@ -482,12 +485,24 @@ impl Session {
                         result: ResultBody::Accepted {},
                     }];
                 }
-                Input::Respond {
-                    run: handle_id,
-                    invocation,
-                    error: error.or_else(|| self.jobs.agent_failure(invocation)),
-                    output,
-                    verification: self.jobs.verification(invocation),
+                let failure = self.jobs.agent_failure(invocation);
+                if let Some((code, retry_after_ms)) =
+                    failure.filter(|_| agent_failure && error.is_some())
+                {
+                    Input::AgentFailed {
+                        run: handle_id,
+                        invocation,
+                        code: code.into(),
+                        retry_after_ms,
+                    }
+                } else {
+                    Input::Respond {
+                        run: handle_id,
+                        invocation,
+                        error: error.or_else(|| failure.map(|(code, _)| code.into())),
+                        output,
+                        verification: self.jobs.verification(invocation),
+                    }
                 }
             }
             Call::Close {} => {
@@ -598,7 +613,15 @@ async fn run() -> io::Result<()> {
     let mut failure = None;
     let mut closing = loop {
         let can_read = out.can_read();
+        let wake = session.scheduler.wake_at();
         let line = tokio::select! {
+            () = async { tokio::time::sleep_until((clock + Duration::from_millis(wake.unwrap())).into()).await }, if wake.is_some() => {
+                let step = session.scheduler.advance(clock.elapsed().as_millis() as u64, Input::Tick).map_err(io::Error::other)?;
+                let mut frames = vec![];
+                session.events(&mut frames, step.actions);
+                out.enqueue(frames)?;
+                continue;
+            }
             progress = out.progress(), if out.pending() => {
                 if let Err(error) = progress {
                     failure = Some(error);

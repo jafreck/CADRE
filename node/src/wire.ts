@@ -119,6 +119,10 @@ export type Request = (
   | {
       method: "graph.respond";
       params: {
+        /**
+         * @default false
+         */
+        agentFailure?: boolean;
         error?: string | null;
         handleId: number;
         invocation: number;
@@ -190,9 +194,16 @@ export type OutputRequest =
       maxBytes: number;
       mode: "json";
       /**
-       * Object schemas support `type` (including unions), `const`, `enum`, `properties`,
-       * `required`, boolean `additionalProperties`, one `items` schema, and inclusive
-       * bounds for numbers, string lengths and array sizes.
+       * Without `$schema`, the Draft 7 subset supports `type` (including unions),
+       * `const`, `enum`, `properties`, `required`, boolean `additionalProperties`,
+       * one `items` schema, and inclusive number, string length and array size bounds.
+       *
+       * A root `$schema` of `https://json-schema.org/draft/2020-12/schema` also allows
+       * `oneOf`, `anyOf`, `exclusiveMinimum`, `exclusiveMaximum`, linear-time `pattern`,
+       * `title`, `description`, `default` (annotations only), `$defs` and local `$ref`.
+       * References use plain JSON Pointer fragments to schema positions, without URI
+       * escapes. The expanded traversal is limited to 48 levels and 4096 schema nodes.
+       * At most 64 distinct patterns of up to 1024 bytes each are supported.
        */
       schema: {
         [k: string]: unknown;
@@ -343,6 +354,7 @@ export type Action =
       failures?: CheckFailure[];
       invocation: number;
       iteration?: number;
+      retry?: Retry | null;
       type: "invoke";
     }
   | {
@@ -470,17 +482,33 @@ export interface Task {
    */
   lane?: string;
   /**
-   * Object schemas support `type` (including unions), `const`, `enum`, `properties`,
-   * `required`, boolean `additionalProperties`, one `items` schema, and inclusive
-   * bounds for numbers, string lengths and array sizes.
+   * Without `$schema`, the Draft 7 subset supports `type` (including unions),
+   * `const`, `enum`, `properties`, `required`, boolean `additionalProperties`,
+   * one `items` schema, and inclusive number, string length and array size bounds.
+   *
+   * A root `$schema` of `https://json-schema.org/draft/2020-12/schema` also allows
+   * `oneOf`, `anyOf`, `exclusiveMinimum`, `exclusiveMaximum`, linear-time `pattern`,
+   * `title`, `description`, `default` (annotations only), `$defs` and local `$ref`.
+   * References use plain JSON Pointer fragments to schema positions, without URI
+   * escapes. The expanded traversal is limited to 48 levels and 4096 schema nodes.
+   * At most 64 distinct patterns of up to 1024 bytes each are supported.
    */
   outputSchema?: {
     [k: string]: unknown;
   } | null;
+  retry?: RetryPolicy | null;
   /**
    * @default 1
    */
   weight?: number;
+}
+/**
+ * Authorizes a fresh callback grant, not an implicit second agent launch.
+ */
+export interface RetryPolicy {
+  corrections: number;
+  delayMs: number;
+  infrastructure: number;
 }
 export interface Durable {
   recovery?: Recovery | null;
@@ -499,6 +527,9 @@ export interface Snapshot {
   };
   outputs: {
     [k: string]: unknown;
+  };
+  retries?: {
+    [k: string]: RetryState;
   };
   revision: number;
   rounds?: {
@@ -525,6 +556,15 @@ export interface VerificationLoop {
   body: string;
   maxIterations: number;
   repair: string;
+}
+export interface RetryState {
+  delayMs: number;
+  feedback: Retry;
+}
+export interface Retry {
+  code: string;
+  corrections: number;
+  infrastructure: number;
 }
 export interface Round {
   failures: CheckFailure[];

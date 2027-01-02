@@ -369,6 +369,7 @@ class Request13(TypedDict):
 
 
 class Params13(TypedDict):
+    agentFailure: NotRequired[bool]
     error: NotRequired[str | None]
     handleId: int
     invocation: int
@@ -420,6 +421,23 @@ class ResultBody6(TypedDict):
     plan: GraphPlan
 
 
+class Retry(TypedDict):
+    code: str
+    corrections: int
+    infrastructure: int
+
+
+class RetryPolicy(TypedDict):
+    corrections: int
+    delayMs: int
+    infrastructure: int
+
+
+class RetryState(TypedDict):
+    delayMs: int
+    feedback: Retry
+
+
 class Round(TypedDict):
     failures: list[CheckFailure]
     repaired: bool
@@ -465,6 +483,7 @@ class Task(TypedDict):
     id: str
     lane: NotRequired[str]
     outputSchema: NotRequired[dict[str, Any] | None]
+    retry: NotRequired[RetryPolicy | None]
     weight: NotRequired[int]
 
 
@@ -497,6 +516,7 @@ class Action3(TypedDict):
     failures: NotRequired[list[CheckFailure]]
     invocation: int
     iteration: NotRequired[int]
+    retry: NotRequired[Retry | None]
     type: Literal['invoke']
 
 
@@ -618,6 +638,7 @@ class Snapshot(TypedDict):
     fingerprint: Fingerprint
     metadata: dict[str, Any]
     outputs: dict[str, Any]
+    retries: NotRequired[dict[str, RetryState]]
     revision: int
     rounds: NotRequired[dict[str, list[Round]]]
     runKey: str

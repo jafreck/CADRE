@@ -1,6 +1,6 @@
 use cadre_runtime::{
-    Action, Attempt, CheckFailure, Completion, Durable, Input, Outcome, Recovery, Scheduler,
-    Snapshot, State, Task, Verification, VerificationLoop, schema::Schema,
+    Action, Attempt, CheckFailure, Completion, Durable, Input, Outcome, Recovery, RetryPolicy,
+    Scheduler, Snapshot, State, Task, Verification, VerificationLoop, schema::Schema,
 };
 use serde_json::{Value, json};
 
@@ -18,6 +18,7 @@ fn graph() -> Vec<Task> {
         lane: "default".into(),
         weight: 1,
         output_schema: None,
+        retry: None,
     })
     .collect()
 }
@@ -323,6 +324,237 @@ fn save(s: &mut Scheduler, input: Input) -> Snapshot {
     };
     assert_eq!(*expected_revision + 1, snapshot.revision);
     *snapshot.clone()
+}
+
+fn retrying(d: Durable) -> Input {
+    let mut tasks = graph();
+    tasks.truncate(2);
+    tasks[0].retry = Some(RetryPolicy {
+        infrastructure: 1,
+        corrections: 1,
+        delay_ms: 10,
+    });
+    Input::Start {
+        priority: 0,
+        tasks,
+        loops: vec![],
+        durable: Some(Box::new(d)),
+    }
+}
+
+fn limited(invocation: u32) -> Input {
+    Input::AgentFailed {
+        run: 1,
+        invocation,
+        code: "RATE_LIMITED".into(),
+        retry_after_ms: Some(20),
+    }
+}
+
+fn backoff(d: Durable) -> Snapshot {
+    let mut s = Scheduler::default();
+    save(&mut s, retrying(d));
+    step(&mut s, saved(1));
+    save(&mut s, limited(1))
+}
+
+#[test]
+fn restart_rearms_the_full_delay_and_never_replays_an_uncertain_retry() {
+    let pending = backoff(config(None));
+    assert_eq!(pending.state, State::Ready);
+    let wire = serde_json::to_vec(&pending).unwrap();
+    let mut d = config(Some(serde_json::from_slice(&wire).unwrap()));
+    d.writer = "next".into();
+    let mut s = Scheduler::default();
+    assert!(s.advance(100, retrying(d)).unwrap().actions.is_empty());
+    assert_eq!(s.wake_at(), Some(130));
+    assert!(s.advance(129, Input::Tick).unwrap().actions.is_empty());
+    let launch = s.advance(130, Input::Tick).unwrap();
+    let [
+        (
+            1,
+            Action::SaveCheckpoint {
+                expected_revision: 2,
+                snapshot,
+            },
+        ),
+    ] = &launch.actions[..]
+    else {
+        panic!("expected retry intent only: {launch:?}")
+    };
+    let attempt = &attempts(snapshot)[0];
+    assert_eq!(attempt.attempt_id, "next:3");
+    assert_eq!(attempt.operation_key, r#"["release","key","publish"]"#);
+    assert_eq!(snapshot.retries, pending.retries);
+    let restart = retrying(config(Some(*snapshot.clone())));
+    assert!(matches!(&step(&mut Scheduler::default(), restart)[..],
+        [(1, Action::Finish {outcome: Outcome::Uncertain {attempt: interrupted, ..}})]
+        if interrupted == attempt));
+    assert!(s.advance(130, Input::Tick).unwrap().actions.is_empty());
+    let invoked = s.advance(131, saved(3)).unwrap();
+    assert!(matches!(&invoked.actions[..],
+        [(1, Action::Invoke {invocation: 1, retry: Some(r), durable: Some(ctx), ..})]
+        if r.code == "RATE_LIMITED" && r.infrastructure == 1 && r.corrections == 0
+        && &ctx.attempt == attempt));
+    let failed = s.advance(132, limited(1)).unwrap();
+    assert!(
+        matches!(&failed.actions[..], [(1, Action::SaveCheckpoint {snapshot, ..})]
+        if snapshot.outputs.is_empty() && matches!(&snapshot.state, State::Failed {message, ..} if message == "RATE_LIMITED"))
+    );
+    assert!(matches!(&s.advance(133, saved(4)).unwrap().actions[..],
+        [(1, Action::Finish {outcome: Outcome::Failed {invocation: Some(1), message}})]
+        if message == "RATE_LIMITED"));
+    assert_eq!(s.wake_at(), None);
+}
+
+#[test]
+fn retry_history_is_validated_before_dispatch_and_cannot_exceed_store_limits() {
+    let pending = backoff(config(None));
+    for mutate in [
+        |s: &mut Snapshot| s.revision = 1,
+        |s: &mut Snapshot| {
+            s.retries
+                .get_mut("publish")
+                .unwrap()
+                .feedback
+                .infrastructure = 2
+        },
+        |s: &mut Snapshot| {
+            s.retries
+                .get_mut("publish")
+                .unwrap()
+                .feedback
+                .infrastructure = 0
+        },
+        |s: &mut Snapshot| {
+            s.retries.get_mut("publish").unwrap().feedback.code = "INVALID_JSON".into()
+        },
+        |s: &mut Snapshot| s.retries.get_mut("publish").unwrap().feedback.code = "CANCELLED".into(),
+        |s: &mut Snapshot| s.retries.get_mut("publish").unwrap().delay_ms = 60_001,
+        |s: &mut Snapshot| {
+            let retry = s.retries.remove("publish").unwrap();
+            s.retries.insert("use".into(), retry);
+        },
+    ] {
+        let mut bad = pending.clone();
+        mutate(&mut bad);
+        assert!(
+            Scheduler::default()
+                .advance(0, retrying(config(Some(bad))))
+                .is_err()
+        );
+    }
+    let mut changed = retrying(config(Some(pending.clone())));
+    if let Input::Start { tasks, .. } = &mut changed {
+        tasks[0].retry.as_mut().unwrap().corrections += 1;
+    }
+    assert_eq!(
+        Scheduler::default().advance(0, changed).unwrap_err(),
+        "workflow structure or policy mismatch"
+    );
+
+    for (revision, budget, error) in [
+        (u32::MAX, usize::MAX, "revision exhausted"),
+        (
+            2,
+            serde_json::to_vec(&pending).unwrap().len(),
+            "SNAPSHOT_TOO_LARGE",
+        ),
+    ] {
+        let mut saved = pending.clone();
+        saved.revision = revision;
+        let mut s = Scheduler::with_snapshot_budget(budget);
+        assert!(step(&mut s, retrying(config(Some(saved)))).is_empty());
+        assert!(matches!(&s.advance(30, Input::Tick).unwrap().actions[..],
+            [(1, Action::Finish {outcome: Outcome::PersistenceError {message}})] if message == error));
+        assert!(s.shutdown().is_empty());
+    }
+}
+
+#[test]
+fn invalidation_drops_affected_retries_but_cannot_refund_a_replay_safe_attempt() {
+    let mut d = config(None);
+    d.replay_safe.push("publish".into());
+    let pending = backoff(d.clone());
+    d.snapshot = Some(pending.clone());
+    for (recovery, kept) in [
+        (
+            Recovery::Invalidate {
+                task: "use".into(),
+                revision: 2,
+            },
+            true,
+        ),
+        (
+            Recovery::Invalidate {
+                task: "publish".into(),
+                revision: 2,
+            },
+            false,
+        ),
+        (Recovery::Reset { revision: 2 }, false),
+    ] {
+        let mut change = d.clone();
+        change.recovery = Some(recovery);
+        let snapshot = save(&mut Scheduler::default(), retrying(change));
+        assert_eq!(snapshot.retries.contains_key("publish"), kept);
+    }
+    let mut s = Scheduler::default();
+    step(&mut s, retrying(d.clone()));
+    let launch = s.advance(30, Input::Tick).unwrap();
+    let [(1, Action::SaveCheckpoint { snapshot, .. })] = &launch.actions[..] else {
+        panic!()
+    };
+    d.snapshot = Some(*snapshot.clone());
+    d.recovery = Some(Recovery::Invalidate {
+        task: "publish".into(),
+        revision: 3,
+    });
+    let invalidated = save(&mut Scheduler::default(), retrying(d));
+    assert_eq!(invalidated.retries, pending.retries);
+}
+
+#[test]
+fn agent_settlement_waits_for_its_flush_and_cannot_overtake_a_sibling_save() {
+    let mut input = retrying(config(None));
+    if let Input::Start { tasks, .. } = &mut input {
+        tasks.push(graph().remove(2));
+    }
+    let mut s = Scheduler::default();
+    s.set_lanes([("default".into(), 2)].into()).unwrap();
+    save(&mut s, input);
+    step(&mut s, saved(1));
+    assert!(step(&mut s, flush(1)).is_empty());
+    assert!(s.advance(0, limited(1)).is_err());
+    step(&mut s, saved(2));
+    assert!(s.advance(0, limited(1)).is_err());
+    step(&mut s, saved(3));
+    let sibling = save(&mut s, flush(2));
+    assert!(step(&mut s, limited(1)).is_empty());
+    assert!(!s.is_active(1));
+    assert!(sibling.retries.is_empty());
+    assert_eq!(attempts(&sibling).len(), 2);
+    assert!(matches!(&step(&mut s, saved(4))[..], [
+        (1, Action::Flushed {invocation: 2, committed: true, ..}),
+        (1, Action::SaveCheckpoint {snapshot, ..})
+    ] if snapshot.retries["publish"].feedback.infrastructure == 1
+        && attempts(snapshot) == &attempts(&sibling)[1..]));
+    assert!(s.advance(30, Input::Tick).unwrap().actions.is_empty());
+    assert_eq!(
+        s.advance(30, Input::Cancel(1)).unwrap().actions,
+        [(1, Action::Cancel { invocation: 2 })]
+    );
+    assert!(s.advance(30, saved(5)).unwrap().actions.is_empty());
+    assert_eq!(
+        s.advance(30, respond(2, json!(null))).unwrap().actions,
+        [(
+            1,
+            Action::Finish {
+                outcome: Outcome::Cancelled
+            }
+        )]
+    );
+    assert_eq!(s.wake_at(), None);
 }
 
 #[test]

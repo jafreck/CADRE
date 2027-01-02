@@ -43,7 +43,8 @@ pub struct Jobs {
     leases: BTreeMap<String, Arc<RwLock<Arc<Sandbox>>>>,
     // One aggregate per invocation. Only a completed worker can populate it.
     checks: BTreeMap<u32, Option<Verification>>,
-    failed_agents: BTreeMap<u32, &'static str>,
+    failed_agents: BTreeMap<u32, (&'static str, Option<u32>)>,
+    agent_calls: BTreeMap<u32, usize>,
 }
 
 impl Jobs {
@@ -112,15 +113,20 @@ impl Jobs {
         self.checks.get(&invocation)?.clone()
     }
 
-    pub fn agent_failure(&self, invocation: u32) -> Option<String> {
-        self.failed_agents
-            .get(&invocation)
-            .map(|code| (*code).into())
+    pub fn agent_failure(&self, invocation: u32) -> Option<(&'static str, Option<u32>)> {
+        let failure = *self.failed_agents.get(&invocation)?;
+        // A grant containing several calls cannot safely retry just one.
+        Some(if self.agent_calls.get(&invocation) == Some(&1) {
+            failure
+        } else {
+            ("MULTIPLE_AGENT_CALLS", None)
+        })
     }
 
     pub fn retire(&mut self, invocation: u32) {
         self.checks.remove(&invocation);
         self.failed_agents.remove(&invocation);
+        self.agent_calls.remove(&invocation);
     }
 
     pub fn cancel(
@@ -178,6 +184,9 @@ impl Jobs {
         }
         let (slots, quota, effective) = match &work {
             Work::Agent(launch, options) => {
+                if let Some(owner) = invocation {
+                    *self.agent_calls.entry(owner).or_default() += 1;
+                }
                 let Ok(effective) = sandbox.resolve(launch) else {
                     return vec![invalid(
                         id,
@@ -343,9 +352,16 @@ impl Jobs {
         if let (Some(owner), Some(agent)) = (job.invocation, &outcome.report.agent)
             && outcome.report.status != Status::Completed
         {
+            let code = if agent.recording_error {
+                "RECORDING_FAILED"
+            } else if agent.cleanup_error {
+                "TEARDOWN_FAILED"
+            } else {
+                agent.error_code.unwrap_or("AGENT_FAILED")
+            };
             self.failed_agents
                 .entry(owner)
-                .or_insert(agent.error_code.unwrap_or("AGENT_FAILED"));
+                .or_insert((code, agent.retry_after_ms));
         }
         Ok(vec![Reply::Ok {
             id,

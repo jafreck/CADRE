@@ -50,6 +50,51 @@ try {
   assert(!consumed);
   console.log("beginend 150; recorded 150; invalid blocked");
 
+  const roles: Record<string, { schema: Record<string, unknown>; valid: unknown; invalid: unknown }> =
+    JSON.parse(await readFile("tests/role-schemas.json", "utf8"));
+  for (const { schema, valid, invalid } of Object.values(roles)) {
+    Object.defineProperty(schema, "~standard", { value: { validate: () => assert.fail("host validation") } });
+    const output = { mode: "json" as const, schema, maxBytes: 8192 };
+    const role = await session.agent(launch("role"), { prompt: JSON.stringify(valid), output });
+    assert.deepEqual(role.output, valid);
+    await assert.rejects(session.agent(launch("role"), { prompt: JSON.stringify(invalid), output }),
+      e => e instanceof AgentError && e.execution.report.agent?.errorCode === "INVALID_RESULT");
+  }
+  const receipts = new Map<number, string>();
+  const correct = task("correct", async ctx => {
+    const correction = ctx.retry?.code === "INVALID_RESULT";
+    const input = { prompt: correction ? "42" : "false", transcript: `attempt-${receipts.size}`,
+      output: { mode: "json" as const, maxBytes: 1024, schema: { type: "integer" } } };
+    const result = await ctx.agent(launch(ctx.retry ? "role" : "brief-limit"), input).catch(error => {
+      assert(error instanceof AgentError && error.execution.report.agent?.launched);
+      receipts.set(error.execution.invocation!, error.message);
+      throw error;
+    });
+    assert(ctx.retry?.corrections === 1 && ctx.retry.infrastructure === 1);
+    receipts.set(result.invocation!, result.report.status);
+    return result.output;
+  }, [], { retry: { infrastructure: 1, corrections: 1, delayMs: 5 } });
+  const recovered = await session.start([correct]);
+  assert.equal((await recovered.result).output(correct), 42);
+  assert.deepEqual([...receipts.values()], ["RATE_LIMITED", "INVALID_RESULT", "completed"]);
+  for (let i = 0; i < 3; i++) assert(existsSync(resolve(logs, `attempt-${i}.transcript`)));
+  console.log(`roles=${Object.keys(roles).length} ${[...receipts.values()].join(" -> ")}`);
+
+  const retryStop = new AbortController();
+  const retryStarted = Promise.withResolvers<void>();
+  let attempts = 0;
+  const cooling = task("backoff", async ctx => {
+    attempts++;
+    retryStarted.resolve();
+    return ctx.agent(launch("long-limit"), prompt);
+  }, [], { retry: { infrastructure: 1, corrections: 0, delayMs: 5 } });
+  const backingOff = await session.start([cooling], { signal: retryStop.signal });
+  const stopped = assert.rejects(backingOff.result, { name: "AbortError" });
+  await retryStarted.promise;
+  await session.runSlot(() => retryStop.abort());
+  await stopped;
+  assert.equal(attempts, 1);
+
   const stop = new AbortController();
   const active = await session.start([task("stalled", ctx =>
     ctx.agent(launch("flood"), { ...prompt, transcript: "flood" }))], { signal: stop.signal });

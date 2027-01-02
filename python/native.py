@@ -1,4 +1,5 @@
 import asyncio
+import json
 import tempfile
 from pathlib import Path
 
@@ -61,6 +62,68 @@ async def main(root: str, logs: str) -> None:
             raise AssertionError("invalid result accepted")
         assert not consumed
         print("beginend 150; recorded 150; invalid blocked")
+
+        roles = json.loads(Path("tests/role-schemas.json").read_text())
+        for case in roles.values():
+            request: Agent = {"prompt": json.dumps(case["valid"]),
+                              "output": {"mode": "json", "maxBytes": 8192, "schema": case["schema"]}}
+            result = await session.agent(launch("role"), request)
+            assert result.output == case["valid"]
+            request["prompt"] = json.dumps(case["invalid"])
+            try:
+                await session.agent(launch("role"), request)
+            except AgentError as invalid_role:
+                assert str(invalid_role) == "INVALID_RESULT"
+            else:
+                raise AssertionError("invalid role accepted")
+        receipts: dict[int, str] = {}
+
+        async def correct(ctx: Context) -> object:
+            correction = ctx.retry and ctx.retry["code"] == "INVALID_RESULT"
+            try:
+                response = await ctx.agent(launch("role" if ctx.retry else "brief-limit"), {
+                    "prompt": "42" if correction else "false", "transcript": f"attempt-{len(receipts)}",
+                    "output": {"mode": "json", "maxBytes": 1024, "schema": {"type": "integer"}}})
+            except AgentError as failure:
+                attempt = failure.execution.report.get("agent")
+                assert failure.execution.invocation and attempt and attempt["launched"]
+                receipts[failure.execution.invocation] = str(failure)
+                raise
+            assert ctx.retry and ctx.retry["corrections"] == ctx.retry["infrastructure"] == 1
+            assert response.invocation
+            receipts[response.invocation] = response.report["status"]
+            return response.output
+
+        corrected = Task("correct", correct, retry={"infrastructure": 1, "corrections": 1, "delayMs": 5})
+        recovered = await session.start([corrected])
+        assert (await recovered.result()).output(corrected) == 42
+        assert list(receipts.values()) == ["RATE_LIMITED", "INVALID_RESULT", "completed"]
+        assert all(Path(logs, f"attempt-{i}.transcript").exists() for i in range(3))
+        print(f"roles={len(roles)} {' -> '.join(receipts.values())}")
+
+        retry_started = asyncio.Event()
+        attempts = 0
+
+        async def cooling(ctx: Context) -> Execution:
+            nonlocal attempts
+            attempts += 1
+            retry_started.set()
+            return await ctx.agent(launch("long-limit"), {"prompt": "test"})
+
+        retrying = Task("backoff", cooling, retry={"infrastructure": 1, "corrections": 0, "delayMs": 5})
+        backing_off = await session.start([retrying])
+        await retry_started.wait()
+
+        async def stop_retry(_: Context) -> None:
+            await backing_off.cancel()
+
+        await session.run_slot(stop_retry)
+        try:
+            await backing_off.result()
+        except asyncio.CancelledError:
+            assert attempts == 1
+        else:
+            raise AssertionError("retry survived cancellation")
 
         async def stalled(ctx: Context) -> Execution:
             return await ctx.agent(launch("flood"), {"prompt": "test", "transcript": "flood"})

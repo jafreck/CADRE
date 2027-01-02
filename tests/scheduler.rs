@@ -1,6 +1,6 @@
 use cadre_runtime::{
-    Action, CheckFailure, Completion, Input, Outcome, PROCESS_LIMIT, Scheduler, Task, Verification,
-    VerificationLoop,
+    Action, CheckFailure, Completion, Input, Outcome, PROCESS_LIMIT, RetryPolicy, Scheduler, Task,
+    Verification, VerificationLoop,
     schema::{Schema, decode},
 };
 use serde_json::json;
@@ -14,6 +14,7 @@ fn task(id: &str, dependencies: &[&str]) -> Task {
         lane: "default".into(),
         weight: 1,
         output_schema: None,
+        retry: None,
     }
 }
 
@@ -123,6 +124,213 @@ fn done(run: u32, invocation: u32) -> Input {
         output: None,
         verification: None,
     }
+}
+
+fn planner() -> Task {
+    Task {
+        retry: Some(RetryPolicy {
+            infrastructure: 1,
+            corrections: 1,
+            delay_ms: 10,
+        }),
+        ..task("plan", &[])
+    }
+}
+
+fn agent_failed(invocation: u32, code: &str, retry_after_ms: Option<u32>) -> Input {
+    Input::AgentFailed {
+        run: 1,
+        invocation,
+        code: code.into(),
+        retry_after_ms,
+    }
+}
+
+#[test]
+fn agent_retries_release_the_lane_and_compete_again_under_fresh_grants() {
+    let mut s = Scheduler::default();
+    let first = s
+        .advance(0, start(1, vec![planner(), task("use", &["plan"])]))
+        .unwrap();
+    assert!(
+        !serde_json::to_value(&first.actions[0].1)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("retry")
+    );
+    s.advance(1, start(0, vec![task("other", &[]), task("later", &[])]))
+        .unwrap();
+    let released = s
+        .advance(5, agent_failed(1, "RATE_LIMITED", Some(25)))
+        .unwrap();
+    assert!(matches!(
+        &released.actions[..],
+        [(2, Action::Invoke { invocation: 2, .. })]
+    ));
+    assert_eq!(s.wake_at(), Some(40));
+    assert!(!s.is_active(1));
+    assert!(s.advance(6, done(1, 1)).is_err());
+    assert!(s.advance(39, Input::Tick).unwrap().actions.is_empty());
+    assert!(s.advance(40, Input::Tick).unwrap().actions.is_empty());
+    assert_eq!(s.wake_at(), None); // no busy timer while waiting for capacity
+    let retry = s.advance(41, done(2, 2)).unwrap();
+    assert!(
+        matches!(&retry.actions[..], [(1, Action::Invoke { invocation: 3, callback, .. })] if callback == "plan")
+    );
+    assert_eq!(
+        serde_json::to_value(&retry.actions[0].1).unwrap()["retry"],
+        json!({"code":"RATE_LIMITED","infrastructure":1,"corrections":0})
+    );
+    let released = s
+        .advance(42, agent_failed(3, "INVALID_JSON", None))
+        .unwrap();
+    assert!(matches!(
+        &released.actions[..],
+        [(2, Action::Invoke { invocation: 4, .. })]
+    ));
+    assert_eq!(s.wake_at(), Some(52));
+    s.advance(43, done(2, 4)).unwrap();
+    let retry = s.advance(52, Input::Tick).unwrap();
+    assert!(
+        matches!(&retry.actions[..], [(1, Action::Invoke { invocation: 5, retry: Some(r), .. })]
+            if r.infrastructure == 1 && r.corrections == 1 && r.code == "INVALID_JSON")
+    );
+    let next = s.advance(53, done(1, 5)).unwrap();
+    assert!(
+        matches!(&next.actions[..], [(1, Action::Invoke { callback, bindings, retry: None, .. })]
+            if callback == "use" && bindings["plan"] == 5)
+    );
+}
+
+#[test]
+fn agent_failure_exhausts_only_its_own_budget_and_never_retries_an_ordinary_error() {
+    for code in [
+        "RATE_LIMITED",
+        "INVALID_RESULT",
+        "MISSING_RESULT",
+        "INVALID_JSON",
+        "RECORDING_FAILED",
+        "CLEANUP_FAILED",
+        "TRANSPORT",
+        "AUTH",
+        "OVERFLOW",
+        "CANCELLED",
+        "INVALID_SCHEMA",
+        "NON_PORTABLE_RESULT",
+    ] {
+        let mut s = Scheduler::default();
+        s.advance(0, start(0, vec![planner(), task("never", &["plan"])]))
+            .unwrap();
+        let mut terminal = s.advance(1, agent_failed(1, code, None)).unwrap();
+        let mut last = 1;
+        if matches!(
+            code,
+            "RATE_LIMITED" | "INVALID_RESULT" | "MISSING_RESULT" | "INVALID_JSON"
+        ) {
+            assert!(terminal.actions.is_empty());
+            assert!(matches!(
+                &s.advance(11, Input::Tick).unwrap().actions[..],
+                [(1, Action::Invoke { invocation: 2, .. })]
+            ));
+            last = 2;
+            terminal = s.advance(12, agent_failed(last, code, None)).unwrap();
+        }
+        assert_eq!(
+            terminal.actions,
+            [(
+                1,
+                Action::Finish {
+                    outcome: Outcome::Failed {
+                        invocation: Some(last),
+                        message: code.into()
+                    }
+                }
+            )]
+        );
+        assert_eq!(s.wake_at(), None);
+    }
+    for (t, failure) in [
+        (task("plan", &[]), agent_failed(1, "INVALID_RESULT", None)),
+        (
+            planner(),
+            Input::Respond {
+                run: 1,
+                invocation: 1,
+                error: Some("RATE_LIMITED".into()),
+                output: None,
+                verification: None,
+            },
+        ),
+    ] {
+        let mut s = Scheduler::default();
+        s.advance(0, start(0, vec![t])).unwrap();
+        assert!(matches!(
+            &s.advance(1, failure).unwrap().actions[..],
+            [(
+                1,
+                Action::Finish {
+                    outcome: Outcome::Failed { .. }
+                }
+            )]
+        ));
+    }
+}
+
+#[test]
+fn cancellation_during_backoff_and_pause_never_launch_replacements() {
+    let mut s = Scheduler::default();
+    s.advance(0, start(0, vec![planner()])).unwrap();
+    s.advance(1, agent_failed(1, "RATE_LIMITED", Some(u32::MAX)))
+        .unwrap();
+    assert_eq!(s.wake_at(), Some(60_001));
+    s.advance(2, Input::Pause(1)).unwrap();
+    assert_eq!(s.wake_at(), None);
+    assert!(s.advance(60_001, Input::Tick).unwrap().actions.is_empty());
+    assert!(matches!(
+        &s.advance(60_001, Input::Resume(1)).unwrap().actions[..],
+        [(1, Action::Invoke { invocation: 2, .. })]
+    ));
+    s.advance(60_002, agent_failed(2, "INVALID_JSON", None))
+        .unwrap();
+    assert_eq!(s.wake_at(), Some(60_012));
+    assert_eq!(
+        s.advance(60_012, Input::Cancel(1)).unwrap().actions,
+        [(
+            1,
+            Action::Finish {
+                outcome: Outcome::Cancelled
+            }
+        )]
+    );
+    assert_eq!(s.wake_at(), None);
+    assert!(s.advance(60_013, Input::Tick).unwrap().actions.is_empty());
+}
+
+#[test]
+fn retry_policies_are_bounded_and_only_valid_for_callbacks_outside_loops() {
+    let mut s = Scheduler::default();
+    let wire = json!({"id":"plan", "dependencies":[], "retry":{
+            "infrastructure":1, "corrections":1, "delayMs":10}});
+    assert_eq!(serde_json::from_value::<Task>(wire).unwrap(), planner());
+    for (infrastructure, corrections, delay_ms) in [(9, 0, 0), (0, 9, 0), (1, 1, 60_001)] {
+        let mut t = planner();
+        t.retry = Some(RetryPolicy {
+            infrastructure,
+            corrections,
+            delay_ms,
+        });
+        assert!(s.plan(vec![t]).is_err());
+    }
+    let mut group = planner();
+    group.expand = true;
+    group.dependencies.push("manifest".into());
+    assert!(s.plan(vec![task("manifest", &[]), group]).is_err());
+    let mut graph = looping("verify", "repair", 2);
+    if let Input::Start { tasks, .. } = &mut graph {
+        tasks[0].retry = planner().retry;
+    }
+    assert!(s.advance(0, graph).is_err());
 }
 
 #[test]
@@ -518,6 +726,7 @@ fn equal_priority_prefers_longer_tails_then_enqueue_order_not_run_age() {
                     bindings,
                     iteration: 1,
                     failures: vec![],
+                    retry: None,
                     durable: None,
                 }
             ))

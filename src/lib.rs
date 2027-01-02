@@ -12,8 +12,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, VecDeque};
-pub use workflow::{CheckFailure, Task, Verification, VerificationLoop};
-use workflow::{Expansion, Failure, MAX_ITERATIONS, MAX_TASKS, Output, Resume, Workflow};
+pub use workflow::{
+    CheckFailure, Retry, RetryPolicy, RetryState, Task, Verification, VerificationLoop,
+};
+use workflow::{
+    Expansion, Failure, MAX_ITERATIONS, MAX_RETRIES, MAX_TASKS, Output, Resume, Workflow,
+};
 
 pub const PROCESS_LIMIT: usize = 4;
 pub const DEFAULT_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
@@ -30,6 +34,7 @@ pub struct Completion {
 
 #[derive(Clone, Debug)]
 pub enum Input {
+    Tick,
     Start {
         priority: i32,
         tasks: Vec<Task>,
@@ -42,6 +47,13 @@ pub enum Input {
         error: Option<String>,
         output: Option<Completion>,
         verification: Option<Verification>,
+    },
+    /// A settled scoped agent failure, never an arbitrary host callback error.
+    AgentFailed {
+        run: u32,
+        invocation: u32,
+        code: String,
+        retry_after_ms: Option<u32>,
     },
     Flush {
         run: u32,
@@ -124,6 +136,8 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         failures: Vec<CheckFailure>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        retry: Option<Retry>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         durable: Option<Context>,
     },
     Restore {
@@ -167,15 +181,27 @@ enum Change {
     Return {
         invocation: u32,
         task: usize,
-        error: Option<String>,
+        result: Returned,
+    },
+}
+
+enum Returned {
+    Success {
         output: Option<Completion>,
         verification: Option<Verification>,
+    },
+    Error(String),
+    AgentFailed {
+        code: String,
+        retry_after_ms: Option<u32>,
+        at: u64,
     },
 }
 
 struct Run {
     workflow: Workflow,
     journal: Option<Journal>,
+    deadlines: BTreeMap<usize, u64>,
     grants: BTreeMap<u32, usize>,
     launching: Option<u32>,
     saving: Option<Barrier>,
@@ -189,6 +215,10 @@ struct Run {
 }
 
 impl Run {
+    fn can_grant(&self) -> bool {
+        !self.stopping() && !self.paused && self.building.is_none() && self.saving.is_none()
+    }
+
     fn stopping(&self) -> bool {
         self.cancelled || self.persistence_error.is_some() || self.workflow.failure.is_some()
     }
@@ -206,45 +236,52 @@ impl Run {
             Change::Return {
                 invocation,
                 task,
-                error,
-                output,
-                verification,
-            } => self.respond(invocation, task, error, output, verification),
+                result,
+            } => self.respond(invocation, task, result),
         }
     }
 
-    fn respond(
-        &mut self,
-        invocation: u32,
-        task: usize,
-        error: Option<String>,
-        output: Option<Completion>,
-        verification: Option<Verification>,
-    ) -> Barrier {
-        let task = self.workflow.definition.tasks[task].id.clone();
+    fn respond(&mut self, invocation: u32, index: usize, result: Returned) -> Barrier {
+        let task = self.workflow.definition.tasks[index].id.clone();
         if let Some(journal) = &mut self.journal {
             journal.attempts.retain(|a| a.task != task);
         }
-        let result = if let Some(message) = error {
-            Err(message)
-        } else {
-            let value = output.map(|completion| {
-                if let Some(journal) = &mut self.journal {
-                    journal.metadata.extend(completion.changes);
+        let result = match result {
+            Returned::Error(message) => Err(message),
+            Returned::AgentFailed {
+                code,
+                retry_after_ms,
+                at,
+            } => {
+                if let Some(delay) = self.workflow.retry(index, &code, retry_after_ms) {
+                    self.deadlines
+                        .insert(index, at.saturating_add(delay.into()));
+                    return Barrier::Progress;
                 }
-                completion.value
-            });
-            self.workflow
-                .complete(
-                    &task,
-                    Output {
-                        reference: Some(invocation),
-                        value,
-                    },
-                    verification,
-                    self.journal.is_some(),
-                )
-                .map_err(str::to_owned)
+                Err(code)
+            }
+            Returned::Success {
+                output,
+                verification,
+            } => {
+                let value = output.map(|completion| {
+                    if let Some(journal) = &mut self.journal {
+                        journal.metadata.extend(completion.changes);
+                    }
+                    completion.value
+                });
+                self.workflow
+                    .complete(
+                        &task,
+                        Output {
+                            reference: Some(invocation),
+                            value,
+                        },
+                        verification,
+                        self.journal.is_some(),
+                    )
+                    .map_err(str::to_owned)
+            }
         };
         if let Err(message) = result {
             self.workflow.failure = Some(Failure {
@@ -299,6 +336,7 @@ impl Run {
             bindings,
             iteration: step.iteration.unwrap_or_else(initial_iteration),
             failures: step.failures(),
+            retry: workflow.retries.get(&task.id).map(|r| r.feedback.clone()),
             durable,
         }
     }
@@ -355,6 +393,17 @@ impl Scheduler {
             .any(|s| s.invoked(invocation) && !s.stopping())
     }
 
+    /// Next graph backoff in monotonic milliseconds. An expired task waiting
+    /// for a lane or a commit needs no timer: settlement will reconsider it.
+    pub fn wake_at(&self) -> Option<u64> {
+        self.runs
+            .values()
+            .filter(|state| state.can_grant())
+            .flat_map(|state| state.deadlines.values().copied())
+            .filter(|&at| at > self.now)
+            .min()
+    }
+
     /// Session teardown retires all grants; no further launches are possible.
     pub fn shutdown(self) -> Vec<(u32, Action)> {
         let mut actions = Vec::new();
@@ -380,16 +429,17 @@ impl Scheduler {
         if now < self.now {
             return Err("time moved backwards");
         }
-        self.now = now;
         let mut actions = Vec::new();
         let run = match input {
+            Input::Tick => 0,
             Input::Start {
                 priority,
                 tasks,
                 loops,
                 durable,
             } => {
-                let max_invocations = MAX_TASKS as u32 * 2 * u32::from(MAX_ITERATIONS);
+                let max_invocations = MAX_TASKS as u32
+                    * (2 * u32::from(MAX_ITERATIONS)).max(1 + 2 * u32::from(MAX_RETRIES));
                 if self.runs.len() >= 64 || self.last_run >= u32::MAX / max_invocations {
                     return Err("scheduler run limit reached");
                 }
@@ -406,6 +456,18 @@ impl Scheduler {
                     }
                     None => (None, Resume::Continue),
                 };
+                // Restart the full delay for each unfinished retry. Persist
+                // the duration (including provider hint), never a clock value.
+                let mut deadlines = BTreeMap::new();
+                if !workflow.retries.is_empty() {
+                    for (index, task) in workflow.definition.tasks.iter().enumerate() {
+                        if let Some(retry) = workflow.retries.get(&task.id)
+                            && !workflow.outputs.contains_key(&task.id)
+                        {
+                            deadlines.insert(index, now.saturating_add(retry.delay_ms.into()));
+                        }
+                    }
+                }
                 self.last_run += 1;
                 let run = self.last_run;
                 self.runs.insert(
@@ -413,6 +475,7 @@ impl Scheduler {
                     Run {
                         workflow,
                         journal,
+                        deadlines,
                         grants: BTreeMap::new(),
                         launching: None,
                         saving: None,
@@ -554,36 +617,69 @@ impl Scheduler {
                 output,
                 verification,
             } => {
-                self.check_active(run, invocation)?;
-                let state = self.runs.get_mut(&run).unwrap();
-                let granted = state.grants[&invocation];
-                let workflow = &state.workflow;
-                let task = &workflow.definition.tasks[granted];
-                let durable = state.journal.is_some();
-                if error.is_none() && !state.stopping() {
-                    let needs_output = durable || workflow.expects_portable_output(task);
-                    if needs_output != output.is_some()
-                        || (!durable && output.as_ref().is_some_and(|out| !out.changes.is_empty()))
-                    {
-                        return Err("INVALID_OUTPUT_MODE");
-                    }
-                }
-                state.grants.remove(&invocation);
-                if !state.stopping() {
-                    state.pending.push_back(Change::Return {
-                        invocation,
-                        task: granted,
-                        error,
+                let result = match error {
+                    Some(error) => Returned::Error(error),
+                    None => Returned::Success {
                         output,
                         verification,
-                    });
-                }
-                self.progress(run, &mut actions);
+                    },
+                };
+                self.settle(run, invocation, result, &mut actions)?;
+                run
+            }
+            Input::AgentFailed {
+                run,
+                invocation,
+                code,
+                retry_after_ms,
+            } => {
+                let result = Returned::AgentFailed {
+                    code,
+                    retry_after_ms,
+                    at: now,
+                };
+                self.settle(run, invocation, result, &mut actions)?;
                 run
             }
         };
+        self.now = now;
         while !self.ready.is_empty() && self.grant(&mut actions) {}
         Ok(Transition { run, actions })
+    }
+
+    fn settle(
+        &mut self,
+        run: u32,
+        invocation: u32,
+        result: Returned,
+        actions: &mut Vec<(u32, Action)>,
+    ) -> Result<(), &'static str> {
+        self.check_active(run, invocation)?;
+        let state = self.runs.get_mut(&run).unwrap();
+        let task = state.grants[&invocation];
+        if let Returned::Success { output, .. } = &result
+            && !state.stopping()
+        {
+            let workflow = &state.workflow;
+            let durable = state.journal.is_some();
+            let needs_output =
+                durable || workflow.expects_portable_output(&workflow.definition.tasks[task]);
+            if needs_output != output.is_some()
+                || (!durable && output.as_ref().is_some_and(|out| !out.changes.is_empty()))
+            {
+                return Err("INVALID_OUTPUT_MODE");
+            }
+        }
+        state.grants.remove(&invocation);
+        if !state.stopping() {
+            state.pending.push_back(Change::Return {
+                invocation,
+                task,
+                result,
+            });
+        }
+        self.progress(run, actions);
+        Ok(())
     }
 
     /// A cancelled callback still owns its grant until it responds.
@@ -886,10 +982,8 @@ impl Scheduler {
             .rev()
             .filter(|(_, (id, index))| {
                 let state = &self.runs[id];
-                !state.stopping()
-                    && !state.paused
-                    && state.building.is_none()
-                    && state.saving.is_none()
+                state.can_grant()
+                    && state.deadlines.get(index).is_none_or(|&at| at <= self.now)
                     && available[&state.workflow.definition.tasks[*index].lane] > 0
             })
             .max_by_key(|(_, (id, task))| {
@@ -905,6 +999,7 @@ impl Scheduler {
         self.last_invocation += 1;
         let invocation = self.last_invocation;
         let state = self.runs.get_mut(&run).unwrap();
+        state.deadlines.remove(&task);
         state.grants.insert(invocation, task);
         if state.journal.is_some() {
             state.launching = Some(invocation);

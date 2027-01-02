@@ -1,8 +1,8 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { isAbsolute } from "node:path";
 import type { Action, Agent, Chunk, Completion, Launch, Policy, Problem, Reply, Report, Request, ResultBody } from "./wire.ts";
-import type { CheckFailure, Info, Operation, StreamLimits, Task as TaskDefinition, Verification } from "./wire.ts";
-export type { Agent, Info, Launch, Policy, Verification, Snapshot } from "./wire.ts";
+import type { CheckFailure, Info, Operation, RetryPolicy, StreamLimits, Task as TaskDefinition, Verification } from "./wire.ts";
+export type { Agent, Info, Launch, Policy, RetryPolicy, Verification, Snapshot } from "./wire.ts";
 import { checkpointView, load, PersistenceError, portable, UncertainAttempt,
   type Checkpoint, type CheckpointStore, type Durability } from "./checkpoint.ts";
 export { PersistenceError, Recovery, UncertainAttempt, type CheckpointStore, type Durability } from "./checkpoint.ts";
@@ -12,6 +12,17 @@ const buildError = "expansion builder failed";
 
 type Callback<T> = (ctx: Context) => T | Promise<T>;
 
+function schemaForWire(schema: Record<string, unknown>) {
+  // Zod decorates the root with a non-enumerable Standard Schema adapter.
+  if (Object.getOwnPropertyDescriptor(schema, "~standard")?.enumerable === false) {
+    const fields = Object.getOwnPropertyDescriptors(schema);
+    delete fields["~standard"];
+    schema = Object.defineProperties({}, fields);
+  }
+  portable(schema);
+  return schema;
+}
+
 export interface Task<T> {
   readonly id: string;
   readonly callback: Callback<T> | null;
@@ -20,17 +31,19 @@ export interface Task<T> {
   readonly outputSchema: Record<string, unknown> | null;
   readonly lane: string;
   readonly weight: number;
+  readonly retry?: RetryPolicy;
 }
 
 export function task<T>(
   id: string,
   callback: Callback<T>,
   dependencies: readonly Task<unknown>[] = [],
-  options: { outputSchema?: Record<string, unknown>; lane?: string; weight?: number } = {},
+  options: { outputSchema?: Record<string, unknown>; lane?: string; weight?: number; retry?: RetryPolicy } = {},
 ): Task<T> & { readonly callback: Callback<T> } {
-  const { outputSchema = null, lane = "default", weight = 1 } = options;
-  if (outputSchema) portable(outputSchema);
-  return Object.freeze({ id, callback, dependencies, outputSchema, lane, weight });
+  const { lane = "default", weight = 1, retry } = options;
+  const outputSchema = options.outputSchema ? schemaForWire(options.outputSchema) : null;
+  if (retry) portable(retry);
+  return Object.freeze({ id, callback, dependencies, outputSchema, lane, weight, ...(retry && { retry }) });
 }
 
 /** Build a child DAG from a manifest. The builder must be pure and reuse run-unique IDs on restore. */
@@ -44,8 +57,8 @@ export function expand<S, T>(
 }
 
 function lower(tasks: readonly Task<unknown>[]): TaskDefinition[] {
-  return tasks.map(({ id, dependencies, outputSchema, lane, weight, build }) => ({
-    id, dependencies: dependencies.map(d => d.id), outputSchema, lane, weight,
+  return tasks.map(({ id, dependencies, outputSchema, lane, weight, build, retry }) => ({
+    id, dependencies: dependencies.map(d => d.id), outputSchema, lane, weight, ...(retry && { retry }),
     ...(build && { expand: true }),
   }));
 }
@@ -75,6 +88,7 @@ export interface Context extends Outputs {
   exec(launch: Launch): Promise<Execution>;
   agent(launch: Launch, agent: Agent): Promise<AgentResult>;
   readonly iteration: number;
+  readonly retry: Extract<Action, { type: "invoke" }>["retry"];
   readonly failures: readonly CheckFailure[];
   check(commands: readonly Launch[]): Promise<Verification>;
   readonly workspace: ReturnType<typeof workspace>;
@@ -300,6 +314,9 @@ export class Session implements AsyncDisposable {
 
   async #agent(launch: Launch, agent: Agent, invocation: number | null, signal?: AbortSignal,
                leaseId: string | null = null): Promise<AgentResult> {
+    if (agent.output?.mode === "json") {
+      agent = { ...agent, output: { ...agent.output, schema: schemaForWire(agent.output.schema) } };
+    }
     if (agent.output) portable(agent.output, 49);
     const execution = await this.#process(launch, agent, invocation, signal, leaseId);
     const outcome = execution.report.agent;
@@ -580,7 +597,7 @@ export class Session implements AsyncDisposable {
       return pending.promise;
     });
     const ctx: Context = { ...run.view(event.bindings), signal: controller.signal, checkpoint: checkpoint?.view,
-      iteration: event.iteration ?? 1, failures: event.failures ?? [],
+      iteration: event.iteration ?? 1, failures: event.failures ?? [], retry: event.retry,
       exec: launch => this.#process(launch, null, invocation),
       agent: (launch, agent) => this.#agent(launch, agent, invocation),
       check: commands => this.#check(commands, invocation),
@@ -607,7 +624,9 @@ export class Session implements AsyncDisposable {
     }
     if (active.flush) await Promise.allSettled([active.flush.promise]);
     if (!this.#closing && !this.#failure) {
-      await this.#send({ ...this.#header(), method: "graph.respond", params: { handleId, invocation, error, output } });
+      const cause = run.causes.get(invocation);
+      const agentFailure = cause instanceof AgentError && cause.execution.invocation === invocation;
+      await this.#send({ ...this.#header(), method: "graph.respond", params: { handleId, invocation, error, output, agentFailure } });
       run.active.delete(invocation);
     }
   }

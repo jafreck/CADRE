@@ -161,11 +161,29 @@ to a typed host value. Declare the **task's** output schema separately
 (`task(id, fn, deps, { outputSchema: schema })` or `Task(id, fn, output_schema=schema)`) if
 the contract should be checked on return, reconciliation and restore. It
 may differ from the agent's schema when a callback transforms the result.
-Rust uses a reference-free JSON Schema Draft 7 subset: `type` (including
+Without `$schema` Rust uses a reference-free JSON Schema Draft 7 subset: `type` (including
 nullable unions), `const`, `enum`, `properties`, `required`, boolean
 `additionalProperties`, one `items` schema, `minimum`, `maximum`,
-`minLength`, `maxLength`, `minItems`, `maxItems`. Other keywords are
-rejected before launch. Rust does not coerce values or supply defaults.
+`minLength`, `maxLength`, `minItems`, `maxItems`. Set `$schema` to
+`https://json-schema.org/draft/2020-12/schema` for `oneOf`, `anyOf`,
+local references to `$defs`, linear-time patterns, exclusive bounds and
+annotations including `default`. Remote references, cycles and unsupported
+constraints fail before launch. Rust does not coerce values or supply
+defaults. The [role cases](tests/role-schemas.json) exercise eight
+representative migration jobs in both SDKs.
+
+An agent call never retries itself. For a callback that performs one
+retry-safe agent call, opt in on the **task** with `retry` set to e.g.
+`{ "infrastructure": 1, "corrections": 1, "delayMs": 100 }`. Let the
+settled `AgentError` propagate after recording usage. Rust releases
+the grant during backoff and supplies `ctx.retry` with the previous
+code and separate counters on the next attempt. Each counter is limited
+to eight retries. A rate limit consumes infrastructure budget; missing,
+malformed or schema-invalid results consume correction budget. On restart
+an unfinished retry waits the full recorded delay again (up to 60 seconds).
+Choose a new prompt if needed and a fresh transcript ID per attempt. Do not opt in for a callback
+that cannot be rerun safely. Transport loss with unknown effects, failed
+recording and application exceptions do not authorize a retry.
 
 Recording is independent. Grant a dedicated, owner-only `transcriptDirectory`
 outside the workspace and runtime mounts in the session policy, then supply

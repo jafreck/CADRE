@@ -43,7 +43,11 @@ for raw in sys.stdin:
         send(id=request["id"], result={"sessionId": "s"})
     elif method == "session/prompt":
         record("prompt")
-        if mode in ("plan", "audit", "duplicate", "missing-result", "nullable", "oversize", "refusal",
+        if mode == "role":
+            text = request["params"]["prompt"][0]["text"]
+            update("agent_message_chunk", messageId="answer", content={"type": "text", "text": text})
+            send(id=request["id"], result={"stopReason": "end_turn", "usage": {"totalTokens": 12}})
+        elif mode in ("plan", "audit", "duplicate", "missing-result", "nullable", "oversize", "refusal",
                     "invalid", "bad-json", "max_tokens", "unidentified", "large-frame"):
             if mode == "audit":
                 sys.stderr.buffer.write(bytes(range(256)) * 2048)
@@ -82,9 +86,9 @@ for raw in sys.stdin:
             update("token_usage", usage={"totalTokens": 12})
             while True:
                 update("agent_message_chunk", content={"type": "text", "text": "x" * 4096})
-        elif mode in ("limit", "long-limit"):
+        elif mode in ("limit", "long-limit", "brief-limit"):
             send(id=request["id"], error={"code": 429, "message": "private provider details",
-                                         "data": {"retryAfterMs": 60000 if mode == "long-limit" else 1500}})
+                                         "data": {"retryAfterMs": {"long-limit": 60000, "limit": 1500, "brief-limit": 5}[mode]}})
         elif mode in ("cooperate", "ignore", "flood"):
             lock = open("alive", "w")
             fcntl.flock(lock, fcntl.LOCK_EX)

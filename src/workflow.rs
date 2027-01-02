@@ -9,6 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const MAX_TASKS: usize = 1024;
 pub(super) const MAX_ITERATIONS: u8 = 8;
+pub(super) const MAX_RETRIES: u8 = 8;
+const MAX_DELAY_MS: u32 = 60_000;
 
 fn default_lane() -> String {
     "default".into()
@@ -31,11 +33,55 @@ pub struct Task {
     pub weight: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<Schema>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<RetryPolicy>,
 }
 
 impl Task {
     pub(super) fn ready<T>(&self, outputs: &BTreeMap<String, T>) -> bool {
         self.dependencies.iter().all(|id| outputs.contains_key(id))
+    }
+}
+
+/// Authorizes a fresh callback grant, not an implicit second agent launch.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RetryPolicy {
+    pub infrastructure: u8,
+    pub corrections: u8,
+    pub delay_ms: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Retry {
+    pub code: String,
+    pub infrastructure: u8,
+    pub corrections: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RetryState {
+    pub feedback: Retry,
+    pub delay_ms: u32,
+}
+
+impl RetryState {
+    pub(super) fn valid(&self, policy: RetryPolicy) -> bool {
+        let retry = &self.feedback;
+        retry.infrastructure <= policy.infrastructure
+            && retry.corrections <= policy.corrections
+            && match retry.code.as_str() {
+                "RATE_LIMITED" => {
+                    retry.infrastructure > 0
+                        && (policy.delay_ms..=MAX_DELAY_MS).contains(&self.delay_ms)
+                }
+                "INVALID_JSON" | "INVALID_RESULT" | "MISSING_RESULT" => {
+                    retry.corrections > 0 && self.delay_ms == policy.delay_ms
+                }
+                _ => false,
+            }
     }
 }
 
@@ -174,6 +220,7 @@ pub(super) struct Workflow {
     pub tails: BTreeMap<String, u32>,
     pub outputs: BTreeMap<String, Output>,
     pub rounds: Rounds,
+    pub retries: BTreeMap<String, RetryState>,
     pub failure: Option<Failure>,
 }
 
@@ -195,6 +242,15 @@ impl Workflow {
             }
             if task.lane != "default" && !lanes.contains_key(&task.lane) {
                 return Err("unknown task lane");
+            }
+            if let Some(policy) = task.retry
+                && (task.expand
+                    || loops.iter().any(|l| l.body == task.id)
+                    || policy.infrastructure > MAX_RETRIES
+                    || policy.corrections > MAX_RETRIES
+                    || policy.delay_ms > MAX_DELAY_MS)
+            {
+                return Err("invalid callback retry policy or bound");
             }
             if task.expand
                 && (task.dependencies.len() != 1
@@ -267,6 +323,7 @@ impl Workflow {
                 tails,
                 outputs: BTreeMap::new(),
                 rounds: Rounds::new(),
+                retries: BTreeMap::new(),
                 failure: None,
             },
             order,
@@ -283,6 +340,32 @@ impl Workflow {
                 self.definition.step(&task.id, &self.rounds).role,
                 Role::Repair(_)
             )
+    }
+
+    pub fn retry(&mut self, index: usize, code: &str, retry_after_ms: Option<u32>) -> Option<u32> {
+        let task = &self.definition.tasks[index];
+        let policy = task.retry?;
+        let mut feedback = self
+            .retries
+            .get(&task.id)
+            .map(|state| state.feedback.clone())
+            .unwrap_or_default();
+        feedback.code = code.to_owned();
+        let mut delay_ms = policy.delay_ms;
+        if code == "RATE_LIMITED" {
+            feedback.infrastructure += 1;
+            delay_ms = delay_ms
+                .saturating_add(retry_after_ms.unwrap_or(0))
+                .min(MAX_DELAY_MS);
+        } else {
+            feedback.corrections += 1;
+        }
+        let state = RetryState { feedback, delay_ms };
+        if !state.valid(policy) {
+            return None;
+        }
+        self.retries.insert(task.id.clone(), state);
+        Some(delay_ms)
     }
 
     pub fn complete(
@@ -398,6 +481,7 @@ impl Workflow {
                 }
                 self.outputs.clear();
                 self.rounds.clear();
+                self.retries.clear();
                 self.failure = None;
             }
         }
@@ -428,9 +512,10 @@ impl Workflow {
             }
         }
         self.outputs.retain(|id, _| !removed.contains(id));
-        // Restarting a replay-safe check must not buy back a spent repair.
-        self.rounds
-            .retain(|id, _| !removed.contains(id) || (interrupted && *id == task));
+        // Restarting a replay-safe callback must not refund a spent attempt.
+        let keep = |id: &String| !removed.contains(id) || (interrupted && *id == task);
+        self.rounds.retain(|id, _| keep(id));
+        self.retries.retain(|id, _| keep(id));
         if self
             .failure
             .as_ref()
@@ -547,6 +632,7 @@ impl Workflow {
         rebuilt.outputs = std::mem::take(&mut self.outputs);
         rebuilt.failure = self.failure.take();
         rebuilt.rounds = std::mem::take(&mut self.rounds);
+        rebuilt.retries = std::mem::take(&mut self.retries);
         *self = rebuilt;
         Ok(())
     }

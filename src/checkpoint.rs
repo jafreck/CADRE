@@ -1,8 +1,8 @@
 //! Portable projection and recovery. No invocation handles, host references or lane grants.
 use crate::schema;
 use crate::workflow::{
-    Expansion, Failure, Fingerprint, Output, Resume, Rounds, Step, Workflow, valid_failures,
-    valid_id,
+    Expansion, Failure, Fingerprint, Output, Resume, RetryState, Rounds, Step, Workflow,
+    valid_failures, valid_id,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -114,6 +114,8 @@ pub struct Snapshot {
     pub metadata: Values,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub rounds: Rounds,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub retries: BTreeMap<String, RetryState>,
     pub state: State,
 }
 
@@ -204,6 +206,7 @@ impl Journal {
             journal.metadata = saved.metadata;
         }
         workflow.rounds = saved.rounds;
+        workflow.retries = saved.retries;
         workflow.outputs = saved
             .outputs
             .into_iter()
@@ -265,6 +268,7 @@ impl Journal {
                 .map(|(id, output)| (id.clone(), output.value.clone().expect("durable output")))
                 .collect(),
             rounds: workflow.rounds.clone(),
+            retries: workflow.retries.clone(),
             state,
         }
     }
@@ -301,6 +305,30 @@ impl Snapshot {
             workflow.validate_output(id, value)?;
         }
         self.check_size(budget)?;
+        // Each spent retry requires a launch revision and a settled failure.
+        let spent = |r: &RetryState| {
+            2 * (u32::from(r.feedback.infrastructure) + u32::from(r.feedback.corrections))
+        };
+        let mut retry_revisions = 0;
+        for (id, retry) in &self.retries {
+            let policy = tasks
+                .iter()
+                .find(|task| task.id == *id)
+                .and_then(|task| task.retry)
+                .ok_or("unknown checkpoint retry policy")?;
+            if !ready(id) || !retry.valid(policy) {
+                return Err("invalid checkpoint retry history");
+            }
+            retry_revisions += spent(retry);
+            if self.outputs.contains_key(id)
+                || matches!(&self.state, State::Failed { task, .. } if task == id)
+            {
+                retry_revisions += 2;
+            }
+        }
+        if retry_revisions > self.revision {
+            return Err("inconsistent checkpoint retry revisions");
+        }
         for (body, rounds) in &self.rounds {
             let policy = self
                 .fingerprint
@@ -329,7 +357,10 @@ impl Snapshot {
         }
         match &self.state {
             State::Running { attempts } => {
-                if attempts.is_empty() || attempts.len() > tasks.len() {
+                if attempts.is_empty()
+                    || attempts.len() > tasks.len()
+                    || retry_revisions + attempts.len() as u32 > self.revision
+                {
                     return Err("invalid outstanding attempts");
                 }
                 let mut seen = BTreeSet::new();
@@ -350,6 +381,10 @@ impl Snapshot {
                         || (launch == self.revision && writer != self.writer)
                         || !seen.insert(&attempt.task)
                         || !ready(&attempt.task)
+                        || self
+                            .retries
+                            .get(&attempt.task)
+                            .is_some_and(|r| launch <= spent(r))
                         || self.expansions.iter().any(|e| e.id == attempt.task)
                         || self.outputs.contains_key(&attempt.task)
                         || *attempt

@@ -59,6 +59,7 @@ class Task[T]:
     _: KW_ONLY
     lane: str = "default"
     weight: int = 1
+    retry: wire.RetryPolicy | None = None
     _build: Callable[[object], Sequence[Task[object]]] | None = None
 
 
@@ -72,7 +73,8 @@ def _lower(tasks: Sequence[Task[object]]) -> list[wire.Task]:
     for task in tasks:
         portable(task.output_schema)
         definition: wire.Task = {"id": task.id, "dependencies": [d.id for d in task.dependencies],
-                                 "outputSchema": task.output_schema, "lane": task.lane, "weight": task.weight}
+                                 "outputSchema": task.output_schema, "lane": task.lane, "weight": task.weight,
+                                 "retry": task.retry}
         if task._build is not None:
             definition["expand"] = True
         definitions.append(definition)
@@ -161,7 +163,7 @@ class LeasedContext(Leased):
 
 class Context(Outputs):
     def __init__(self, run: Run, invocation: int, refs: dict[str, int], checkpoint: Checkpoint | None,
-                 iteration: int, failures: list[wire.CheckFailure]):
+                 iteration: int, failures: list[wire.CheckFailure], retry: wire.Retry | None):
         super().__init__(run._tasks, refs, run._values)
         if checkpoint:
             self._outputs = {task: deepcopy(value) for task, value in self._outputs.items()}
@@ -170,6 +172,7 @@ class Context(Outputs):
         self.workspace = Workspace(self._session, self._invocation)
         self.checkpoint = checkpoint
         self.iteration = iteration
+        self.retry = retry
         self.failures = failures
 
     def use(self, lease: Checkout) -> LeasedContext:
@@ -278,7 +281,7 @@ class Run:
                 raise RuntimeError("Wrong invocation mode")
             checkpoint = Checkpoint(data, lambda changes: self._flush(invocation, changes)) if data else None
             ctx = Context(self, invocation, event["bindings"], checkpoint, event.get("iteration", 1),
-                          event.get("failures", []))
+                          event.get("failures", []), event.get("retry"))
 
             async def invoke() -> object:
                 return await callback(ctx)
@@ -392,7 +395,9 @@ class Run:
             output = None
             error = f"Callback {name} failed"
         # A cancellation can cross a response in flight.
-        accepted = self._session._respond(self._handle, invocation, error, output)
+        cause = self._causes.get(invocation)
+        agent_failure = isinstance(cause, AgentError) and cause.execution.invocation == invocation
+        accepted = self._session._respond(self._handle, invocation, error, output, agent_failure)
         if accepted:
             accepted.add_done_callback(lambda _: self._active.pop(invocation))
 
@@ -654,10 +659,11 @@ class Session:
         })
 
     def _respond(self, handle: int, invocation: int, error: str | None,
-                 output: wire.Completion | None) -> asyncio.Future[wire.ResultBody] | None:
+                 output: wire.Completion | None, agent_failure: bool) -> asyncio.Future[wire.ResultBody] | None:
         return self._control({
             "kind": "request", "id": next(self._ids), "method": "graph.respond",
-            "params": {"handleId": handle, "invocation": invocation, "error": error, "output": output},
+            "params": {"handleId": handle, "invocation": invocation, "error": error, "output": output,
+                       "agentFailure": agent_failure},
         })
 
     def _cancel(self, handle: int) -> None:
