@@ -470,7 +470,14 @@ impl Run {
                 journal.revision,
             ));
         }
-        let snapshot = journal.snapshot(&self.workflow);
+        let terminal = barrier == Barrier::Stop
+            || (self.workflow.completed()
+                && self
+                    .workflow
+                    .outputs
+                    .values()
+                    .all(|o| o.reference.is_some()));
+        let snapshot = journal.snapshot(&mut self.workflow, terminal);
         snapshot.check_size(journal.budget)?;
         self.saving = Some(barrier);
         self.dirty = false;

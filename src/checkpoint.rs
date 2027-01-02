@@ -8,9 +8,37 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Write};
 
 pub type Values = BTreeMap<String, Value>;
 const SCHEMA: u32 = 3;
+
+// Count compact JSON bytes without allocating another copy of the payload.
+pub(super) fn encoded_size(value: &impl Serialize, budget: usize) -> Result<usize, &'static str> {
+    struct Remaining(usize);
+    impl Write for Remaining {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(bytes.len())
+                .ok_or(io::ErrorKind::FileTooLarge)?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut remaining = Remaining(budget);
+    serde_json::to_writer(&mut remaining, value).map_err(|error| {
+        if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
+            "SNAPSHOT_TOO_LARGE"
+        } else {
+            "invalid snapshot"
+        }
+    })?;
+    Ok(budget - remaining.0)
+}
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -162,11 +190,11 @@ impl Journal {
             metadata: Values::new(),
             attempts: Vec::new(),
         };
-        let Some(saved) = snapshot else {
+        let Some(mut saved) = snapshot else {
             if recovery.is_some() {
                 return Err("recovery requires a committed checkpoint");
             }
-            journal.snapshot(workflow).check_size(budget)?;
+            journal.snapshot(workflow, false).check_size(budget)?;
             return Ok((journal, Resume::Continue));
         };
         if saved.schema_version != SCHEMA {
@@ -181,13 +209,14 @@ impl Journal {
         if saved.fingerprint != workflow.definition {
             return Err("workflow structure or policy mismatch");
         }
-        for expansion in &saved.expansions {
+        saved.check_size(budget)?;
+        for expansion in std::mem::take(&mut saved.expansions) {
             if !workflow.manifest_ready(&expansion.id, &saved.outputs) {
                 return Err("missing committed manifest");
             }
-            workflow.install(expansion.clone(), lanes)?;
+            workflow.install(expansion, lanes)?;
         }
-        saved.validate(workflow, budget)?;
+        saved.validate(workflow)?;
         journal.revision = saved.revision;
         journal.metadata = saved.metadata;
         workflow.rounds = saved.rounds;
@@ -207,7 +236,16 @@ impl Journal {
         Ok((journal, action))
     }
 
-    pub fn snapshot(&self, workflow: &Workflow) -> Snapshot {
+    pub fn snapshot(&mut self, workflow: &mut Workflow, terminal: bool) -> Snapshot {
+        // Once only host references or a terminal failure are needed, move
+        // the portable data into the outgoing snapshot instead of copying it.
+        fn project<T: Clone + Default>(value: &mut T, terminal: bool) -> T {
+            if terminal {
+                std::mem::take(value)
+            } else {
+                value.clone()
+            }
+        }
         Snapshot {
             schema_version: SCHEMA,
             workflow_id: self.workflow_id.clone(),
@@ -217,15 +255,17 @@ impl Journal {
             expansions: workflow.expansions(),
             revision: self.revision,
             writer: self.writer.clone(),
-            metadata: self.metadata.clone(),
+            metadata: project(&mut self.metadata, terminal),
             outputs: workflow
                 .outputs
-                .iter()
-                .filter_map(|(id, output)| output.value.clone().map(|value| (id.clone(), value)))
+                .iter_mut()
+                .filter_map(|(id, output)| {
+                    project(&mut output.value, terminal).map(|value| (id.clone(), value))
+                })
                 .collect(),
-            rounds: workflow.rounds.clone(),
-            retries: workflow.retries.clone(),
-            attempts: self.attempts.clone(),
+            rounds: project(&mut workflow.rounds, terminal),
+            retries: project(&mut workflow.retries, terminal),
+            attempts: project(&mut self.attempts, terminal),
             failure: workflow.failure.as_ref().map(|failure| Failure {
                 invocation: None,
                 ..failure.clone()
@@ -235,7 +275,7 @@ impl Journal {
 }
 
 impl Snapshot {
-    fn validate(&self, workflow: &Workflow, budget: usize) -> Result<(), &'static str> {
+    fn validate(&self, workflow: &Workflow) -> Result<(), &'static str> {
         if self.revision == 0 || !valid_id(&self.writer) {
             return Err("invalid checkpoint revision or writer");
         }
@@ -249,7 +289,6 @@ impl Snapshot {
             }
             workflow.validate_output(id, value)?;
         }
-        self.check_size(budget)?;
         // Each spent retry requires a launch revision and a settled failure.
         let spent = |r: &RetryState| {
             2 * (u32::from(r.feedback.infrastructure) + u32::from(r.feedback.corrections))
@@ -346,21 +385,10 @@ impl Snapshot {
     }
 
     pub(crate) fn check_size(&self, budget: usize) -> Result<(), &'static str> {
-        if !self
-            .metadata
-            .values()
-            .chain(self.outputs.values())
-            .all(schema::portable)
-        {
+        // Leaf outputs already pass validate_output on acceptance and restore.
+        if !self.metadata.values().all(schema::portable) {
             return Err("non-portable checkpoint value");
         }
-        if serde_json::to_vec(self)
-            .map_err(|_| "invalid snapshot")?
-            .len()
-            > budget
-        {
-            return Err("SNAPSHOT_TOO_LARGE");
-        }
-        Ok(())
+        encoded_size(self, budget).map(|_| ())
     }
 }
