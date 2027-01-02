@@ -211,14 +211,18 @@ def service_group(root: Path) -> None:
         invocation = json.loads(stdout.readline())["event"]["invocation"]
         commands = [{"program": "/usr/bin/true"}] * 3
         request(child, 4, "sandbox.check", invocation=invocation, commands=commands)
-        assert json.loads(stdout.readline())["error"]["code"] == "BUSY"
-        request(child, 5, "runtime.stop", requestId=2)
-        assert json.loads(stdout.readline())["id"] == 5
+        # The three-slot group is pending, not rejected or partially launched.
+        request(child, 5, "sandbox.check", invocation=invocation, commands=commands)
+        duplicate = json.loads(stdout.readline())
+        assert duplicate["id"] == 5 and duplicate["error"]["code"] == "DUPLICATE_CHECK"
+        request(child, 6, "runtime.stop", requestId=2)
+        assert json.loads(stdout.readline())["id"] == 6
         assert json.loads(stdout.readline())["result"]["execution"]["status"] == "cancelled"
         for lock in locks:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        request(child, 6, "sandbox.check", invocation=invocation, commands=commands)
-        assert not json.loads(stdout.readline())["result"]["verification"]["failures"]
+        checked = json.loads(stdout.readline())
+        assert checked["id"] == 4 and not checked["result"]["verification"]["failures"]
+        assert len(checked["result"]["verification"]["commands"]) == 3
         child.stdin.close()
         assert child.wait(timeout=5) == 0
 

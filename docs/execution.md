@@ -58,6 +58,21 @@ cancellation. Await every scoped call. If a callback returns early, Rust
 cancels and drains outstanding work before releasing the slot. That run fails;
 the session remains usable.
 
+## Process capacity
+
+Direct and callback-scoped work share four process slots per session, separate
+from graph callback lanes. Each command and each selected service needs one
+slot. A check group must fit as a whole; requests needing more than four slots
+are rejected. Running work keeps its slots through teardown.
+
+Up to 16 requests can wait for capacity or a quota cooldown without holding
+slots. A further request that needs to wait receives `BUSY`. Eligible requests
+run in arrival order: a smaller request cannot jump ahead of an older group,
+but a cooling quota key does not block unrelated work. Cancelling a waiting
+request starts no process. Waiting counts against each command or agent's
+original timeout. If any command in a group expires before dispatch, the
+whole group times out without launching.
+
 ## Command output
 
 Each command drains both pipes, retaining the first 64 KiB of each as a
@@ -124,10 +139,8 @@ defaults. See [example role schemas](../tests/role-schemas.json).
 `token_usage` adds deltas; `usage_update.cumulativeUsage` and final `usage`
 report totals, not additional consumption. Unknown counts remain null.
 A 429 `retryAfterMs` cools the session's explicit `quotaKey` for up to
-60 seconds. Direct and scheduled jobs use the same admission policy.
-Up to 16 cooldown waiters retain their original deadlines but hold no
-process slots. A running process retains its slot through teardown. A check
-group must fit as a whole. This is separate from graph callback lanes.
+60 seconds. Cooldown and [capacity waits](#process-capacity) share one queue
+and never reset the caller's deadline.
 
 An agent call never retries itself. For a callback that performs one
 retry-safe agent call, opt in on the **task** with `retry` set to e.g.

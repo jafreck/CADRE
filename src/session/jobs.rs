@@ -32,7 +32,24 @@ pub enum Work {
 struct Pending {
     work: Work,
     sandbox: Arc<Sandbox>,
-    effective: Effective,
+    effective: Option<Effective>,
+    timeout_ms: u32,
+}
+
+impl Pending {
+    fn interrupted(self, status: Status) -> Completed {
+        match self.work {
+            Work::Check(group) => Completed::Checked(Ok(group.interrupted(status))),
+            Work::Verify => Completed::ProbeStopped(status),
+            Work::Exec(_) | Work::Agent(..) => {
+                Completed::Process(Ok(Box::new(Execution::unlaunched(
+                    self.effective.expect("resolved launch"),
+                    status,
+                    matches!(self.work, Work::Agent(..)).then(AgentOutcome::default),
+                ))))
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -45,6 +62,7 @@ struct Job {
 
 enum Completed {
     Process(io::Result<Box<Execution>>),
+    ProbeStopped(Status),
     Checked(io::Result<Verification>),
     Workspace(io::Result<Info>),
 }
@@ -232,7 +250,7 @@ impl Jobs {
         now: u64,
         id: u32,
         invocation: Option<u32>,
-        work: Work,
+        mut work: Work,
         lease_id: Option<&str>,
     ) -> Vec<Reply> {
         let access = if let Some(key) = lease_id {
@@ -271,7 +289,7 @@ impl Jobs {
                 "submit one check group per callback",
             )];
         }
-        let (slots, quota, effective) = match &work {
+        let (slots, quota, timeout_ms, effective) = match &mut work {
             Work::Agent(launch, options) => {
                 if let Some(owner) = invocation {
                     self.scopes.get_mut(&owner).unwrap().agent_calls += 1;
@@ -283,11 +301,12 @@ impl Jobs {
                         "agent launch outside policy or missing executable",
                     )];
                 };
-                let quota = options
-                    .quota_key
-                    .as_deref()
-                    .map(|key| (key, effective.timeout_ms));
-                (1, quota, Some(effective))
+                (
+                    1,
+                    options.quota_key.as_deref(),
+                    effective.timeout_ms,
+                    Some(effective),
+                )
             }
             Work::Check(group) => {
                 let size = group.commands.len() + group.policies.len();
@@ -310,10 +329,23 @@ impl Jobs {
                     .iter()
                     .map(|command| 1 + command.services.len())
                     .sum();
-                (slots, None, None)
+                let Ok(timeout_ms) = group.prepare(&sandbox) else {
+                    return vec![invalid(id, "EXECUTION_FAILED", "invalid command policy")];
+                };
+                (slots, None, timeout_ms, None)
             }
-            Work::Exec(launch) => (1 + launch.services.len(), None, None),
-            Work::Verify => (1, None, None),
+            Work::Exec(launch) => {
+                let Ok(effective) = sandbox.resolve(launch) else {
+                    return vec![invalid(id, "EXECUTION_FAILED", "invalid command policy")];
+                };
+                (
+                    1 + launch.services.len(),
+                    None,
+                    effective.timeout_ms,
+                    Some(effective),
+                )
+            }
+            Work::Verify => (1, None, 5000, None),
         };
         let mut job = Job {
             invocation,
@@ -325,18 +357,20 @@ impl Jobs {
         let permit = if check && slots == 0 {
             Ok(Permit::Run)
         } else {
-            admission.request(now, id, slots, quota)
+            admission.request(now, id, slots, timeout_ms, quota)
+        };
+        let pending = Pending {
+            work,
+            sandbox,
+            effective,
+            timeout_ms,
         };
         match permit {
             Ok(Permit::Run) => {
-                job.cancel = Some(self.spawn(id, work, sandbox, effective, job.access.clone()))
+                job.cancel = Some(self.spawn(id, pending, timeout_ms, job.access.clone()))
             }
             Ok(Permit::Wait) => {
-                job.pending = Some(Box::new(Pending {
-                    work,
-                    sandbox,
-                    effective: effective.expect("agent quota"),
-                }));
+                job.pending = Some(Box::new(pending));
             }
             Err(reason) => {
                 let (code, message) = match reason {
@@ -344,7 +378,7 @@ impl Jobs {
                         "INVALID_REQUEST",
                         "expected a nonempty check group within the process limit",
                     ),
-                    Rejected::Busy => ("BUSY", "process or waiter limit reached"),
+                    Rejected::Busy => ("BUSY", "process wait queue full"),
                     Rejected::QuotaLimit => ("QUOTA_LIMIT", "invalid or excessive quota keys"),
                 };
                 return vec![invalid(id, code, message)];
@@ -363,26 +397,41 @@ impl Jobs {
     fn spawn(
         &mut self,
         id: u32,
-        work: Work,
-        sandbox: Arc<Sandbox>,
-        effective: Option<Effective>,
+        pending: Pending,
+        remaining_ms: u32,
         access: Option<Arc<Access>>,
     ) -> oneshot::Sender<()> {
-        let (cancel, stop) = oneshot::channel();
-        let grant = effective.map(|policy| (Instant::now(), policy));
+        let (cancel, mut stop) = oneshot::channel();
+        let started =
+            Instant::now() - Duration::from_millis((pending.timeout_ms - remaining_ms).into());
         let source = access.zip(self.workspace.clone());
         self.workers.spawn(async move {
+            // A grant can race a stop or expire before the worker's first poll.
+            if !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+                return (id, pending.interrupted(Status::Cancelled));
+            }
+            let elapsed = started.elapsed().as_millis();
+            if elapsed >= u128::from(pending.timeout_ms) {
+                return (id, pending.interrupted(Status::TimedOut));
+            }
+            let Pending {
+                work,
+                sandbox,
+                timeout_ms,
+                ..
+            } = pending;
+            let remaining = timeout_ms - elapsed as u32;
             let done = match (work, source) {
                 (Work::Check(group), Some((access, workspace))) => {
                     let result = async {
                         if group.commands.is_empty() {
                             let revision = workspace.verification_revision(&access).await?;
-                            let mut report = check(sandbox, group, stop).await?;
+                            let mut report = check(sandbox, group, stop, started).await?;
                             report.revision = Some(revision);
                             return Ok(report);
                         }
                         let (lease, pinned) = workspace.verification(&access).await?;
-                        let checked = check(pinned, group, stop).await;
+                        let checked = check(pinned, group, stop, started).await;
                         let released = workspace
                             .apply(Operation::Release {}, Some(&lease.lease_id))
                             .await;
@@ -396,9 +445,11 @@ impl Jobs {
                     .await;
                     Completed::Checked(result)
                 }
-                (Work::Check(group), None) => Completed::Checked(check(sandbox, group, stop).await),
+                (Work::Check(group), None) => {
+                    Completed::Checked(check(sandbox, group, stop, started).await)
+                }
                 (work, _) => {
-                    Completed::Process(execute(sandbox, work, stop, grant).await.map(Box::new))
+                    Completed::Process(execute(sandbox, work, stop, remaining).await.map(Box::new))
                 }
             };
             (id, done)
@@ -412,7 +463,7 @@ impl Jobs {
         clock: Instant,
     ) -> io::Result<(Option<u32>, Reply)> {
         let (id, result) = loop {
-            let at = admission.wake_at();
+            let at = admission.wake_at(clock.elapsed().as_millis() as u64);
             // Consume completed hints before a simultaneous timer. Each promotion is
             // installed synchronously, so dropping next() never loses a job or a reply.
             tokio::select! {
@@ -430,25 +481,19 @@ impl Jobs {
             let Some((id, wake)) = admission.advance(clock.elapsed().as_millis() as u64) else {
                 continue;
             };
-            let Pending {
-                work,
-                sandbox,
-                mut effective,
-            } = *self.live.get_mut(&id).unwrap().pending.take().unwrap();
+            let job = self.live.get_mut(&id).unwrap();
+            let pending = *job.pending.take().unwrap();
             let status = match wake {
                 Wake::Run { remaining_ms } => {
-                    effective.timeout_ms = remaining_ms;
-                    let cancel = self.spawn(id, work, sandbox, Some(effective), None);
+                    let access = job.access.clone();
+                    let cancel = self.spawn(id, pending, remaining_ms, access);
                     self.live.get_mut(&id).unwrap().cancel = Some(cancel);
                     continue;
                 }
                 Wake::Cancelled => Status::Cancelled,
                 Wake::TimedOut => Status::TimedOut,
             };
-            break (
-                id,
-                Completed::Process(Ok(Box::new(unlaunched(effective, status)))),
-            );
+            break (id, pending.interrupted(status));
         };
         let job = self.live.remove(&id).unwrap();
         let handle = job.invocation.map(|owner| {
@@ -464,6 +509,14 @@ impl Jobs {
         };
         admission.finish(clock.elapsed().as_millis() as u64, id, hint);
         let outcome = match result {
+            Completed::ProbeStopped(status) => {
+                let code = if status == Status::Cancelled {
+                    "CANCELLED"
+                } else {
+                    "TIMED_OUT"
+                };
+                return Ok((handle, invalid(id, code, "confinement probe not started")));
+            }
             Completed::Workspace(info) => {
                 return Ok((
                     handle,
@@ -546,33 +599,66 @@ impl Jobs {
     }
 }
 
-async fn check(
-    sandbox: Arc<Sandbox>,
-    mut group: Checks,
-    mut stop: oneshot::Receiver<()>,
-) -> io::Result<Verification> {
-    if !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
-        return Ok(Verification {
+impl Checks {
+    fn prepare(&mut self, sandbox: &Sandbox) -> io::Result<u32> {
+        let mut timeout_ms = u32::MAX;
+        for command in &mut self.commands {
+            if command.writable == Some(true) || command.network == Some(true) {
+                return Err(io::Error::other("checks must be offline and read-only"));
+            }
+            command.writable = Some(false);
+            command.network = Some(false);
+            let effective = sandbox.resolve(command)?;
+            command.timeout_ms = Some(effective.timeout_ms);
+            timeout_ms = timeout_ms.min(effective.timeout_ms);
+        }
+        Ok(timeout_ms)
+    }
+
+    fn interrupted(&self, status: Status) -> Verification {
+        Verification {
             // With no command settlements, an empty report would imply convergence.
-            error_code: group.commands.is_empty().then_some("CANCELLED"),
-            failures: (0..group.commands.len())
+            error_code: self.commands.is_empty().then_some("CANCELLED"),
+            failures: (0..self.commands.len())
                 .map(|index| CheckFailure {
                     index: index as u8,
-                    reason: "Cancelled".into(),
+                    reason: format!("{status:?}"),
                     log: None,
                     policy: None,
                 })
                 .collect(),
+            commands: self
+                .commands
+                .iter()
+                .map(|_| CommandSettlement {
+                    status,
+                    exit_code: None,
+                    service_error: None,
+                    log: None,
+                })
+                .collect(),
             ..Default::default()
-        });
-    }
-    for command in &mut group.commands {
-        if command.writable == Some(true) || command.network == Some(true) {
-            return Err(io::Error::other("checks must be offline and read-only"));
         }
-        command.writable = Some(false);
-        command.network = Some(false);
-        sandbox.resolve(command)?;
+    }
+}
+
+async fn check(
+    sandbox: Arc<Sandbox>,
+    mut group: Checks,
+    mut stop: oneshot::Receiver<()>,
+    started: Instant,
+) -> io::Result<Verification> {
+    if !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+        return Ok(group.interrupted(Status::Cancelled));
+    }
+    // Workspace verification may also consume time. Never start a partial group.
+    let elapsed = started.elapsed().as_millis();
+    for command in &mut group.commands {
+        let timeout_ms = command.timeout_ms.expect("prepared command");
+        if elapsed >= u128::from(timeout_ms) {
+            return Ok(group.interrupted(Status::TimedOut));
+        }
+        command.timeout_ms = Some(timeout_ms - elapsed as u32);
     }
     let mut children = JoinSet::new();
     let mut cancels = Vec::new();
@@ -661,37 +747,24 @@ async fn check(
     Ok(verification)
 }
 
-fn unlaunched(effective: Effective, status: Status) -> Execution {
-    Execution::unlaunched(effective, status, Some(AgentOutcome::default()))
-}
-
 async fn execute(
     sandbox: Arc<Sandbox>,
-    work: Work,
-    mut stop: oneshot::Receiver<()>,
-    grant: Option<(Instant, Effective)>,
+    mut work: Work,
+    stop: oneshot::Receiver<()>,
+    remaining: u32,
 ) -> io::Result<Execution> {
+    if let Work::Exec(launch) | Work::Agent(launch, _) = &mut work {
+        launch.timeout_ms = Some(remaining);
+    }
     let execution = match work {
         Work::Check(_) => unreachable!(),
         Work::Verify => Execution {
-            report: sandbox.verify().await?,
+            report: sandbox.verify_with_timeout(remaining, Some(stop)).await?,
             stdout: vec![],
             stderr: vec![],
         },
         Work::Exec(launch) => sandbox.exec(launch, Some(stop)).await?,
-        Work::Agent(mut launch, agent) => {
-            // A grant can race a stop or expire before the worker's first poll.
-            let (granted, effective) = grant.expect("agent grant");
-            if !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
-                return Ok(unlaunched(effective, Status::Cancelled));
-            }
-            let elapsed = granted.elapsed().as_millis();
-            if elapsed >= u128::from(effective.timeout_ms) {
-                return Ok(unlaunched(effective, Status::TimedOut));
-            }
-            launch.timeout_ms = Some(effective.timeout_ms - elapsed as u32);
-            sandbox.agent(launch, agent, Some(stop)).await?
-        }
+        Work::Agent(launch, agent) => sandbox.agent(launch, agent, Some(stop)).await?,
     };
     Ok(execution)
 }
@@ -721,6 +794,7 @@ mod tests {
                 ..Default::default()
             },
             stop,
+            Instant::now(),
         )
         .await
         .unwrap();
@@ -736,13 +810,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn saturated_commands_and_checks_settle_without_launching() {
+        let mut jobs = Jobs {
+            sandbox: Some(sandbox()),
+            ..Jobs::default()
+        };
+        let mut admission = Admission::default();
+        admission
+            .request(0, 1, crate::PROCESS_LIMIT, 1000, None)
+            .unwrap();
+        let mut command = Launch::new("/usr/bin/true", [] as [&str; 0]);
+        command.timeout_ms = Some(50);
+        let group = Checks {
+            commands: vec![
+                Launch::new("/usr/bin/true", [] as [&str; 0]),
+                command.clone(),
+            ],
+            ..Default::default()
+        };
+        jobs.register(7, 9);
+        assert!(
+            jobs.start(&mut admission, 0, 2, Some(7), Work::Check(group), None)
+                .is_empty()
+        );
+        assert!(
+            jobs.start(&mut admission, 0, 3, None, Work::Exec(command), None)
+                .is_empty()
+        );
+        assert!(jobs.workers.is_empty());
+        jobs.cancel(&mut admission, Some(3), None);
+        let clock = Instant::now() - Duration::from_millis(100);
+        let (handle, reply) = jobs.next(&mut admission, clock).await.unwrap();
+        assert_eq!(handle, None);
+        let Reply::Ok {
+            id: 3,
+            result: ResultBody::Executed { execution, .. },
+        } = reply
+        else {
+            panic!("expected cancelled command");
+        };
+        assert_eq!(execution.status, Status::Cancelled);
+        assert!(execution.agent.is_none() && execution.exit_code.is_none());
+
+        assert!(jobs.owns(7));
+        let (handle, reply) = jobs.next(&mut admission, clock).await.unwrap();
+        assert_eq!(handle, Some(9));
+        let Reply::Ok {
+            id: 2,
+            result:
+                ResultBody::Checked {
+                    invocation: 7,
+                    verification,
+                },
+        } = reply
+        else {
+            panic!("expected timed out check group");
+        };
+        assert_eq!(verification.failures.len(), 2);
+        assert_eq!(verification.commands.len(), 2);
+        assert!(
+            verification
+                .commands
+                .iter()
+                .all(|c| c.status == Status::TimedOut && c.exit_code.is_none())
+        );
+        assert!(!jobs.owns(7) && !jobs.active());
+    }
+
+    #[tokio::test]
     async fn stopped_and_expired_agents_settle_without_launching() {
         let mut jobs = Jobs {
             sandbox: Some(sandbox()),
             ..Jobs::default()
         };
         let mut admission = Admission::default();
-        admission.request(0, 1, 1, Some(("a", 1000))).unwrap();
+        admission.request(0, 1, 1, 1000, Some("a")).unwrap();
         admission.finish(0, 1, Some(100));
         for id in [2, 3, 4] {
             jobs.register(id, 1);
@@ -776,7 +918,7 @@ mod tests {
                     _ = jobs.next(&mut admission, clock) => panic!("worker already finished"),
                     () = std::future::ready(()) => {}
                 }
-                assert!(admission.wake_at().is_none());
+                assert!(admission.wake_at(100).is_none());
                 jobs.cancel(&mut admission, Some(id), None);
             }
             assert!(jobs.owns(id));

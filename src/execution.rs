@@ -89,10 +89,18 @@ fn denied(reason: &'static str) -> io::Error {
 
 impl Sandbox {
     pub async fn verify(&self) -> io::Result<Report> {
+        self.verify_with_timeout(5000, None).await
+    }
+
+    pub(crate) async fn verify_with_timeout(
+        &self,
+        timeout_ms: u32,
+        cancel: Option<oneshot::Receiver<()>>,
+    ) -> io::Result<Report> {
         let mut probe = Launch::new("/usr/bin/python3", ["-I", "-c", include_str!("probe.py")]);
         probe.network = Some(false);
-        probe.timeout_ms = Some(5000);
-        let mut result = self.exec(probe, None).await?;
+        probe.timeout_ms = Some(timeout_ms);
+        let mut result = self.exec(probe, cancel).await?;
         if result.report.status != Status::Completed {
             return Err(denied(
                 "bubblewrap or /usr/bin/python3 confinement probe failed",
