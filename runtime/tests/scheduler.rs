@@ -1,6 +1,6 @@
 use cadre_runtime::{
-    Action, CheckFailure, Completion, Control, Decision, Input, Outcome, PROCESS_LIMIT, Reason,
-    RetryPolicy, Scheduler, Task, Verification, VerificationLoop,
+    Action, CheckFailure, Completion, Control, Decision, Input, Limits, Outcome, PROCESS_LIMIT,
+    Reason, RetryPolicy, Scheduler, Task, Verification, VerificationLoop,
     schema::{Schema, decode},
 };
 use serde_json::json;
@@ -217,12 +217,16 @@ fn failed_completion_acknowledgement_prevents_sibling_recovery() {
 
 #[test]
 fn repeated_segments_share_the_same_node_budget_even_after_completion() {
-    let mut s = Scheduler::default();
+    let mut s = Scheduler::with_limits(Limits {
+        max_tasks: 3,
+        ..Limits::default()
+    })
+    .unwrap();
     s.advance(0, start(0, vec![repeat(false)])).unwrap();
     s.advance(1, decide(Decision::Run, vec![task("first", &[])]))
         .unwrap();
     s.advance(2, done(1, 1)).unwrap();
-    let tasks = (0..1023).map(|i| task(&i.to_string(), &[])).collect();
+    let tasks = vec![task("second", &[]), task("third", &[])];
     let result = s.advance(3, decide(Decision::Run, tasks)).unwrap();
     assert!(matches!(&result.actions[..], [(1, Action::Finish {
             outcome: Outcome::Failed { message, .. }
@@ -320,7 +324,6 @@ fn invalid_dynamic_graphs_fail_before_dispatch_or_partial_admission() {
         vec![task("discover", &[])],
         vec![task("x", &["unknown"])],
         vec![weighted("x", &[], u32::MAX)],
-        (0..1024).map(|i| task(&i.to_string(), &[])).collect(),
     ] {
         let mut scheduler = Scheduler::default();
         let mut group = task("group", &["discover"]);
@@ -1293,6 +1296,29 @@ fn checked(invocation: u32, failures: Vec<CheckFailure>) -> Input {
             ..Default::default()
         }),
     }
+}
+
+#[test]
+fn raised_limits_admit_large_graphs_and_throttle_grants_not_submissions() {
+    let mut s = Scheduler::with_limits(Limits {
+        max_callbacks: 300,
+        max_runs: 1,
+        max_tasks: 100_000,
+        ..Limits::default()
+    })
+    .unwrap();
+    s.set_lanes([("default".into(), 300)].into()).unwrap();
+    let large = (0..70_000).map(|i| task(&i.to_string(), &[])).collect();
+    assert_eq!(s.plan(large).unwrap().0.len(), 70_000);
+    let initial = s.advance(0, start(0, vec![task("busy", &[])])).unwrap();
+    assert_eq!(initial.actions.len(), 1);
+    let tasks = (0..301).map(|i| task(&i.to_string(), &[])).collect();
+    assert!(s.advance(0, start(0, tasks)).unwrap().actions.is_empty());
+    let released = s.advance(1, done(1, 1)).unwrap();
+    assert_eq!(released.actions.len(), 301);
+    assert!(
+        matches!(&s.advance(2, done(2, 2)).unwrap().actions[..], [(2, Action::Invoke { task, .. })] if task == "300")
+    );
 }
 
 #[test]

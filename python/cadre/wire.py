@@ -154,6 +154,14 @@ class Launch(TypedDict):
     writable: NotRequired[bool | None]
 
 
+class Limits(TypedDict):
+    maxCallbacks: NotRequired[int]
+    maxDepth: NotRequired[int]
+    maxProcesses: NotRequired[int]
+    maxRuns: NotRequired[int]
+    maxTasks: NotRequired[int]
+
+
 class Operation1(TypedDict):
     action: Literal['checkout']
     base: str
@@ -569,6 +577,7 @@ class Report(TypedDict):
 
 class Params(TypedDict):
     lanes: NotRequired[dict[str, Any] | None]
+    limits: NotRequired[Limits]
     policy: NotRequired[Policy | None]
     protocolVersion: int
     repository: NotRequired[str | None]

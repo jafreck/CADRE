@@ -10,16 +10,39 @@ pub mod workspace;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
 use workflow::Workflow;
 pub use workflow::{
     CheckFailure, CommandSettlement, CompletionMode, Control, Decision, MAX_CHECKS, MAX_ITERATIONS,
     MAX_RETRIES, MAX_TASKS, Reason, Retry, RetryPolicy, Task, Verification, VerificationLoop,
 };
 
-/// Per-session process slots, including services.
-pub const PROCESS_LIMIT: usize = 4;
-const MAX_GRANTS: u32 = 64;
+/// Default per-session process slots, including services.
+pub const PROCESS_LIMIT: usize = 16;
+
+/// Session budgets. Graph size includes dynamic children across all rounds.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Limits {
+    pub max_tasks: u32,
+    pub max_depth: u32,
+    pub max_runs: u32,
+    pub max_callbacks: u32,
+    pub max_processes: u32,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_tasks: MAX_TASKS as u32,
+            max_depth: 128,
+            max_runs: 1024,
+            max_callbacks: 256,
+            max_processes: PROCESS_LIMIT as u32,
+        }
+    }
+}
 pub type Bindings = BTreeMap<String, u32>;
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
@@ -267,30 +290,63 @@ impl Run {
     }
 }
 
+// Sort within each lane once, rather than rescanning a whole expansion on every grant.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+struct Ready {
+    rank: Reverse<(i32, u32, u32)>,
+    sequence: u64,
+    run: u32,
+    task: usize,
+}
+
 #[derive(Default)]
 pub struct Scheduler {
     pub admission: admission::Admission,
+    limits: Limits,
+    active_runs: u32,
+    active_callbacks: u32,
     now: u64,
     last_run: u32,
     last_invocation: u32,
     runs: BTreeMap<u32, Run>,
-    ready: Vec<(u32, usize)>,
+    sequence: u64,
+    ready: BTreeMap<String, BTreeSet<Ready>>,
     lanes: BTreeMap<String, u32>,
 }
 
 impl Scheduler {
+    pub fn with_limits(limits: Limits) -> Result<Self, &'static str> {
+        if [
+            limits.max_tasks,
+            limits.max_depth,
+            limits.max_runs,
+            limits.max_callbacks,
+            limits.max_processes,
+        ]
+        .contains(&0)
+        {
+            return Err("session limits must be positive");
+        }
+        if limits.max_callbacks > 1_000_000 || limits.max_processes > 1_000_000 {
+            return Err("callback and process capacity cannot exceed 1000000");
+        }
+        Ok(Self {
+            limits,
+            admission: admission::Admission::new(limits.max_processes as usize),
+            ..Self::default()
+        })
+    }
+
     /// Configure the session once, before starting any runs.
     pub fn set_lanes(&mut self, mut lanes: BTreeMap<String, u32>) -> Result<(), &'static str> {
         if self.last_run != 0 || !self.lanes.is_empty() {
             return Err("scheduler lanes already initialized");
         }
         lanes.entry("default".into()).or_insert(1);
-        let mut remaining = MAX_GRANTS;
         for (name, &capacity) in &lanes {
-            if !workflow::valid_id(name) || capacity == 0 || capacity > remaining {
-                return Err("expected named lanes with positive capacities totaling at most 64");
+            if !workflow::valid_id(name) || capacity == 0 || capacity > self.limits.max_callbacks {
+                return Err("expected named lanes with positive capacities within maxCallbacks");
             }
-            remaining -= capacity;
         }
         self.lanes = lanes;
         Ok(())
@@ -300,7 +356,7 @@ impl Scheduler {
         &self,
         tasks: Vec<Task>,
     ) -> Result<(Vec<String>, BTreeMap<String, u32>), &'static str> {
-        let (workflow, order) = Workflow::analyze(0, tasks, vec![], &self.lanes)?;
+        let (workflow, order) = Workflow::analyze(0, tasks, vec![], &self.lanes, self.limits)?;
         let tails = workflow
             .definition
             .tasks
@@ -379,10 +435,11 @@ impl Scheduler {
                 await_completion,
                 observe_attempts,
             } => {
-                if self.runs.len() >= 64 || self.last_run == u32::MAX {
+                if self.last_run == u32::MAX {
                     return Err("scheduler run limit reached");
                 }
-                let (workflow, _) = Workflow::analyze(priority, tasks, loops, &self.lanes)?;
+                let (workflow, _) =
+                    Workflow::analyze(priority, tasks, loops, &self.lanes, self.limits)?;
                 self.last_run += 1;
                 let run = self.last_run;
                 self.runs.insert(
@@ -591,6 +648,10 @@ impl Scheduler {
     ) {
         let state = self.runs.get_mut(&run).unwrap();
         let grant = state.grants.remove(&invocation).unwrap();
+        self.active_callbacks -= 1;
+        if state.grants.is_empty() {
+            self.active_runs -= 1;
+        }
         let index = grant.task;
         *self.lanes.get_mut(&grant.lane).unwrap() += 1;
         // A failed ledger acknowledgement must still stop a recovering loop,
@@ -618,8 +679,9 @@ impl Scheduler {
             && let Some(message) = error
         {
             if recoverable && state.workflow.recover(index, invocation) {
-                self.ready
-                    .retain(|&(id, i)| id != run || !state.workflow.retired(i));
+                for queue in self.ready.values_mut() {
+                    queue.retain(|item| item.run != run || !state.workflow.retired(item.task));
+                }
                 state.deadlines.retain(|&i, _| !state.workflow.retired(i));
                 for (&invocation, grant) in &mut state.grants {
                     if state.workflow.retired(grant.task) && !grant.awaiting_ack && !grant.cancelled
@@ -661,7 +723,24 @@ impl Scheduler {
                     actions,
                 );
             } else if state.workflow.pending_build().is_none() {
-                state.workflow.enqueue(run, &mut self.ready);
+                for task in state.workflow.take_ready() {
+                    let workflow = &state.workflow;
+                    let definition = &workflow.definition;
+                    self.sequence += 1;
+                    self.ready
+                        .entry(workflow.lane(task).to_owned())
+                        .or_default()
+                        .insert(Ready {
+                            rank: Reverse((
+                                definition.priority,
+                                workflow.tail(task),
+                                definition.tasks[task].weight,
+                            )),
+                            sequence: self.sequence,
+                            run,
+                            task,
+                        });
+                }
             }
         }
         if state.stopping() {
@@ -672,7 +751,11 @@ impl Scheduler {
             return;
         }
         let state = self.runs.remove(&run).unwrap();
-        self.ready.retain(|(id, _)| *id != run);
+        if state.stopping() {
+            for queue in self.ready.values_mut() {
+                queue.retain(|item| item.run != run);
+            }
+        }
         let outcome = match state.phase {
             Phase::Draining(outcome) => outcome,
             _ => Outcome::Completed {
@@ -683,33 +766,31 @@ impl Scheduler {
     }
 
     fn grant(&mut self, actions: &mut Vec<(u32, Action)>) -> bool {
+        if self.active_callbacks >= self.limits.max_callbacks {
+            return false;
+        }
         self.lanes.entry("default".into()).or_insert(1);
-        // max_by_key takes the last tie, so traverse newest first.
-        let Some((index, _)) = self
+        let Some(item) = self
             .ready
             .iter()
-            .enumerate()
-            .rev()
-            .filter(|(_, (id, index))| {
-                let state = &self.runs[id];
-                state.can_grant()
-                    && !state.deadlines.contains_key(index)
-                    && self.lanes[state.workflow.lane(*index)] > 0
+            .filter(|(lane, _)| self.lanes[*lane] > 0)
+            .filter_map(|(_, queue)| {
+                queue.iter().find(|item| {
+                    let state = &self.runs[&item.run];
+                    state.can_grant()
+                        && (self.active_runs < self.limits.max_runs || !state.grants.is_empty())
+                        && !state.deadlines.contains_key(&item.task)
+                })
             })
-            .max_by_key(|(_, (id, task))| {
-                let workflow = &self.runs[id].workflow;
-                let definition = &workflow.definition;
-                (
-                    definition.priority,
-                    workflow.tail(*task),
-                    definition.tasks[*task].weight,
-                )
-            })
+            .min()
+            .copied()
         else {
             return false;
         };
-        let (run, task) = self.ready.remove(index);
+        let Ready { run, task, .. } = item;
         let state = self.runs.get_mut(&run).unwrap();
+        let lane = state.workflow.lane(task).to_owned();
+        self.ready.get_mut(&lane).unwrap().remove(&item);
         let Some(invocation) = self.last_invocation.checked_add(1) else {
             state.stop(
                 run,
@@ -724,7 +805,10 @@ impl Scheduler {
             return true;
         };
         self.last_invocation = invocation;
-        let lane = state.workflow.lane(task).to_owned();
+        self.active_callbacks += 1;
+        if state.grants.is_empty() {
+            self.active_runs += 1;
+        }
         *self.lanes.get_mut(&lane).unwrap() -= 1;
         state.grants.insert(
             invocation,

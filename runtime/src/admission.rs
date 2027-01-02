@@ -37,16 +37,31 @@ struct Waiter {
     cancelled: bool,
 }
 
-#[derive(Default)]
 pub struct Admission {
+    capacity: usize,
     running: BTreeMap<u32, Grant>,
     waiting: Vec<Waiter>,
     cooldowns: BTreeMap<String, u64>,
 }
 
+impl Default for Admission {
+    fn default() -> Self {
+        Self::new(PROCESS_LIMIT)
+    }
+}
+
 impl Admission {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            running: BTreeMap::new(),
+            waiting: Vec::new(),
+            cooldowns: BTreeMap::new(),
+        }
+    }
+
     fn available(&self) -> usize {
-        PROCESS_LIMIT
+        self.capacity
             - self
                 .running
                 .values()
@@ -69,7 +84,7 @@ impl Admission {
         timeout_ms: u32,
         quota: Option<&str>,
     ) -> Result<Permit, Rejected> {
-        if !(1..=PROCESS_LIMIT).contains(&slots) || (quota.is_some() && slots != 1) {
+        if !(1..=self.capacity).contains(&slots) || (quota.is_some() && slots != 1) {
             return Err(Rejected::InvalidGroup);
         }
         if self.running.contains_key(&id) || self.waiting.iter().any(|w| w.id == id) {
@@ -310,7 +325,7 @@ mod tests {
 
     #[test]
     fn capacity_waiters_are_fifo_even_when_a_smaller_arrival_fits() {
-        let mut admission = Admission::default();
+        let mut admission = Admission::new(4);
         assert_eq!(admission.request(0, 1, 2, 500, None), Ok(Permit::Run));
         assert_eq!(admission.request(10, 9, 3, 300, None), Ok(Permit::Wait));
         assert_eq!(admission.request(20, 2, 1, 50, None), Ok(Permit::Wait));

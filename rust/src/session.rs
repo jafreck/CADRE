@@ -112,6 +112,7 @@ pub(crate) struct Hooks {
 
 #[derive(Default)]
 pub struct SessionBuilder {
+    limits: crate::Limits,
     lanes: BTreeMap<String, u32>,
     policy: Option<Policy>,
     repository: Option<PathBuf>,
@@ -119,6 +120,11 @@ pub struct SessionBuilder {
 }
 
 impl SessionBuilder {
+    pub fn limits(mut self, limits: crate::Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
     pub fn lane(mut self, name: impl Into<String>, slots: u32) -> Self {
         self.lanes.insert(name.into(), slots);
         self
@@ -164,7 +170,8 @@ impl SessionBuilder {
     }
 
     pub async fn open(self) -> Result<Session> {
-        let engine = Engine::new(Some(self.lanes), self.policy, self.repository)?;
+        let engine =
+            Engine::with_limits(Some(self.lanes), self.policy, self.repository, self.limits)?;
         let (tx, rx) = mpsc::channel(64);
         let (cleanup, abandoned) = mpsc::unbounded_channel();
         let (stop, closing) = oneshot::channel();

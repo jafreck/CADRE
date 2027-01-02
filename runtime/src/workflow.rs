@@ -1,19 +1,19 @@
 //! Live graph structure, scheduling decisions and verification state.
 use crate::schema::{self, Schema};
-use crate::{Action, Bindings, Completion, PROCESS_LIMIT};
+use crate::{Action, Bindings, Completion, Limits};
 use jsonschema::Validator;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Includes generated tasks and discarded rounds.
-pub const MAX_TASKS: usize = 1024;
+/// Default graph budget, including generated tasks and discarded rounds.
+pub const MAX_TASKS: usize = 65_536;
 /// Maximum body executions, including the initial verification.
 pub const MAX_ITERATIONS: u32 = u32::MAX - 1; // Final decision uses completed + 1.
 /// Per retry category, not a combined budget.
 pub const MAX_RETRIES: u32 = u32::MAX;
 /// Commands and policy checks combined, independent of process capacity.
-pub const MAX_CHECKS: usize = 16;
+pub const MAX_CHECKS: usize = u8::MAX as usize + 1;
 const MAX_DELAY_MS: u32 = 60_000;
 
 fn default_lane() -> String {
@@ -204,16 +204,14 @@ pub(super) fn valid_id(s: &str) -> bool {
     (1..=128).contains(&s.len()) && !s.trim().is_empty()
 }
 
-pub(super) fn valid_failures(failures: &[CheckFailure]) -> bool {
+fn valid_failures(failures: &[CheckFailure], processes: u32) -> bool {
     failures.len() <= MAX_CHECKS
         && failures.iter().all(|f| {
             valid_id(&f.reason)
                 && match &f.policy {
-                    Some(name) => {
-                        valid_id(name) && usize::from(f.index) < MAX_CHECKS && f.log.is_none()
-                    }
+                    Some(name) => valid_id(name) && f.log.is_none(),
                     None => {
-                        usize::from(f.index) < PROCESS_LIMIT
+                        u32::from(f.index) < processes
                             && f.log.as_ref().is_none_or(|l| l.complete && valid_id(&l.id))
                     }
                 }
@@ -304,8 +302,10 @@ pub enum CompletionMode {
 
 pub(super) struct Workflow {
     pub definition: Definition,
+    limits: Limits,
     ids: BTreeSet<(u32, String)>,
     nodes: Vec<Node>,
+    unfinished: usize,
     order: Vec<usize>,
     changed: BTreeSet<usize>,
     building: Option<usize>,
@@ -331,8 +331,9 @@ struct Node {
     retired: bool,
     bindings: Vec<usize>,
     deps: Vec<usize>,
+    remaining: usize,
     next: Vec<usize>,
-    depth: u8,
+    depth: u32,
     tail: u32,
     validator: Option<Validator>,
 }
@@ -343,17 +344,20 @@ impl Workflow {
         tasks: Vec<Task>,
         loops: Vec<VerificationLoop>,
         lanes: &BTreeMap<String, u32>,
+        limits: Limits,
     ) -> Result<(Self, Vec<String>), &'static str> {
-        if !(1..=MAX_TASKS).contains(&tasks.len()) {
-            return Err("expected 1 to 1024 tasks");
+        if tasks.is_empty() || tasks.len() > limits.max_tasks as usize {
+            return Err("expected a nonempty graph within maxTasks");
         }
         let mut workflow = Self {
+            limits,
             definition: Definition {
                 tasks: vec![],
                 priority,
                 loops,
             },
             nodes: vec![],
+            unfinished: 0,
             ids: BTreeSet::new(),
             order: vec![],
             changed: BTreeSet::new(),
@@ -426,11 +430,13 @@ impl Workflow {
         lanes: &BTreeMap<String, u32>,
     ) -> Result<(), &'static str> {
         let start = self.nodes.len();
-        let end = start + tasks.len();
-        let depth = parent.map_or(0, |p| self.nodes[p].depth + 1);
-        if end > MAX_TASKS || depth > 16 {
+        if tasks.len() > self.limits.max_tasks as usize - start
+            || parent.is_some_and(|p| self.nodes[p].depth >= self.limits.max_depth)
+        {
             return Err("expansion limit exceeded");
         }
+        let end = start + tasks.len();
+        let depth = parent.map_or(0, |p| self.nodes[p].depth + 1);
         let scope = parent.map_or(0, |p| self.child_scope(p));
         let iteration = parent.map_or(1, |p| match self.definition.tasks[p].control {
             Some(Control::Loop { .. }) => self.nodes[p].round.iteration(),
@@ -501,6 +507,7 @@ impl Workflow {
                     Kind::Leaf
                 },
                 deps: vec![],
+                remaining: 0,
                 next: vec![],
                 depth,
                 tail: 0,
@@ -537,6 +544,7 @@ impl Workflow {
                 }
             }
             nodes[i].deps = deps.into_iter().collect();
+            nodes[i].remaining = counts[i];
         }
         let mut order = Vec::new();
         while let Some(i) = roots.pop_first() {
@@ -579,7 +587,12 @@ impl Workflow {
                 node.next.push(parent);
             }
             self.nodes[parent].kind = Kind::Join(start..end);
-            self.nodes[parent].deps.extend(start..end);
+            self.nodes[parent].remaining = tasks.len();
+            // The new roots already depend on the preceding round. Retaining
+            // every prior round here would copy a growing history into each root.
+            if start != end {
+                self.nodes[parent].deps = (start..end).collect();
+            }
             self.changed.insert(parent);
             self.order.splice(at..at, order);
         } else {
@@ -589,6 +602,7 @@ impl Workflow {
         self.ids.extend(imports);
         self.ids.extend(ids.into_keys().map(|id| (scope, id)));
         self.definition.tasks.extend(tasks);
+        self.unfinished += nodes.len();
         self.nodes.extend(nodes);
         Ok(())
     }
@@ -645,7 +659,9 @@ impl Workflow {
             if let Some(error) = error_code {
                 return Err(error);
             }
-            if !valid_failures(&failures) || !valid_failures(&advisories) {
+            if !valid_failures(&failures, self.limits.max_processes)
+                || !valid_failures(&advisories, self.limits.max_processes)
+            {
                 return Err("invalid check failures");
             }
             if !failures.is_empty() {
@@ -670,14 +686,18 @@ impl Workflow {
             self.changed.insert(index);
         } else {
             self.nodes[index].output = Some(invocation);
-            self.changed.extend(&self.nodes[index].next);
+            self.unfinished -= 1;
+            for next in std::mem::take(&mut self.nodes[index].next) {
+                self.nodes[next].remaining -= 1;
+                if self.nodes[next].remaining == 0 {
+                    self.changed.insert(next);
+                }
+            }
         }
     }
 
     pub fn completed(&self) -> bool {
-        self.nodes
-            .iter()
-            .all(|node| node.retired || node.output.is_some())
+        self.unfinished == 0
     }
 
     pub fn outputs(&self) -> Bindings {
@@ -744,12 +764,16 @@ impl Workflow {
                     unreachable!("active child without a join");
                 };
                 self.nodes[p].deps.retain(|i| !children.contains(i));
+                self.nodes[p].remaining = 0;
                 for i in children.start..self.nodes.len() {
                     if children.contains(&i)
                         || self.nodes[i]
                             .parent
                             .is_some_and(|parent| self.nodes[parent].retired)
                     {
+                        if !self.nodes[i].retired && self.nodes[i].output.is_none() {
+                            self.unfinished -= 1;
+                        }
                         self.nodes[i].retired = true;
                         self.changed.remove(&i);
                     }
@@ -844,12 +868,7 @@ impl Workflow {
     }
 
     fn ready(&self, i: usize) -> bool {
-        !self.nodes[i].retired
-            && self.nodes[i].output.is_none()
-            && self.nodes[i]
-                .deps
-                .iter()
-                .all(|&dep| self.nodes[dep].output.is_some())
+        !self.nodes[i].retired && self.nodes[i].output.is_none() && self.nodes[i].remaining == 0
     }
 
     pub fn advance_controls(
@@ -946,11 +965,10 @@ impl Workflow {
         Ok(())
     }
 
-    pub fn enqueue(&mut self, run: u32, ready: &mut Vec<(u32, usize)>) {
-        for index in std::mem::take(&mut self.changed) {
-            if matches!(self.nodes[index].kind, Kind::Leaf) && self.ready(index) {
-                ready.push((run, index));
-            }
-        }
+    pub fn take_ready(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.changed)
+            .into_iter()
+            .filter(|&index| matches!(self.nodes[index].kind, Kind::Leaf) && self.ready(index))
+            .collect()
     }
 }

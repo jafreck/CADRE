@@ -13,6 +13,7 @@ export type Request = (
         lanes?: {
           [k: string]: number;
         } | null;
+        limits?: Limits;
         policy?: Policy | null;
         protocolVersion: number;
         repository?: string | null;
@@ -439,6 +440,31 @@ export type Chunk = {
   transfer: number;
 };
 
+/**
+ * Session budgets. Graph size includes dynamic children across all rounds.
+ */
+export interface Limits {
+  /**
+   * @default 256
+   */
+  maxCallbacks?: number;
+  /**
+   * @default 128
+   */
+  maxDepth?: number;
+  /**
+   * @default 16
+   */
+  maxProcesses?: number;
+  /**
+   * @default 1024
+   */
+  maxRuns?: number;
+  /**
+   * @default 65536
+   */
+  maxTasks?: number;
+}
 export interface Policy {
   commandDirectory?: string | null;
   /**

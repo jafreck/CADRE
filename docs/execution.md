@@ -145,10 +145,11 @@ cache copy and expanded dependencies for the scratch limits above.
 
 ## Process capacity
 
-Direct and callback-scoped work share four process slots per session, separate
+Direct and callback-scoped work share 16 process slots per session by default, separate
 from graph callback lanes. Each command and each selected service needs one
-slot. A check group must fit as a whole; requests needing more than four slots
-are rejected. Running work keeps its slots through teardown.
+slot. A check group must fit as a whole; requests needing more than the
+[configured capacity](workflows.md#shared-scheduling) are rejected.
+Running work keeps its slots through teardown.
 
 Up to 16 requests can wait for capacity or a quota cooldown without holding
 slots. A further request that needs to wait receives `BUSY`. Eligible requests

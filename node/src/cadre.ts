@@ -1,5 +1,5 @@
 import { resolveRuntime } from "./runtime.ts";
-import type { Agent, CheckFailure, Info, Launch, Operation, Policy, PolicyCheck, Report, Request, Verification } from "./wire.ts";
+import type { Agent, CheckFailure, Info, Launch, Limits, Operation, Policy, PolicyCheck, Report, Request, Verification } from "./wire.ts";
 import { portable } from "./portable.ts";
 import { Callbacks, AgentError, type Attempt, type CompletedAttempt, type SettledAttempt } from "./run.ts";
 import { lower, schemaForWire, task, type Callback, type Outputs, type Task, type VerificationLoop } from "./tasks.ts";
@@ -9,7 +9,7 @@ export { AgentError, type Attempt, type CompletedAttempt, type SettledAttempt } 
 export { agentTask, branch, chain, commandTask, expand, loop, map, task, type BranchResult, type LoopOptions,
   type LoopResult, type LoopState, type Outputs, type Task, type TaskOptions, type VerificationLoop } from "./tasks.ts";
 export { RuntimeError } from "./transport.ts";
-export type { Agent, Info, Launch, Policy, RetryPolicy, Tool, Verification } from "./wire.ts";
+export type { Agent, Info, Launch, Limits, Policy, RetryPolicy, Tool, Verification } from "./wire.ts";
 
 const protocolVersion = 4;
 
@@ -63,6 +63,7 @@ export interface SessionOptions {
   policy?: Policy;
   repository?: string;
   lanes?: Record<string, number>;
+  limits?: Limits;
   onBeforeAttempt?: (event: Attempt) => void | Promise<void>;
   onAttemptCompleted?: (event: CompletedAttempt) => void | Promise<void>;
   onAttemptSettled?: (event: SettledAttempt) => void;
@@ -102,15 +103,16 @@ export class Session implements AsyncDisposable {
     for (const hook of [options.onBeforeAttempt, options.onAttemptCompleted, options.onAttemptSettled]) {
       if (hook !== undefined && typeof hook !== "function") throw new TypeError("Expected an attempt hook function");
     }
-    const { runtime, policy, repository, lanes } = options;
+    const { runtime, policy, repository, lanes, limits } = options;
     if (lanes) portable(lanes);
+    if (limits !== undefined) portable(limits);
     const session = new Session(runtime ?? resolveRuntime(), options);
     const timer = setTimeout(() => session.#transport.fail(new Error("Runtime hello timed out")), 5000);
     try {
       const hello = await session.#transport.send({
         ...session.#transport.header(), method: "runtime.hello",
         params: { protocolVersion, policy: policy ?? null, repository: repository ?? null,
-          lanes: lanes ?? null },
+          lanes: lanes ?? null, ...(limits !== undefined && { limits }) },
       });
       if (hello.protocolVersion !== protocolVersion || hello.maxFrameBytes !== limit ||
           !hello.capabilities?.includes("tasks") || !hello.capabilities.includes("controlFlow") ||

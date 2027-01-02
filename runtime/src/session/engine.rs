@@ -203,8 +203,18 @@ impl Engine {
         policy: Option<Policy>,
         repository: Option<PathBuf>,
     ) -> Result<Self, Problem> {
+        Self::with_limits(lanes, policy, repository, crate::Limits::default())
+    }
+
+    pub fn with_limits(
+        lanes: Option<BTreeMap<String, u32>>,
+        policy: Option<Policy>,
+        repository: Option<PathBuf>,
+        limits: crate::Limits,
+    ) -> Result<Self, Problem> {
         validate_grants(policy.as_ref(), repository.is_some())?;
-        let mut scheduler = Scheduler::default();
+        let mut scheduler = Scheduler::with_limits(limits)
+            .map_err(|message| Problem::runtime("INVALID_LIMITS", message))?;
         if let Some(lanes) = lanes {
             scheduler
                 .set_lanes(lanes)

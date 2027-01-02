@@ -13,12 +13,12 @@ from .run import (AgentError, AgentResult, Attempt, BranchResult, Checkout, Comp
                   WorkspaceCancelled, _lower, agent_task, branch, chain, command_task, expand, loop, map, task)
 from .runtime import resolve_runtime
 from .transport import RuntimeFailure, Transport, _LIMIT, _shield
-from .wire import Agent, Launch, Policy, Tool, Verification
+from .wire import Agent, Launch, Limits, Policy, Tool, Verification
 
 __all__ = [
     "Agent", "AgentError", "AgentResult", "Attempt", "BranchResult", "Checkout", "CompletedAttempt", "Context",
     "Execution", "ExecutionCancelled", "Launch", "Leased", "LeasedContext", "LoopResult", "LoopState", "Outputs",
-    "Policy", "Run", "RuntimeFailure", "Session", "SettledAttempt", "Task", "Tool",
+    "Limits", "Policy", "Run", "RuntimeFailure", "Session", "SettledAttempt", "Task", "Tool",
     "Verification", "VerificationError", "VerificationLoop", "Workspace", "WorkspaceCancelled",
     "agent_task", "branch", "chain", "command_task", "expand", "loop", "map", "task",
 ]
@@ -28,7 +28,7 @@ _PROTOCOL = 4
 
 class Session(Transport):
     def __init__(self, *, runtime: str | None = None, policy: wire.Policy | None = None, repository: str | None = None,
-                 lanes: dict[str, int] | None = None,
+                 lanes: dict[str, int] | None = None, limits: Limits | None = None,
                  on_before_attempt: Callable[[Attempt], Awaitable[None]] | None = None,
                  on_attempt_completed: Callable[[CompletedAttempt], Awaitable[None]] | None = None,
                  on_attempt_settled: Callable[[SettledAttempt], None] | None = None) -> None:
@@ -41,6 +41,7 @@ class Session(Transport):
         self._policy = policy
         self._repository = repository
         self._lanes = lanes
+        self._session_limits = limits
         self._before = on_before_attempt
         self._completed = on_attempt_completed
         self._settled = on_attempt_settled
@@ -52,11 +53,15 @@ class Session(Transport):
         try:
             async with asyncio.timeout(5):
                 portable(self._lanes)
-                hello = await self._send({
+                request: wire.Request = {
                     "kind": "request", "id": next(self._ids), "method": "runtime.hello",
                     "params": {"protocolVersion": _PROTOCOL, "policy": self._policy, "repository": self._repository,
                                "lanes": self._lanes},
-                })
+                }
+                if self._session_limits is not None:
+                    portable(self._session_limits)
+                    request["params"]["limits"] = self._session_limits
+                hello = await self._send(request)
             if (hello.get("protocolVersion") != _PROTOCOL or hello.get("maxFrameBytes") != _LIMIT
                     or "tasks" not in hello.get("capabilities", [])
                     or "controlFlow" not in hello.get("capabilities", [])

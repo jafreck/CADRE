@@ -15,6 +15,24 @@ PEER = str(ROOT / "tests/fixtures/peer.py")
 
 
 class SessionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_session_limits_cover_dynamic_children(self) -> None:
+        async def seed(_: Context) -> list[int]:
+            return [1, 2]
+
+        async def item(n: int, index: int, ctx: Context) -> int:
+            return n
+
+        source = task("seed", seed)
+        items = map("items", source, item)
+        async with Session(runtime=BINARY, limits={"maxTasks": 3}) as session:
+            with self.assertRaisesRegex(RuntimeError, "expansion limit"):
+                await (await session.start([source, items])).result()
+        async with Session(runtime=BINARY, lanes={"default": 300}, limits={"maxCallbacks": 300}) as session:
+            self.assertEqual((await (await session.start([source, items])).result()).output(items), [1, 2])
+        with self.assertRaises(RuntimeFailure):
+            async with Session(runtime=BINARY, limits={"maxProcesses": 0}):
+                self.fail("zero process capacity")
+
     async def test_chain_preserves_dependencies_and_original_typed_references(self) -> None:
         async def seed(_: Context) -> int:
             return 4

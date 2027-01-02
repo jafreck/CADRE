@@ -105,6 +105,27 @@ mod linux {
     }
 
     #[tokio::test]
+    async fn check_groups_must_fit_the_configured_session_capacity() -> Result<()> {
+        let fixture = Fixture::new("capacity");
+        let session = Session::builder()
+            .limits(cadre::Limits {
+                max_processes: 1,
+                ..Default::default()
+            })
+            .policy(fixture.policy())
+            .open()
+            .await?;
+        let result = session
+            .run_slot(|ctx| async move {
+                let command = Launch::new("/usr/bin/true", [] as [&str; 0]);
+                ctx.check([command.clone(), command]).await
+            })
+            .await;
+        expect_code(result, "INVALID_REQUEST");
+        session.close().await
+    }
+
+    #[tokio::test]
     async fn advisory_checks_do_not_drive_repairs_and_each_attempt_gets_one_group() -> Result<()> {
         let fixture = Fixture::new("checks");
         let session = Session::builder().policy(fixture.policy()).open().await?;

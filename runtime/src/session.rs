@@ -57,6 +57,8 @@ enum Call {
     #[serde(rename = "runtime.hello")]
     Hello {
         protocol_version: u32,
+        #[serde(default)]
+        limits: crate::Limits,
         lanes: Option<BTreeMap<String, u32>>,
         policy: Option<Policy>,
         repository: Option<std::path::PathBuf>,
@@ -280,6 +282,7 @@ impl Session {
         self.last_id = id;
         if let Call::Hello {
             protocol_version,
+            limits,
             lanes,
             policy,
             repository,
@@ -314,7 +317,7 @@ impl Session {
             if policy.is_some() {
                 capabilities.extend(["sandbox", "acp"]);
             }
-            self.engine = match Engine::new(lanes, policy, repository) {
+            self.engine = match Engine::with_limits(lanes, policy, repository, limits) {
                 Ok(engine) => Some(engine),
                 Err(error) => return vec![Reply::Err { id, error }],
             };
@@ -331,9 +334,9 @@ impl Session {
                         in_flight_bytes: transport::ADMISSION_BYTES,
                         admission_methods: ADMISSION_METHODS,
                         reply_methods: REPLY_METHODS,
-                        max_grants: crate::MAX_GRANTS,
+                        max_grants: limits.max_callbacks,
                         admission_pending: ADMISSION_PENDING,
-                        max_pending: MAX_PENDING,
+                        max_pending: MAX_PENDING + limits.max_callbacks as usize * 2,
                     },
                     capabilities,
                 },
