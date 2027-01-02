@@ -4,6 +4,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from itertools import permutations
 from pathlib import Path
 
 from tests.workspace import ROOT, git, setup
@@ -112,12 +113,13 @@ def exercise(root: Path, first: str, second: str, case: str) -> list[dict]:
 
 
 if __name__ == "__main__":
+    if "--rust" in sys.argv[1:]:
+        COMMANDS["rust"] = [ROOT / "target/debug/examples/migration"]
     traces = {}
     for scenario in ("valid", "alternate"):
-        with tempfile.TemporaryDirectory(dir=ROOT / "target") as directory:
-            forward = exercise(Path(directory), "node", "python", scenario)
-        with tempfile.TemporaryDirectory(dir=ROOT / "target") as directory:
-            reverse = exercise(Path(directory), "python", "node", scenario)
-        assert forward == reverse
-        traces[scenario] = forward
+        for first, second in permutations(COMMANDS, 2):
+            with tempfile.TemporaryDirectory(dir=ROOT / "target") as directory:
+                trace = exercise(Path(directory), first, second, scenario)
+            expected = traces.setdefault(scenario, trace)
+            assert trace == expected, (scenario, first, second)
     (ROOT / "target/migration.json").write_text(json.dumps(traces, indent=2) + "\n")

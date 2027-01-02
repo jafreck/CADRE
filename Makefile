@@ -14,12 +14,15 @@ $(local-sdk):
 sdk-parity: build $(local-sdk)
 	node $(scenarios)/sdk-parity/sdk-parity.ts "$(runtime)" > target/node.trace
 	PYTHONPATH=python python3 $(scenarios)/sdk-parity/sdk_parity.py "$(runtime)" > target/python.trace
+	cargo run --quiet --locked -p cadre --example sdk-parity > target/rust.trace
 	diff -u $(scenarios)/sdk-parity/sdk-parity.txt target/node.trace
 	diff -u $(scenarios)/sdk-parity/sdk-parity.txt target/python.trace
+	diff -u $(scenarios)/sdk-parity/sdk-parity.txt target/rust.trace
 	cat target/node.trace
 
 factory: native-check
-	PYTHONPATH=python python3 -m tests.integration.factory.test_factory
+	cargo build --locked -p cadre --example factory
+	PYTHONPATH=python python3 -m tests.integration.factory.test_factory --rust
 
 integration: check factory migration
 
@@ -32,18 +35,25 @@ release-check: packages
 	python3 tests/distribution.py
 
 migration: build $(local-sdk)
-	timeout 90s env PYTHONPATH=python python3 -m tests.integration.migration.test_migration
+	cargo build --locked -p cadre --example migration
+	timeout 180s env PYTHONPATH=python python3 -m tests.integration.migration.test_migration --rust
 
 scheduling: build $(local-sdk)
 	timeout 30s node $(scenarios)/scheduling/scheduling.ts > target/scheduling-node.trace
 	timeout 30s env PYTHONPATH=python python3 $(scenarios)/scheduling/scheduling.py > target/scheduling-python.trace
+	cargo build --locked -p cadre --example scheduling
+	timeout 30s target/debug/examples/scheduling > target/scheduling-rust.trace
 	diff -u target/scheduling-node.trace target/scheduling-python.trace
+	diff -u target/scheduling-node.trace target/scheduling-rust.trace
 	cat target/scheduling-node.trace
 
 control-flow: build $(local-sdk)
 	timeout 30s node $(scenarios)/control-flow/control-flow.ts > target/control-node.trace
 	timeout 30s env PYTHONPATH=python python3 $(scenarios)/control-flow/control_flow.py > target/control-python.trace
+	cargo build --locked -p cadre --example control-flow
+	timeout 30s target/debug/examples/control-flow > target/control-rust.trace
 	diff -u target/control-node.trace target/control-python.trace
+	diff -u target/control-node.trace target/control-rust.trace
 	cat target/control-node.trace
 
 build:
@@ -52,7 +62,9 @@ build:
 check: sdk-parity scheduling control-flow
 	cargo fmt --check
 	cargo clippy --locked --all-targets -- -D warnings
-	cargo test --locked --lib --bins --test scheduler --test pipe
+	cargo test --locked -p cadre-runtime --lib --bins --test scheduler --test pipe
+	cargo test --locked -p cadre
+	python3 tests/rust_application.py
 	npm --prefix node run build
 	$(tools)/tsc -p tests
 	npm --prefix node test
@@ -61,6 +73,7 @@ check: sdk-parity scheduling control-flow
 
 native-check: build $(local-sdk)
 	cargo test --locked --test confinement
+	cargo test --locked -p cadre --test operations -- --ignored
 	timeout 40s env PYTHONPATH=python python3 tests/workspace.py
 	timeout 45s env PYTHONPATH=python python3 -m tests.integration.native.leases
 	timeout 30s python3 -m tests.integration.native.native_pipe

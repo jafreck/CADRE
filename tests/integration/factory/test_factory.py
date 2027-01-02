@@ -69,7 +69,8 @@ def run(root: Path, host: str, case: str) -> dict:
     db.row_factory = sqlite3.Row
     db.executescript(LEDGER)
     commands = {"node": ["node", str(Path(__file__).with_name("factory.ts"))],
-                "python": [sys.executable, str(Path(__file__).with_name("factory.py"))]}
+                "python": [sys.executable, str(Path(__file__).with_name("factory.py"))],
+                "rust": [str(ROOT / "target/debug/examples/factory")]}
     (root / "commands/refuse").mkdir(mode=0o700, parents=True)
     success = case in RECOVERY
     if success:
@@ -229,9 +230,11 @@ def run(root: Path, host: str, case: str) -> dict:
 
 
 if __name__ == "__main__":
-    for sdk in ("node", "python"):
+    scenarios = (*RECOVERY, *UNCERTAIN, "no-repair", "exhausted", "budget", "denied")
+    hosts = ("node", "python", "rust") if "--rust" in sys.argv[1:] else ("node", "python")
+    for sdk in hosts:
         records = {}
-        for scenario in (*RECOVERY, *UNCERTAIN, "no-repair", "exhausted", "budget", "denied"):
+        for scenario in (("success", "recorded") if sdk == "rust" else scenarios):
             with tempfile.TemporaryDirectory() as tmp:
                 records[scenario] = run(Path(tmp), sdk, scenario)
         (ROOT / f"target/factory-{sdk}.json").write_text(json.dumps(records, indent=2) + "\n")

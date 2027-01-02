@@ -1087,7 +1087,7 @@ fn sdk_parity() {
     step(done(background, 4));
     assert_eq!(
         trace.join("\n"),
-        include_str!("integration/sdk-parity/sdk-parity.txt").trim()
+        include_str!("../../tests/integration/sdk-parity/sdk-parity.txt").trim()
     );
 }
 

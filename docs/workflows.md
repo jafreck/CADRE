@@ -1,6 +1,59 @@
-# Workflows in Node.js and Python
+# Workflows in Rust, Node.js and Python
 
-Start with the [two-task examples](../README.md#install-the-candidates).
+Start with the [two-task examples](../README.md).
+
+## Rust applications
+
+Build a `Graph` once and start it as often as needed. Each run has separate
+outputs, scopes and attempt IDs. Use `graph.depends_on(consumer, source)` or
+`graph.chain([source.id(), consumer.id()])` for dependencies between unlike
+types. A callback can read only its declared inputs. Use `session.plan(&graph)`
+to inspect the submitted graph without running user code.
+
+```rust
+use cadre::{Graph, RunOptions, Session};
+
+let session = Session::builder().lane("work", 4).open().await?;
+let mut graph = Graph::new();
+let files = graph.task("files", |_| async { Ok(vec!["a", "bb", "a"]) });
+graph.lane(files, "work").weight(files, 2);
+let sizes = graph.map("sizes", files, |&file, _, _| async move { Ok(file.len()) });
+let options = RunOptions::default().priority(1).context("request-1");
+let run = session.start_with(&graph, options).await?;
+let results = run.result().await?.output(sizes)?;
+assert_eq!(*results[1], 2);
+session.close().await?;
+```
+
+Tasks are reusable `Fn` closures returning `Send` futures and `cadre::Result<T>`.
+Move owned state into closures and clone shared handles for each future.
+Outputs must be `Send + Sync + 'static`. `graph.output_schema(task, schema)`
+adds serialization and validation before publication. `map` produces ordered
+`Vec<Arc<T>>` values; `expand` returns `Outputs` with `get::<T>(name)` for
+dynamic children. See [scheduling](../tests/integration/scheduling/scheduling.rs)
+and [branch, map and bounded loops](../tests/integration/control-flow/control_flow.rs).
+
+For a single callback use `session.run_slot`. `run.pause()` and `run.resume()`
+control new grants; `run.cancel()` requests cancellation, and `run.result()`
+waits for settlement. Cancellation drops the active callback future and drains
+its scoped operations. It cannot stop blocking host code or independent tasks
+you spawn. Dropping a run handle does not cancel it. Await `session.close()`
+before shutting down Tokio.
+
+The builder accepts `on_before_attempt`, `on_attempt_completed` and
+`on_attempt_settled` with the [same publication rules](#attempt-hooks).
+Read `ctx.attempt().context::<T>()` with the type supplied to `RunOptions`,
+or `event.output::<T>()` in a completion hook. `run.hook_errors()` retains
+completion errors even after cancellation. Use `Error::application` to
+preserve an application error as the cause.
+
+Use `Session::builder().policy(policy).repository(repo)` for managed Git
+workspaces. Acquire via `session.workspace().checkout(...)` or `private_checkout`,
+bind operations with `ctx.use_lease(&checkout)`, then await
+`session.use_lease(&checkout).release()`. `graph.verify(body, repair_id, limit, repair)`
+uses the actual `ctx.check(...)` report to determine convergence. See the
+[Factory application](../tests/integration/factory/factory.rs) for scoped agents,
+verification, repair and application-owned restart decisions.
 
 ## Shared scheduling
 

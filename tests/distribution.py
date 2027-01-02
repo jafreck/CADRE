@@ -25,7 +25,7 @@ def artifacts() -> tuple[Path, Path, Path, dict]:
     expected = "".join(f"{digest(path)}  {path.name}\n" for path in sorted(DIST.iterdir()) if path.name != "SHA256SUMS")
     assert (DIST / "SHA256SUMS").read_text() == expected, "Package checksum mismatch"
     build = json.loads((DIST / "provenance.json").read_text())
-    version = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
+    version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
     assert build["version"] == version
     sdk, = DIST.glob("cadre-dev-sdk-*.tgz")
     runtime, = DIST.glob("cadre-dev-runtime-*.tgz")

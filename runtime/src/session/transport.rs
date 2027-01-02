@@ -1,6 +1,10 @@
-use super::*;
+use super::{CAPTURE, LIMIT, Reply};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::io;
+use std::time::{Duration, Instant};
 
 pub const CHUNK: usize = 32 * 1024;
 pub const ADMISSION_BYTES: usize = 16 * LIMIT;
@@ -211,13 +215,9 @@ impl Outbox {
         })
     }
 
-    pub fn configure(&mut self, result: usize) -> bool {
-        if result == 0 || result > (u32::MAX as usize - LIMIT) / 6 {
-            return false;
-        }
+    pub fn configure(&mut self, result: usize) {
         // Even a text result made entirely of JSON escapes must fit.
         self.limit = (6 * result).max(4 * CAPTURE) + LIMIT;
-        true
     }
 
     pub fn congested(&self) -> bool {
@@ -234,16 +234,16 @@ impl Outbox {
 
     pub fn enqueue(&mut self, replies: Vec<Reply>) -> io::Result<()> {
         for reply in replies {
-            let handle = match &reply {
-                Reply::Event { handle_id, .. } => Some(*handle_id),
-                _ => None,
-            };
-            self.push(handle, reply)?;
+            self.push(None, reply)?;
         }
         Ok(())
     }
 
     pub fn push(&mut self, handle: Option<u32>, reply: Reply) -> io::Result<()> {
+        let handle = match &reply {
+            Reply::Event { handle_id, .. } => Some(*handle_id),
+            _ => handle,
+        };
         let data = serde_json::to_vec(&reply)?;
         if data.len() > self.limit {
             return Err(io::Error::other("logical reply exceeds budget"));

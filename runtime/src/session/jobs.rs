@@ -1,18 +1,23 @@
-use super::*;
+use super::engine::{Event, Response, invalid};
+use super::{ADMISSION_PENDING, MAX_PENDING};
 use crate::admission::{Admission, Permit, Rejected, Wake};
-use crate::execution::{AgentOutcome, Effective, Execution, Status};
-use crate::workspace::Access;
-use crate::{CheckFailure, CommandSettlement};
-use base64::{Engine, engine::general_purpose::STANDARD};
+use crate::execution::{Agent, AgentOutcome, Effective, Execution, Launch, Sandbox, Status};
+use crate::workspace::{Access, Info, Operation, Workspace};
+use crate::{CheckFailure, CommandSettlement, Completion, Input, Verification};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::io;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyCheck {
-    name: String,
-    failure: Option<String>,
+    pub name: String,
+    pub failure: Option<String>,
 }
 
 #[derive(Default)]
@@ -138,7 +143,7 @@ impl Jobs {
         operation: Operation,
         invocation: Option<u32>,
         lease_id: Option<String>,
-    ) -> Vec<Reply> {
+    ) -> Vec<Event> {
         let release = matches!(operation, Operation::Release {});
         let limit = if release {
             MAX_PENDING
@@ -252,7 +257,7 @@ impl Jobs {
         invocation: Option<u32>,
         mut work: Work,
         lease_id: Option<&str>,
-    ) -> Vec<Reply> {
+    ) -> Vec<Event> {
         let access = if let Some(key) = lease_id {
             let Some(manager) = self.workspace.as_ref() else {
                 return vec![invalid(id, "WORKSPACE_FAILED", "unknown or released lease")];
@@ -461,7 +466,7 @@ impl Jobs {
         &mut self,
         admission: &mut Admission,
         clock: Instant,
-    ) -> io::Result<(Option<u32>, Reply)> {
+    ) -> io::Result<(Option<u32>, Event)> {
         let (id, result) = loop {
             let at = admission.wake_at(clock.elapsed().as_millis() as u64);
             // Consume completed hints before a simultaneous timer. Each promotion is
@@ -521,10 +526,7 @@ impl Jobs {
                 return Ok((
                     handle,
                     match info {
-                        Ok(workspace) => Reply::Ok {
-                            id,
-                            result: ResultBody::Workspace { workspace },
-                        },
+                        Ok(workspace) => Event::ok(id, Response::Workspace { workspace }),
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => invalid(
                             id,
                             "CANCELLED",
@@ -547,13 +549,13 @@ impl Jobs {
                     CheckState::Report(verification.clone());
                 return Ok((
                     handle,
-                    Reply::Ok {
+                    Event::ok(
                         id,
-                        result: ResultBody::Checked {
+                        Response::Checked {
                             verification,
                             invocation,
                         },
-                    },
+                    ),
                 ));
             }
             Completed::Process(Ok(result)) => result,
@@ -586,15 +588,13 @@ impl Jobs {
         }
         Ok((
             handle,
-            Reply::Ok {
+            Event::ok(
                 id,
-                result: ResultBody::Executed {
-                    execution: Box::new(outcome.report),
+                Response::Executed {
+                    execution: outcome,
                     invocation: job.invocation,
-                    stdout: STANDARD.encode(outcome.stdout),
-                    stderr: STANDARD.encode(outcome.stderr),
                 },
-            },
+            ),
         ))
     }
 }
@@ -772,6 +772,7 @@ async fn execute(
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use crate::execution::Policy;
 
     fn sandbox() -> Arc<Sandbox> {
         Sandbox::new(Policy {
@@ -842,26 +843,26 @@ mod tests {
         let clock = Instant::now() - Duration::from_millis(100);
         let (handle, reply) = jobs.next(&mut admission, clock).await.unwrap();
         assert_eq!(handle, None);
-        let Reply::Ok {
+        let Event::Reply {
             id: 3,
-            result: ResultBody::Executed { execution, .. },
+            result: Ok(Response::Executed { execution, .. }),
         } = reply
         else {
             panic!("expected cancelled command");
         };
-        assert_eq!(execution.status, Status::Cancelled);
-        assert!(execution.agent.is_none() && execution.exit_code.is_none());
+        assert_eq!(execution.report.status, Status::Cancelled);
+        assert!(execution.report.agent.is_none() && execution.report.exit_code.is_none());
 
         assert!(jobs.owns(7));
         let (handle, reply) = jobs.next(&mut admission, clock).await.unwrap();
         assert_eq!(handle, Some(9));
-        let Reply::Ok {
+        let Event::Reply {
             id: 2,
             result:
-                ResultBody::Checked {
+                Ok(Response::Checked {
                     invocation: 7,
                     verification,
-                },
+                }),
         } = reply
         else {
             panic!("expected timed out check group");
@@ -924,22 +925,21 @@ mod tests {
             assert!(jobs.owns(id));
             let (handle, reply) = jobs.next(&mut admission, clock).await.unwrap();
             assert_eq!(handle, Some(1));
-            let Reply::Ok {
+            let Event::Reply {
                 id: settled,
                 result:
-                    ResultBody::Executed {
+                    Ok(Response::Executed {
                         execution,
                         invocation,
-                        ..
-                    },
+                    }),
             } = &reply
             else {
                 panic!("expected one terminal agent reply");
             };
             assert_eq!(*settled, id);
             assert_eq!(*invocation, Some(id));
-            assert_eq!(execution.status, expected);
-            assert!(!execution.agent.as_ref().unwrap().launched);
+            assert_eq!(execution.report.status, expected);
+            assert!(!execution.report.agent.as_ref().unwrap().launched);
             assert!(!jobs.owns(id));
         }
         assert!(!jobs.active());

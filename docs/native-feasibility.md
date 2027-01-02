@@ -57,14 +57,15 @@ service discovery or the legacy loopback/file-transfer regression.
 ## Host callbacks and remaining gates
 
 The second job builds Rust with the lockfile, runs library, binary,
-scheduler and pipe tests, then compares Node 26 and Python 3.12 traces
-for [scheduling](../tests/integration/scheduling/) and
-[control flow](../tests/integration/control-flow/) against the same
-explicit debug executable. These use source SDKs without policy or
+scheduler, pipe and downstream Rust application tests, then compares Rust,
+Node 26 and Python 3.12 traces for [SDK parity](../tests/integration/sdk-parity/),
+[scheduling](../tests/integration/scheduling/) and
+[control flow](../tests/integration/control-flow/). Node and Python use the
+same debug executable; Rust links the engine. These use source SDKs without policy or
 repository grants. The runtime override and Python source path apply
 only to those subprocesses.
 
-The same job then builds a native release executable and both SDKs,
+The same job then builds a native release executable and the two subprocess SDKs,
 stages packages with `python tools/package.py`, and runs
 `python tests/distribution.py --callbacks-only`. This is an offline
 **installation smoke test** of the local packages and host callbacks,

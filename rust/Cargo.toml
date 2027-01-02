@@ -1,0 +1,37 @@
+[package]
+name = "cadre"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Typed, in-process Cadre workflows for Rust applications"
+publish = false
+
+[dependencies]
+cadre-runtime = { path = "../runtime" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[[example]]
+name = "word-count"
+path = "../examples/rust/word_count.rs"
+
+[[example]]
+name = "sdk-parity"
+path = "../tests/integration/sdk-parity/sdk_parity.rs"
+
+[[example]]
+name = "scheduling"
+path = "../tests/integration/scheduling/scheduling.rs"
+
+[[example]]
+name = "control-flow"
+path = "../tests/integration/control-flow/control_flow.rs"
+
+[[example]]
+name = "factory"
+path = "../tests/integration/factory/factory.rs"
+
+[[example]]
+name = "migration"
+path = "../tests/integration/migration/migration.rs"

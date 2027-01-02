@@ -13,7 +13,7 @@ fn fixture(dir: &tempfile::TempDir) -> std::sync::Arc<Sandbox> {
     Sandbox::new(Policy {
         root: dir.path().into(),
         writable: true,
-        tool: Some(std::fs::canonicalize("tests/fixtures/acp_peer.py").unwrap()),
+        tool: Some(std::fs::canonicalize("../tests/fixtures/acp_peer.py").unwrap()),
         ..Policy::default()
     })
     .unwrap()
@@ -302,7 +302,7 @@ async fn construction_and_wire_policy_cannot_widen_the_grant() {
 
 #[tokio::test]
 async fn selected_inputs_and_toolchains_are_pinned_read_only_and_not_inherited() {
-    let dir = tempfile::tempdir_in("target").unwrap();
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let base = dir.path();
     for path in ["work", "source", "compiler/bin", "unused/bin"] {
         fs::create_dir_all(base.join(path)).unwrap();
@@ -376,7 +376,7 @@ cat /inputs/source/text /inputs/brief.txt
 
 #[tokio::test]
 async fn scratch_shares_build_outputs_only_inside_one_offline_command() {
-    let dir = tempfile::tempdir_in("target").unwrap();
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let root = dir.path();
     fs::create_dir(root.join(".git")).unwrap();
     fs::write(root.join(".git/HEAD"), "protected").unwrap();
@@ -438,7 +438,7 @@ done
 
 #[test]
 fn grants_reject_unsafe_paths_and_private_log_aliases() {
-    let dir = tempfile::tempdir_in("target").unwrap();
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let base = dir.path();
     for path in [
         "work",
@@ -500,7 +500,7 @@ fn recording_fixture(dir: &tempfile::TempDir) -> std::sync::Arc<Sandbox> {
         writable: true,
         command_directory: Some(logs),
         transcript_directory: Some(transcripts),
-        tool: Some(fs::canonicalize("tests/fixtures/acp_peer.py").unwrap()),
+        tool: Some(fs::canonicalize("../tests/fixtures/acp_peer.py").unwrap()),
         ..Default::default()
     })
     .unwrap()
@@ -531,7 +531,7 @@ async fn lose_partial(
 
 #[tokio::test]
 async fn failed_log_finalization_keeps_the_command_exit_and_previews() {
-    let dir = tempfile::tempdir_in("target").unwrap();
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let logs = dir.path().join("logs");
     let sandbox = recording_fixture(&dir);
     for code in [0, 7] {
@@ -558,7 +558,7 @@ async fn failed_log_finalization_keeps_the_command_exit_and_previews() {
 
 #[tokio::test]
 async fn failed_transcript_keeps_usage_stop_and_protocol_failure() {
-    let dir = tempfile::tempdir_in("target").unwrap();
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let logs = dir.path().join("transcripts");
     let sandbox = recording_fixture(&dir);
     for (mode, reason, tokens, error) in [
@@ -589,7 +589,7 @@ async fn failed_transcript_keeps_usage_stop_and_protocol_failure() {
 
 #[tokio::test]
 async fn only_selected_finalized_command_streams_reach_a_repair() {
-    let dir = tempfile::tempdir_in("target").unwrap();
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let root = dir.path().join("work");
     let logs = dir.path().join("logs");
     let sandbox = recording_fixture(&dir);
@@ -670,7 +670,7 @@ if (echo bad >> /evidence/build_1/stderr) 2>/dev/null; then exit 1; fi
 
 #[tokio::test]
 async fn services_require_explicit_offline_command_grants() {
-    let dir = tempfile::tempdir_in("target").unwrap();
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let program = "/usr/bin/true";
     let grant = json!({"program":program});
     let policy = |services| json!({"root":dir.path(),"services":services});
@@ -826,7 +826,7 @@ fn assert_released(dir: &tempfile::TempDir) {
 
 #[tokio::test]
 async fn selected_services_are_private_offline_and_separate_from_check_logs() {
-    let dir = tempfile::tempdir_in("target").unwrap();
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let sandbox = services_fixture(&dir, "serve");
     let mut check = service_check(
         r#"
@@ -865,7 +865,7 @@ print('verified')
 #[tokio::test]
 async fn services_must_listen_and_send_the_exact_marker_before_the_check_starts() {
     for mode in ["file", "bound", "wrong", "exit", "stall"] {
-        let dir = tempfile::tempdir_in("target").unwrap();
+        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         let sandbox = services_fixture(&dir, mode);
         let mut check = service_check("print('unexpected')");
         if mode == "stall" {
@@ -888,7 +888,7 @@ async fn services_must_listen_and_send_the_exact_marker_before_the_check_starts(
 #[tokio::test]
 async fn service_exit_timeout_and_cancellation_reap_all_groups_including_during_readiness() {
     for mode in ["exit", "cancel", "stall", "timeout"] {
-        let dir = tempfile::tempdir_in("target").unwrap();
+        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         let sandbox = services_fixture(&dir, if mode == "stall" { mode } else { "serve" });
         let mut check = service_check(&format!(
             r#"{DETACH}

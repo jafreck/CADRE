@@ -67,7 +67,9 @@ jobs:
           python -c "import platform; print(platform.platform(), platform.machine()); assert '${{ runner.arch }}' == '${{ matrix.arch }}'"
       - run: rustc -vV
       - run: cargo build --locked
-      - run: cargo test --locked --lib --bins --test scheduler --test pipe
+      - run: cargo test --locked -p cadre-runtime --lib --bins --test scheduler --test pipe
+      - run: cargo test --locked -p cadre
+      - run: python tests/rust_application.py
       - name: Link the source SDK (junction on Windows)
         run: |
           node -e "const fs = require('node:fs'); fs.mkdirSync('tests/node_modules/@cadre-dev', {recursive:true}); fs.symlinkSync(require('node:path').resolve('node'), 'tests/node_modules/@cadre-dev/sdk', 'junction')"
@@ -78,11 +80,13 @@ jobs:
           from pathlib import Path
           runtime = Path("target/debug") / ("cadre-runtime.exe" if os.name == "nt" else "cadre-runtime")
           env = dict(os.environ, CADRE_RUNTIME=str(runtime.resolve(strict=True)), PYTHONPATH=str(Path("python").resolve()))
-          for scenario in ("scheduling", "control-flow"):
+          for scenario in ("sdk-parity", "scheduling", "control-flow"):
               folder = Path("tests/integration") / scenario
-              node = subprocess.check_output(["node", folder / f"{scenario}.ts"], env=env, text=True, timeout=60)
-              python = subprocess.check_output([sys.executable, folder / (scenario.replace("-", "_") + ".py")], env=env, text=True, timeout=60)
-              assert node == python, (node, python)
+              args = [env["CADRE_RUNTIME"]] if scenario == "sdk-parity" else []
+              node = subprocess.check_output(["node", folder / f"{scenario}.ts", *args], env=env, text=True, timeout=60)
+              python = subprocess.check_output([sys.executable, folder / (scenario.replace("-", "_") + ".py"), *args], env=env, text=True, timeout=60)
+              rust = subprocess.check_output(["cargo", "run", "--locked", "-p", "cadre", "--example", scenario], text=True, timeout=60)
+              assert node == python == rust, (node, python, rust)
               print(node, end="")
       - uses: astral-sh/setup-uv@v6
       - run: npm ci --prefix node --ignore-scripts

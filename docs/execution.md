@@ -14,10 +14,20 @@ or granting capabilities to the sandboxed program.
 
 ## Access policy
 
-Pass a `policy` to `Session.open({ policy })` or `Session(policy=policy)`.
+Pass a `policy` to `Session::builder().policy(policy)` in Rust,
+`Session.open({ policy })` in Node or `Session(policy=policy)` in Python.
 `root` must be a dedicated canonical directory. No policy means no execution.
 The defaults are read-only and offline. For example, with a dedicated
 directory `root` containing `input.txt`, run a word count from your application:
+
+```rust
+use cadre::{Launch, Policy, Session};
+let policy = Policy { root, ..Policy::default() };
+let session = Session::builder().policy(policy).open().await?;
+let result = session.exec(Launch::new("/usr/bin/wc", ["-w", "input.txt"])).await?;
+println!("{:?} {}", result.report.status, String::from_utf8_lossy(&result.stdout));
+session.close().await?;
+```
 
 ```js
 await using session = await Session.open({ policy: { root } });

@@ -26,12 +26,14 @@ peers in `tests/fixtures/`. For source runs, Make links the Node SDK under
 to scenarios that opt into the development executable. Neither SDK reads that
 variable itself. Clean-install checks run without the link or these variables.
 
-`make control-flow` compares the two SDKs' discovery, ordered map, branch,
+`make control-flow` compares all three SDKs' discovery, ordered map, branch,
 bounded edit/check loop and result-consumption traces with one and three
 slots. Both the selected and skipped paths also run from installed archives.
 
 `make check` includes scheduling and control-flow demonstrations, Rust formatting, Clippy, Rust and
-pipe tests, TypeScript compilation, Pyright, and both SDK suites. The SDK tests
+pipe tests, TypeScript compilation, Pyright, and all three SDK suites.
+[An external Cargo project](../tests/rust_application.py) consumes the public
+`cadre` path dependency without a runtime executable. The subprocess SDK tests
 also use a [deliberately broken peer](../tests/fixtures/peer.py) for lifecycle faults.
 
 `make factory` includes the mandatory `make native-check`, which fails
@@ -60,7 +62,7 @@ See [native feasibility](native-feasibility.md) for the other targets.
 
 ## Release gates
 
-`Cargo.toml` supplies the version for the executable, exact npm platform
+The workspace package in `Cargo.toml` supplies the version for both Rust crates, exact npm platform
 dependencies and wheels (`0.1.0-rc.1` becomes `0.1.0rc1`). Native builds
 produce `SHA256SUMS` and `provenance.json` in addition to the archives and
 protocol. A build manifest is not qualification. `--callbacks-only` checks
@@ -95,18 +97,22 @@ version or move a release Git tag.
 
 ## Runtime and SDK boundary
 
-- [Workflow state](../src/workflow.rs) owns tasks, output references,
+- [Workflow state](../runtime/src/workflow.rs) owns tasks, output references,
   convergence and the current repair round for each live run.
-- [`Scheduler::advance`](../src/lib.rs) takes an input and monotonic time. Rust
+- [`Scheduler::advance`](../runtime/src/lib.rs) takes an input and monotonic time. Rust
   validates the graph and ranks eligible work by run priority, weighted
   critical-path tail, node weight and stable enqueue order. It owns all grants.
   Strict priority can delay lower-priority work indefinitely. Cancellation removes
   waiters; running callbacks keep the grant until they settle or the session ends.
-  [Process admission](../src/admission.rs) owns capacity, cooldowns and deadlines;
-  [runtime jobs](../src/session/jobs.rs) own the I/O, not a second capacity counter.
-- [`cadre-runtime serve`](../src/main.rs) starts a [session](../src/session.rs)
-  that owns one scheduler and sequences its
-  effects. A successful start yields a handle before any events. A response
+  [Process admission](../runtime/src/admission.rs) owns capacity, cooldowns and deadlines;
+  [runtime jobs](../runtime/src/session/jobs.rs) own the I/O, not a second capacity counter.
+- The [session engine](../runtime/src/session/engine.rs) owns one scheduler
+  and sequences its effects. The [Rust SDK](../rust/src/lib.rs) sends typed
+  commands directly to it. A [Tokio driver](../rust/src/driver.rs) dispatches
+  callbacks and hooks separately from the engine, retaining native outputs
+  by invocation. No protocol handshake or subprocess is involved.
+- [`cadre-runtime serve`](../runtime/src/main.rs) starts the [pipe adapter](../runtime/src/session.rs)
+  for the same engine. A successful start yields a handle before any events. A response
   acknowledges an invocation; only the event stream dispatches or finishes work.
 - The [Node](../node/src/cadre.ts) and [Python](../python/cadre/__init__.py)
   sessions expose the public API. Their transports ([Node](../node/src/transport.ts),
@@ -122,7 +128,7 @@ Lease release uses control capacity even when new admissions are paused. The
 including the newline. Larger logical messages use identified 32 KiB
 chunks in both directions. Both SDKs wait for pipe capacity, reserve space
 for replies and control requests, and reject new admissions under pressure.
-The [transport](../src/session/transport.rs) keeps the stdin reader
+The [transport](../runtime/src/session/transport.rs) keeps the stdin reader
 independent of nonblocking output and rotates bulk replies one frame at a
 time. Under pressure new admissions can receive `BUSY`; accepted results
 are not dropped.
@@ -139,11 +145,11 @@ ability to launch work but holds its slot. `graph.acknowledge` either
 publishes the reference or fails the run. An unhooked run has no additional
 round trip. The SDK awaits the before hook locally when handling `invoke`.
 
-## SDK parity: run the same workflow twice
+## SDK parity: run the same workflow in three languages
 
-`make sdk-parity` builds once, runs
+`make sdk-parity` runs [Rust](../tests/integration/sdk-parity/sdk_parity.rs),
 [Node](../tests/integration/sdk-parity/sdk-parity.ts) and [Python](../tests/integration/sdk-parity/sdk_parity.py), and compares
-`target/node.trace` and `target/python.trace` with the same
+`target/rust.trace`, `target/node.trace` and `target/python.trace` with the same
 [expected trace](../tests/integration/sdk-parity/sdk-parity.txt) as the Rust virtual-clock test.
 
 `build` holds the slot behind an explicit barrier. A background run (-1),
@@ -159,7 +165,8 @@ not submission order or a sorted event list.
 make factory
 ```
 
-The [harness](../tests/integration/factory/test_factory.py) runs [Node](../tests/integration/factory/factory.ts) and
+The [harness](../tests/integration/factory/test_factory.py) runs [Rust](../tests/integration/factory/factory.rs),
+[Node](../tests/integration/factory/factory.ts) and
 [Python](../tests/integration/factory/factory.py) against disposable repositories and a SQLite
 ledger. No real model, account, network connection or publication target
 is needed. The agents are deterministic; the checkouts, commits, offline
@@ -209,6 +216,7 @@ application ledger, not the runtime, determines what remains:
   operation only if the local sink confirms absence; a matching receipt
   completes the attempt without another call.
 
+`target/factory-rust.json` covers `success` and the recorded Rust/Node handoff.
 Inspect `target/factory-node.json` and `target/factory-python.json` for
 revisions, confinement proofs, branch heads, invocation charges, both check
 results and publication receipts. Each run also covers no remaining iteration,
@@ -218,28 +226,31 @@ checks on explicit cancellation, stdin EOF and forced runtime exit. Child PIDs
 are relative to the private PID namespace. The temporary Git repositories are
 removed after validation; their commit IDs in these reports are not Cadre commits.
 
-## Integration: two consumers, one runtime
+## Integration: three SDKs, one runtime
 
 ```sh
 make integration
 ```
 
-This runs the SDK parity and Factory checks, compares [Node](../tests/integration/scheduling/scheduling.ts) and
+This runs the SDK parity and Factory checks, compares [Rust](../tests/integration/scheduling/scheduling.rs),
+[Node](../tests/integration/scheduling/scheduling.ts) and
 [Python](../tests/integration/scheduling/scheduling.py) grant and join traces, and exercises two ways
 of recovering work. [Factory](../tests/integration/factory/test_factory.py) records selected results
 through hooks. The [migration test](../tests/integration/migration/test_migration.py) records Git
 receipts directly. Both construct fresh graphs through the public SDKs;
 neither needs a private repository, live model or publication target.
 
-The [Node migration](../tests/integration/migration/migration.ts) and [Python migration](../tests/integration/migration/migration.py)
+The [Rust migration](../tests/integration/migration/migration.rs),
+[Node migration](../tests/integration/migration/migration.ts) and [Python migration](../tests/integration/migration/migration.py)
 alternate hosts after a replan and again for selective undo. They verify
 the merged candidate privately before advancing the integration branch.
 A verified receipt lets the next host reconcile an interruption on either
 side of the branch update. A retained header and tokenizer survive replacing
 the word counter. `target/migration.json`
 contains the normalized grants and receipts; `target/scheduling-*.trace`
-records the width, weighted tails and joins. The harness compares both
-directions before writing the normalized record.
+records the width, weighted tails and joins. The source harness compares all
+six ordered SDK pairs. The Rust scenarios use a [test-only SQLite bridge](../tests/integration/ledger.rs)
+to the Python harness's ledger. Installed npm/wheel tests still compare just those two packages.
 
 These examples demonstrate consumer contracts, not ports of the applications.
 Factory still owns budgets, tracker rules and publication. RewriteAlmostAnything

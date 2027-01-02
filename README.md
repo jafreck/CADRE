@@ -1,9 +1,53 @@
-# Cadre: workflows for Node.js and Python
+# Cadre: workflows for Rust, Node.js and Python
 
 Define tasks and their dependencies in your application. A Rust runtime
 schedules callbacks across runs, validates results and executes confined
 commands and agents. Your application owns persistence and decides which
 work to submit after a restart.
+
+## Rust
+
+The [`cadre` crate](rust/) runs in your Tokio application. It shares the
+runtime with the Node and Python SDKs but does not launch `cadre-runtime`
+or use its wire protocol. Use a checkout with stable Rust; neither Rust
+crate is published to crates.io. In an application `Cargo.toml`:
+
+```toml
+[dependencies]
+cadre = { path = "/absolute/path/to/CADRE/rust" }
+tokio = { version = "1", features = ["macros", "rt"] }
+```
+
+Copy [word_count.rs](examples/rust/word_count.rs) to `src/main.rs`, or
+run `cargo run --locked -p cadre --example word-count` from the checkout.
+The same two-task workflow in all three languages prints `5`.
+
+```rust
+use cadre::{Graph, Session};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> cadre::Result<()> {
+    let session = Session::open().await?;
+    let mut graph = Graph::new();
+    let documents = graph.task("documents", |_| async {
+        Ok(vec!["red blue", "green yellow orange"])
+    });
+    let count = graph.task("count", move |ctx| async move {
+        let docs = ctx.output(documents)?;
+        Ok(docs.iter().map(|doc| doc.split_whitespace().count()).sum::<usize>())
+    });
+    graph.depends_on(count, documents);
+    let run = session.start(&graph).await?;
+    println!("{}", run.result().await?.output(count)?);
+    session.close().await
+}
+```
+
+`Task<T>` is a copyable handle. `output` returns an `Arc<T>`; native
+values need not implement `Clone` or `Serialize`. See the [Rust workflow
+guide](docs/workflows.md#rust-applications) for scheduling, hooks and
+control flow. Confined operations have the same [Linux prerequisites](docs/execution.md#prerequisites)
+as the other SDKs.
 
 ## Install the candidates
 
@@ -82,7 +126,7 @@ use `await session.runSlot(fn)` in Node or `await session.run_slot(fn)` in Pytho
 
 ## Configure a session
 
-Each session starts one runtime and shares its scheduler across runs. Pass
+Each session shares one scheduler across runs. For the subprocess SDKs, pass
 one options object to `Session.open()` in Node or keyword arguments only
 to `Session()` in Python. All options are optional.
 

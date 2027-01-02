@@ -16,7 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = ROOT / "target/release" / ("cadre-runtime.exe" if os.name == "nt" else "cadre-runtime")
 DIST = ROOT / "target/packages"
-CARGO = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]
+CARGO = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]
 VERSION = CARGO["version"]
 SDK = json.loads((ROOT / "node/package.json").read_text())["name"]
 REPOSITORY = "https://github.com/jafreck/CADRE"
