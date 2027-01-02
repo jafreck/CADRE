@@ -20,6 +20,8 @@ pub const CONFINEMENT_SUPPORTED: bool =
     cfg!(any(target_os = "linux", target_os = "macos", windows));
 pub const CAPTURE: usize = 65536;
 pub const DEFAULT_RESULT_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const DEFAULT_TIMEOUT_MS: u32 = 30_000;
+pub(crate) const MAX_TIMEOUT_MS: u32 = 3_600_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]

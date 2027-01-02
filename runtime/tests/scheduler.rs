@@ -83,14 +83,27 @@ fn loop_scopes_keep_retries_local_and_pause_between_bodies() {
     assert!(s.advance(14, done(1, 2)).unwrap().actions.is_empty());
     assert!(
         matches!(&s.advance(15, Input::Resume(1)).unwrap().actions[..],
-            [(1, Action::Decide { iteration: 2, previous: Some(entries), at_limit: false, .. })] if entries["plan"] == 2)
+            [(1, Action::Decide { iteration: 1, previous: Some(entries), .. })] if entries["plan"] == 2)
     );
+    assert!(matches!(
+        &s.advance(15, decide(Decision::Continue, vec![]))
+            .unwrap()
+            .actions[..],
+        [(
+            1,
+            Action::Decide {
+                iteration: 2,
+                previous: None,
+                ..
+            }
+        )]
+    ));
     assert!(matches!(
         &s.advance(16, body()).unwrap().actions[..],
         [(
             1,
             Action::Invoke {
-                scope: Some(2),
+                scope: Some(3),
                 iteration: 2,
                 retry: None,
                 ..
@@ -98,7 +111,7 @@ fn loop_scopes_keep_retries_local_and_pause_between_bodies() {
         )]
     ));
     assert!(matches!(&s.advance(17, done(1, 3)).unwrap().actions[..],
-            [(1, Action::Decide { previous: Some(entries), at_limit: true, .. })] if entries["plan"] == 3));
+            [(1, Action::Decide { previous: Some(entries), iteration: 2, .. })] if entries["plan"] == 3));
     assert!(
         matches!(&s.advance(18, decide(Decision::Until, vec![])).unwrap().actions[..],
             [(1, Action::Resolved { reference: 4, reason: Reason::Until, .. }),
@@ -140,25 +153,13 @@ fn recovery_drains_only_failed_scope_before_granting_and_honors_cancel() {
         &s.advance(4, done(1, 2)).unwrap().actions[..],
         [(
             1,
-            Action::Decide {
-                iteration: 1,
-                failure: Some(1),
-                previous: None,
-                ..
-            }
-        )]
-    ));
-    let recovery = decide(Decision::Recover, vec![task("repair", &[])]);
-    assert!(matches!(
-        &s.advance(5, recovery).unwrap().actions[..],
-        [(
-            1,
             Action::Invoke {
                 invocation: 4,
                 iteration: 1,
+                recovery: Some(recovery),
                 ..
             }
-        )]
+        )] if recovery.failure == 1 && recovery.task == "repeat"
     ));
     assert_eq!(
         s.advance(6, Input::Cancel(1)).unwrap().actions,
@@ -226,6 +227,7 @@ fn repeated_segments_share_the_same_node_budget_even_after_completion() {
     s.advance(1, decide(Decision::Run, vec![task("first", &[])]))
         .unwrap();
     s.advance(2, done(1, 1)).unwrap();
+    s.advance(2, decide(Decision::Continue, vec![])).unwrap();
     let tasks = vec![task("second", &[]), task("third", &[])];
     let result = s.advance(3, decide(Decision::Run, tasks)).unwrap();
     assert!(matches!(&result.actions[..], [(1, Action::Finish {
@@ -704,11 +706,11 @@ fn retry_policies_are_bounded_and_only_valid_for_callbacks_outside_loops() {
     assert_eq!(serde_json::from_value::<Task>(wire).unwrap(), planner());
     let mut t = planner();
     t.retry.as_mut().unwrap().delay_ms = 60_001;
-    assert!(s.plan(vec![t]).is_err());
+    assert!(s.plan(vec![t], vec![]).is_err());
     let mut group = planner();
     group.expand = true;
     group.dependencies.push("manifest".into());
-    assert!(s.plan(vec![task("manifest", &[]), group]).is_err());
+    assert!(s.plan(vec![task("manifest", &[]), group], vec![]).is_err());
     let mut graph = looping("verify", "repair", 2);
     if let Input::Start { tasks, .. } = &mut graph {
         tasks[0].retry = planner().retry;
@@ -733,14 +735,14 @@ fn planning_and_execution_share_validation_and_checked_dag_tails() {
         vec![weighted("x", &[], u32::MAX), task("y", &["x"])],
         vec![task("x", &["y"]), task("y", &["x"])],
     ] {
-        let error = s.plan(invalid.clone()).unwrap_err();
+        let error = s.plan(invalid.clone(), vec![]).unwrap_err();
         assert_eq!(s.advance(0, start(0, invalid)).unwrap_err(), error);
     }
     for (name, width) in [("", 1), (" ", 1), ("default", 0), ("large", u32::MAX)] {
         assert!(s.set_lanes([(name.to_owned(), width)].into()).is_err());
     }
     s.set_lanes([("worker".into(), 1)].into()).unwrap();
-    let (order, tails) = s.plan(jobs.clone()).unwrap();
+    let (order, tails) = s.plan(jobs.clone(), vec![]).unwrap();
     assert_eq!(
         order,
         ["first", "middle", "left", "downstream", "standalone"]
@@ -1162,6 +1164,7 @@ fn equal_priority_prefers_longer_tails_then_enqueue_order_not_run_age() {
                 Action::Invoke {
                     scope: None,
                     callback: callback.into(),
+                    recovery: None,
                     completion: cadre_runtime::CompletionMode::Native,
                     invocation: tick + 1,
                     bindings,
@@ -1302,20 +1305,19 @@ fn checked(invocation: u32, failures: Vec<CheckFailure>) -> Input {
 fn raised_limits_admit_large_graphs_and_throttle_grants_not_submissions() {
     let mut s = Scheduler::with_limits(Limits {
         max_callbacks: 300,
-        max_runs: 1,
         max_tasks: 100_000,
         ..Limits::default()
     })
     .unwrap();
     s.set_lanes([("default".into(), 300)].into()).unwrap();
     let large = (0..70_000).map(|i| task(&i.to_string(), &[])).collect();
-    assert_eq!(s.plan(large).unwrap().0.len(), 70_000);
+    assert_eq!(s.plan(large, vec![]).unwrap().0.len(), 70_000);
     let initial = s.advance(0, start(0, vec![task("busy", &[])])).unwrap();
     assert_eq!(initial.actions.len(), 1);
     let tasks = (0..301).map(|i| task(&i.to_string(), &[])).collect();
-    assert!(s.advance(0, start(0, tasks)).unwrap().actions.is_empty());
+    assert_eq!(s.advance(0, start(0, tasks)).unwrap().actions.len(), 299);
     let released = s.advance(1, done(1, 1)).unwrap();
-    assert_eq!(released.actions.len(), 301);
+    assert_eq!(released.actions.len(), 2);
     assert!(
         matches!(&s.advance(2, done(2, 2)).unwrap().actions[..], [(2, Action::Invoke { task, .. })] if task == "300")
     );

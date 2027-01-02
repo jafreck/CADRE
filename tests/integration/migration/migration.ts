@@ -6,11 +6,10 @@ import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expand, Session, task, type Context, type Task } from "@cadre-dev/sdk";
 
-const [, , root, action, interrupt] = process.argv;
-if (!root) throw new Error("Run make migration");
+const [, , root, pin] = process.argv;
+if (!root || !pin) throw new Error("Run make migration");
 const directory = resolve(root);
 const repo = resolve(root, "repo");
-const ref = "refs/heads/migration";
 type Role = "plan-unit" | "task" | "replan";
 const roles: Record<Role, { schema: Record<string, unknown> }> & {
   task: { edits: Record<string, [string, string]>; verify: string[] };
@@ -30,11 +29,7 @@ function git(...args: string[]) {
 }
 
 const initial = !prior.reason;
-const undo = action === "undo" || !!prior.undo;
-const expected = undo ? prior.integrated : prior.base;
-const verified = undo ? "reverified" : "verified";
-const integrated = undo ? "reintegrated" : "integrated";
-assert(expected && (!undo || expected === prior.verified));
+const undo = !!prior.undo;
 
 // Only trusted fixture data supplies scripts and ownership, never an agent response.
 function edit(key: string) {
@@ -206,32 +201,10 @@ async function migrate(pin: string) {
   db.exec("COMMIT");
 }
 
-async function prepare(): Promise<string | undefined> {
-  if (prior[verified]) return prior[verified];
-  assert.equal(git("rev-parse", ref), expected, "stale integration ref");
-  assert(!prior.spent || prior.header, "unsettled header repair");
-  if (!initial) assert(prior.header && prior["T-2"] === "drained" && prior.spent === "1");
-  // Selective undo changes the private base, never the public ref.
-  const pin = undo ? prior["T-3"] : prior.header ?? expected;
-  assert(pin);
-  if (undo && !prior.undo) record("undo", pin);
-  const head = await migrate(pin);
-  if (head) {
-    git("update-ref", `refs/migration/${verified}`, head);
-    record(verified, head);
-  }
-  return head;
+let head: string | undefined;
+try {
+  head = await migrate(pin);
+} finally {
+  writeSync(1, JSON.stringify({ grants, head: head ?? null }) + "\n");
+  db.close();
 }
-const head = await prepare().finally(() => writeSync(1, JSON.stringify(grants) + "\n"));
-if (head) {
-  // The verified receipt is also the durable CAS intent. Never replay a completed CAS.
-  if (interrupt === "before-cas") process.exit(75);
-  const current = git("rev-parse", ref);
-  if (current !== head) {
-    assert(!prior[integrated] && current === expected, "stale integration ref");
-    git("update-ref", ref, head, expected);
-  }
-  if (interrupt === "after-cas") process.exit(75);
-  if (!prior[integrated]) record(integrated, head);
-}
-db.close();

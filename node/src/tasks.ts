@@ -132,9 +132,11 @@ export function mapKey(source: string, index: number): string {
 
 export function map<S, T>(
   id: string, source: Task<readonly S[]>, apply: (item: S, index: number, ctx: Context) => T | Promise<T>,
+  { lane = "default", weight = 1, retry }: Omit<TaskOptions, "outputSchema"> = {},
 ): Task<T[]> {
+  if (retry) portable(retry);
   return Object.freeze({
-    ...composite, id, dependencies: [source], scoped: true,
+    ...composite, id, dependencies: [source], scoped: true, lane, weight, ...(retry && { retry }),
     build(value: unknown) {
       if (!Array.isArray(value)) throw new TypeError("Expected an array as map input");
       return Array.from(value, (item, index) => task(mapKey(source.id, index), ctx => apply(item, index, ctx), [source]));

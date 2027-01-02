@@ -67,10 +67,8 @@ impl State {
     }
 
     fn build(&mut self, handle_id: u32, event: Action) -> Command {
-        let built = catch_unwind(AssertUnwindSafe(|| {
-            self.scopes.build(&event, &self.values, &self.causes)
-        }))
-        .unwrap_or_else(|_| Err(Error::Callback("Graph builder panicked".into())));
+        let built = catch_unwind(AssertUnwindSafe(|| self.scopes.build(&event, &self.values)))
+            .unwrap_or_else(|_| Err(Error::Callback("Graph builder panicked".into())));
         let (decision, tasks, error) = match built {
             Ok((decision, tasks)) => (decision, tasks, None),
             Err(error) => {
@@ -105,11 +103,15 @@ impl State {
 struct Active {
     run: u32,
     abort: AbortHandle,
-    acknowledging: bool,
-    agent_failure: crate::operations::AgentFailure,
+    phase: Worker,
     settling: usize,
-    returned_early: bool,
     settlement_error: Option<Error>,
+}
+
+enum Worker {
+    Callback(crate::operations::AgentFailure),
+    Acknowledging,
+    Draining,
 }
 
 enum Returned {
@@ -142,7 +144,7 @@ pub(crate) struct Driver {
     pending: BTreeMap<u32, Pending>,
     cleanup: mpsc::UnboundedSender<Command>,
     runs: BTreeMap<u32, Box<State>>,
-    workers: JoinSet<Returned>,
+    workers: JoinSet<(u32, Returned)>,
     active: BTreeMap<u32, Active>,
     settlements: JoinSet<Result<()>>,
     writes: BTreeMap<tokio::task::Id, Write>,
@@ -249,25 +251,29 @@ impl Driver {
                     let write = self.writes.remove(&id).unwrap();
                     self.written(write, result)?;
                 }
-                Some(joined) = self.workers.join_next_with_id(), if !self.workers.is_empty() => {
-                    let id = match &joined {
-                        Ok((id, _)) => *id,
-                        Err(error) => error.id(),
+                Some(joined) = self.workers.join_next(), if !self.workers.is_empty() => {
+                    let (invocation, returned) = match joined {
+                        Ok(result) => result,
+                        Err(error) => {
+                            // Only an aborted or panicked worker cannot return its invocation.
+                            let (&id, active) = self.active.iter().find(|(_, a)| a.abort.id() == error.id()).unwrap();
+                            let returned = if matches!(active.phase, Worker::Acknowledging) {
+                                Returned::Acknowledged(Err(Error::application(error)))
+                            } else if error.is_cancelled() {
+                                Returned::Callback(Err(Error::Cancelled))
+                            } else {
+                                Returned::Callback(Err(Error::application(error)))
+                            };
+                            (id, returned)
+                        }
                     };
-                    let (&invocation, _) = self.active.iter().find(|(_, a)| a.abort.id() == id).unwrap();
                     let active = self.active.get_mut(&invocation).unwrap();
                     if active.settling != 0 {
                         // Cancellation drops the callback, not the admitted call's ledger write.
-                        active.returned_early = true;
+                        active.phase = Worker::Draining;
                         self.stop_pending(Some(invocation))?;
                         continue;
                     }
-                    let returned = match joined {
-                        Ok((_, returned)) => returned,
-                        Err(error) if active.acknowledging => Returned::Acknowledged(Err(Error::application(error))),
-                        Err(error) if error.is_cancelled() => Returned::Callback(Err(Error::Cancelled)),
-                        Err(error) => Returned::Callback(Err(Error::application(error))),
-                    };
                     self.finish_worker(invocation, returned)?;
                 }
             }
@@ -288,6 +294,28 @@ impl Driver {
             self.dispatch(events)?;
         }
         Ok(())
+    }
+
+    fn spawn_worker(
+        &mut self,
+        run: u32,
+        invocation: u32,
+        phase: Worker,
+        worker: impl Future<Output = Returned> + Send + 'static,
+    ) {
+        let abort = self
+            .workers
+            .spawn(async move { (invocation, worker.await) });
+        self.active.insert(
+            invocation,
+            Active {
+                run,
+                abort,
+                phase,
+                settling: 0,
+                settlement_error: None,
+            },
+        );
     }
 
     fn finish_worker(&mut self, invocation: u32, returned: Returned) -> Result<()> {
@@ -313,7 +341,7 @@ impl Driver {
                     .push(error.clone());
                 active.settlement_error.get_or_insert(error.clone());
             }
-            if active.returned_early && active.settling == 0 {
+            if matches!(active.phase, Worker::Draining) && active.settling == 0 {
                 self.finish_worker(
                     invocation,
                     Returned::Callback(Err(Error::Callback(
@@ -354,7 +382,7 @@ impl Driver {
         }
         let invocation = request.command.owner();
         if let Some(active) = invocation.and_then(|id| self.active.get(&id))
-            && (active.returned_early || active.settlement_error.is_some())
+            && (!matches!(active.phase, Worker::Callback(_)) || active.settlement_error.is_some())
         {
             let _ = request.reply.send(Err(Error::Runtime {
                 code: "STALE_INVOCATION",
@@ -464,6 +492,7 @@ impl Driver {
             Action::Invoke {
                 task,
                 callback,
+                recovery,
                 scope,
                 parent_expansion,
                 invocation,
@@ -485,7 +514,20 @@ impl Driver {
                     retry,
                     context: state.context.clone(),
                 };
-                let callback = state.scopes.callback(scope, &attempt.callback)?;
+                let (scope, callback) = if let Some(recovery) = recovery {
+                    let cause = state
+                        .causes
+                        .remove(&recovery.failure)
+                        .unwrap_or_else(|| Error::Callback("loop body failed".into()));
+                    (
+                        recovery.scope,
+                        state
+                            .scopes
+                            .recovery(recovery.scope, &recovery.task, cause)?,
+                    )
+                } else {
+                    (scope, state.scopes.callback(scope, &attempt.callback)?)
+                };
                 let agent_failure = crate::operations::AgentFailure::default();
                 let ctx = Context {
                     client: self.client.clone(),
@@ -496,29 +538,22 @@ impl Driver {
                 };
                 state.attempts.insert(invocation, attempt.clone());
                 let before = self.hooks.before.clone();
-                let abort = self.workers.spawn(async move {
-                    if let Some(before) = before
-                        && let Err(error) = before(attempt).await
-                    {
-                        return Returned::ApprovalFailed(error);
-                    }
-                    let result = callback(ctx).await;
-                    Returned::Callback(result.map(|(value, output)| match completion {
-                        CompletionMode::Ignore => (None, None),
-                        CompletionMode::Native => (Some(value), None),
-                        CompletionMode::Portable => (Some(value), output),
-                    }))
-                });
-                self.active.insert(
+                self.spawn_worker(
+                    handle_id,
                     invocation,
-                    Active {
-                        run: handle_id,
-                        abort,
-                        acknowledging: false,
-                        agent_failure,
-                        settling: 0,
-                        returned_early: false,
-                        settlement_error: None,
+                    Worker::Callback(agent_failure),
+                    async move {
+                        if let Some(before) = before
+                            && let Err(error) = before(attempt).await
+                        {
+                            return Returned::ApprovalFailed(error);
+                        }
+                        let result = callback(ctx).await;
+                        Returned::Callback(result.map(|(value, output)| match completion {
+                            CompletionMode::Ignore => (None, None),
+                            CompletionMode::Native => (Some(value), None),
+                            CompletionMode::Portable => (Some(value), output),
+                        }))
                     },
                 );
             }
@@ -528,27 +563,18 @@ impl Driver {
                     attempt: state.attempts[&invocation].clone(),
                     value: state.values.get(&invocation).cloned(),
                 };
-                let abort = self
-                    .workers
-                    .spawn(async move { Returned::Acknowledged(hook(completed).await) });
-                self.active.insert(
-                    invocation,
-                    Active {
-                        run: handle_id,
-                        abort,
-                        acknowledging: true,
-                        agent_failure: Default::default(),
-                        settling: 0,
-                        returned_early: false,
-                        settlement_error: None,
-                    },
-                );
+                self.spawn_worker(handle_id, invocation, Worker::Acknowledging, async move {
+                    Returned::Acknowledged(hook(completed).await)
+                });
             }
             Action::AttemptSettled {
                 invocation,
                 status,
                 message,
             } => {
+                if status != AttemptStatus::Failed {
+                    state.causes.remove(&invocation);
+                }
                 if status != AttemptStatus::Success {
                     state.values.remove(&invocation);
                 }
@@ -594,9 +620,9 @@ impl Driver {
             Returned::ApprovalFailed(error) => Err(error),
             Returned::Callback(result) => result,
         };
-        let agent_failure = result
-            .as_ref()
-            .is_err_and(|error| active.agent_failure.matches(error));
+        let agent_failure = result.as_ref().is_err_and(
+            |error| matches!(active.phase, Worker::Callback(failure) if failure.matches(error)),
+        );
         let (output, error) = match result {
             Ok((value, output)) => {
                 if let Some(value) = value {

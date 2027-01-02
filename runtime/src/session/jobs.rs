@@ -117,6 +117,13 @@ impl Jobs {
             .is_some_and(|scope| scope.draining)
     }
 
+    pub fn owner(&self, invocation: u32) -> Option<u32> {
+        self.scopes
+            .get(&invocation)
+            .filter(|s| !s.draining)
+            .map(|s| s.run)
+    }
+
     pub fn begin_drain(&mut self, invocation: u32) {
         self.scopes.get_mut(&invocation).unwrap().draining = true;
     }

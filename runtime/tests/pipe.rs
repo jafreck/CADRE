@@ -31,7 +31,7 @@ fn request(id: u32, method: &str, params: Value) -> String {
 
 #[test]
 fn host_only_sessions_do_not_authorize_native_operations() {
-    let input = request(1, "runtime.hello", json!({"protocolVersion":4}))
+    let input = request(1, "runtime.hello", json!({"protocolVersion":5}))
         + &request(2, "sandbox.verify", json!({}))
         + &request(3, "sandbox.exec", json!({"launch":{"program":"ungranted"}}))
         + &request(
@@ -77,12 +77,12 @@ fn unavailable_confinement_is_rejected_before_accepting_a_host_only_hello() {
     let input = request(
         1,
         "runtime.hello",
-        json!({"protocolVersion":4,"policy":{"root":root}}),
+        json!({"protocolVersion":5,"policy":{"root":root}}),
     ) + &request(
         2,
         "runtime.hello",
-        json!({"protocolVersion":4,"repository":root}),
-    ) + &request(3, "runtime.hello", json!({"protocolVersion":4}))
+        json!({"protocolVersion":5,"repository":root}),
+    ) + &request(3, "runtime.hello", json!({"protocolVersion":5}))
         + &request(4, "runtime.close", json!({}));
     let frames = exchange(&[input.as_bytes()]);
     assert_eq!(frames[0]["error"]["code"], "UNSUPPORTED_PLATFORM");
@@ -92,7 +92,7 @@ fn unavailable_confinement_is_rejected_before_accepting_a_host_only_hello() {
 
 #[test]
 fn split_and_coalesced_requests_have_one_ordered_stream() {
-    let hello = request(1, "runtime.hello", json!({"protocolVersion":4}));
+    let hello = request(1, "runtime.hello", json!({"protocolVersion":5}));
     let start = request(
         2,
         "graph.start",
@@ -126,7 +126,7 @@ fn split_and_coalesced_requests_have_one_ordered_stream() {
 }
 
 fn building() -> String {
-    request(1, "runtime.hello", json!({"protocolVersion":4}))
+    request(1, "runtime.hello", json!({"protocolVersion":5}))
         + &request(
             2,
             "graph.start",
@@ -140,7 +140,7 @@ fn building() -> String {
 
 #[test]
 fn runtime_enforces_loop_bound_even_when_host_requests_another_segment() {
-    let input = request(1, "runtime.hello", json!({"protocolVersion":4}))
+    let input = request(1, "runtime.hello", json!({"protocolVersion":5}))
         + &request(
             2,
             "graph.start",
@@ -157,7 +157,7 @@ fn runtime_enforces_loop_bound_even_when_host_requests_another_segment() {
         + &request(
             4,
             "graph.built",
-            json!({"handleId":1,"expansion":"repeat","childScope":1,"decision":"exhausted","tasks":[]}),
+            json!({"handleId":1,"expansion":"repeat","childScope":1,"decision":"continue","tasks":[]}),
         )
         + &request(
             5,
@@ -174,7 +174,7 @@ fn runtime_enforces_loop_bound_even_when_host_requests_another_segment() {
     let frames = exchange(&[input.as_bytes()]);
     assert_eq!(frames[2]["event"]["type"], "decide");
     assert_eq!(frames[4]["event"]["previous"], json!({}));
-    assert_eq!(frames[4]["event"]["atLimit"], true);
+    assert_eq!(frames[4]["event"]["iteration"], 1);
     assert_eq!(frames[5]["error"]["message"], "unexpected child scope");
     assert_eq!(frames[7]["event"]["outcome"]["status"], "failed");
     assert_eq!(frames[9]["event"]["callback"], "other");
@@ -260,7 +260,7 @@ fn preflight_and_dispatch_share_ranking_without_consuming_capacity() {
     let input = request(
         1,
         "runtime.hello",
-        json!({"protocolVersion":4,"lanes":{"work":1,"git":1}}),
+        json!({"protocolVersion":5,"lanes":{"work":1,"git":1}}),
     ) + &request(2, "graph.plan", json!({"tasks":tasks}))
         + &request(3, "graph.start", json!({"tasks":tasks,"priority":0}))
         + &request(4, "runtime.close", json!({}));
@@ -282,8 +282,8 @@ fn preflight_and_dispatch_share_ranking_without_consuming_capacity() {
 fn handshake_validation_and_close() {
     let start = json!({"priority":0,"tasks":[{"id":"a","dependencies":[]}]});
     let input = request(1, "graph.start", start.clone())
-        + &request(2, "runtime.hello", json!({"protocolVersion":3}))
-        + &request(3, "runtime.hello", json!({"protocolVersion":4}))
+        + &request(2, "runtime.hello", json!({"protocolVersion":4}))
+        + &request(3, "runtime.hello", json!({"protocolVersion":5}))
         + &request(3, "graph.start", start.clone())
         + &request(4, "graph.start", start)
         + &request(5, "runtime.close", json!({}));
@@ -301,7 +301,7 @@ fn handshake_validation_and_close() {
 
 #[test]
 fn exact_frame_limit_includes_newline_and_rejects_invalid_envelopes() {
-    let hello = request(1, "runtime.hello", json!({"protocolVersion":4}));
+    let hello = request(1, "runtime.hello", json!({"protocolVersion":5}));
     let exact = " ".repeat(65536 - hello.len()) + &hello;
     let frames = exchange(&[b"{\"kind\":\"event\",\"id\":2}\n", exact.as_bytes()]);
     assert_eq!(frames[0]["kind"], "err");
@@ -312,7 +312,7 @@ fn exact_frame_limit_includes_newline_and_rejects_invalid_envelopes() {
 
 #[test]
 fn interrupted_or_misidentified_bulk_input_cannot_dispatch() {
-    let hello = request(1, "runtime.hello", json!({"protocolVersion":4}));
+    let hello = request(1, "runtime.hello", json!({"protocolVersion":5}));
     let mut start = request(
         2,
         "graph.start",

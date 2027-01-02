@@ -27,7 +27,6 @@ pub const PROCESS_LIMIT: usize = 16;
 pub struct Limits {
     pub max_tasks: u32,
     pub max_depth: u32,
-    pub max_runs: u32,
     pub max_callbacks: u32,
     pub max_processes: u32,
 }
@@ -37,7 +36,6 @@ impl Default for Limits {
         Self {
             max_tasks: MAX_TASKS as u32,
             max_depth: 128,
-            max_runs: 1024,
             max_callbacks: 256,
             max_processes: PROCESS_LIMIT as u32,
         }
@@ -57,6 +55,13 @@ impl Limits {
 }
 
 pub type Bindings = BTreeMap<String, u32>;
+
+#[derive(Debug, PartialEq, Serialize, JsonSchema)]
+pub struct RecoveryCallback {
+    pub scope: u32,
+    pub task: String,
+    pub failure: u32,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -175,9 +180,6 @@ pub enum Action {
         bindings: Bindings,
         #[serde(skip_serializing_if = "Option::is_none")]
         previous: Option<Bindings>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        failure: Option<u32>,
-        at_limit: bool,
     },
     Resolved {
         task: String,
@@ -193,6 +195,8 @@ pub enum Action {
         #[serde(skip_serializing_if = "Option::is_none")]
         parent_expansion: Option<String>,
         callback: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        recovery: Option<RecoveryCallback>,
         invocation: u32,
         completion: CompletionMode,
         bindings: Bindings,
@@ -237,7 +241,7 @@ struct Grant {
     task: usize,
     lane: String,
     awaiting_ack: bool,
-    cancelled: bool,
+    retired: bool,
 }
 
 struct Run {
@@ -245,6 +249,7 @@ struct Run {
     phase: Phase,
     deadlines: BTreeMap<usize, u64>,
     grants: BTreeMap<u32, Grant>,
+    retired_grants: usize,
     await_completion: bool,
     observe_attempts: bool,
 }
@@ -253,10 +258,7 @@ impl Run {
     fn can_grant(&self) -> bool {
         matches!(self.phase, Phase::Running)
             && self.workflow.pending_build().is_none()
-            && !self
-                .grants
-                .values()
-                .any(|grant| self.workflow.retired(grant.task))
+            && self.retired_grants == 0
     }
 
     fn stopping(&self) -> bool {
@@ -269,17 +271,21 @@ impl Run {
             .is_some_and(|g| !g.awaiting_ack)
     }
 
+    fn active(&self, invocation: u32) -> bool {
+        !self.stopping()
+            && self
+                .grants
+                .get(&invocation)
+                .is_some_and(|grant| !grant.awaiting_ack && !grant.retired)
+    }
+
     fn stop(&mut self, run: u32, outcome: Outcome, actions: &mut Vec<(u32, Action)>) {
         if !self.stopping() {
-            self.phase = Phase::Draining(outcome);
             // Let already started completion hooks settle. No new work can use their results.
-            for &invocation in self
-                .grants
-                .keys()
-                .filter(|&&i| self.invoked(i) && !self.workflow.retired(self.grants[&i].task))
-            {
+            for &invocation in self.grants.keys().filter(|&&i| self.active(i)) {
                 actions.push((run, Action::Cancel { invocation }));
             }
+            self.phase = Phase::Draining(outcome);
         }
     }
 
@@ -293,11 +299,12 @@ impl Run {
             task: task.id.clone(),
             parent_expansion: workflow.parent_expansion(index).map(str::to_owned),
             callback: step.callback.to_owned(),
+            recovery: workflow.recovery(index),
             invocation,
             completion: workflow.mode(index),
             bindings: workflow.bindings(index),
             iteration: step.iteration,
-            failures: step.failures(),
+            failures: step.failures.to_vec(),
             retry: workflow.feedback(index),
         }
     }
@@ -316,7 +323,6 @@ struct Ready {
 pub struct Scheduler {
     pub admission: admission::Admission,
     limits: Limits,
-    active_runs: u32,
     active_callbacks: u32,
     now: u64,
     last_run: u32,
@@ -332,7 +338,6 @@ impl Scheduler {
         if [
             limits.max_tasks,
             limits.max_depth,
-            limits.max_runs,
             limits.max_callbacks,
             limits.max_processes,
         ]
@@ -368,8 +373,9 @@ impl Scheduler {
     pub fn plan(
         &self,
         tasks: Vec<Task>,
+        loops: Vec<VerificationLoop>,
     ) -> Result<(Vec<String>, BTreeMap<String, u32>), &'static str> {
-        let (workflow, order) = Workflow::analyze(0, tasks, vec![], &self.lanes, self.limits)?;
+        let workflow = Workflow::analyze(0, tasks, loops, &self.lanes, self.limits)?;
         let tails = workflow
             .definition
             .tasks
@@ -377,15 +383,15 @@ impl Scheduler {
             .enumerate()
             .map(|(index, task)| (task.id.clone(), workflow.tail(index)))
             .collect();
-        Ok((order, tails))
+        Ok((workflow.order(), tails))
     }
 
     pub fn is_active(&self, invocation: u32) -> bool {
-        self.runs.values().any(|s| {
-            s.invoked(invocation)
-                && !s.stopping()
-                && !s.workflow.retired(s.grants[&invocation].task)
-        })
+        self.runs.values().any(|s| s.active(invocation))
+    }
+
+    fn active_in(&self, run: u32, invocation: u32) -> bool {
+        self.runs.get(&run).is_some_and(|s| s.active(invocation))
     }
 
     /// Next graph backoff in monotonic milliseconds. An expired task waiting
@@ -393,8 +399,9 @@ impl Scheduler {
     pub fn wake_at(&self) -> Option<u64> {
         self.runs
             .values()
-            .filter(|state| state.can_grant())
+            .filter(|state| !state.deadlines.is_empty() && state.can_grant())
             .flat_map(|state| state.deadlines.values().copied())
+            .filter(|&at| at > self.now)
             .min()
     }
 
@@ -451,8 +458,7 @@ impl Scheduler {
                 if self.last_run == u32::MAX {
                     return Err("scheduler run limit reached");
                 }
-                let (workflow, _) =
-                    Workflow::analyze(priority, tasks, loops, &self.lanes, self.limits)?;
+                let workflow = Workflow::analyze(priority, tasks, loops, &self.lanes, self.limits)?;
                 self.last_run += 1;
                 let run = self.last_run;
                 self.runs.insert(
@@ -462,6 +468,7 @@ impl Scheduler {
                         phase: Phase::Running,
                         deadlines: BTreeMap::new(),
                         grants: BTreeMap::new(),
+                        retired_grants: 0,
                         await_completion,
                         observe_attempts,
                     },
@@ -627,9 +634,6 @@ impl Scheduler {
                 run
             }
         };
-        for state in self.runs.values_mut() {
-            state.deadlines.retain(|_, at| *at > now);
-        }
         while !self.ready.is_empty() && self.grant(&mut actions) {}
         Ok(Transition { run, actions })
     }
@@ -662,22 +666,21 @@ impl Scheduler {
         let state = self.runs.get_mut(&run).unwrap();
         let grant = state.grants.remove(&invocation).unwrap();
         self.active_callbacks -= 1;
-        if state.grants.is_empty() {
-            self.active_runs -= 1;
-        }
         let index = grant.task;
+        if grant.retired {
+            state.retired_grants -= 1;
+        }
         *self.lanes.get_mut(&grant.lane).unwrap() += 1;
         // A failed ledger acknowledgement must still stop a recovering loop,
         // even when another child has already failed and retired this scope.
-        let status = if state.stopping()
-            || (state.workflow.retired(index) && !(grant.awaiting_ack && error.is_some()))
-        {
-            AttemptStatus::Cancelled
-        } else if error.is_some() && status != AttemptStatus::Retrying {
-            AttemptStatus::Failed
-        } else {
-            status
-        };
+        let status =
+            if state.stopping() || (grant.retired && !(grant.awaiting_ack && error.is_some())) {
+                AttemptStatus::Cancelled
+            } else if error.is_some() && status != AttemptStatus::Retrying {
+                AttemptStatus::Failed
+            } else {
+                status
+            };
         if state.observe_attempts {
             actions.push((
                 run,
@@ -697,9 +700,12 @@ impl Scheduler {
                 }
                 state.deadlines.retain(|&i, _| !state.workflow.retired(i));
                 for (&invocation, grant) in &mut state.grants {
-                    if state.workflow.retired(grant.task) && !grant.awaiting_ack && !grant.cancelled
-                    {
-                        grant.cancelled = true;
+                    if grant.retired || !state.workflow.retired(grant.task) {
+                        continue;
+                    }
+                    grant.retired = true;
+                    state.retired_grants += 1;
+                    if !grant.awaiting_ack {
                         actions.push((run, Action::Cancel { invocation }));
                     }
                 }
@@ -721,11 +727,12 @@ impl Scheduler {
     fn progress(&mut self, run: u32, actions: &mut Vec<(u32, Action)>) {
         let state = self.runs.get_mut(&run).unwrap();
         if state.can_grant() {
-            if let Err(message) =
-                state
-                    .workflow
-                    .advance_controls(&mut self.last_invocation, run, actions)
-            {
+            if let Err(message) = state.workflow.advance_controls(
+                &mut self.last_invocation,
+                run,
+                actions,
+                &self.lanes,
+            ) {
                 state.stop(
                     run,
                     Outcome::Failed {
@@ -791,8 +798,10 @@ impl Scheduler {
                 queue.iter().find(|item| {
                     let state = &self.runs[&item.run];
                     state.can_grant()
-                        && (self.active_runs < self.limits.max_runs || !state.grants.is_empty())
-                        && !state.deadlines.contains_key(&item.task)
+                        && state
+                            .deadlines
+                            .get(&item.task)
+                            .is_none_or(|&at| at <= self.now)
                 })
             })
             .min()
@@ -802,6 +811,7 @@ impl Scheduler {
         };
         let Ready { run, task, .. } = item;
         let state = self.runs.get_mut(&run).unwrap();
+        state.deadlines.remove(&task);
         let lane = state.workflow.lane(task).to_owned();
         self.ready.get_mut(&lane).unwrap().remove(&item);
         let Some(invocation) = self.last_invocation.checked_add(1) else {
@@ -819,9 +829,6 @@ impl Scheduler {
         };
         self.last_invocation = invocation;
         self.active_callbacks += 1;
-        if state.grants.is_empty() {
-            self.active_runs += 1;
-        }
         *self.lanes.get_mut(&lane).unwrap() -= 1;
         state.grants.insert(
             invocation,
@@ -829,7 +836,7 @@ impl Scheduler {
                 task,
                 lane,
                 awaiting_ack: false,
-                cancelled: false,
+                retired: false,
             },
         );
         actions.push((run, state.invoke(invocation)));

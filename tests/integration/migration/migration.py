@@ -215,11 +215,19 @@ async def prepare() -> str | None:
     pin = prior["T-3"] if undo else prior.get("header", expected)
     if undo and "undo" not in prior:
         record("undo", pin)
-    async with Session(runtime=os.environ.get("CADRE_RUNTIME"), repository=str(repo), lanes={"default": 2},
-                       policy={"root": str(root / "branches"), "writable": True,
-                               "tool": str(Path("tests/fixtures/acp_peer.py").resolve()),
-                               "inputs": {key: str(root / key) for key in ("source", "attachment")}}) as session:
-        head = await migrate(session, pin)
+    # The SDK hosts run the graph. The application owns restart and publication.
+    if worker := sys.argv[4:]:
+        result = subprocess.run([*worker, root, pin], stdout=subprocess.PIPE, text=True)
+        trace = json.loads(result.stdout)
+        grants.extend(trace["grants"])
+        result.check_returncode()
+        head = trace["head"]
+    else:
+        async with Session(runtime=os.environ.get("CADRE_RUNTIME"), repository=str(repo), lanes={"default": 2},
+                           policy={"root": str(root / "branches"), "writable": True,
+                                   "tool": str(Path("tests/fixtures/acp_peer.py").resolve()),
+                                   "inputs": {key: str(root / key) for key in ("source", "attachment")}}) as session:
+            head = await migrate(session, pin)
     if head:
         git("update-ref", f"refs/migration/{verified}", head)
         record(verified, head)
@@ -228,14 +236,14 @@ async def prepare() -> str | None:
 
 def integrate(head: str) -> None:
     # The verified receipt is also the durable CAS intent. Never replay a completed CAS.
-    if sys.argv[3:] == ["before-cas"]:
+    if sys.argv[3] == "before-cas":
         os._exit(75)
     current = git("rev-parse", ref)
     if current != head:
         if integrated in prior or current != expected:
             raise ValueError("stale integration ref")
         git("update-ref", ref, head, expected)
-    if sys.argv[3:] == ["after-cas"]:
+    if sys.argv[3] == "after-cas":
         os._exit(75)
     if integrated not in prior:
         record(integrated, head)

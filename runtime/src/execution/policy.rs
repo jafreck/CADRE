@@ -171,12 +171,11 @@ impl Sandbox {
         let allow_network = self.policy.network && !launch.scratch;
         let writable = launch.writable.unwrap_or(allow_write);
         let network = launch.network.unwrap_or(allow_network);
-        let timeout_ms = launch.timeout_ms.unwrap_or(30000);
+        let timeout_ms = launch.timeout().ok_or_else(|| denied("invalid timeout"))?;
         let directory = launch.directory.clone().unwrap_or_else(|| ".".into());
         if (network && !allow_network)
             || (writable && !allow_write)
             || (!launch.services.is_empty() && (writable || network || launch.services.len() > 3))
-            || !(1..=3_600_000).contains(&timeout_ms)
             || launch.args.iter().any(|arg| arg.contains('\0'))
             || launch
                 .log

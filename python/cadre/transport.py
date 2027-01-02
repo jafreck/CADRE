@@ -90,9 +90,10 @@ class Transport:
             launches = [request["params"]["launch"]]
         elif request["method"] == "sandbox.check":
             launches = request["params"]["commands"]
-        budgets = [ms if (ms := item.get("timeoutMs")) is not None else 30_000 for item in launches]
+        budgets = [ms if (ms := item.get("timeoutMs")) is not None else self._limits["defaultTimeoutMs"]
+                   for item in launches]
         # Keep invalid values intact for the runtime's normal policy rejection.
-        if any(type(ms) is not int or not 1 <= ms <= 3_600_000 for ms in budgets):
+        if any(type(ms) is not int or not 1 <= ms <= self._limits["maxTimeoutMs"] for ms in budgets):
             budgets = []
         loop = asyncio.get_running_loop()
         started = loop.time()
@@ -111,13 +112,7 @@ class Transport:
                         if elapsed and budgets:
                             if elapsed >= min(budgets):
                                 raise TimeoutError
-                            adjusted: list[wire.Launch] = [
-                                {**item, "timeoutMs": ms - elapsed} for item, ms in zip(launches, budgets)
-                            ]
-                            if request["method"] == "sandbox.check":
-                                request["params"]["commands"] = adjusted
-                            elif request["method"] == "sandbox.exec" or request["method"] == "agent.run":
-                                request["params"]["launch"] = adjusted[0]
+                            request["admissionMs"] = elapsed
                         data = _encode(request)
                         if len(data) > self._limits["logicalBytes"]:
                             raise ValueError("Request exceeds logical budget")

@@ -147,7 +147,7 @@ to `Session()` in Python. All options are optional.
 | `onAttemptCompleted` | `on_attempt_completed` | Await the application after successful validation and before releasing dependent work. |
 | `onAttemptSettled` | `on_attempt_settled` | Observe each attempt's final scheduling decision without gating work. |
 
-Use matching SDKs and runtime (**protocol 4** with `controlFlow`). Runs are in memory only.
+Use matching SDKs and runtime (**protocol 5** with `controlFlow`). Runs are in memory only.
 This version removes workflow checkpoints and automatic restoration. Before
 upgrading, reconcile outstanding effects using your previous ledger. Starting
 a graph always starts a new execution. Read iteration and retry feedback

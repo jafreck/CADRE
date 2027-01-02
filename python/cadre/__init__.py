@@ -23,7 +23,12 @@ __all__ = [
     "agent_task", "branch", "chain", "command_task", "expand", "loop", "map", "task",
 ]
 
-_PROTOCOL = 4
+_PROTOCOL = 5
+
+
+def _definition(tasks: Sequence[Task[object]], loops: Sequence[VerificationLoop]) -> tuple[list[wire.Task], list[wire.VerificationLoop]]:
+    return _lower(tasks), [{"body": loop.body.id, "repair": loop.repair_id,
+                            "maxIterations": loop.max_iterations, "repairLane": loop.repair_lane} for loop in loops]
 
 
 class Session(Transport):
@@ -45,7 +50,7 @@ class Session(Transport):
         self._before = on_before_attempt
         self._completed = on_attempt_completed
         self._settled = on_attempt_settled
-        self._settlements = False
+        self._settlements = policy is not None or on_attempt_settled is not None
         self.workspace = Workspace(self, None)
 
     async def __aenter__(self) -> Session:
@@ -66,18 +71,18 @@ class Session(Transport):
                     or "tasks" not in hello.get("capabilities", [])
                     or "controlFlow" not in hello.get("capabilities", [])
                     or (self._completed is not None and "attemptHooks" not in hello.get("capabilities", []))
-                    or (self._settled is not None and "attemptSettled" not in hello.get("capabilities", []))
+                    or (self._settlements and "attemptSettled" not in hello.get("capabilities", []))
                     or (self._lanes is not None and "lanes" not in hello.get("capabilities", []))
                     or (self._policy and "sandbox" not in hello.get("capabilities", []))
                     or (self._repository and "workspace" not in hello.get("capabilities", []))):
                 raise RuntimeError("Incompatible runtime")
             bounds = hello.get("streamLimits")
-            self._settlements = "attemptSettled" in hello.get("capabilities", [])
             if not bounds or not (0 < bounds["chunkBytes"] <= _LIMIT // 2 and 0 < bounds["captureBytes"] <= _LIMIT
                                   and _LIMIT <= bounds["logicalBytes"] <= 0xffffffff and 0 < bounds["inFlightBytes"] <= 0xffffffff
                                   and bounds["resultBytes"] > 0
                                   and 0 < bounds["admissionPending"] < bounds["maxPending"]
                                   and 0 < bounds["maxGrants"] <= bounds["maxPending"]
+                                  and 0 < bounds["defaultTimeoutMs"] <= bounds["maxTimeoutMs"] <= 0xffffffff
                                   and isinstance(bounds["admissionMethods"], list)
                                   and isinstance(bounds["replyMethods"], list)):
                 raise RuntimeError("Incompatible stream limits")
@@ -163,9 +168,11 @@ class Session(Transport):
             raise ExecutionCancelled(execution)
         return execution
 
-    async def plan(self, tasks: Sequence[Task[object]]) -> wire.GraphPlan:
+    async def plan(self, tasks: Sequence[Task[object]], *, loops: Sequence[VerificationLoop] = ()) -> wire.GraphPlan:
+        definitions, policies = _definition(tasks, loops)
         response = await self._settle({
-            "kind": "request", "id": next(self._ids), "method": "graph.plan", "params": {"tasks": _lower(tasks)},
+            "kind": "request", "id": next(self._ids), "method": "graph.plan",
+            "params": {"tasks": definitions, "loops": policies},
         })
         plan = response.get("plan")
         if not plan:
@@ -183,14 +190,13 @@ class Session(Transport):
         if self._closing:
             raise RuntimeError("Session is closing")
         run = Run(self, tasks, loops, context)
+        definitions, policies = _definition(tasks, loops)
         request: wire.Request = {
             "kind": "request", "id": next(self._ids), "method": "graph.start",
-            "params": {"tasks": _lower(tasks), "priority": priority, "awaitCompletion": self._completed is not None,
-                       "loops": [{"body": loop.body.id, "repair": loop.repair_id,
-                                  "maxIterations": loop.max_iterations, "repairLane": loop.repair_lane}
-                                 for loop in loops]},
+            "params": {"tasks": definitions, "priority": priority, "awaitCompletion": self._completed is not None,
+                       "loops": policies},
         }
-        if self._settled is not None or (loops and self._settlements):
+        if self._settlements or loops:
             request["params"]["observeAttempts"] = True
         started = await self._admit(request, run)
         _, cancelled = await _shield(started)

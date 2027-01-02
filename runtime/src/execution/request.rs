@@ -71,6 +71,11 @@ pub struct Launch {
 }
 
 impl Launch {
+    pub(crate) fn timeout(&self) -> Option<u32> {
+        let ms = self.timeout_ms.unwrap_or(super::DEFAULT_TIMEOUT_MS);
+        (1..=super::MAX_TIMEOUT_MS).contains(&ms).then_some(ms)
+    }
+
     /// Select a named executable together with its private environment.
     pub fn tool(name: &str, args: impl IntoIterator<Item = impl Into<String>>) -> Self {
         Self::new(&format!("/tool/{name}"), args)

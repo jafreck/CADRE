@@ -58,19 +58,14 @@ impl Loop {
         &self,
         state: LoopState,
         completed: bool,
-        at_limit: bool,
         children: &mut Graph,
     ) -> Result<rt::Decision> {
-        if completed
-            && (self.until)(&LoopState {
-                iteration: state.iteration - 1,
-                ..state
-            })?
-        {
-            return Ok(rt::Decision::Until);
-        }
-        if at_limit {
-            return Ok(rt::Decision::Exhausted);
+        if completed {
+            return Ok(if (self.until)(&state)? {
+                rt::Decision::Until
+            } else {
+                rt::Decision::Continue
+            });
         }
         if let Some(test) = &self.condition
             && !test(&state)?
@@ -150,10 +145,11 @@ impl Graph {
             for index in 0..items.len() {
                 let items = items.clone();
                 let apply = apply.clone();
-                let item = children.task(map_key(name, index), move |ctx| {
-                    apply(&items[index], index, ctx)
-                });
-                children.depends_on(item, source);
+                children.add::<T>(
+                    map_key(name, index),
+                    Kind::Callback(callback(move |ctx| apply(&items[index], index, ctx))),
+                    vec![source.id],
+                );
             }
             Ok(())
         });

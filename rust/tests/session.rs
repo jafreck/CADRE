@@ -3,6 +3,45 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
 #[tokio::test]
+async fn planning_checks_the_same_repair_lane_as_start() -> Result<()> {
+    let session = Session::open().await?;
+    let mut graph = Graph::new();
+    let body = graph.task("check", |_| async { Ok(()) });
+    graph
+        .verify(body, "repair", 2, |_| async { Ok(()) })
+        .repair_lane(body, "missing");
+    for error in [
+        session.plan(&graph).await.err(),
+        session.start(&graph).await.err(),
+    ] {
+        assert!(matches!(error, Some(Error::Graph(message)) if message == "unknown repair lane"));
+    }
+    session.close().await
+}
+
+#[tokio::test]
+async fn map_items_can_meet_on_an_independent_lane() -> Result<()> {
+    let session = Session::builder().lane("work", 2).open().await?;
+    let mut graph = Graph::new();
+    let source = graph.task("source", |_| async { Ok(vec![1, 2]) });
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let items = graph.map("items", source, move |&n, _, _| {
+        let barrier = barrier.clone();
+        async move {
+            barrier.wait().await;
+            Ok(n)
+        }
+    });
+    graph.lane(items, "work");
+    let run = session.start(&graph).await?;
+    let outputs = tokio::time::timeout(std::time::Duration::from_secs(5), run.result())
+        .await
+        .unwrap()?;
+    assert_eq!(outputs.output(items)?.len(), 2);
+    session.close().await
+}
+
+#[tokio::test]
 async fn native_values_and_task_identity_survive_concurrent_reuse() -> Result<()> {
     struct Native(u32);
     let session = Session::builder().lane("default", 2).open().await?;

@@ -9,8 +9,7 @@ from pathlib import Path
 
 from tests.workspace import ROOT, git, setup
 
-COMMANDS = {"node": ["node", Path(__file__).with_name("migration.ts")],
-            "python": [sys.executable, Path(__file__).with_name("migration.py")]}
+COMMANDS = {"node": ["node", Path(__file__).with_name("migration.ts")], "python": []}
 ROLES = json.loads((ROOT / "tests/fixtures/role-schemas.json").read_text())
 
 
@@ -33,7 +32,8 @@ def exercise(root: Path, first: str, second: str, case: str) -> list[dict]:
 
     def run(host: str, grants: list[str], action: str = "resume", interrupt: str = "",
             error: str = "") -> dict[str, str]:
-        result = subprocess.run([*COMMANDS[host], root, action, interrupt], cwd=ROOT,
+        result = subprocess.run([sys.executable, Path(__file__).with_name("migration.py"),
+                                 root, action, interrupt, *COMMANDS[host]], cwd=ROOT,
                                 capture_output=True, text=True, timeout=20)
         if error:
             assert result.returncode == 1 and error in result.stderr, (host, result.stdout, result.stderr)

@@ -99,7 +99,11 @@ version or move a release Git tag.
 ## Runtime and SDK boundary
 
 - [Workflow state](../runtime/src/workflow.rs) owns tasks, output references,
-  convergence and the current repair round for each live run.
+  convergence and the current repair round for each live run. A successful loop
+  body requests only the postcondition. Rust handles exhaustion before requesting
+  another body. It schedules recovery directly with the failed invocation ID
+  and parent bindings; the SDK supplies the native exception. Verification uses
+  the same round and recovery limits, but only a runtime check can establish convergence.
 - [`Scheduler::advance`](../runtime/src/lib.rs) takes an input and monotonic time. Rust
   validates the graph and ranks eligible work by run priority, weighted
   critical-path tail, node weight and stable enqueue order. It owns all grants.
@@ -129,13 +133,15 @@ version or move a release Git tag.
   dispatch callbacks and hooks, preserve local causes and keep native values by
   invocation ID. `ctx.output(task)` only reads bindings supplied by Rust.
 
-The protocol 4 handshake requires `controlFlow` and negotiates stream limits, pending
+The protocol 5 handshake requires `controlFlow` and negotiates stream limits, pending
 request budgets and the methods that need admission or reserved reply capacity.
 Lease release uses control capacity even when new admissions are paused. The
 64 KiB limit applies to **individual encoded frames**
 including the newline. Larger logical messages use identified 32 KiB
-chunks in both directions. Both SDKs wait for pipe capacity, reserve space
-for replies and control requests, and reject new admissions under pressure.
+chunks in both directions. Both SDKs wait for pipe capacity and reserve space
+for replies and control requests. The runtime advertises default and maximum
+launch timeouts. SDKs bound their wait by the shortest command deadline and
+send `admissionMs` so Rust charges that wait once against every launch.
 The [transport](../runtime/src/session/transport.rs) keeps the stdin reader
 independent of nonblocking output and rotates bulk replies one frame at a
 time. The SDKs wait for room in the admission window, sized for the
@@ -256,8 +262,9 @@ The [Rust migration](../tests/integration/migration/migration.rs),
 [Node migration](../tests/integration/migration/migration.ts) and [Python migration](../tests/integration/migration/migration.py)
 alternate hosts after a replan and again for selective undo. They verify
 the merged candidate privately before advancing the integration branch.
-A verified receipt lets the next host reconcile an interruption on either
-side of the branch update. A retained header and tokenizer survive replacing
+The shared Python application owns the integration branch update and uses
+a verified receipt to reconcile interruptions on either side of that update
+without loading another SDK worker. A retained header and tokenizer survive replacing
 the word counter. `target/migration.json`
 contains the normalized grants and receipts; `target/scheduling-*.trace`
 records the width, weighted tails and joins. The source harness compares all

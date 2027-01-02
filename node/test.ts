@@ -7,13 +7,25 @@ const runtime = fileURLToPath(new URL("../target/debug/cadre-runtime", import.me
 const peer = fileURLToPath(new URL("../tests/fixtures/peer.py", import.meta.url));
 const root = fileURLToPath(new URL("../tests", import.meta.url));
 
+test("plan checks verification lanes without running callbacks", async () => {
+  await using session = await Session.open({ runtime });
+  const body = task("check", () => assert.fail());
+  const loops = [{ body, repair: { id: "fix", lane: "missing", run: () => assert.fail() }, maxIterations: 2 }];
+  await assert.rejects(session.plan([body], { loops }), /unknown repair lane/);
+});
+
 test("session limits apply to plans and generated tasks, not other sessions", async () => {
   const seed = task("seed", () => [1, 2]);
-  const items = map("items", seed, n => n);
-  await using small = await Session.open({ runtime, limits: { maxTasks: 3 } });
+  const both = Promise.withResolvers<void>();
+  const items = map("items", seed, async n => {
+    if (n === 2) both.resolve();
+    await both.promise;
+    return n;
+  }, { lane: "work" });
+  await using small = await Session.open({ runtime, lanes: { work: 2 }, limits: { maxTasks: 3 } });
   await assert.rejects(small.plan([seed, items, task("a", () => 1), task("b", () => 2)]), RuntimeError);
   await assert.rejects((await small.start([seed, items])).result, /expansion limit/);
-  await using larger = await Session.open({ runtime, lanes: { default: 300 }, limits: { maxCallbacks: 300 } });
+  await using larger = await Session.open({ runtime, lanes: { work: 300 }, limits: { maxCallbacks: 300 } });
   assert.deepEqual((await (await larger.start([seed, items])).result).output(items), [1, 2]);
   await assert.rejects(Session.open({ runtime, limits: { maxProcesses: 0 } }), RuntimeError);
 });

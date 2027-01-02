@@ -23,10 +23,8 @@ class Action2(TypedDict):
 
 
 class Action3(TypedDict):
-    atLimit: bool
     bindings: dict[str, int]
     childScope: int
-    failure: NotRequired[int | None]
     iteration: int
     previous: NotRequired[dict[str, Any] | None]
     scope: int
@@ -108,7 +106,7 @@ class Cost(TypedDict):
     currency: str
 
 
-type Decision = Literal['run', 'recover', 'skip', 'while', 'until', 'exhausted']
+type Decision = Literal['run', 'skip', 'while', 'until', 'continue']
 
 
 class Effective(TypedDict):
@@ -158,7 +156,6 @@ class Limits(TypedDict):
     maxCallbacks: NotRequired[int]
     maxDepth: NotRequired[int]
     maxProcesses: NotRequired[int]
-    maxRuns: NotRequired[int]
     maxTasks: NotRequired[int]
 
 
@@ -277,26 +274,41 @@ class Proof(TypedDict):
 type Reason = Literal['selected', 'skip', 'while', 'until', 'exhausted']
 
 
+class RecoveryCallback(TypedDict):
+    failure: int
+    scope: int
+    task: str
+
+
 class Reply2(TypedDict):
     error: Problem
     id: int
     kind: Literal['err']
 
 
-class Params1(TypedDict):
+class Request2(TypedDict):
+    admissionMs: NotRequired[int]
+    id: int
+    kind: Literal['request']
+    method: Literal['runtime.close']
+    params: dict[str, Any]
+
+
+class Params2(TypedDict):
     invocation: NotRequired[int | None]
     leaseId: NotRequired[str | None]
     operation: Operation
 
 
-class Request2(TypedDict):
+class Request4(TypedDict):
+    admissionMs: NotRequired[int]
     id: int
     kind: Literal['request']
     method: Literal['workspace.apply']
-    params: Params1
+    params: Params2
 
 
-class Params2(TypedDict):
+class Params3(TypedDict):
     advisory: NotRequired[list[int]]
     commands: list[Launch]
     invocation: int
@@ -304,79 +316,79 @@ class Params2(TypedDict):
     policies: NotRequired[list[PolicyCheck]]
 
 
-class Request3(TypedDict):
+class Request5(TypedDict):
+    admissionMs: NotRequired[int]
     id: int
     kind: Literal['request']
     method: Literal['sandbox.check']
-    params: Params2
-
-
-class Params3(TypedDict):
-    requestId: int
-
-
-class Request4(TypedDict):
-    id: int
-    kind: Literal['request']
-    method: Literal['runtime.stop']
     params: Params3
 
 
 class Params4(TypedDict):
-    invocation: NotRequired[int | None]
-    leaseId: NotRequired[str | None]
+    requestId: int
 
 
-class Request5(TypedDict):
+class Request6(TypedDict):
+    admissionMs: NotRequired[int]
     id: int
     kind: Literal['request']
-    method: Literal['sandbox.verify']
+    method: Literal['runtime.stop']
     params: Params4
 
 
 class Params5(TypedDict):
     invocation: NotRequired[int | None]
+    leaseId: NotRequired[str | None]
+
+
+class Request7(TypedDict):
+    admissionMs: NotRequired[int]
+    id: int
+    kind: Literal['request']
+    method: Literal['sandbox.verify']
+    params: Params5
+
+
+class Params6(TypedDict):
+    invocation: NotRequired[int | None]
     launch: Launch
     leaseId: NotRequired[str | None]
 
 
-class Request6(TypedDict):
+class Request8(TypedDict):
+    admissionMs: NotRequired[int]
     id: int
     kind: Literal['request']
     method: Literal['sandbox.exec']
-    params: Params5
+    params: Params6
 
 
-class Request8(TypedDict):
-    id: int
-    kind: Literal['request']
-    method: Literal['runtime.close']
-    params: dict[str, Any]
-
-
-class Params7(TypedDict):
+class Params8(TypedDict):
     handleId: int
 
 
-class Request9(TypedDict):
+class Request10(TypedDict):
+    admissionMs: NotRequired[int]
     id: int
     kind: Literal['request']
     method: Literal['runtime.cancel']
-    params: Params7
+    params: Params8
 
 
 class Request12(TypedDict):
+    admissionMs: NotRequired[int]
     id: int
     kind: Literal['request']
     method: Literal['graph.pause']
-    params: Params7
+    params: Params8
 
 
 class Request13(TypedDict):
+    admissionMs: NotRequired[int]
     id: int
     kind: Literal['request']
     method: Literal['graph.resume']
-    params: Params7
+    params: Params8
 
 
 class Params13(TypedDict):
@@ -389,6 +401,7 @@ class Params13(TypedDict):
 
 
 class Request15(TypedDict):
+    admissionMs: NotRequired[int]
     id: int
     kind: Literal['request']
     method: Literal['graph.respond']
@@ -402,6 +415,7 @@ class Params14(TypedDict):
 
 
 class Request16(TypedDict):
+    admissionMs: NotRequired[int]
     id: int
     kind: Literal['request']
     method: Literal['graph.acknowledge']
@@ -445,10 +459,12 @@ class StreamLimits(TypedDict):
     admissionPending: int
     captureBytes: int
     chunkBytes: int
+    defaultTimeoutMs: int
     inFlightBytes: int
     logicalBytes: int
     maxGrants: int
     maxPending: int
+    maxTimeoutMs: int
     replyMethods: list[str]
     resultBytes: int
 
@@ -586,38 +602,14 @@ class Params(TypedDict):
 
 
 class Request1(TypedDict):
+    admissionMs: NotRequired[int]
     id: int
     kind: Literal['request']
     method: Literal['runtime.hello']
     params: Params
 
 
-class Params6(TypedDict):
-    agent: Agent
-    invocation: NotRequired[int | None]
-    launch: Launch
-    leaseId: NotRequired[str | None]
-
-
-class Request7(TypedDict):
-    id: int
-    kind: Literal['request']
-    method: Literal['agent.run']
-    params: Params6
-
-
-class Params8(TypedDict):
-    tasks: list[Task]
-
-
-class Request10(TypedDict):
-    id: int
-    kind: Literal['request']
-    method: Literal['graph.plan']
-    params: Params8
-
-
-class Params9(TypedDict):
+class Params1(TypedDict):
     childScope: NotRequired[int]
     decision: NotRequired[Decision | None]
     error: NotRequired[str | None]
@@ -626,10 +618,39 @@ class Params9(TypedDict):
     tasks: list[Task]
 
 
-class Request11(TypedDict):
+class Request3(TypedDict):
+    admissionMs: NotRequired[int]
     id: int
     kind: Literal['request']
     method: Literal['graph.built']
+    params: Params1
+
+
+class Params7(TypedDict):
+    agent: Agent
+    invocation: NotRequired[int | None]
+    launch: Launch
+    leaseId: NotRequired[str | None]
+
+
+class Request9(TypedDict):
+    admissionMs: NotRequired[int]
+    id: int
+    kind: Literal['request']
+    method: Literal['agent.run']
+    params: Params7
+
+
+class Params9(TypedDict):
+    loops: NotRequired[list[VerificationLoop]]
+    tasks: list[Task]
+
+
+class Request11(TypedDict):
+    admissionMs: NotRequired[int]
+    id: int
+    kind: Literal['request']
+    method: Literal['graph.plan']
     params: Params9
 
 
@@ -642,6 +663,7 @@ class Params12(TypedDict):
 
 
 class Request14(TypedDict):
+    admissionMs: NotRequired[int]
     id: int
     kind: Literal['request']
     method: Literal['graph.start']
@@ -681,6 +703,7 @@ class Action5(TypedDict):
     invocation: int
     iteration: NotRequired[int]
     parentExpansion: NotRequired[str | None]
+    recovery: NotRequired[RecoveryCallback | None]
     retry: NotRequired[Retry | None]
     scope: NotRequired[int | None]
     task: str

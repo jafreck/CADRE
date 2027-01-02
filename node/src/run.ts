@@ -2,7 +2,7 @@ import type { Action, Completion, Decision, Request } from "./wire.ts";
 import type { Context, Execution, SessionOptions } from "./cadre.ts";
 import { limit, type Transport } from "./transport.ts";
 import { portableCopy } from "./portable.ts";
-import { bindOutput, lower, mapKey, task, type Callback, type LoopResult, type Outputs, type Task } from "./tasks.ts";
+import { bindOutput, lower, mapKey, type Callback, type LoopResult, type Outputs, type Task } from "./tasks.ts";
 
 type Decide = Extract<Action, { type: "decide" }>;
 type Build = Extract<Action, { type: "build" }>;
@@ -164,6 +164,7 @@ export class Callbacks {
         break;
       }
       case "attemptSettled": {
+        if (event.status !== "failed") this.causes.delete(event.invocation);
         this.completions.delete(event.invocation);
         if (event.status !== "success") this.values.delete(event.invocation);
         if (!this.#options.onAttemptSettled) break;
@@ -198,6 +199,8 @@ export class Callbacks {
           else this.cancelled();
         } else throw new Error("Unknown outcome");
         this.completions.clear();
+        this.causes.clear();
+        this.repairs.clear();
         this.values.clear();
         this.#scopes.clear();
         this.#transport.runs.delete(handleId);
@@ -208,7 +211,7 @@ export class Callbacks {
   }
 
   #decide(node: ScopedTask, event: Decide, outputs: Outputs): { decision: Decision; children: readonly Task<unknown>[] } {
-    const { control, dependencies } = node.definition;
+    const { control } = node.definition;
     if (!control) throw new Error("Expected a control task");
     if (control.kind === "branch") {
       const choice = synchronous(control.select(outputs));
@@ -222,24 +225,14 @@ export class Callbacks {
     }
 
     const { body, options } = control;
-    const { iteration, failure } = event;
+    const { iteration } = event;
     const iterations = node.iterations ??= [];
-    if (failure != null) {
-      const { recover } = options;
-      if (!recover || event.atLimit) throw new Error("Unexpected recovery request");
-      const cause = this.causes.has(failure) ? this.causes.get(failure) : new Error("Loop body failed");
-      let id = "recover";
-      for (let i = 1; Object.hasOwn(event.bindings, id); i++) id = `recover${i}`;
-      return { decision: "recover", children: [task(id, ctx => recover(ctx, cause), dependencies)] };
-    }
     if (event.previous) {
       const previous = this.#entries(event.previous);
       iterations.push(previous);
-      if (options.until && predicate(options.until({ ...outputs, iteration: iteration - 1, previous }))) {
-        return { decision: "until", children: [] };
-      }
+      const done = options.until && predicate(options.until({ ...outputs, iteration, previous }));
+      return { decision: done ? "until" : "continue", children: [] };
     }
-    if (event.atLimit) return { decision: "exhausted", children: [] };
     const state = { ...outputs, iteration, previous: iterations.at(-1) };
     if (options.while && !predicate(options.while(state))) return { decision: "while", children: [] };
     return { decision: "run", children: typeof body === "function" ? body(state) : body };
@@ -304,8 +297,17 @@ export class Callbacks {
   }
 
   async #invoke(handleId: number, event: Extract<Action, { type: "invoke" }>) {
-    const scope = this.#scope(event.scope ?? 0);
-    const callback = scope.get(event.callback)?.definition.callback ?? this.repairs.get(event.callback);
+    const scope = this.#scope(event.recovery?.scope ?? event.scope ?? 0);
+    let callback = scope.get(event.callback)?.definition.callback ?? this.repairs.get(event.callback);
+    if (event.recovery) {
+      const { task, failure } = event.recovery;
+      const control = scope.get(task)?.definition.control;
+      const recover = control?.kind === "loop" && control.options.recover;
+      if (!recover) throw new Error("Unexpected recovery request");
+      const cause = this.causes.has(failure) ? this.causes.get(failure) : new Error("Loop body failed");
+      this.causes.delete(failure);
+      callback = ctx => recover(ctx, cause);
+    }
     if (!callback) throw new Error("Unknown callback");
     const controller = new AbortController();
     const { invocation, completion } = event;

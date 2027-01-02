@@ -20,6 +20,29 @@ export type Request = (
       };
     }
   | {
+      method: "runtime.close";
+      params: {
+        [k: string]: never;
+      };
+    }
+  | {
+      method: "graph.built";
+      params: {
+        /**
+         * @default 0
+         */
+        childScope?: number;
+        /**
+         * @default null
+         */
+        decision?: Decision | null;
+        error?: string | null;
+        expansion: string;
+        handleId: number;
+        tasks: Task[];
+      };
+    }
+  | {
       method: "workspace.apply";
       params: {
         invocation?: number | null;
@@ -71,12 +94,6 @@ export type Request = (
       };
     }
   | {
-      method: "runtime.close";
-      params: {
-        [k: string]: never;
-      };
-    }
-  | {
       method: "runtime.cancel";
       params: {
         handleId: number;
@@ -85,23 +102,10 @@ export type Request = (
   | {
       method: "graph.plan";
       params: {
-        tasks: Task[];
-      };
-    }
-  | {
-      method: "graph.built";
-      params: {
         /**
-         * @default 0
+         * @default []
          */
-        childScope?: number;
-        /**
-         * @default null
-         */
-        decision?: Decision | null;
-        error?: string | null;
-        expansion: string;
-        handleId: number;
+        loops?: VerificationLoop[];
         tasks: Task[];
       };
     }
@@ -162,9 +166,24 @@ export type Request = (
       };
     }
 ) & {
+  /**
+   * @default 0
+   */
+  admissionMs?: number;
   id: number;
   kind: "request";
 };
+export type Decision = "run" | "skip" | "while" | "until" | "continue";
+export type Control =
+  | {
+      kind: "branch";
+    }
+  | {
+      kind: "loop";
+      maxIterations: number;
+      recover: boolean;
+      requireConvergence: boolean;
+    };
 export type Operation =
   | {
       action: "checkout";
@@ -238,17 +257,6 @@ export type OutputRequest =
         [k: string]: unknown;
       };
     };
-export type Control =
-  | {
-      kind: "branch";
-    }
-  | {
-      kind: "loop";
-      maxIterations: number;
-      recover: boolean;
-      requireConvergence: boolean;
-    };
-export type Decision = "run" | "recover" | "skip" | "while" | "until" | "exhausted";
 export type Reply =
   | {
       id: number;
@@ -353,12 +361,10 @@ export type Action =
       type: "assemble";
     }
   | {
-      atLimit: boolean;
       bindings: {
         [k: string]: number;
       };
       childScope: number;
-      failure?: number | null;
       iteration: number;
       previous?: {
         [k: string]: number;
@@ -387,6 +393,7 @@ export type Action =
       invocation: number;
       iteration?: number;
       parentExpansion?: string | null;
+      recovery?: RecoveryCallback | null;
       retry?: Retry | null;
       scope?: number | null;
       task: string;
@@ -457,10 +464,6 @@ export interface Limits {
    */
   maxProcesses?: number;
   /**
-   * @default 1024
-   */
-  maxRuns?: number;
-  /**
    * @default 65536
    */
   maxTasks?: number;
@@ -520,6 +523,52 @@ export interface Tool {
   };
   executable: string;
 }
+export interface Task {
+  control?: Control | null;
+  dependencies: string[];
+  /**
+   * @default false
+   */
+  expand?: boolean;
+  id: string;
+  /**
+   * @default "default"
+   */
+  lane?: string;
+  /**
+   * Without `$schema`, the Draft 7 subset supports `type` (including unions),
+   * `const`, `enum`, `properties`, `required`, boolean `additionalProperties`,
+   * one `items` schema, and inclusive number, string length and array size bounds.
+   *
+   * A root `$schema` of `https://json-schema.org/draft/2020-12/schema` also allows
+   * `oneOf`, `anyOf`, `exclusiveMinimum`, `exclusiveMaximum`, linear-time `pattern`,
+   * `title`, `description`, `default` (annotations only), `$defs` and local `$ref`.
+   * References use plain JSON Pointer fragments to schema positions, without URI
+   * escapes. The expanded traversal is limited to 48 levels and 4096 schema nodes.
+   * At most 64 distinct patterns of up to 1024 bytes each are supported.
+   */
+  outputSchema?: {
+    [k: string]: unknown;
+  } | null;
+  retry?: RetryPolicy | null;
+  /**
+   * @default false
+   */
+  scoped?: boolean;
+  /**
+   * @default 1
+   */
+  weight?: number;
+}
+/**
+ * Authorizes fresh callback grants, not implicit agent launches. The delay
+ * plus any rate-limit hint is capped at 60 seconds.
+ */
+export interface RetryPolicy {
+  corrections: number;
+  delayMs: number;
+  infrastructure: number;
+}
 export interface Launch {
   /**
    * @default []
@@ -578,52 +627,6 @@ export interface Agent {
   require?: string[];
   transcript?: string | null;
 }
-export interface Task {
-  control?: Control | null;
-  dependencies: string[];
-  /**
-   * @default false
-   */
-  expand?: boolean;
-  id: string;
-  /**
-   * @default "default"
-   */
-  lane?: string;
-  /**
-   * Without `$schema`, the Draft 7 subset supports `type` (including unions),
-   * `const`, `enum`, `properties`, `required`, boolean `additionalProperties`,
-   * one `items` schema, and inclusive number, string length and array size bounds.
-   *
-   * A root `$schema` of `https://json-schema.org/draft/2020-12/schema` also allows
-   * `oneOf`, `anyOf`, `exclusiveMinimum`, `exclusiveMaximum`, linear-time `pattern`,
-   * `title`, `description`, `default` (annotations only), `$defs` and local `$ref`.
-   * References use plain JSON Pointer fragments to schema positions, without URI
-   * escapes. The expanded traversal is limited to 48 levels and 4096 schema nodes.
-   * At most 64 distinct patterns of up to 1024 bytes each are supported.
-   */
-  outputSchema?: {
-    [k: string]: unknown;
-  } | null;
-  retry?: RetryPolicy | null;
-  /**
-   * @default false
-   */
-  scoped?: boolean;
-  /**
-   * @default 1
-   */
-  weight?: number;
-}
-/**
- * Authorizes fresh callback grants, not implicit agent launches. The delay
- * plus any rate-limit hint is capped at 60 seconds.
- */
-export interface RetryPolicy {
-  corrections: number;
-  delayMs: number;
-  infrastructure: number;
-}
 export interface VerificationLoop {
   body: string;
   maxIterations: number;
@@ -638,10 +641,12 @@ export interface StreamLimits {
   admissionPending: number;
   captureBytes: number;
   chunkBytes: number;
+  defaultTimeoutMs: number;
   inFlightBytes: number;
   logicalBytes: number;
   maxGrants: number;
   maxPending: number;
+  maxTimeoutMs: number;
   replyMethods: string[];
   resultBytes: number;
 }
@@ -748,6 +753,11 @@ export interface Problem {
   code: string;
   domain: string;
   message: string;
+}
+export interface RecoveryCallback {
+  failure: number;
+  scope: number;
+  task: string;
 }
 /**
  * Last retryable failure and cumulative budgets consumed by this task.

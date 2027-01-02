@@ -2,9 +2,9 @@
 mod engine;
 mod jobs;
 mod transport;
-use crate::execution::{Agent, CAPTURE, DEFAULT_RESULT_BYTES, Launch, Policy, Report};
-use crate::workspace::{Info, Operation};
-use crate::{Action, Completion, Task, Verification, VerificationLoop};
+use crate::execution::{CAPTURE, DEFAULT_RESULT_BYTES, Policy, Report};
+use crate::workspace::Info;
+use crate::{Action, Task, Verification};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 pub use engine::{Command, Engine, Event, GraphPlan, Problem, Response};
 pub use jobs::PolicyCheck;
@@ -16,7 +16,7 @@ use transport::{Chunk, Outbox, RequestBuffer};
 
 const LIMIT: usize = 64 * 1024;
 const MAX_RESULT_BYTES: usize = (u32::MAX as usize - LIMIT) / 6;
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 const ADMISSION_METHODS: &[&str] = &[
     "graph.start",
     "graph.plan",
@@ -33,6 +33,8 @@ const REPLY_METHODS: &[&str] = &["graph.respond", "graph.built", "graph.acknowle
 enum Request {
     Request {
         id: u32,
+        #[serde(default, rename = "admissionMs")]
+        admission_ms: u32,
         #[serde(flatten)]
         call: Call,
     },
@@ -61,48 +63,8 @@ enum Call {
         policy: Option<Policy>,
         repository: Option<std::path::PathBuf>,
     },
-    #[serde(rename = "workspace.apply")]
-    Workspace {
-        operation: Operation,
-        invocation: Option<u32>,
-        lease_id: Option<String>,
-    },
-    #[serde(rename = "sandbox.check")]
-    Check {
-        commands: Vec<Launch>,
-        #[serde(default)]
-        policies: Vec<PolicyCheck>,
-        #[serde(default)]
-        advisory: Vec<u8>,
-        invocation: u32,
-        lease_id: Option<String>,
-    },
-    #[serde(rename = "runtime.stop")]
-    Stop { request_id: u32 },
-    #[serde(rename = "sandbox.verify")]
-    Verify {
-        invocation: Option<u32>,
-        lease_id: Option<String>,
-    },
-    #[serde(rename = "sandbox.exec")]
-    Exec {
-        launch: Launch,
-        invocation: Option<u32>,
-        lease_id: Option<String>,
-    },
-    #[serde(rename = "agent.run")]
-    Agent {
-        launch: Launch,
-        agent: Agent,
-        invocation: Option<u32>,
-        lease_id: Option<String>,
-    },
     #[serde(rename = "runtime.close")]
     Close {},
-    #[serde(rename = "runtime.cancel")]
-    Cancel { handle_id: u32 },
-    #[serde(rename = "graph.plan")]
-    Plan { tasks: Vec<Task> },
     #[serde(rename = "graph.built")]
     Built {
         handle_id: u32,
@@ -115,43 +77,15 @@ enum Call {
         tasks: Vec<GeneratedTask>,
         error: Option<String>,
     },
-    #[serde(rename = "graph.pause")]
-    Pause { handle_id: u32 },
-    #[serde(rename = "graph.resume")]
-    Resume { handle_id: u32 },
-    #[serde(rename = "graph.start")]
-    Start {
-        priority: i32,
-        tasks: Vec<Task>,
-        #[serde(default)]
-        loops: Vec<VerificationLoop>,
-        #[serde(default)]
-        await_completion: bool,
-        #[serde(default)]
-        observe_attempts: bool,
-    },
-    #[serde(rename = "graph.respond")]
-    Respond {
-        handle_id: u32,
-        invocation: u32,
-        #[serde(default)]
-        agent_failure: bool,
-        #[serde(default)]
-        approval_failed: bool,
-        error: Option<String>,
-        output: Option<Completion>,
-    },
-    #[serde(rename = "graph.acknowledge")]
-    Acknowledge {
-        handle_id: u32,
-        invocation: u32,
-        success: bool,
-    },
+    #[serde(untagged)]
+    Command(Command),
 }
 
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct StreamLimits {
+    default_timeout_ms: u32,
+    max_timeout_ms: u32,
     capture_bytes: usize,
     chunk_bytes: usize,
     result_bytes: usize,
@@ -269,7 +203,7 @@ struct Session {
 }
 
 impl Session {
-    fn request(&mut self, id: u32, call: Call, out: &mut Outbox) -> Vec<Reply> {
+    fn request(&mut self, id: u32, call: Call, admission_ms: u32, out: &mut Outbox) -> Vec<Reply> {
         if id <= self.last_id {
             return vec![invalid(
                 id,
@@ -290,7 +224,7 @@ impl Session {
                 return vec![invalid(
                     id,
                     "VERSION_MISMATCH",
-                    "expected a single protocol v4 hello",
+                    "expected a single protocol v5 hello",
                 )];
             }
             let mut capabilities = vec![
@@ -325,6 +259,8 @@ impl Session {
                     protocol_version: VERSION,
                     max_frame_bytes: LIMIT,
                     stream_limits: StreamLimits {
+                        default_timeout_ms: crate::execution::DEFAULT_TIMEOUT_MS,
+                        max_timeout_ms: crate::execution::MAX_TIMEOUT_MS,
                         capture_bytes: CAPTURE,
                         chunk_bytes: transport::CHUNK,
                         result_bytes,
@@ -343,83 +279,8 @@ impl Session {
         let Some(engine) = &mut self.engine else {
             return vec![invalid(id, "HELLO_REQUIRED", "send runtime.hello first")];
         };
-        let command = match call {
-            Call::Plan { tasks } => Command::Plan { tasks },
-            Call::Stop { request_id } => Command::Stop { request_id },
-            Call::Workspace {
-                operation,
-                invocation,
-                lease_id,
-            } => Command::Workspace {
-                operation,
-                invocation,
-                lease_id,
-            },
-            Call::Verify {
-                invocation,
-                lease_id,
-            } => Command::Verify {
-                invocation,
-                lease_id,
-            },
-            Call::Check {
-                commands,
-                policies,
-                advisory,
-                invocation,
-                lease_id,
-            } => Command::Check {
-                commands,
-                policies,
-                advisory,
-                invocation,
-                lease_id,
-            },
-            Call::Exec {
-                launch,
-                invocation,
-                lease_id,
-            } => Command::Exec {
-                launch,
-                invocation,
-                lease_id,
-            },
-            Call::Agent {
-                launch,
-                agent,
-                invocation,
-                lease_id,
-            } => Command::Agent {
-                launch,
-                agent,
-                invocation,
-                lease_id,
-            },
-            Call::Start {
-                priority,
-                tasks,
-                loops,
-                await_completion,
-                observe_attempts,
-            } => Command::Start {
-                priority,
-                tasks,
-                loops,
-                await_completion,
-                observe_attempts,
-            },
-            Call::Acknowledge {
-                handle_id,
-                invocation,
-                success,
-            } => Command::Acknowledge {
-                handle_id,
-                invocation,
-                success,
-            },
-            Call::Cancel { handle_id } => Command::Cancel { handle_id },
-            Call::Pause { handle_id } => Command::Pause { handle_id },
-            Call::Resume { handle_id } => Command::Resume { handle_id },
+        let mut command = match call {
+            Call::Command(command) => command,
             Call::Built {
                 handle_id,
                 expansion,
@@ -445,21 +306,6 @@ impl Session {
                     error,
                 }
             }
-            Call::Respond {
-                handle_id,
-                invocation,
-                agent_failure,
-                approval_failed,
-                error,
-                output,
-            } => Command::Respond {
-                handle_id,
-                invocation,
-                agent_failure,
-                approval_failed,
-                error,
-                output,
-            },
             Call::Close {} => {
                 self.closed = true;
                 return vec![Reply::Ok {
@@ -469,6 +315,9 @@ impl Session {
             }
             Call::Hello { .. } => unreachable!(),
         };
+        if let Err(error) = command.charge_wait(admission_ms) {
+            return vec![Reply::Err { id, error }];
+        }
         let events = engine.submit(id, command);
         events.into_iter().map(|event| self.reply(event)).collect()
     }
@@ -592,7 +441,11 @@ async fn drive(session: &mut Session, out: &mut Outbox) -> io::Result<Vec<Reply>
                 Ok(Request::Request { id, .. }) if transfer.is_some_and(|t| t != id) => {
                     return Err(io::Error::other("request transfer ID mismatch"));
                 }
-                Ok(Request::Request { id, call }) => session.request(id, call, out),
+                Ok(Request::Request {
+                    id,
+                    call,
+                    admission_ms,
+                }) => session.request(id, call, admission_ms, out),
                 Err(_) => {
                     let id = serde_json::from_slice::<serde_json::Value>(&line)
                         .ok()

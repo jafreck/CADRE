@@ -3,49 +3,66 @@ use crate::execution::{Agent, Execution, Launch, Policy, Sandbox};
 use crate::workspace::{Info, Operation, Workspace};
 use crate::{Action, Completion, Input, Scheduler, Task, Verification, VerificationLoop};
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+#[derive(Deserialize, JsonSchema)]
+#[schemars(inline)]
+#[serde(
+    tag = "method",
+    content = "params",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
 pub enum Command {
+    #[serde(rename = "workspace.apply")]
     Workspace {
         operation: Operation,
         invocation: Option<u32>,
         lease_id: Option<String>,
     },
+    #[serde(rename = "sandbox.check")]
     Check {
         commands: Vec<Launch>,
+        #[serde(default)]
         policies: Vec<PolicyCheck>,
+        #[serde(default)]
         advisory: Vec<u8>,
         invocation: u32,
         lease_id: Option<String>,
     },
-    Stop {
-        request_id: u32,
-    },
+    #[serde(rename = "runtime.stop")]
+    Stop { request_id: u32 },
+    #[serde(rename = "sandbox.verify")]
     Verify {
         invocation: Option<u32>,
         lease_id: Option<String>,
     },
+    #[serde(rename = "sandbox.exec")]
     Exec {
         launch: Launch,
         invocation: Option<u32>,
         lease_id: Option<String>,
     },
+    #[serde(rename = "agent.run")]
     Agent {
         launch: Launch,
         agent: Agent,
         invocation: Option<u32>,
         lease_id: Option<String>,
     },
-    Cancel {
-        handle_id: u32,
-    },
+    #[serde(rename = "runtime.cancel")]
+    Cancel { handle_id: u32 },
+    #[serde(rename = "graph.plan")]
     Plan {
         tasks: Vec<Task>,
+        #[serde(default)]
+        loops: Vec<VerificationLoop>,
     },
+    #[serde(skip)]
     Built {
         handle_id: u32,
         expansion: String,
@@ -54,27 +71,33 @@ pub enum Command {
         tasks: Vec<Task>,
         error: Option<String>,
     },
-    Pause {
-        handle_id: u32,
-    },
-    Resume {
-        handle_id: u32,
-    },
+    #[serde(rename = "graph.pause")]
+    Pause { handle_id: u32 },
+    #[serde(rename = "graph.resume")]
+    Resume { handle_id: u32 },
+    #[serde(rename = "graph.start")]
     Start {
         priority: i32,
         tasks: Vec<Task>,
+        #[serde(default)]
         loops: Vec<VerificationLoop>,
+        #[serde(default)]
         await_completion: bool,
+        #[serde(default)]
         observe_attempts: bool,
     },
+    #[serde(rename = "graph.respond")]
     Respond {
         handle_id: u32,
         invocation: u32,
+        #[serde(default)]
         agent_failure: bool,
+        #[serde(default)]
         approval_failed: bool,
         error: Option<String>,
         output: Option<Completion>,
     },
+    #[serde(rename = "graph.acknowledge")]
     Acknowledge {
         handle_id: u32,
         invocation: u32,
@@ -83,6 +106,35 @@ pub enum Command {
 }
 
 impl Command {
+    fn launches(&mut self) -> &mut [Launch] {
+        match self {
+            Self::Agent { launch, .. } | Self::Exec { launch, .. } => std::slice::from_mut(launch),
+            Self::Check { commands, .. } => commands,
+            _ => &mut [],
+        }
+    }
+
+    /// Invalid timeouts must reach policy validation unchanged.
+    pub fn admission_budget(&mut self) -> Option<u32> {
+        let mut launches = self.launches().iter();
+        let first = launches.next()?.timeout()?;
+        launches.try_fold(first, |ms, launch| Some(ms.min(launch.timeout()?)))
+    }
+
+    pub fn charge_wait(&mut self, elapsed_ms: u32) -> Result<(), Problem> {
+        if elapsed_ms != 0
+            && let Some(ms) = self.admission_budget()
+        {
+            if elapsed_ms >= ms {
+                return Err(Problem::runtime("TIMED_OUT", "timed out before admission"));
+            }
+            for launch in self.launches() {
+                launch.timeout_ms = Some(launch.timeout().unwrap() - elapsed_ms);
+            }
+        }
+        Ok(())
+    }
+
     pub fn needs_admission(&self) -> bool {
         match self {
             Self::Workspace { operation, .. } => !matches!(operation, Operation::Release {}),
@@ -290,7 +342,12 @@ impl Engine {
             return self.jobs.manage(id, Operation::Release {}, None, lease_id);
         }
         let owner = command.owner();
-        if owner.is_some_and(|i| !self.scheduler.is_active(i) || self.jobs.draining(i)) {
+        if owner.is_some_and(|i| {
+            !self
+                .jobs
+                .owner(i)
+                .is_some_and(|run| self.scheduler.active_in(run, i))
+        }) {
             return vec![invalid(id, "STALE_INVOCATION", "invocation is not active")];
         }
         let mut start_job = |work, lease: Option<String>| {
@@ -309,8 +366,8 @@ impl Engine {
             _ => None,
         };
         let input = match command {
-            Command::Plan { tasks } => {
-                return vec![match self.scheduler.plan(tasks) {
+            Command::Plan { tasks, loops } => {
+                return vec![match self.scheduler.plan(tasks, loops) {
                     Ok((order, tails)) => Event::ok(
                         id,
                         Response::Planned {
@@ -572,6 +629,31 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::{Outcome, execution::Status};
+
+    #[test]
+    fn admission_preserves_distinct_deadlines_and_expires_the_group() {
+        let launch = Launch::new("check", Vec::<String>::new());
+        let mut command = Command::Check {
+            commands: vec![
+                launch.clone(),
+                Launch {
+                    timeout_ms: Some(10),
+                    ..launch
+                },
+            ],
+            invocation: 1,
+            policies: vec![],
+            advisory: vec![],
+            lease_id: None,
+        };
+        command.charge_wait(4).unwrap();
+        assert_eq!(
+            command.launches()[0].timeout_ms,
+            Some(crate::execution::DEFAULT_TIMEOUT_MS - 4)
+        );
+        assert_eq!(command.admission_budget(), Some(6));
+        assert_eq!(command.charge_wait(6).unwrap_err().code, "TIMED_OUT");
+    }
 
     fn with_pending_command() -> Engine {
         let policy = Policy {

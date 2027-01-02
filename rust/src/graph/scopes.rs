@@ -102,6 +102,15 @@ impl Scopes {
         }
     }
 
+    pub(crate) fn recovery(&self, scope: u32, task: &str, cause: Error) -> Result<Callback> {
+        if let Kind::Loop(options) = &self.scope(scope)?.node(task)?.node.kind
+            && let Some(recover) = &options.recover
+        {
+            return Ok(recover(cause));
+        }
+        Err(Error::Graph("unexpected recovery request".into()))
+    }
+
     pub(crate) fn view(&self, scope: u32, bindings: &Bindings, values: &Values) -> Result<Outputs> {
         let scope = self.scope(scope)?;
         let mut outputs = Outputs::default();
@@ -121,7 +130,6 @@ impl Scopes {
         &mut self,
         event: &Action,
         values: &Values,
-        causes: &BTreeMap<u32, Error>,
     ) -> Result<(Option<Decision>, Vec<Task>)> {
         let mut children = Graph::new();
         let mut imports = BTreeMap::new();
@@ -152,8 +160,6 @@ impl Scopes {
                 bindings,
                 previous,
                 iteration,
-                failure,
-                at_limit,
             } => {
                 let outputs = self.view(*scope, bindings, values)?;
                 for (name, (id, _)) in &outputs.0 {
@@ -164,6 +170,9 @@ impl Scopes {
                     .as_ref()
                     .map(|refs| self.view(last_scope, refs, values))
                     .transpose()?;
+                if last_scope != 0 {
+                    self.scopes.remove(&last_scope);
+                }
                 let entry = self.entry_mut(*scope, task)?;
                 entry.child_scope = *child_scope;
                 let decision = match &entry.node.kind {
@@ -179,29 +188,6 @@ impl Scopes {
                             Decision::Skip
                         }
                     }
-                    Kind::Loop(options) if failure.is_some() => {
-                        let recover = options
-                            .recover
-                            .as_ref()
-                            .filter(|_| !at_limit)
-                            .ok_or_else(|| Error::Graph("unexpected recovery request".into()))?;
-                        let cause = failure
-                            .and_then(|id| causes.get(&id))
-                            .cloned()
-                            .unwrap_or_else(|| Error::Callback("loop body failed".into()));
-                        let mut name = "recover".to_owned();
-                        let mut i = 1;
-                        while bindings.contains_key(&name) {
-                            name = format!("recover{i}");
-                            i += 1;
-                        }
-                        children.add::<()>(
-                            name,
-                            Kind::Callback(recover(cause)),
-                            entry.node.dependencies.clone(),
-                        );
-                        Decision::Recover
-                    }
                     Kind::Loop(options) => {
                         let completed = previous.is_some();
                         entry.iterations.extend(previous);
@@ -210,7 +196,7 @@ impl Scopes {
                             previous: entry.iterations.last(),
                             outputs: &outputs,
                         };
-                        options.decide(state, completed, *at_limit, &mut children)?
+                        options.decide(state, completed, &mut children)?
                     }
                     _ => return Err(Error::Graph("expected a control task".into())),
                 };

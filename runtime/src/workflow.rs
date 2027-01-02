@@ -65,11 +65,10 @@ pub enum Control {
 #[serde(rename_all = "camelCase")]
 pub enum Decision {
     Run,
-    Recover,
     Skip,
     While,
     Until,
-    Exhausted,
+    Continue,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, JsonSchema)]
@@ -199,7 +198,6 @@ impl Round {
 pub(super) struct Definition {
     pub(super) tasks: Vec<Task>,
     pub(super) priority: i32,
-    pub(super) loops: Vec<VerificationLoop>,
 }
 
 pub(super) fn valid_id(s: &str) -> bool {
@@ -226,69 +224,43 @@ fn valid_failures(failures: &[CheckFailure], processes: u32) -> bool {
 pub(super) struct Step<'a> {
     pub callback: &'a str,
     pub iteration: u32,
-    role: Role<'a>,
-}
-
-enum Role<'a> {
-    Task,
-    Verify(u32),
-    Repair(&'a [CheckFailure]),
-}
-
-impl Step<'_> {
-    pub fn failures(&self) -> Vec<CheckFailure> {
-        match self.role {
-            Role::Repair(failures) => failures.to_vec(),
-            _ => vec![],
-        }
-    }
+    pub failures: &'a [CheckFailure],
 }
 
 impl Workflow {
     pub(super) fn lane(&self, index: usize) -> &str {
-        let task = &self.definition.tasks[index];
-        if matches!(
-            self.nodes[index].round.recovery,
-            Some(Recovery::Verification(_))
-        ) && let Some(lane) = self
-            .definition
-            .loops
-            .iter()
-            .find(|policy| policy.body == task.id)
-            .and_then(|policy| policy.repair_lane.as_deref())
+        let node = &self.nodes[index];
+        if let Some(lane) = node
+            .verification
+            .as_ref()
+            .and_then(|v| v.repair_lane.as_deref())
+            && node.round.recovery.is_some()
         {
             return lane;
         }
-        &task.lane
+        &self.definition.tasks[index].lane
     }
 
     pub(super) fn step(&self, index: usize) -> Step<'_> {
         let node = &self.nodes[index];
         let task = &self.definition.tasks[index].id;
-        let Some(policy) = self
-            .definition
-            .loops
-            .iter()
-            .find(|p| node.scope == 0 && p.body == *task)
-        else {
-            return Step {
-                callback: task,
-                iteration: node.iteration,
-                role: Role::Task,
-            };
-        };
-        let round = &node.round;
-        if let Some(Recovery::Verification(failures)) = &round.recovery {
+        if let (Some(policy), Some(Recovery::Verification(failures))) =
+            (&node.verification, &node.round.recovery)
+        {
             Step {
                 callback: &policy.repair,
-                iteration: round.iteration(),
-                role: Role::Repair(failures),
+                iteration: node.round.iteration(),
+                failures,
             }
         } else {
             Step {
                 callback: task,
-                iteration: round.iteration(),
-                role: Role::Verify(policy.max_iterations),
+                iteration: if node.verification.is_some() {
+                    node.round.iteration()
+                } else {
+                    node.iteration
+                },
+                failures: &[],
             }
         }
     }
@@ -309,6 +281,7 @@ pub(super) struct Workflow {
     nodes: Vec<Node>,
     unfinished: usize,
     order: Vec<usize>,
+    total_weight: u64,
     changed: BTreeSet<usize>,
     building: Option<usize>,
     last_scope: u32,
@@ -328,6 +301,7 @@ struct Node {
     scope: u32,
     iteration: u32,
     round: Round,
+    verification: Option<Box<VerificationLoop>>,
     retry: Option<Retry>,
     output: Option<u32>,
     retired: bool,
@@ -347,7 +321,7 @@ impl Workflow {
         loops: Vec<VerificationLoop>,
         lanes: &BTreeMap<String, u32>,
         limits: Limits,
-    ) -> Result<(Self, Vec<String>), &'static str> {
+    ) -> Result<Self, &'static str> {
         if tasks.is_empty() || tasks.len() > limits.max_tasks as usize {
             return Err("expected a nonempty graph within maxTasks");
         }
@@ -356,20 +330,29 @@ impl Workflow {
             definition: Definition {
                 tasks: vec![],
                 priority,
-                loops,
             },
             nodes: vec![],
             unfinished: 0,
             ids: BTreeSet::new(),
             order: vec![],
+            total_weight: 0,
             changed: BTreeSet::new(),
             building: None,
             last_scope: 0,
         };
         workflow.append(tasks, None, lanes)?;
-        let mut bodies = BTreeSet::new();
-        let mut repairs = BTreeSet::new();
-        for policy in &workflow.definition.loops {
+        if loops.is_empty() {
+            return Ok(workflow);
+        }
+        let mut bodies: BTreeMap<_, _> = workflow
+            .definition
+            .tasks
+            .iter()
+            .enumerate()
+            .filter(|(_, task)| !task.expand && task.control.is_none() && task.retry.is_none())
+            .map(|(index, task)| (task.id.as_str(), index))
+            .collect();
+        for policy in loops {
             if policy
                 .repair_lane
                 .as_ref()
@@ -378,33 +361,30 @@ impl Workflow {
                 return Err("unknown repair lane");
             }
             if !(1..=MAX_ITERATIONS).contains(&policy.max_iterations)
-                || !workflow.ids.contains(&(0, policy.body.clone()))
-                || !bodies.insert(&policy.body)
-                || workflow.ids.contains(&(0, policy.repair.clone()))
-                || !repairs.insert(&policy.repair)
                 || !valid_id(&policy.repair)
+                || !workflow.ids.insert((0, policy.repair.clone()))
             {
                 return Err("invalid verification loop, bound or callback identity");
             }
+            let index = bodies
+                .remove(policy.body.as_str())
+                .ok_or("invalid or duplicate verification body")?;
+            workflow.nodes[index].verification = Some(Box::new(policy));
         }
-        let order = workflow
-            .order
+        Ok(workflow)
+    }
+
+    pub fn order(&self) -> Vec<String> {
+        self.order
             .iter()
-            .map(|&i| workflow.definition.tasks[i].id.clone())
-            .collect();
-        Ok((workflow, order))
+            .map(|&i| self.definition.tasks[i].id.clone())
+            .collect()
     }
 
     // Only the new segment competes for grants. Its manifest and ancestors
     // have completed, but the full path through them must still fit in u32.
     fn check_expanded_path(&self, parent: usize, tail: u32) -> Result<(), &'static str> {
-        let upper = self
-            .definition
-            .tasks
-            .iter()
-            .map(|t| u64::from(t.weight))
-            .sum::<u64>();
-        if upper + u64::from(tail) <= u64::from(u32::MAX) {
+        if self.total_weight + u64::from(tail) <= u64::from(u32::MAX) {
             return Ok(());
         }
         let mut prefix = vec![0_u64; self.nodes.len()];
@@ -427,7 +407,7 @@ impl Workflow {
     // Validate it in isolation before changing the existing graph or grants.
     fn append(
         &mut self,
-        tasks: Vec<Task>,
+        mut tasks: Vec<Task>,
         parent: Option<usize>,
         lanes: &BTreeMap<String, u32>,
     ) -> Result<(), &'static str> {
@@ -440,6 +420,16 @@ impl Workflow {
         let end = start + tasks.len();
         let depth = parent.map_or(0, |p| self.nodes[p].depth + 1);
         let scope = parent.map_or(0, |p| self.child_scope(p));
+        if let Some(map) = parent
+            .map(|p| &self.definition.tasks[p])
+            .filter(|t| t.scoped)
+        {
+            for item in &mut tasks {
+                item.lane.clone_from(&map.lane);
+                item.weight = map.weight;
+                item.retry = map.retry;
+            }
+        }
         let iteration = parent.map_or(1, |p| match self.definition.tasks[p].control {
             Some(Control::Loop { .. }) => self.nodes[p].round.iteration(),
             _ => self.nodes[p].iteration,
@@ -458,7 +448,6 @@ impl Workflow {
                 .copied()
                 .find(|&i| self.definition.tasks[i].id == id)
         };
-        let loops = &self.definition.loops;
         let mut ids = BTreeMap::new();
         let mut nodes = Vec::with_capacity(tasks.len());
         for (pos, task) in tasks.iter().enumerate() {
@@ -466,32 +455,29 @@ impl Workflow {
                 || self.ids.contains(&(scope, task.id.clone()))
                 || inherited(&task.id).is_some()
                 || ids.insert(task.id.clone(), start + pos).is_some()
-                || (scope == 0 && loops.iter().any(|l| l.repair == task.id))
             {
                 return Err("task IDs must be unique and 1 to 64 bytes");
             }
             if task.lane != "default" && !lanes.contains_key(&task.lane) {
                 return Err("unknown task lane");
             }
-            let verification = scope == 0 && loops.iter().any(|l| l.body == task.id);
+            if (task.expand || task.control.is_some()) && !task.scoped && task.lane != "default" {
+                return Err("assign lanes to callbacks, not builders");
+            }
             if task.scoped && !task.expand
-                || task.control.is_some()
-                    && (task.expand || task.output_schema.is_some() || verification)
+                || task.control.is_some() && (task.expand || task.output_schema.is_some())
                 || matches!(task.control, Some(Control::Loop { max_iterations, .. }) if !(1..=MAX_ITERATIONS).contains(&max_iterations))
             {
                 return Err("invalid control task or iteration bound");
             }
             if let Some(policy) = task.retry
-                && (task.expand
+                && (task.expand && !task.scoped
                     || task.control.is_some()
-                    || verification
                     || policy.delay_ms > MAX_DELAY_MS)
             {
                 return Err("invalid callback retry policy or bound");
             }
-            if task.expand
-                && (task.dependencies.is_empty() || task.output_schema.is_some() || verification)
-            {
+            if task.expand && (task.dependencies.is_empty() || task.output_schema.is_some()) {
                 return Err("an expansion requires a manifest task");
             }
             nodes.push(Node {
@@ -499,6 +485,7 @@ impl Workflow {
                 scope,
                 iteration,
                 round: Round::default(),
+                verification: None,
                 retry: None,
                 output: None,
                 retired: false,
@@ -584,7 +571,7 @@ impl Workflow {
                 parent,
                 nodes.iter().map(|n| n.tail).max().unwrap_or(downstream),
             )?;
-            let at = self.order.iter().position(|&i| i == parent).unwrap();
+            let at = self.order.iter().rposition(|&i| i == parent).unwrap();
             for node in &mut nodes {
                 node.next.push(parent);
             }
@@ -603,6 +590,7 @@ impl Workflow {
         self.changed.extend(start..end);
         self.ids.extend(imports);
         self.ids.extend(ids.into_keys().map(|id| (scope, id)));
+        self.total_weight += tasks.iter().map(|task| u64::from(task.weight)).sum::<u64>();
         self.definition.tasks.extend(tasks);
         self.unfinished += nodes.len();
         self.nodes.extend(nodes);
@@ -611,7 +599,10 @@ impl Workflow {
 
     pub fn mode(&self, index: usize) -> CompletionMode {
         let task = &self.definition.tasks[index];
-        if matches!(self.step(index).role, Role::Repair(_)) {
+        if matches!(
+            self.nodes[index].round.recovery,
+            Some(Recovery::Verification(_))
+        ) {
             CompletionMode::Ignore
         } else if task.output_schema.is_some() {
             CompletionMode::Portable
@@ -651,7 +642,10 @@ impl Workflow {
         output: Option<&Completion>,
         verification: Option<Verification>,
     ) -> Result<bool, &'static str> {
-        if let Role::Verify(bound) = self.step(index).role {
+        let node = &mut self.nodes[index];
+        if let Some(policy) = &node.verification
+            && node.round.recovery.is_none()
+        {
             let Verification {
                 failures,
                 advisories,
@@ -667,8 +661,10 @@ impl Workflow {
                 return Err("invalid check failures");
             }
             if !failures.is_empty() {
-                let round = &mut self.nodes[index].round;
-                if !round.recover(bound, Recovery::Verification(failures)) {
+                if !node
+                    .round
+                    .recover(policy.max_iterations, Recovery::Verification(failures))
+                {
                     return Err("verification exhausted");
                 }
                 self.changed.insert(index);
@@ -748,6 +744,19 @@ impl Workflow {
         self.nodes[index].retired
     }
 
+    pub fn recovery(&self, index: usize) -> Option<crate::RecoveryCallback> {
+        let parent = self.nodes[index].parent?;
+        let node = &self.nodes[parent];
+        let Recovery::Callback(failure) = node.round.recovery.as_ref()? else {
+            return None;
+        };
+        Some(crate::RecoveryCallback {
+            scope: node.scope,
+            task: self.definition.tasks[parent].id.clone(),
+            failure: *failure,
+        })
+    }
+
     // Retire the failed body as a unit. Its remaining grants must drain before
     // a recovery callback may run; unrelated branches keep their outputs.
     pub fn recover(&mut self, index: usize, invocation: u32) -> bool {
@@ -810,7 +819,7 @@ impl Workflow {
                 "expansion builder failed"
             });
         }
-        let round = &self.nodes[parent].round;
+        let round = &mut self.nodes[parent].round;
         let reason = match (self.definition.tasks[parent].control, decision) {
             (None, None) | (Some(Control::Branch), Some(Decision::Run)) => None,
             (Some(Control::Branch), Some(Decision::Skip)) => Some(Reason::Skip),
@@ -821,28 +830,23 @@ impl Workflow {
                     ..
                 }),
                 Some(choice),
-            ) => {
-                let at_limit = round.completed == max_iterations;
+            ) if round.previous.is_some() => {
+                if !tasks.is_empty() {
+                    return Err("postcondition cannot create children");
+                }
                 match choice {
-                    Decision::Recover
-                        if round.recovery.is_some()
-                            && tasks.len() == 1
-                            && tasks[0].control.is_none()
-                            && !tasks[0].expand =>
-                    {
-                        None
+                    Decision::Until => Some(Reason::Until),
+                    Decision::Continue if round.completed < max_iterations => {
+                        round.previous = None;
+                        return Ok(());
                     }
-                    _ if round.recovery.is_some() => return Err("expected a recovery callback"),
-                    Decision::Run if !at_limit => None,
-                    Decision::While if !at_limit => Some(Reason::While),
-                    Decision::Until if round.previous.is_some() => Some(Reason::Until),
-                    Decision::Exhausted if at_limit && require_convergence => {
-                        return Err("loop exhausted");
-                    }
-                    Decision::Exhausted if at_limit => Some(Reason::Exhausted),
-                    _ => return Err("invalid loop decision or iteration bound"),
+                    Decision::Continue if require_convergence => return Err("loop exhausted"),
+                    Decision::Continue => Some(Reason::Exhausted),
+                    _ => return Err("expected a postcondition result"),
                 }
             }
+            (Some(Control::Loop { .. }), Some(Decision::Run)) => None,
+            (Some(Control::Loop { .. }), Some(Decision::While)) => Some(Reason::While),
             _ => return Err("invalid control decision"),
         };
         if let Some(reason) = reason {
@@ -853,7 +857,6 @@ impl Workflow {
             self.changed.insert(parent);
             Ok(())
         } else {
-            self.nodes[parent].round.previous = None;
             self.append(tasks, Some(parent), lanes)
         }
     }
@@ -878,6 +881,7 @@ impl Workflow {
         last_ref: &mut u32,
         run: u32,
         actions: &mut Vec<(u32, Action)>,
+        lanes: &BTreeMap<String, u32>,
     ) -> Result<(), &'static str> {
         while let Some(i) = self.changed.iter().copied().find(|&i| {
             matches!(self.nodes[i].kind, Kind::Join(_) | Kind::Resolve(_)) && self.ready(i)
@@ -920,50 +924,70 @@ impl Workflow {
             self.publish(i, *last_ref);
             actions.push((run, action));
         }
-        let Some(i) = self
+        while let Some(i) = self
             .changed
             .iter()
             .copied()
             .find(|&i| matches!(self.nodes[i].kind, Kind::Builder) && self.ready(i))
-        else {
-            return Ok(());
-        };
-        self.building = Some(i);
-        let task = &self.definition.tasks[i];
-        if task.scoped || task.control.is_some() {
-            self.last_scope = self
-                .last_scope
-                .checked_add(1)
-                .ok_or("run scope IDs exhausted")?;
-        }
-        let node = &mut self.nodes[i];
-        if node.round.completed == 0 && node.round.recovery.is_none() {
-            node.tail -= task.weight;
-        }
-        let node = &self.nodes[i];
-        let action = if let Some(control) = task.control {
-            Action::Decide {
-                task: task.id.clone(),
-                scope: node.scope,
-                child_scope: self.last_scope,
-                iteration: node.round.iteration(),
-                previous: node.round.previous.clone(),
-                failure: match node.round.recovery {
-                    Some(Recovery::Callback(invocation)) => Some(invocation),
-                    _ => None,
-                },
-                at_limit: matches!(control, Control::Loop { max_iterations, .. } if node.round.completed == max_iterations),
-                bindings: self.bindings(i),
+        {
+            let task = &self.definition.tasks[i];
+            if task.scoped || task.control.is_some() {
+                self.last_scope = self
+                    .last_scope
+                    .checked_add(1)
+                    .ok_or("run scope IDs exhausted")?;
             }
-        } else {
-            Action::Build {
-                source: self.nodes[node.bindings[0]].output.unwrap(),
-                expansion: task.id.clone(),
-                scope: self.scope(i),
-                child_scope: task.scoped.then_some(self.last_scope),
+            let node = &mut self.nodes[i];
+            if node.round.recovery.is_some() {
+                let mut id = "recover".to_owned();
+                let mut suffix = 0;
+                while task.dependencies.contains(&id) {
+                    suffix += 1;
+                    id = format!("recover{suffix}");
+                }
+                let recovery = Task {
+                    id,
+                    dependencies: task.dependencies.clone(),
+                    expand: false,
+                    scoped: false,
+                    control: None,
+                    lane: default_lane(),
+                    weight: default_weight(),
+                    output_schema: None,
+                    retry: None,
+                };
+                self.append(vec![recovery], Some(i), lanes)?;
+                continue;
             }
-        };
-        actions.push((run, action));
+            self.building = Some(i);
+            if node.round.completed == 0 {
+                node.tail -= task.weight;
+            }
+            let node = &self.nodes[i];
+            let action = if task.control.is_some() {
+                Action::Decide {
+                    task: task.id.clone(),
+                    scope: node.scope,
+                    child_scope: self.last_scope,
+                    iteration: if node.round.previous.is_some() {
+                        node.round.completed
+                    } else {
+                        node.round.iteration()
+                    },
+                    previous: node.round.previous.clone(),
+                    bindings: self.bindings(i),
+                }
+            } else {
+                Action::Build {
+                    source: self.nodes[node.bindings[0]].output.unwrap(),
+                    expansion: task.id.clone(),
+                    scope: self.scope(i),
+                    child_scope: task.scoped.then_some(self.last_scope),
+                }
+            };
+            actions.push((run, action));
+            break;
+        }
         Ok(())
     }
 

@@ -15,19 +15,31 @@ PEER = str(ROOT / "tests/fixtures/peer.py")
 
 
 class SessionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_plan_checks_verification_lanes(self) -> None:
+        async def unused(_: Context) -> None:
+            self.fail("planning ran a callback")
+
+        body = task("check", unused)
+        async with Session(runtime=BINARY) as session:
+            with self.assertRaisesRegex(RuntimeError, "unknown repair lane"):
+                await session.plan([body], loops=[VerificationLoop(body, "fix", unused, 2, "missing")])
+
     async def test_session_limits_cover_dynamic_children(self) -> None:
         async def seed(_: Context) -> list[int]:
             return [1, 2]
 
+        both = asyncio.Barrier(2)
+
         async def item(n: int, index: int, ctx: Context) -> int:
+            await asyncio.wait_for(both.wait(), timeout=5)
             return n
 
         source = task("seed", seed)
-        items = map("items", source, item)
-        async with Session(runtime=BINARY, limits={"maxTasks": 3}) as session:
+        items = map("items", source, item, lane="work")
+        async with Session(runtime=BINARY, lanes={"work": 2}, limits={"maxTasks": 3}) as session:
             with self.assertRaisesRegex(RuntimeError, "expansion limit"):
                 await (await session.start([source, items])).result()
-        async with Session(runtime=BINARY, lanes={"default": 300}, limits={"maxCallbacks": 300}) as session:
+        async with Session(runtime=BINARY, lanes={"work": 300}, limits={"maxCallbacks": 300}) as session:
             self.assertEqual((await (await session.start([source, items])).result()).output(items), [1, 2])
         with self.assertRaises(RuntimeFailure):
             async with Session(runtime=BINARY, limits={"maxProcesses": 0}):
