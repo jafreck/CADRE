@@ -23,10 +23,8 @@ class Action2(TypedDict):
 
 
 class Action3(TypedDict):
-    atLimit: bool
     bindings: dict[str, int]
     childScope: int
-    failure: NotRequired[int | None]
     iteration: int
     previous: NotRequired[dict[str, Any] | None]
     scope: int
@@ -108,7 +106,7 @@ class Cost(TypedDict):
     currency: str
 
 
-type Decision = Literal['run', 'recover', 'skip', 'while', 'until', 'exhausted']
+type Decision = Literal['run', 'skip', 'while', 'until', 'continue']
 
 
 class Effective(TypedDict):
@@ -274,6 +272,12 @@ class Proof(TypedDict):
 
 
 type Reason = Literal['selected', 'skip', 'while', 'until', 'exhausted']
+
+
+class RecoveryCallback(TypedDict):
+    failure: int
+    scope: int
+    task: str
 
 
 class Reply2(TypedDict):
@@ -699,6 +703,7 @@ class Action5(TypedDict):
     invocation: int
     iteration: NotRequired[int]
     parentExpansion: NotRequired[str | None]
+    recovery: NotRequired[RecoveryCallback | None]
     retry: NotRequired[Retry | None]
     scope: NotRequired[int | None]
     task: str

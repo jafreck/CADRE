@@ -67,10 +67,8 @@ impl State {
     }
 
     fn build(&mut self, handle_id: u32, event: Action) -> Command {
-        let built = catch_unwind(AssertUnwindSafe(|| {
-            self.scopes.build(&event, &self.values, &mut self.causes)
-        }))
-        .unwrap_or_else(|_| Err(Error::Callback("Graph builder panicked".into())));
+        let built = catch_unwind(AssertUnwindSafe(|| self.scopes.build(&event, &self.values)))
+            .unwrap_or_else(|_| Err(Error::Callback("Graph builder panicked".into())));
         let (decision, tasks, error) = match built {
             Ok((decision, tasks)) => (decision, tasks, None),
             Err(error) => {
@@ -494,6 +492,7 @@ impl Driver {
             Action::Invoke {
                 task,
                 callback,
+                recovery,
                 scope,
                 parent_expansion,
                 invocation,
@@ -515,7 +514,20 @@ impl Driver {
                     retry,
                     context: state.context.clone(),
                 };
-                let callback = state.scopes.callback(scope, &attempt.callback)?;
+                let (scope, callback) = if let Some(recovery) = recovery {
+                    let cause = state
+                        .causes
+                        .remove(&recovery.failure)
+                        .unwrap_or_else(|| Error::Callback("loop body failed".into()));
+                    (
+                        recovery.scope,
+                        state
+                            .scopes
+                            .recovery(recovery.scope, &recovery.task, cause)?,
+                    )
+                } else {
+                    (scope, state.scopes.callback(scope, &attempt.callback)?)
+                };
                 let agent_failure = crate::operations::AgentFailure::default();
                 let ctx = Context {
                     client: self.client.clone(),

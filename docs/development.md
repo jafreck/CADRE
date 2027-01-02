@@ -97,7 +97,11 @@ version or move a release Git tag.
 ## Runtime and SDK boundary
 
 - [Workflow state](../runtime/src/workflow.rs) owns tasks, output references,
-  convergence and the current repair round for each live run.
+  convergence and the current repair round for each live run. A successful loop
+  body requests only the postcondition. Rust handles exhaustion before requesting
+  another body. It schedules recovery directly with the failed invocation ID
+  and parent bindings; the SDK supplies the native exception. Verification uses
+  the same round and recovery limits, but only a runtime check can establish convergence.
 - [`Scheduler::advance`](../runtime/src/lib.rs) takes an input and monotonic time. Rust
   validates the graph and ranks eligible work by run priority, weighted
   critical-path tail, node weight and stable enqueue order. It owns all grants.

@@ -83,14 +83,27 @@ fn loop_scopes_keep_retries_local_and_pause_between_bodies() {
     assert!(s.advance(14, done(1, 2)).unwrap().actions.is_empty());
     assert!(
         matches!(&s.advance(15, Input::Resume(1)).unwrap().actions[..],
-            [(1, Action::Decide { iteration: 2, previous: Some(entries), at_limit: false, .. })] if entries["plan"] == 2)
+            [(1, Action::Decide { iteration: 1, previous: Some(entries), .. })] if entries["plan"] == 2)
     );
+    assert!(matches!(
+        &s.advance(15, decide(Decision::Continue, vec![]))
+            .unwrap()
+            .actions[..],
+        [(
+            1,
+            Action::Decide {
+                iteration: 2,
+                previous: None,
+                ..
+            }
+        )]
+    ));
     assert!(matches!(
         &s.advance(16, body()).unwrap().actions[..],
         [(
             1,
             Action::Invoke {
-                scope: Some(2),
+                scope: Some(3),
                 iteration: 2,
                 retry: None,
                 ..
@@ -98,7 +111,7 @@ fn loop_scopes_keep_retries_local_and_pause_between_bodies() {
         )]
     ));
     assert!(matches!(&s.advance(17, done(1, 3)).unwrap().actions[..],
-            [(1, Action::Decide { previous: Some(entries), at_limit: true, .. })] if entries["plan"] == 3));
+            [(1, Action::Decide { previous: Some(entries), iteration: 2, .. })] if entries["plan"] == 3));
     assert!(
         matches!(&s.advance(18, decide(Decision::Until, vec![])).unwrap().actions[..],
             [(1, Action::Resolved { reference: 4, reason: Reason::Until, .. }),
@@ -140,25 +153,13 @@ fn recovery_drains_only_failed_scope_before_granting_and_honors_cancel() {
         &s.advance(4, done(1, 2)).unwrap().actions[..],
         [(
             1,
-            Action::Decide {
-                iteration: 1,
-                failure: Some(1),
-                previous: None,
-                ..
-            }
-        )]
-    ));
-    let recovery = decide(Decision::Recover, vec![task("repair", &[])]);
-    assert!(matches!(
-        &s.advance(5, recovery).unwrap().actions[..],
-        [(
-            1,
             Action::Invoke {
                 invocation: 4,
                 iteration: 1,
+                recovery: Some(recovery),
                 ..
             }
-        )]
+        )] if recovery.failure == 1 && recovery.task == "repeat"
     ));
     assert_eq!(
         s.advance(6, Input::Cancel(1)).unwrap().actions,
@@ -226,6 +227,7 @@ fn repeated_segments_share_the_same_node_budget_even_after_completion() {
     s.advance(1, decide(Decision::Run, vec![task("first", &[])]))
         .unwrap();
     s.advance(2, done(1, 1)).unwrap();
+    s.advance(2, decide(Decision::Continue, vec![])).unwrap();
     let tasks = vec![task("second", &[]), task("third", &[])];
     let result = s.advance(3, decide(Decision::Run, tasks)).unwrap();
     assert!(matches!(&result.actions[..], [(1, Action::Finish {
@@ -1162,6 +1164,7 @@ fn equal_priority_prefers_longer_tails_then_enqueue_order_not_run_age() {
                 Action::Invoke {
                     scope: None,
                     callback: callback.into(),
+                    recovery: None,
                     completion: cadre_runtime::CompletionMode::Native,
                     invocation: tick + 1,
                     bindings,

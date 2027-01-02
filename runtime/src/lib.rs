@@ -56,6 +56,13 @@ impl Limits {
 
 pub type Bindings = BTreeMap<String, u32>;
 
+#[derive(Debug, PartialEq, Serialize, JsonSchema)]
+pub struct RecoveryCallback {
+    pub scope: u32,
+    pub task: String,
+    pub failure: u32,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Completion {
@@ -173,9 +180,6 @@ pub enum Action {
         bindings: Bindings,
         #[serde(skip_serializing_if = "Option::is_none")]
         previous: Option<Bindings>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        failure: Option<u32>,
-        at_limit: bool,
     },
     Resolved {
         task: String,
@@ -191,6 +195,8 @@ pub enum Action {
         #[serde(skip_serializing_if = "Option::is_none")]
         parent_expansion: Option<String>,
         callback: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        recovery: Option<RecoveryCallback>,
         invocation: u32,
         completion: CompletionMode,
         bindings: Bindings,
@@ -291,6 +297,7 @@ impl Run {
             task: task.id.clone(),
             parent_expansion: workflow.parent_expansion(index).map(str::to_owned),
             callback: step.callback.to_owned(),
+            recovery: workflow.recovery(index),
             invocation,
             completion: workflow.mode(index),
             bindings: workflow.bindings(index),
@@ -714,11 +721,12 @@ impl Scheduler {
     fn progress(&mut self, run: u32, actions: &mut Vec<(u32, Action)>) {
         let state = self.runs.get_mut(&run).unwrap();
         if state.can_grant() {
-            if let Err(message) =
-                state
-                    .workflow
-                    .advance_controls(&mut self.last_invocation, run, actions)
-            {
+            if let Err(message) = state.workflow.advance_controls(
+                &mut self.last_invocation,
+                run,
+                actions,
+                &self.lanes,
+            ) {
                 state.stop(
                     run,
                     Outcome::Failed {

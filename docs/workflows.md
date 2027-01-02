@@ -163,7 +163,7 @@ checks are application predicates, not proof of a verified Git revision.
   No callback or hook runs for unselected cases.
 - `loop` takes a fixed task list or a synchronous factory receiving `state`.
   Set `maxIterations`/`max_iterations` from 1 to 4,294,967,294. The final
-  decision needs one more iteration number. `while`/`while_` can stop
+  round reserves space for the next iteration counter. `while`/`while_` can stop
   before the first body. `until` tests each successful body, including the
   last, before the next precondition. `state.iteration` starts at 1 and
   `state.previous` holds the latest successful outputs, including the current

@@ -386,8 +386,9 @@ class SettledAttempt(Attempt):
 
 
 class Context(Outputs):
-    def __init__(self, run: Run, attempt: Attempt, refs: dict[str, int], failures: list[wire.CheckFailure]):
-        super().__init__(run._tasks[attempt.scope], refs, run._values)
+    def __init__(self, run: Run, attempt: Attempt, refs: dict[str, int], failures: list[wire.CheckFailure],
+                 bindings_scope: int):
+        super().__init__(run._tasks[bindings_scope], refs, run._values)
         self._session = run._session
         self.attempt = attempt
         self._invocation = attempt.invocation
@@ -504,8 +505,22 @@ class Run:
             if completion not in ("native", "portable", "ignore"):
                 raise RuntimeError("Unknown completion mode")
             scope = event.get("scope") or 0
-            task = self._tasks[scope].get(name)
-            callback = task.callback if task else self._repairs.get(name) if scope == 0 else None
+            bindings_scope = scope
+            if recovery := event.get("recovery"):
+                bindings_scope = recovery["scope"]
+                control = self._tasks[bindings_scope][recovery["task"]]._control
+                if not isinstance(control, _Loop) or not control.recover:
+                    raise RuntimeError("Unexpected recovery")
+                cause = self._causes.pop(recovery["failure"], RuntimeError("Loop body failed"))
+                recover = control.recover
+
+                def repair(ctx: Context) -> Awaitable[object]:
+                    return recover(ctx, cause)
+
+                callback = repair
+            else:
+                task = self._tasks[scope].get(name)
+                callback = task.callback if task else self._repairs.get(name) if scope == 0 else None
             if callback is None:
                 raise RuntimeError("Unknown callback")
             attempt = Attempt(self._handle, invocation, event["task"], name,
@@ -513,7 +528,7 @@ class Run:
                               scope=scope, parent_expansion=event.get("parentExpansion"), context=self._context)
             if self._session._settled is not None:
                 self._attempts[invocation] = attempt
-            ctx = Context(self, attempt, event["bindings"], event.get("failures", []))
+            ctx = Context(self, attempt, event["bindings"], event.get("failures", []), bindings_scope)
             approval_failed = False
 
             async def invoke() -> object:
@@ -621,29 +636,14 @@ class Run:
         if not isinstance(control, _Loop):
             raise RuntimeError("Unknown control")
         history = self._iterations.setdefault(key, [])
-        failure = event.get("failure")
-        if failure is not None:
-            recover = control.recover
-            if recover is None or event["atLimit"]:
-                raise RuntimeError("Unexpected recovery")
-            name, suffix = "recover", 0
-            while name in bindings:
-                suffix += 1
-                name = f"recover{suffix}"
-            def repair(ctx: Context) -> Awaitable[object]:
-                return recover(ctx, self._causes.pop(failure, RuntimeError("Loop body failed")))
-
-            return "recover", (Task(name, repair, parent.dependencies),)
-
         iteration = event["iteration"]
         previous = event.get("previous")
         if previous is not None:
             history.append(self._entries(previous))
-            completed = LoopState(tasks, bindings, self._values, iteration - 1, history[-1])
+            completed = LoopState(tasks, bindings, self._values, iteration, history[-1])
             if control.until is not None and _predicate(control.until(completed)):
                 return "until", ()
-        if event["atLimit"]:
-            return "exhausted", ()
+            return "continue", ()
         state = LoopState(tasks, bindings, self._values, iteration, history[-1] if history else None)
         if control.while_ is not None and not _predicate(control.while_(state)):
             return "while", ()

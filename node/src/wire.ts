@@ -173,7 +173,7 @@ export type Request = (
   id: number;
   kind: "request";
 };
-export type Decision = "run" | "recover" | "skip" | "while" | "until" | "exhausted";
+export type Decision = "run" | "skip" | "while" | "until" | "continue";
 export type Control =
   | {
       kind: "branch";
@@ -361,12 +361,10 @@ export type Action =
       type: "assemble";
     }
   | {
-      atLimit: boolean;
       bindings: {
         [k: string]: number;
       };
       childScope: number;
-      failure?: number | null;
       iteration: number;
       previous?: {
         [k: string]: number;
@@ -395,6 +393,7 @@ export type Action =
       invocation: number;
       iteration?: number;
       parentExpansion?: string | null;
+      recovery?: RecoveryCallback | null;
       retry?: Retry | null;
       scope?: number | null;
       task: string;
@@ -754,6 +753,11 @@ export interface Problem {
   code: string;
   domain: string;
   message: string;
+}
+export interface RecoveryCallback {
+  failure: number;
+  scope: number;
+  task: string;
 }
 /**
  * Last retryable failure and cumulative budgets consumed by this task.

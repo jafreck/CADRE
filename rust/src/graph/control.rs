@@ -58,19 +58,14 @@ impl Loop {
         &self,
         state: LoopState,
         completed: bool,
-        at_limit: bool,
         children: &mut Graph,
     ) -> Result<rt::Decision> {
-        if completed
-            && (self.until)(&LoopState {
-                iteration: state.iteration - 1,
-                ..state
-            })?
-        {
-            return Ok(rt::Decision::Until);
-        }
-        if at_limit {
-            return Ok(rt::Decision::Exhausted);
+        if completed {
+            return Ok(if (self.until)(&state)? {
+                rt::Decision::Until
+            } else {
+                rt::Decision::Continue
+            });
         }
         if let Some(test) = &self.condition
             && !test(&state)?
