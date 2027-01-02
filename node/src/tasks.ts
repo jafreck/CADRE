@@ -49,6 +49,7 @@ export interface Task<T> {
   readonly id: string;
   readonly callback: Callback<T> | null;
   readonly build?: (source: unknown) => Tasks;
+  readonly scoped?: boolean;
   readonly control?: ControlTask;
   readonly dependencies: Tasks;
   readonly outputSchema: Record<string, unknown> | null;
@@ -111,6 +112,23 @@ export function expand<S, T>(
   return Object.freeze({ ...composite, id, dependencies: [source], build: (value: unknown) => build(value as S) });
 }
 
+export function mapKey(source: string, index: number): string {
+  const key = String(index);
+  return key === source ? `i${key}` : key;
+}
+
+export function map<S, T>(
+  id: string, source: Task<readonly S[]>, apply: (item: S, index: number, ctx: Context) => T | Promise<T>,
+): Task<T[]> {
+  return Object.freeze({
+    ...composite, id, dependencies: [source], scoped: true,
+    build(value: unknown) {
+      if (!Array.isArray(value)) throw new TypeError("Expected an array as map input");
+      return Array.from(value, (item, index) => task(mapKey(source.id, index), ctx => apply(item, index, ctx), [source]));
+    },
+  });
+}
+
 export function branch(
   id: string, select: Selector, cases: Record<string, Tasks>, dependencies: Tasks = [],
 ): Task<BranchResult> {
@@ -130,11 +148,11 @@ function lowerControl(control: ControlTask): Control {
 }
 
 export function lower(tasks: Tasks): TaskDefinition[] {
-  return tasks.map(({ id, dependencies, outputSchema, lane, weight, callback, build, control, retry }) => {
+  return tasks.map(({ id, dependencies, outputSchema, lane, weight, callback, build, scoped, control, retry }) => {
     if (!build && !control && typeof callback !== "function") throw new TypeError("Expected a task callback");
     return {
       id, dependencies: dependencies.map(d => d.id), outputSchema, lane, weight, ...(retry && { retry }),
-      ...(build && { expand: true }), ...(control && { control: lowerControl(control) }),
+      ...(build && { expand: true }), ...(scoped && { scoped }), ...(control && { control: lowerControl(control) }),
     };
   });
 }

@@ -10,7 +10,7 @@ from .portable import portable
 from .run import (AgentError, AgentResult, Attempt, BranchResult, Checkout, CompletedAttempt, Context,
                   Execution, ExecutionCancelled, Leased, LeasedContext, LoopResult, LoopState, Outputs,
                   Run, SettledAttempt, Task, VerificationError, VerificationLoop, Workspace,
-                  WorkspaceCancelled, _lower, branch, chain, expand, loop, task)
+                  WorkspaceCancelled, _lower, branch, chain, expand, loop, map, task)
 from .runtime import resolve_runtime
 from .transport import RuntimeFailure, Transport, _LIMIT, _shield
 from .wire import Agent, Launch, Policy, Verification
@@ -20,7 +20,7 @@ __all__ = [
     "Execution", "ExecutionCancelled", "Launch", "Leased", "LeasedContext", "LoopResult", "LoopState", "Outputs",
     "Policy", "Run", "RuntimeFailure", "Session", "SettledAttempt", "Task",
     "Verification", "VerificationError", "VerificationLoop", "Workspace", "WorkspaceCancelled",
-    "branch", "chain", "expand", "loop", "task",
+    "branch", "chain", "expand", "loop", "map", "task",
 ]
 
 _PROTOCOL = 4

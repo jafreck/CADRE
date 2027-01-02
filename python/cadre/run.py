@@ -65,6 +65,7 @@ class Task[T]:
     weight: int = 1
     retry: wire.RetryPolicy | None = None
     _build: Callable[[object], Sequence[Task[object]]] | None = None
+    _scoped: bool = False
     _control: _Branch | _Loop | None = None
     _origin: Task[object] | None = None
 
@@ -153,6 +154,24 @@ def expand[S, T](id: str, source: Task[S], build: Callable[[S], Sequence[Task[T]
     return Task(id, None, (source,), _build=lambda value: build(cast(S, value)))
 
 
+def _item_id(source: Task[object], index: int) -> str:
+    key = str(index)
+    return f"i{key}" if key == source.id else key
+
+
+def map[S, T](id: str, source: Task[Sequence[S]], async_fn: Callable[[S, int, Context], Awaitable[T]]) -> Task[list[T]]:
+    """Run one independent callback per item, collecting outputs in input order."""
+    def child(index: int, item: S) -> Task[T]:
+        return Task(_item_id(source, index), lambda ctx: async_fn(item, index, ctx), (source,))
+
+    def build(value: object) -> list[Task[T]]:
+        if not isinstance(value, Sequence):
+            raise TypeError("Expected a sequence as map input")
+        return [child(i, item) for i, item in enumerate(cast(Sequence[S], value))]
+
+    return Task(id, None, (source,), _build=build, _scoped=True)
+
+
 def _lower(tasks: Sequence[Task[object]]) -> list[wire.Task]:
     definitions: list[wire.Task] = []
     for task in tasks:
@@ -164,6 +183,8 @@ def _lower(tasks: Sequence[Task[object]]) -> list[wire.Task]:
                                  "retry": task.retry}
         if task._build is not None:
             definition["expand"] = True
+            if task._scoped:
+                definition["scoped"] = True
         control = task._control
         if isinstance(control, _Branch):
             definition["control"] = {"kind": "branch"}
@@ -434,7 +455,12 @@ class Run:
         if event["type"] == "build" or event["type"] == "decide":
             self._build(event)
         elif event["type"] == "assemble":
-            self._values[event["reference"]] = self._entries(event["entries"])
+            expansion = self._tasks[event.get("scope") or 0][event["expansion"]]
+            entries = self._entries(event["entries"])
+            self._values[event["reference"]] = (
+                [entries[_item_id(expansion.dependencies[0], i)] for i in range(len(entries))]
+                if expansion._scoped else entries
+            )
         elif event["type"] == "resolved":
             key = (event["scope"], event["task"])
             reason = event["reason"]

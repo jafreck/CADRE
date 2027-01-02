@@ -2,7 +2,7 @@ import type { Action, Completion, Decision, Request } from "./wire.ts";
 import type { Context, Execution, SessionOptions } from "./cadre.ts";
 import { limit, type Transport } from "./transport.ts";
 import { portableCopy } from "./portable.ts";
-import { bindOutput, lower, task, type Callback, type LoopResult, type Outputs, type Task } from "./tasks.ts";
+import { bindOutput, lower, mapKey, task, type Callback, type LoopResult, type Outputs, type Task } from "./tasks.ts";
 
 type Decide = Extract<Action, { type: "decide" }>;
 type Build = Extract<Action, { type: "build" }>;
@@ -135,7 +135,11 @@ export class Callbacks {
       case "assemble": {
         const expansion = this.#scope(event.scope ?? 0).get(event.expansion);
         if (!expansion?.definition.build) throw new Error("Unknown expansion");
-        this.values.set(event.reference, this.#entries(event.entries));
+        const { dependencies, scoped } = expansion.definition;
+        this.values.set(event.reference, scoped
+          ? Array.from({ length: Object.keys(event.entries).length }, (_, i) =>
+            this.value(event.entries[mapKey(dependencies[0]!.id, i)]!))
+          : this.#entries(event.entries));
         break;
       }
       case "resolved": {

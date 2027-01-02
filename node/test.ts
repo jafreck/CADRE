@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { branch, chain, expand, loop, RuntimeError, Session, task, type Context, type Task } from "./src/cadre.ts";
+import { branch, chain, expand, loop, map, RuntimeError, Session, task, type Context, type Task } from "./src/cadre.ts";
 
 const runtime = fileURLToPath(new URL("../target/debug/cadre-runtime", import.meta.url));
 const peer = fileURLToPath(new URL("../tests/fixtures/peer.py", import.meta.url));
@@ -181,6 +181,32 @@ test("aborting inside a selector prevents child grants", async () => {
   const run = await session.start([choice], { signal: stop.signal });
   await assert.rejects(run.result, { name: "AbortError" });
   assert.deepEqual(calls, []);
+});
+
+test("map joins duplicate values in index order, including empty input and reverse completion", async () => {
+  await using session = await Session.open({ runtime, lanes: { default: 2 } });
+  const release = Promise.withResolvers<void>();
+  const source = task("0", () => [4, 4] as const);
+  const order: number[] = [];
+  const consume = map("consume", source, async (item, index, ctx) => {
+    assert.equal(ctx.output(source)[index], item);
+    assert.equal(ctx.attempt.parentExpansion, "consume");
+    if (index === 0) await release.promise;
+    else release.resolve();
+    order.push(index);
+    return item + index;
+  });
+  const empty = task("empty", () => []);
+  const skipped = map("skip", empty, () => assert.fail("empty map"));
+  const gated = chain(task("1", () => 0), consume);
+  const outputs = await (await session.start([...gated, source, empty, skipped])).result;
+  const results: number[] = outputs.output(consume);
+  assert.deepEqual(results, [4, 5]);
+  assert.deepEqual(order, [1, 0]);
+  assert.deepEqual(outputs.output(skipped), []);
+  const cause = new Error("bad item");
+  const failed = map("failed", source, () => { throw cause; });
+  await assert.rejects((await session.start([source, failed])).result, e => e instanceof Error && e.cause === cause);
 });
 
 test("nested and empty expansions preserve native values by opaque key in either completion order", async () => {

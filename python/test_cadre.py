@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from cadre import (Attempt, BranchResult, Checkout, CompletedAttempt, Context, LoopResult, LoopState,
                    Outputs, RuntimeFailure, Session, Task, VerificationLoop, WorkspaceCancelled,
-                   branch, chain, expand, loop, task)
+                   branch, chain, expand, loop, map, task)
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = str(ROOT / "target/debug/cadre-runtime")
@@ -209,6 +209,43 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
                 await unknown.result()
             self.assertIsInstance(failed.exception.__cause__, ValueError)
             await (await session.start([branch("ok", lambda _: None, {})])).result()
+
+    async def test_map_scopes_order_duplicate_items_empty_and_failure(self) -> None:
+        items = ["same"] * 12
+        release = [asyncio.Event() for _ in items]
+        release[-1].set()
+        order: list[int] = []
+        cause = ValueError("item")
+
+        async def discover(_: Context) -> list[str]:
+            return items
+
+        source = task("0", discover)
+
+        async def work(item: str, index: int, ctx: Context) -> int:
+            self.assertIs(ctx.output(source), items)
+            self.assertEqual(item, "same")
+            await release[index].wait()
+            order.append(index)
+            if index:
+                release[index - 1].set()
+            return index
+
+        async def broken(item: str, index: int, ctx: Context) -> int:
+            raise cause
+
+        mapped = map("1", source, work)
+        async with asyncio.timeout(5), Session(runtime=BINARY, lanes={"default": len(items)}) as session:
+            run = await session.start([source, mapped])
+            self.assertEqual((await run.result()).output(mapped), list(range(len(items))))
+            self.assertEqual(order, list(reversed(range(len(items)))))
+            run = await session.start([source, map("failed", source, broken)])
+            with self.assertRaises(RuntimeError) as failed:
+                await run.result()
+            self.assertIs(failed.exception.__cause__, cause)
+            items.clear()
+            run = await session.start([source, mapped])
+            self.assertEqual((await run.result()).output(mapped), [])
 
     async def test_native_identity_none_and_absent_output(self) -> None:
         native = object()
