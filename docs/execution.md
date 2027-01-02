@@ -1,0 +1,164 @@
+# Commands and agents on Linux
+
+## Prerequisites
+
+Confined execution requires Linux with user, mount, PID and network namespaces,
+`openat2`, pidfds, `/usr/bin/bwrap` (tested with 0.9.0), `/usr/bin/python3` and a
+merged `/usr`. There is no unrestricted fallback.
+
+On Ubuntu 24.04 with restricted unprivileged user namespaces, CI loads
+`/usr/share/apparmor/extra-profiles/bwrap-userns-restrict` from
+`apparmor-profiles` with `sudo apparmor_parser -r`. This allows bubblewrap
+to set up the private loopback interface without disabling the host restriction
+or granting capabilities to the sandboxed program.
+
+## Access policy
+
+Pass a `policy` to `Session.open({ policy })` or `Session(policy=policy)`.
+`root` must be a dedicated canonical directory. No policy means no execution.
+The defaults are read-only and offline. For example, with a dedicated
+directory `root` containing `input.txt`, run a word count from your application:
+
+```js
+await using session = await Session.open({ policy: { root } });
+const result = await session.exec({ program: "/usr/bin/wc", args: ["-w", "input.txt"] });
+console.log(result.report.status, result.stdout.toString());
+```
+
+```python
+async with Session(policy={"root": root}) as session:
+    result = await session.exec({"program": "/usr/bin/wc", "args": ["-w", "input.txt"]})
+    print(result.report["status"], result.stdout.decode())
+```
+
+Relative `directory` selects a
+subdirectory; the child sees only that directory at `/work`, OS runtime mounts,
+private `/home` and `/tmp`, and optionally one application-supplied executable
+at `/tool`. The driver pins mounts by descriptor, rejects symlinks and protects
+the checkout's `.git` metadata. Use a clean workspace, not a directory containing
+secrets, host sockets, nested mounts or untrusted hard links. The policy is not a
+CPU or memory quota. Use `scratch: true` for a writable offline copy at
+`/work` with the candidate mounted read-only at `/candidate`. Run a build
+and its dependent test in the same invocation to share artifacts. Scratch
+mounts are capped at 64 MiB each for ordinary OS commands and 512 MiB each
+for scratch builds and self-extracting tools.
+
+Grant named `inputs` and `toolchains` as maps of names to canonical paths
+in the session policy. Each launch selects names explicitly using lists
+with those same keys. Inputs appear under `/inputs/<name>` and toolchain
+directories under `/tools/<name>` with their `bin` directories on `PATH`.
+Both are read-only. Do not grant entire home directories or state trees.
+
+Per-call `writable` and `network` may narrow the session grant. Network access
+shares the host network, not an endpoint allowlist. Explicit `environment`
+entries apply only to `/tool`; do not put secrets in arguments. `verify()` runs
+an offline write, protected-path and route probe. Use `session.exec` or
+`session.agent` directly, or `ctx.exec` and `ctx.agent` for invocation-scoped
+cancellation. Await every scoped call. If a callback returns early, Rust
+cancels and drains outstanding work before releasing the slot. That run fails;
+the session remains usable.
+
+## Command output
+
+Each command drains both pipes, retaining the first 64 KiB of each as a
+diagnostic preview with explicit truncation flags. For full binary output
+grant a separate owner-only `commandDirectory` and set `log` to a fresh ID
+on the launch. Only `<id>.command/{stdout,stderr}` is complete, never
+`<id>.partial`. A required recording failure fails the operation even
+for advisory checks. Grant a repair read-only access with `evidence: [id]`;
+it sees `/evidence/<id>/{stdout,stderr}`, not the parent or agent transcripts.
+The deadline defaults to 30 seconds (maximum one hour), followed by at
+most 250 ms of ACP cancellation grace and bounded teardown.
+
+## Local verification services
+
+Declare a service by name under `policy.services` with its `program` and
+`args`. Select it on an offline command with `services: ["oracle"]`. Each
+service must listen on `/services/<name>/socket` and write `READY` followed
+by a newline to stdout. See [the example oracle](../tests/oracle.py). The
+command and selected services consume process capacity together, including
+startup and teardown. A missing readiness signal, service exit or cancellation
+must not be mistaken for a successful comparison.
+
+This Linux integration uses private filesystem Unix sockets. It does not
+expose arbitrary host ports or implement a host TCP forwarding service.
+Use `scratch: true` to test build products without editing the candidate.
+
+## Agent results
+
+Supply an authorized executable via `policy.tool` and launch it as `/tool`.
+See the [qualified clients and launch arguments](development.md#provider-qualification).
+Cadre supports a subset of Agent Client Protocol (ACP) v1: text prompts,
+capability checks and one-shot permission decisions (deny by default, denial
+overrides allowance).
+
+Omit `output` for edit-only calls. Request complete text with
+`{mode: "text", maxBytes: n}` or JSON with `{mode: "json", maxBytes: n, schema}`.
+These options go alongside `prompt` in the second argument of `session.agent`
+or `ctx.agent`. `maxBytes` is the application's UTF-8 budget for the full
+final response. The session policy `maxResultBytes` defaults to 8 MiB;
+raise it explicitly for larger workloads.
+No preview, prefix or best-effort substitute is accepted. Overflow,
+ambiguous or malformed output, a refusal and token exhaustion fail the call.
+`AgentError.execution` carries the available report, including usage,
+recording status and the launch decision. Transport loss means the outcome
+may be unknown. Never infer a refund or a retry from missing output.
+
+`result.output` is the validated portable value. `result.decode(fn)` maps it
+to a typed host value. Declare the **task's** output schema separately
+(`task(id, fn, deps, { outputSchema: schema })` or `Task(id, fn, output_schema=schema)`) if
+the contract should be checked on return, reconciliation and restore. It
+may differ from the agent's schema when a callback transforms the result.
+Without `$schema` Rust uses a reference-free JSON Schema Draft 7 subset: `type` (including
+nullable unions), `const`, `enum`, `properties`, `required`, boolean
+`additionalProperties`, one `items` schema, `minimum`, `maximum`,
+`minLength`, `maxLength`, `minItems`, `maxItems`. Set `$schema` to
+`https://json-schema.org/draft/2020-12/schema` for `oneOf`, `anyOf`,
+local references to `$defs`, linear-time patterns, exclusive bounds and
+annotations including `default`. Remote references, cycles and unsupported
+constraints fail before launch. Rust does not coerce values or supply
+defaults. See [example role schemas](../tests/role-schemas.json).
+
+### Usage and retries
+
+`token_usage` adds deltas; `usage_update.cumulativeUsage` and final `usage`
+report totals, not additional consumption. Unknown counts remain null.
+A 429 `retryAfterMs` cools the session's explicit `quotaKey` for up to
+60 seconds. Direct and scheduled jobs use the same admission policy.
+Up to 16 cooldown waiters retain their original deadlines but hold no
+process slots. A running process retains its slot through teardown. A check
+group must fit as a whole. This is separate from graph callback lanes.
+
+An agent call never retries itself. For a callback that performs one
+retry-safe agent call, opt in on the **task** with `retry` set to e.g.
+`{ "infrastructure": 1, "corrections": 1, "delayMs": 100 }`. Let the
+settled `AgentError` propagate after recording usage. Rust releases
+the grant during backoff and supplies `ctx.retry` with the previous
+code and separate counters on the next attempt. Each counter is limited
+to eight retries. A rate limit consumes infrastructure budget; missing,
+malformed or schema-invalid results consume correction budget. On restart
+an unfinished retry waits the full recorded delay again (up to 60 seconds).
+Choose a new prompt if needed and a fresh transcript ID per attempt. Do not opt in for a callback
+that cannot be rerun safely. Transport loss with unknown effects, failed
+recording and application exceptions do not authorize a retry.
+
+### Transcripts
+
+Recording is independent. Grant a dedicated, owner-only `transcriptDirectory`
+outside the workspace and runtime mounts in the session policy, then supply
+`transcript: "unique_attempt_id"` per invocation (1-128 ASCII letters,
+digits, `_` or `-`). Keep this directory private and on a local filesystem.
+Each new mode-0600 file starts as `<id>.partial`. Only after teardown,
+drain, sync and close does Rust publish `<id>.transcript` without replacement.
+The application controls access, retention and deletion. These files may
+contain credentials and private application data. They are not checkpoints.
+
+Tail complete records at an offset or read the file later. The header is
+`CADRE` followed by byte `0x01`. Each record contains a big-endian u64
+sequence starting at zero, u8 channel (1 to agent, 2 from agent, 3 agent
+stderr), big-endian u16 byte count, then the original bytes. Reassemble
+each channel in order, including malformed frames and binary data.
+There is no cumulative log cap or SDK progress subscription. The writer
+queues up to 32 records of 8 KiB each. Storage failure or a two-second
+writer stall fails that invocation, never silently drops records or retries.
+A cancelled agent can still produce a complete log.
