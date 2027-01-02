@@ -607,6 +607,7 @@ class Request7(TypedDict):
 
 
 class Params8(TypedDict):
+    loops: NotRequired[list[VerificationLoop]]
     tasks: list[Task]
 
 

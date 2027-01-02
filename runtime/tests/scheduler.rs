@@ -704,11 +704,11 @@ fn retry_policies_are_bounded_and_only_valid_for_callbacks_outside_loops() {
     assert_eq!(serde_json::from_value::<Task>(wire).unwrap(), planner());
     let mut t = planner();
     t.retry.as_mut().unwrap().delay_ms = 60_001;
-    assert!(s.plan(vec![t]).is_err());
+    assert!(s.plan(vec![t], vec![]).is_err());
     let mut group = planner();
     group.expand = true;
     group.dependencies.push("manifest".into());
-    assert!(s.plan(vec![task("manifest", &[]), group]).is_err());
+    assert!(s.plan(vec![task("manifest", &[]), group], vec![]).is_err());
     let mut graph = looping("verify", "repair", 2);
     if let Input::Start { tasks, .. } = &mut graph {
         tasks[0].retry = planner().retry;
@@ -733,14 +733,14 @@ fn planning_and_execution_share_validation_and_checked_dag_tails() {
         vec![weighted("x", &[], u32::MAX), task("y", &["x"])],
         vec![task("x", &["y"]), task("y", &["x"])],
     ] {
-        let error = s.plan(invalid.clone()).unwrap_err();
+        let error = s.plan(invalid.clone(), vec![]).unwrap_err();
         assert_eq!(s.advance(0, start(0, invalid)).unwrap_err(), error);
     }
     for (name, width) in [("", 1), (" ", 1), ("default", 0), ("large", u32::MAX)] {
         assert!(s.set_lanes([(name.to_owned(), width)].into()).is_err());
     }
     s.set_lanes([("worker".into(), 1)].into()).unwrap();
-    let (order, tails) = s.plan(jobs.clone()).unwrap();
+    let (order, tails) = s.plan(jobs.clone(), vec![]).unwrap();
     assert_eq!(
         order,
         ["first", "middle", "left", "downstream", "standalone"]
@@ -1309,7 +1309,7 @@ fn raised_limits_admit_large_graphs_and_throttle_grants_not_submissions() {
     .unwrap();
     s.set_lanes([("default".into(), 300)].into()).unwrap();
     let large = (0..70_000).map(|i| task(&i.to_string(), &[])).collect();
-    assert_eq!(s.plan(large).unwrap().0.len(), 70_000);
+    assert_eq!(s.plan(large, vec![]).unwrap().0.len(), 70_000);
     let initial = s.advance(0, start(0, vec![task("busy", &[])])).unwrap();
     assert_eq!(initial.actions.len(), 1);
     let tasks = (0..301).map(|i| task(&i.to_string(), &[])).collect();

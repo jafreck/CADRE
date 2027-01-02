@@ -26,6 +26,11 @@ __all__ = [
 _PROTOCOL = 4
 
 
+def _definition(tasks: Sequence[Task[object]], loops: Sequence[VerificationLoop]) -> tuple[list[wire.Task], list[wire.VerificationLoop]]:
+    return _lower(tasks), [{"body": loop.body.id, "repair": loop.repair_id,
+                            "maxIterations": loop.max_iterations, "repairLane": loop.repair_lane} for loop in loops]
+
+
 class Session(Transport):
     def __init__(self, *, runtime: str | None = None, policy: wire.Policy | None = None, repository: str | None = None,
                  lanes: dict[str, int] | None = None, limits: Limits | None = None,
@@ -163,9 +168,11 @@ class Session(Transport):
             raise ExecutionCancelled(execution)
         return execution
 
-    async def plan(self, tasks: Sequence[Task[object]]) -> wire.GraphPlan:
+    async def plan(self, tasks: Sequence[Task[object]], *, loops: Sequence[VerificationLoop] = ()) -> wire.GraphPlan:
+        definitions, policies = _definition(tasks, loops)
         response = await self._settle({
-            "kind": "request", "id": next(self._ids), "method": "graph.plan", "params": {"tasks": _lower(tasks)},
+            "kind": "request", "id": next(self._ids), "method": "graph.plan",
+            "params": {"tasks": definitions, "loops": policies},
         })
         plan = response.get("plan")
         if not plan:
@@ -183,12 +190,11 @@ class Session(Transport):
         if self._closing:
             raise RuntimeError("Session is closing")
         run = Run(self, tasks, loops, context)
+        definitions, policies = _definition(tasks, loops)
         request: wire.Request = {
             "kind": "request", "id": next(self._ids), "method": "graph.start",
-            "params": {"tasks": _lower(tasks), "priority": priority, "awaitCompletion": self._completed is not None,
-                       "loops": [{"body": loop.body.id, "repair": loop.repair_id,
-                                  "maxIterations": loop.max_iterations, "repairLane": loop.repair_lane}
-                                 for loop in loops]},
+            "params": {"tasks": definitions, "priority": priority, "awaitCompletion": self._completed is not None,
+                       "loops": policies},
         }
         if self._settled is not None or (loops and self._settlements):
             request["params"]["observeAttempts"] = True

@@ -85,6 +85,10 @@ export type Request = (
   | {
       method: "graph.plan";
       params: {
+        /**
+         * @default []
+         */
+        loops?: VerificationLoop[];
         tasks: Task[];
       };
     }
@@ -578,6 +582,12 @@ export interface Agent {
   require?: string[];
   transcript?: string | null;
 }
+export interface VerificationLoop {
+  body: string;
+  maxIterations: number;
+  repair: string;
+  repairLane?: string | null;
+}
 export interface Task {
   control?: Control | null;
   dependencies: string[];
@@ -623,12 +633,6 @@ export interface RetryPolicy {
   corrections: number;
   delayMs: number;
   infrastructure: number;
-}
-export interface VerificationLoop {
-  body: string;
-  maxIterations: number;
-  repair: string;
-  repairLane?: string | null;
 }
 export interface Completion {
   value: unknown;

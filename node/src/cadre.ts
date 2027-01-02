@@ -13,6 +13,16 @@ export type { Agent, Info, Launch, Limits, Policy, RetryPolicy, Tool, Verificati
 
 const protocolVersion = 4;
 
+function definition(tasks: readonly Task<unknown>[], loops: readonly VerificationLoop[] = []) {
+  return { tasks: lower(tasks), loops: loops.map(({ body, repair, maxIterations }) => {
+    if (typeof repair?.id !== "string" || typeof repair.run !== "function" || "callback" in repair) {
+      throw new TypeError("Expected a named repair callback { id, run }, not a task");
+    }
+    return { body: body.id, repair: repair.id, maxIterations,
+      ...(repair.lane !== undefined && { repairLane: repair.lane }) };
+  }) };
+}
+
 function workspace(apply: (operation: Operation) => Promise<Info>) {
   return {
     checkout: (branch: string, base: { base: string; baseSha: string; expectedHead?: string | null }) =>
@@ -244,8 +254,8 @@ export class Session implements AsyncDisposable {
     }
   }
 
-  async plan(tasks: readonly Task<unknown>[]) {
-    const { plan } = await this.#transport.send({ ...this.#transport.header(), method: "graph.plan", params: { tasks: lower(tasks) } });
+  async plan(tasks: readonly Task<unknown>[], options: { loops?: readonly VerificationLoop[] } = {}) {
+    const { plan } = await this.#transport.send({ ...this.#transport.header(), method: "graph.plan", params: definition(tasks, options.loops) });
     if (!plan) throw new Error("Missing graph plan");
     return plan;
   }
@@ -268,18 +278,12 @@ export class Session implements AsyncDisposable {
     signal?.throwIfAborted();
     const run = new Callbacks(tasks, signal, options.context, this.#transport, this.#options,
       (invocation, signal) => this.#operations(invocation, signal));
-    const loops = (options.loops ?? []).map(({ body, repair, maxIterations }) => {
-      if (typeof repair?.id !== "string" || typeof repair.run !== "function" || "callback" in repair) {
-        throw new TypeError("Expected a named repair callback { id, run }, not a task");
-      }
-      run.repairs.set(repair.id, repair.run);
-      return { body: body.id, repair: repair.id, maxIterations,
-        ...(repair.lane !== undefined && { repairLane: repair.lane }) };
-    });
+    const graph = definition(tasks, options.loops);
+    for (const { repair } of options.loops ?? []) run.repairs.set(repair.id, repair.run);
     const { handleId } = await this.#transport.send({
       ...this.#transport.header(), method: "graph.start",
-      params: { priority, awaitCompletion: Boolean(this.#options.onAttemptCompleted), loops, tasks: lower(tasks),
-        ...((this.#options.onAttemptSettled || (loops.length && this.#settlements)) && { observeAttempts: true }) },
+      params: { priority, awaitCompletion: Boolean(this.#options.onAttemptCompleted), ...graph,
+        ...((this.#options.onAttemptSettled || (graph.loops.length && this.#settlements)) && { observeAttempts: true }) },
     }, run, signal);
     if (handleId === undefined) throw new Error("Missing run handle");
     if (signal && this.#transport.runs.has(handleId)) {

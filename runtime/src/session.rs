@@ -102,7 +102,11 @@ enum Call {
     #[serde(rename = "runtime.cancel")]
     Cancel { handle_id: u32 },
     #[serde(rename = "graph.plan")]
-    Plan { tasks: Vec<Task> },
+    Plan {
+        tasks: Vec<Task>,
+        #[serde(default)]
+        loops: Vec<VerificationLoop>,
+    },
     #[serde(rename = "graph.built")]
     Built {
         handle_id: u32,
@@ -344,7 +348,7 @@ impl Session {
             return vec![invalid(id, "HELLO_REQUIRED", "send runtime.hello first")];
         };
         let command = match call {
-            Call::Plan { tasks } => Command::Plan { tasks },
+            Call::Plan { tasks, loops } => Command::Plan { tasks, loops },
             Call::Stop { request_id } => Command::Stop { request_id },
             Call::Workspace {
                 operation,

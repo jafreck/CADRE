@@ -319,12 +319,8 @@ impl Session {
     }
 
     pub async fn plan(&self, graph: &Graph) -> Result<GraphPlan> {
-        let Response::Planned { plan } = self
-            .client
-            .call(Command::Plan {
-                tasks: graph.lower()?,
-            })
-            .await?
+        let (tasks, loops) = graph.lower()?;
+        let Response::Planned { plan } = self.client.call(Command::Plan { tasks, loops }).await?
         else {
             unreachable!("plan returns a graph plan")
         };
@@ -336,13 +332,14 @@ impl Session {
     }
 
     pub async fn start_with(&self, graph: &Graph, options: RunOptions) -> Result<Run> {
+        let (tasks, loops) = graph.lower()?;
         let (done, result) = watch::channel(None);
         let hook_errors = Arc::new(Mutex::new(Vec::new()));
         let state = crate::driver::State::new(graph, options.context, done, hook_errors.clone());
         let command = Command::Start {
             priority: options.priority,
-            tasks: graph.lower()?,
-            loops: graph.loops(),
+            tasks,
+            loops,
             await_completion: self.await_completion,
             observe_attempts: true,
         };

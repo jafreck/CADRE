@@ -63,7 +63,10 @@ Sessions start with one `default` callback slot. To add a `work` lane, use
 weight in the fourth argument of `task` or with `Task` keyword arguments.
 Weights estimate remaining work, not the number of slots a callback needs.
 `await session.plan(tasks)` returns a topological `order` and critical-path
-`tails` without invoking callbacks. Run priority takes precedence over
+`tails` without invoking callbacks. Pass the same verification declarations to
+both `plan` and `start`: `{ loops }` in Node or `loops=loops` in Python.
+Rust takes them from the graph. Dynamic children are validated when built.
+Run priority takes precedence over
 weighted tails; high-priority runs can starve other work. Priority does not
 preempt callbacks already running.
 

@@ -7,6 +7,13 @@ const runtime = fileURLToPath(new URL("../target/debug/cadre-runtime", import.me
 const peer = fileURLToPath(new URL("../tests/fixtures/peer.py", import.meta.url));
 const root = fileURLToPath(new URL("../tests", import.meta.url));
 
+test("plan checks verification lanes without running callbacks", async () => {
+  await using session = await Session.open({ runtime });
+  const body = task("check", () => assert.fail());
+  const loops = [{ body, repair: { id: "fix", lane: "missing", run: () => assert.fail() }, maxIterations: 2 }];
+  await assert.rejects(session.plan([body], { loops }), /unknown repair lane/);
+});
+
 test("session limits apply to plans and generated tasks, not other sessions", async () => {
   const seed = task("seed", () => [1, 2]);
   const both = Promise.withResolvers<void>();

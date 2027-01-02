@@ -368,8 +368,9 @@ impl Scheduler {
     pub fn plan(
         &self,
         tasks: Vec<Task>,
+        loops: Vec<VerificationLoop>,
     ) -> Result<(Vec<String>, BTreeMap<String, u32>), &'static str> {
-        let (workflow, order) = Workflow::analyze(0, tasks, vec![], &self.lanes, self.limits)?;
+        let (workflow, order) = Workflow::analyze(0, tasks, loops, &self.lanes, self.limits)?;
         let tails = workflow
             .definition
             .tasks

@@ -45,6 +45,7 @@ pub enum Command {
     },
     Plan {
         tasks: Vec<Task>,
+        loops: Vec<VerificationLoop>,
     },
     Built {
         handle_id: u32,
@@ -309,8 +310,8 @@ impl Engine {
             _ => None,
         };
         let input = match command {
-            Command::Plan { tasks } => {
-                return vec![match self.scheduler.plan(tasks) {
+            Command::Plan { tasks, loops } => {
+                return vec![match self.scheduler.plan(tasks, loops) {
                     Ok((order, tails)) => Event::ok(
                         id,
                         Response::Planned {

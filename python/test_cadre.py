@@ -15,6 +15,15 @@ PEER = str(ROOT / "tests/fixtures/peer.py")
 
 
 class SessionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_plan_checks_verification_lanes(self) -> None:
+        async def unused(_: Context) -> None:
+            self.fail("planning ran a callback")
+
+        body = task("check", unused)
+        async with Session(runtime=BINARY) as session:
+            with self.assertRaisesRegex(RuntimeError, "unknown repair lane"):
+                await session.plan([body], loops=[VerificationLoop(body, "fix", unused, 2, "missing")])
+
     async def test_session_limits_cover_dynamic_children(self) -> None:
         async def seed(_: Context) -> list[int]:
             return [1, 2]

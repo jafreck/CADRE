@@ -284,15 +284,14 @@ impl Graph {
         self
     }
 
-    pub(crate) fn loops(&self) -> Vec<rt::VerificationLoop> {
-        self.repairs
+    pub(crate) fn lower(&self) -> Result<(Vec<rt::Task>, Vec<rt::VerificationLoop>)> {
+        let tasks = self.lower_with(&BTreeMap::new())?;
+        let loops = self
+            .repairs
             .iter()
             .map(|(policy, _)| policy.clone())
-            .collect()
-    }
-
-    pub(crate) fn lower(&self) -> Result<Vec<rt::Task>> {
-        self.lower_with(&BTreeMap::new())
+            .collect();
+        Ok((tasks, loops))
     }
 
     fn lower_with(&self, imports: &BTreeMap<String, TaskId>) -> Result<Vec<rt::Task>> {
